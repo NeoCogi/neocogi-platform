@@ -199,8 +199,7 @@ pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<(RenderInfo, FrameInf
     Ok((info, frame.with_clear_depth(clear).map_err(|_| NC_E_INVALID_ARG)?))
 }
 
-/// Host transfers operate on a stored image even when the group cannot
-/// sample it. A resize leaves the previous export intact but invalidates
+/// Host transfers can use a stored image without sampled usage. A resize leaves the previous export intact but invalidates
 /// the surface as a transfer source until its new extent is initialized.
 fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRecord<B>, point: GpuAttachmentPoint) -> Result<Option<Rc<B::Image>>, NcStatus> {
     if let Some(target) = &record.target.selection {
@@ -373,12 +372,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             }
             self.driver.retire().map_err(failure)?;
             let cache = self.blit_resources(Some(to))?;
-            let resources = cache.group.resources().into_result()?;
-            let domain = self.resources.resource_group(resources.as_com_ref())?;
             let block = self.blit_block(draw, &cache, size);
             self.render.discard_dropped_frame();
             let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-            let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&domain.target))?;
+            let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&cache.target), &self.blit_account)?;
             let write = surface
                 .selection
                 .as_ref()
@@ -466,12 +463,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let mut submission = Submission::new(&mut self.render.prepared);
             submission.read(info, stream, &self.resources)?;
             Self::reclaim(&mut self.resources, &mut self.driver)?;
-            let blocks = submission.validate(self.driver.core_ref(), SubmissionTarget::Exact(&surface))?;
+            let blocks = submission.validate(self.driver.core_ref(), SubmissionTarget::Exact(&surface), &self.account)?;
             self.driver.retire().map_err(failure)?;
             // The last writer or stream callback may have dropped the last
-            // receipt holding this group's result count and storage.
+            // receipt holding the device result count and storage.
             queue.maintain();
-            blocks.recheck()?;
             // Borrow every distinct head and reserve all slots before the
             // first native allocation. Even a full final slot rejects the set.
             let writes = self.resources.images.writes(selection)?;

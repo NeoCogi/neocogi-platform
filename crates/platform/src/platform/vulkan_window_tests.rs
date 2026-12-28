@@ -123,22 +123,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
     let device = &mut object.device;
     let window = device.extent().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = device
-        .create_group(
-            Default::default(),
-            surface.as_com_ref(),
-            RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..RenderGroupPermissions::none()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = surface.clone();
     let make_stream = |device: &mut IRenderDeviceWrapper, size: Size, resize| {
         let root = Rect {
             x: 0,

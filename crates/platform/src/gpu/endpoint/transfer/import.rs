@@ -54,8 +54,6 @@ pub(in crate::gpu::endpoint) struct Staging<B: NativeResources, F> {
     /// Physical staging and conversion scratch remain charged through
     /// successful retirement, even after an inconclusive wait error.
     _staging: ByteCharge,
-    /// A closed controller cannot initiate another transfer.
-    group: Weak<ResourceGroup<B>>,
     /// Match all four coordinates before reusing a pending copy.
     rect: Rect,
     /// Already reserved at issue, including storage for the eventual map.
@@ -76,7 +74,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
     /// mapping altogether when the caller can no longer retry.
     pub(in crate::gpu::endpoint) fn collect(slot: &mut Option<Self>) {
         if let Some(old) = slot
-            && (old.source.as_ref().is_none_or(|s| !s.live()) || old.group.upgrade().is_none_or(|group| group.ensure_open().is_err()))
+            && old.source.as_ref().is_none_or(|s| !s.live())
             && matches!(old.wait(0), Ok(true))
         {
             *slot = None;
@@ -88,7 +86,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
     pub(super) fn copy<D: Driver<B, Fence = F>>(
         slot: &mut Option<Self>,
         driver: &mut D,
-        domain: &Rc<ResourceGroup<B>>,
+        account: &Rc<Account>,
         version: &Rc<TextureVersion<B>>,
         source: Binding<IGpuTextureAbi>,
         read: PixelRead,
@@ -102,13 +100,12 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
                 return Err(RENDER_E_BUSY.into());
             }
             *slot = None;
-            domain.ensure_open()?;
         }
         if slot.is_none() {
-            let staging = domain.account.bytes(D::readback_bytes(read)?)?;
+            let staging = account.bytes(D::readback_bytes(read)?)?;
             let data = Source {
-                transfer: domain.account.transfer(read.len)?,
-                _storage: domain.account.bytes(read.len)?,
+                transfer: account.transfer(read.len)?,
+                _storage: account.bytes(read.len)?,
                 bytes: zeroed(read.len)?,
             };
             let image = version.imported_image().ok_or(RENDER_E_PERMISSION)?;
@@ -118,14 +115,12 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
                 _version: version.clone(),
                 source: Some(source),
                 _staging: staging,
-                group: Rc::downgrade(domain),
                 rect: read.rect,
                 data,
             });
         }
         // Bound the native wait. Never spin on a browser's main thread.
         if !slot.as_mut().expect("read issued or matched").wait(D::COPY_WAIT_NS)? {
-            domain.ensure_open()?;
             return Err(RENDER_E_BUSY.into());
         }
         let mut pending = slot.take().expect("completion observed");

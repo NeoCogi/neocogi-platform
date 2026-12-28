@@ -20,7 +20,7 @@ impl Platform for FixturePlatform {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     /// The host chooses the actual drawable size independently of the request.
-    fn create_window_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    fn create_window_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size, _: RenderBudget) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
         ComResult::Ok(window_creation_result(self.window.take().ok_or_else(|| RENDER_E_STATE.into())))
     }
 }

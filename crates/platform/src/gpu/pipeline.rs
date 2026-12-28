@@ -1,33 +1,29 @@
 //! Complete copied pipeline validation; no semantic material or vertex type is imposed.
-use crate::gpu::{
-    abi::*,
-    resource::{self, ResourceGroup},
-};
+use crate::gpu::{abi::*, resource, budget::Account, target::PipelineTarget};
 use crate::gpu::vertex::{Input, Attribute};
 use neocogi_com_sdk::{ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
 /// Reads bounded descriptor arrays then captures shader snapshots.
-/// Checks requested color/depth operations against the group's immutable permissions before reading
-/// descriptor arrays or allocating a pipeline owner. Permissions allow operations without enabling
-/// them: a UI pipeline still chooses `Always` comparison and disables depth writes explicitly.
+/// Validate pipeline operations against the logical target before allocating storage.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     manager: &resource::ResourceManager<B>,
-    domain: &Rc<ResourceGroup<B>>,
+    core: &Rc<B::Core>,
+    account: &Rc<Account>,
+    target_layout: PipelineTarget,
     mut info: GpuPipelineInfo,
     limits: &GpuLimits,
     source: ComRef<'_, IGpuPipelineSourceAbi>,
     vertex: ComRef<'_, IGpuShaderAbi>,
     fragment: ComRef<'_, IGpuShaderAbi>,
 ) -> Result<resource::PipelineObject<B>, NcStatus> {
-    domain.ensure_open()?;
-    let target_layout = domain.target.pipeline_target()?;
     validate_state(info, limits)?;
     if let neocogi_com_sdk::ComOption::Some(value) = &mut info.multisample.coverage {
         if !value.value.is_finite() {
             return Err(NC_E_INVALID_ARG);
         }
-        if !B::sample_coverage(&domain.target.core) {
+        if !B::sample_coverage(core) {
             return Err(RENDER_E_UNSUPPORTED);
         }
         value.value = value.value.clamp(0., 1.);
@@ -36,21 +32,12 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         return Err(RENDER_E_UNSUPPORTED);
     }
     if let neocogi_com_sdk::ComOption::Some(stencil) = &mut info.stencil {
-        checked_stencil(stencil, target_layout.has_stencil(), domain.permissions)?;
+        checked_stencil(stencil, target_layout.has_stencil())?;
     }
     info.blend = checked_blend(info.blend)?;
     info.depth = checked_depth(info.depth, info.primitive.topology)?;
     if matches!(info.depth.bias, neocogi_com_sdk::ComOption::Some(_)) && !target_layout.has_depth() {
         return Err(NC_E_INVALID_ARG);
-    }
-    // Validate syntax first, then authorization. A zero color mask and Always/no-write depth state
-    // need no attachment permissions; this permits color-only composition and independent depth work.
-    let permissions = domain.permissions;
-    if (info.blend.color_write != 0 && (!permissions.write_color || info.blend.color_outputs & !permissions.color_slots != 0))
-        || (info.depth.write && !permissions.write_depth)
-        || (info.depth.compare != GpuCompare::Always && !permissions.read_depth)
-    {
-        return Err(RENDER_E_PERMISSION);
     }
     // Reading an imported shadow map is independent of testing the
     // local depth buffer. The latter still needs an attached plane.
@@ -58,9 +45,9 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         return Err(NC_E_INVALID_ARG);
     }
     if let neocogi_com_sdk::ComOption::Some(feedback) = info.feedback {
-        crate::gpu::feedback::Layout::count(feedback, limits, permissions)?;
+        crate::gpu::feedback::Layout::count(feedback, limits)?;
     }
-    let owner = domain.account.resource()?;
+    let owner = account.resource()?;
     let byte_len = std::mem::size_of::<GpuPipelineInfo>()
         + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
         + info.attribute_count as usize * (std::mem::size_of::<GpuVertexAttribute>() + std::mem::size_of::<Attribute>())
@@ -70,22 +57,19 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let byte_len = byte_len
         + (info.vertex_buffer_count as usize + usize::from(!crate::gpu::vertex::DIRECT_INSTANCE && info.attribute_count > 0))
             * std::mem::size_of::<GpuVertexBufferLayout>();
-    let charge = domain.account.bytes(byte_len)?;
+    let charge = account.bytes(byte_len)?;
     let mut layouts = NcOutputBuffer::new();
     let mut attributes = NcOutputBuffer::new();
     let mut bindings = NcOutputBuffer::new();
     source.vertex_buffers(layouts.output(0, info.vertex_buffer_count as usize)).into_result()?;
-    domain.ensure_open()?;
     source.attributes(attributes.output(0, info.attribute_count as usize)).into_result()?;
-    domain.ensure_open()?;
     source.bindings(bindings.output(0, info.binding_count as usize)).into_result()?;
     if layouts.len() != info.vertex_buffer_count as usize || attributes.len() != info.attribute_count as usize || bindings.len() != info.binding_count as usize
     {
         return Err(NC_E_INVALID_ARG);
     }
-    domain.ensure_open()?;
-    let vertex = manager.shader(domain, vertex)?;
-    let fragment = manager.shader(domain, fragment)?;
+    let vertex = manager.shader(core, vertex)?;
+    let fragment = manager.shader(core, fragment)?;
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }
@@ -147,7 +131,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     // Reversing a directed line can change endpoint coverage. Until a
     // last-provoking native mode is available, reject only the combination
     // that actually consumes a flat varying.
-    let first_flat = B::first_provoking(&domain.target.core)
+    let first_flat = B::first_provoking(core)
         && fragment
             .artifact
             .inputs
@@ -185,7 +169,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     }
     let version = resource::PipelineVersion {
         target_layout,
-        core: domain.target.core.clone(),
+        core: core.clone(),
         variants: std::cell::RefCell::new(Vec::new()),
         raster: std::cell::OnceCell::new(),
         feedback: crate::gpu::feedback::Pipeline::Ordinary,
@@ -199,14 +183,10 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         _charge: Rc::new(charge),
     };
     let version = resource::PipelineVersion {
-        feedback: crate::gpu::feedback::pipeline(&version, domain, limits, source, byte_len)?,
+        feedback: crate::gpu::feedback::pipeline(&version, account, limits, source, byte_len)?,
         ..version
     };
-    Ok(resource::PipelineObject {
-        domain: domain.clone(),
-        current: Rc::new(version),
-        _owner: owner,
-    })
+    Ok(resource::PipelineObject { current: Rc::new(version), _owner: owner })
 }
 
 /// WebGL and wgpu expose one reference and one pair of masks per draw.
@@ -215,7 +195,7 @@ pub(crate) const SEPARATE_STENCIL_VALUES: bool = cfg!(all(any(feature = "glow", 
 
 /// Reject invalid tags before lowering. Compare the effective values
 /// after converting to the precision shared by all stencil targets.
-fn checked_stencil(state: &mut GpuStencilState, attached: bool, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
+fn checked_stencil(state: &mut GpuStencilState, attached: bool) -> Result<(), NcStatus> {
     use GpuStencilOp as Op;
     if !attached {
         return Err(NC_E_INVALID_ARG);
@@ -228,11 +208,6 @@ fn checked_stencil(state: &mut GpuStencilState, attached: bool, permissions: Ren
         face.reference = face.reference.min(255);
         face.read_mask &= 255;
         face.write_mask &= 255;
-        let write = face.write_mask != 0 && ops.iter().any(|&op| op != Op::Keep);
-        let read = face.compare != GpuCompare::Always || (write && ops.iter().any(|op| !matches!(*op, Op::Keep | Op::Zero | Op::Replace)));
-        if (read && !permissions.read_stencil) || (write && !permissions.write_stencil) {
-            return Err(RENDER_E_PERMISSION);
-        }
     }
     let values = |face: GpuStencilFace| (face.reference, face.read_mask, face.write_mask);
     if !SEPARATE_STENCIL_VALUES && values(state.front) != values(state.back) {
@@ -516,65 +491,52 @@ fn rasterization_rejects_invalid_widths_and_unsupported_state() {
 /// permission bits. The zero write mask never grants comparison access.
 #[cfg(test)]
 #[test]
-fn stencil_admission_checks_permissions_masks_and_precision() {
+fn stencil_admission_checks_attachments_masks_and_precision() {
     use GpuStencilOp as Op;
-    let none = RenderGroupPermissions::none();
-    let all = RenderGroupPermissions {
-        read_stencil: true,
-        write_stencil: true,
-        ..none
-    };
     let mut state = GpuStencilState::default();
-    assert_eq!(checked_stencil(&mut state, false, all), Err(NC_E_INVALID_ARG));
-    for read_stencil in [false, true] {
-        for write_stencil in [false, true] {
-            let p = RenderGroupPermissions { read_stencil, write_stencil, ..none };
-            for op in (0..=Op::DecrementWrap.0).map(Op) {
-                for write_mask in [0, 1, 255, 256] {
-                    for idx in 0..6 {
-                        let mut state = GpuStencilState::default();
-                        state.front.write_mask = write_mask;
-                        state.back.write_mask = write_mask;
-                        let face = if idx < 3 { &mut state.front } else { &mut state.back };
-                        match idx % 3 {
-                            0 => face.fail = op,
-                            1 => face.depth_fail = op,
-                            _ => face.pass = op,
-                        }
-                        let allowed = op == Op::Keep || write_mask & 255 == 0 || (write_stencil && (read_stencil || matches!(op, Op::Replace | Op::Zero)));
-                        assert_eq!(checked_stencil(&mut state, true, p), if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) });
-                    }
+    assert_eq!(checked_stencil(&mut state, false), Err(NC_E_INVALID_ARG));
+    for op in (0..=Op::DecrementWrap.0).map(Op) {
+        for write_mask in [0, 1, 255, 256] {
+            for idx in 0..6 {
+                let mut state = GpuStencilState::default();
+                state.front.write_mask = write_mask;
+                state.back.write_mask = write_mask;
+                let face = if idx < 3 { &mut state.front } else { &mut state.back };
+                match idx % 3 {
+                    0 => face.fail = op,
+                    1 => face.depth_fail = op,
+                    _ => face.pass = op,
                 }
+                checked_stencil(&mut state, true).unwrap();
+                assert_eq!(state.front.write_mask, write_mask & 255);
+                assert_eq!(state.back.write_mask, write_mask & 255);
             }
-            let mut state = GpuStencilState::default();
-            state.back.compare = GpuCompare::Equal;
-            assert_eq!(
-                checked_stencil(&mut state, true, p),
-                if read_stencil { Ok(()) } else { Err(RENDER_E_PERMISSION) }
-            );
         }
     }
+    state.back.compare = GpuCompare::Equal;
+    checked_stencil(&mut state, true).unwrap();
+    state = GpuStencilState::default();
     state.front.reference = u32::MAX;
     state.back.reference = 255;
     state.back.read_mask = 511;
     state.front.write_mask = 511;
-    checked_stencil(&mut state, true, all).unwrap();
+    checked_stencil(&mut state, true).unwrap();
     assert_eq!(state.front, state.back);
     let mut different = state;
     different.back.reference = 7;
     let expected = if SEPARATE_STENCIL_VALUES { Ok(()) } else { Err(RENDER_E_UNSUPPORTED) };
-    assert_eq!(checked_stencil(&mut different, true, all), expected);
+    assert_eq!(checked_stencil(&mut different, true), expected);
     different = state;
     different.front.write_mask = 7;
-    assert_eq!(checked_stencil(&mut different, true, all), expected);
+    assert_eq!(checked_stencil(&mut different, true), expected);
     different = state;
     different.back.read_mask = 7;
-    assert_eq!(checked_stencil(&mut different, true, all), expected);
+    assert_eq!(checked_stencil(&mut different, true), expected);
     state.front.compare = GpuCompare(255);
-    assert_eq!(checked_stencil(&mut state, true, all), Err(NC_E_INVALID_ARG));
+    assert_eq!(checked_stencil(&mut state, true), Err(NC_E_INVALID_ARG));
     state.front.compare = GpuCompare::Always;
     state.back.depth_fail = Op(255);
-    assert_eq!(checked_stencil(&mut state, true, all), Err(NC_E_INVALID_ARG));
+    assert_eq!(checked_stencil(&mut state, true), Err(NC_E_INVALID_ARG));
 }
 
 /// The mask has a nested set of covered samples as the fraction increases.

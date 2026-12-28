@@ -267,7 +267,7 @@ pub struct GLRenderer {
     /// Fail after reserving the PBO and before any drawing or swap.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_capture: bool,
-    /// Test admission ordering before the private blit group takes any charges.
+    /// Test admission ordering before the private blit cache takes any charges.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_retirement: bool,
     /// Exclusive current target; only this native implementation constructs it.

@@ -36,15 +36,12 @@ impl IRenderStream for SurfaceBlocks {
 }
 
 /// Records a regional color clear with depth disabled; no automatic depth command may be required.
-fn surface_clear_block(
-    host: &mut IRenderDeviceWrapper,
-    group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>,
-) -> neocogi_com_sdk::ComBox<IRenderViewBlockAbi> {
+fn surface_clear_block(host: &mut IRenderDeviceWrapper, surface: &neocogi_com_sdk::ComArc<IRenderSurfaceAbi>) -> neocogi_com_sdk::ComBox<IRenderViewBlockAbi> {
     let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
     let mut frame = host.begin_frame().into_result().unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = surface.clone();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
         .into_result()
         .unwrap();
     host.clear_color(view.as_com_mut(), 0xff0000ff).into_result().unwrap();
@@ -55,9 +52,9 @@ fn surface_clear_block(
 }
 
 /// Wraps one regional clear block for a normal synchronous submission.
-fn surface_clear(host: &mut IRenderDeviceWrapper, group: &neocogi_com_sdk::ComBox<IRenderResourceGroupAbi>) -> ComArc<IRenderStreamAbi> {
+fn surface_clear(host: &mut IRenderDeviceWrapper, surface: &neocogi_com_sdk::ComArc<IRenderSurfaceAbi>) -> ComArc<IRenderStreamAbi> {
     ComArc::new(SurfaceBlocks {
-        blocks: vec![surface_clear_block(host, group)],
+        blocks: vec![surface_clear_block(host, surface)],
     })
 }
 
@@ -165,24 +162,13 @@ fn browser_surface_targets() {
     let window = object.extent.clone();
     let drawable = device.synchronize_size().into_result().unwrap();
     assert!(window.query::<IRenderDeviceAbi>().is_err());
-    let permissions = RenderGroupPermissions {
-        color_slots: 1,
-        clear_color: true,
-        write_color: true,
-        write_resources: true,
-        import_images: true,
-        ..RenderGroupPermissions::none()
-    };
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_eq!(device.surface_size(framebuffer.as_com_ref(),).into_result().unwrap(), drawable);
     assert!(framebuffer.query::<IRenderDeviceAbi>().is_err());
-    let window_group = device
-        .create_group(Default::default(), framebuffer.as_com_ref(), permissions)
-        .into_result()
-        .unwrap();
+
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
-    let image_group = device.create_group(Default::default(), image.as_com_ref(), permissions).into_result().unwrap();
-    let image_stream = surface_clear(device, &image_group);
+
+    let image_stream = surface_clear(device, &image);
     let info = RenderInfo {
         size,
         clear: 0xff00ff00,
@@ -211,7 +197,7 @@ fn browser_surface_targets() {
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
-    let clear = surface_clear(device, &window_group);
+    let clear = surface_clear(device, &framebuffer);
     device
         .render_window(RenderInfo { size: drawable, ..info }, clear.as_com_ref())
         .map_err(|error| error.status)
@@ -258,9 +244,8 @@ fn browser_surface_targets() {
         .map_err(|error| error.status)
         .unwrap();
     assert_ne!(identity(&old), identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
-    let resources = window_group.resources().into_result().unwrap();
-    let imported = device.import_texture(resources.as_com_ref(), old.as_com_ref()).unwrap();
-    device.prepare_texture(resources.as_com_ref(), imported.as_com_ref()).unwrap();
+    let imported = device.import_texture(old.as_com_ref()).unwrap();
+    device.prepare_texture(imported.as_com_ref()).unwrap();
 }
 
 /// The Chromium software adapter clamps a tall drawing buffer below its
@@ -388,19 +373,8 @@ fn drawable_loss_keeps_render_diagnostics() {
     let window = object.extent.clone();
     let size = device.synchronize_size().into_result().unwrap();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = device
-        .create_group(
-            Default::default(),
-            framebuffer.as_com_ref(),
-            RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                ..RenderGroupPermissions::none()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let block = surface_clear_block(device, &group);
+
+    let block = surface_clear_block(device, &framebuffer);
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(LosingStream { context, block });
     let info = RenderInfo {
         size,
@@ -447,7 +421,7 @@ async fn restoration_requires_a_fresh_driver() {
     assert_eq!(identity(&original), identity(&device.driver_identity().into_result().unwrap()));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale window must not resize the canvas");
 
-    let busy = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
+    let busy = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default())
         .unwrap()
         .take_device()
         .into_result()
@@ -457,7 +431,7 @@ async fn restoration_requires_a_fresh_driver() {
     assert!(!canvas.is_connected());
     assert_eq!(window.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&canvas).unwrap();
-    let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
+    let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default())
         .unwrap()
         .take_device()
         .into_result()
@@ -490,18 +464,9 @@ async fn explicit_finish_latches_webgl_loss() {
     let original = Core::from_canvas(canvas.clone(), native.clone()).unwrap();
     let mut renderer = GLRenderer::new(original.clone(), 8, 8).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(original.clone()).unwrap();
-    let group = gpu
-        .group(
-            Default::default(),
-            RenderGroupPermissions {
-                color_slots: 1,
-                write_color: true,
-                ..RenderGroupPermissions::none()
-            },
-        )
-        .unwrap();
+    let surface = gpu.framebuffer().unwrap();
     let case = derivatives::cases().into_iter().next().unwrap();
-    let owner = derivatives::block(&mut gpu, &group.resources().into_result().unwrap(), &case.source);
+    let owner = derivatives::block(&mut gpu, &surface, &case.source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
     let size = Size { width: 8, height: 8 };
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
@@ -523,7 +488,7 @@ async fn explicit_finish_latches_webgl_loss() {
 
     assert!(Core::from_canvas(canvas.clone(), native.clone()).is_err());
     let old = std::rc::Rc::downgrade(&original);
-    drop((prepared, owner, group, gpu, renderer, original));
+    drop((prepared, owner, surface, gpu, renderer, original));
     assert!(old.upgrade().is_none());
     let replacement = Core::from_canvas(canvas, native).unwrap();
     let mut renderer = GLRenderer::new(replacement, 8, 8).unwrap();
@@ -559,7 +524,9 @@ impl IGpuDataSource for LosingBufferSource {
 /// Public buffer creation/import rejects observed loss before publication and refunds failed reservations.
 fn buffer_publication_requires_live_storage() {
     let size = Size { width: 1, height: 1 };
-    let mut object = PlatformObject::new().window("WebGL buffer publication", size).unwrap();
+    let mut object = PlatformObject::new()
+        .window_with_budget("WebGL buffer publication", size, RenderBudget { resources: 1, ..Default::default() })
+        .unwrap();
     let device = &mut object.device;
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(device) };
@@ -572,26 +539,6 @@ fn buffer_publication_requires_live_storage() {
         .unwrap();
 
     let image = device.create_image(size, InitialGpuData::None).unwrap();
-    let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let limits = RenderGroupLimits { resources: 1, ..Default::default() };
-    let owner = device
-        .create_group(
-            limits,
-            framebuffer.as_com_ref(),
-            RenderGroupPermissions {
-                import_images: true,
-                ..RenderGroupPermissions::none()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let denied = device
-        .create_group(limits, framebuffer.as_com_ref(), RenderGroupPermissions::none())
-        .into_result()
-        .unwrap();
-    let resources = owner.resources().into_result().unwrap();
-    let denied_resources = denied.resources().into_result().unwrap();
-
     let headers = Rc::new(Cell::new(0));
     let source: ComArc<IGpuDataSourceAbi> = ComArc::new(LosingBufferSource { context, headers: headers.clone() });
     let desc = GpuBufferDesc {
@@ -600,26 +547,21 @@ fn buffer_publication_requires_live_storage() {
         update: GpuBufferUpdate::Static,
     };
     assert!(matches!(
-        device.create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
+        device.create_buffer(desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "the final header caused context loss");
     assert!(matches!(
-        device.create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
+        device.create_buffer(desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "known loss stops before calling the source");
     assert!(matches!(
-        device.create_buffer(
-            resources.as_com_ref(),
-            GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc },
-            neocogi_com_sdk::ComOption::None
-        ),
+        device.create_buffer(GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc }, neocogi_com_sdk::ComOption::None),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
         device.create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 update: GpuBufferUpdate::Streamed,
                 ..desc
@@ -630,7 +572,6 @@ fn buffer_publication_requires_live_storage() {
     ));
     assert!(matches!(
         device.create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 0,
                 usage: GpuBufferUsage::VERTEX,
@@ -640,22 +581,17 @@ fn buffer_publication_requires_live_storage() {
         ),
         ComResult::Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
     ));
-    let failure = device.import_texture(resources.as_com_ref(), image.as_com_ref()).err().unwrap();
+    let failure = device.import_texture(image.as_com_ref()).err().unwrap();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
-    let permission = device.import_texture(denied_resources.as_com_ref(), image.as_com_ref()).err().unwrap();
-    assert_eq!(permission.status, RENDER_E_PERMISSION);
-    assert_eq!(probe.live_bytes(device.as_com_mut(), resources.as_com_ref()).unwrap(), 0);
-    assert!(
-        probe.local(device.as_com_mut()).unwrap().can_allocate(resources.as_com_ref()),
-        "the only owner slot was refunded"
-    );
+    assert_eq!(probe.live_bytes(device.as_com_mut()).unwrap(), 0);
+    assert!(probe.local(device.as_com_mut()).unwrap().can_allocate(), "the only owner slot was refunded");
 }
 
 /// Mutable native slots must ignore application unpack addressing on every reuse.
 async fn browser_texture_refresh(
     gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::webgl::Backend>,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     renderer: &mut crate::gpu::backends::glow::GLRenderer,
     gl: &glow::Context,
     native: &web_sys::WebGl2RenderingContext,
@@ -670,10 +606,7 @@ async fn browser_texture_refresh(
     let unpack = unsafe { gl.create_buffer().unwrap() };
     for update in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
         let desc = GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, update);
-        let mut buffer = gpu
-            .create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
-            .into_result()
-            .unwrap();
+        let mut buffer = gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
         let slots = if update == GpuBufferUpdate::Dynamic { 2 } else { 3 };
         let mut names = Vec::new();
         let mut retained_versions = Vec::new();
@@ -709,7 +642,7 @@ async fn browser_texture_refresh(
             native.pixel_storei(WebGl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
             native.pixel_storei(WebGl::UNPACK_COLORSPACE_CONVERSION_WEBGL, WebGl::BROWSER_DEFAULT_WEBGL as i32);
             assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
-            let version = gpu.texture_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+            let version = gpu.texture_snapshot(buffer.as_com_ref()).unwrap();
             renderer.prepare_texture(version.clone()).unwrap();
             // SAFETY: query this live context's scalar unpack state after the actual upload.
             unsafe {
@@ -803,20 +736,7 @@ async fn canonical_browser_derivatives() {
     }
     renderer.create_texture(size, Some(&[0; 4])).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
-    let domain = gpu
-        .group(
-            Default::default(),
-            neocogi_platform::render::abi::RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..neocogi_platform::render::abi::RenderGroupPermissions::none()
-            },
-        )
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     browser_texture_refresh(&mut gpu, &resources, &mut renderer, &gl, &native).await;
     use crate::gpu::testing::uniforms;
     uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
@@ -968,13 +888,12 @@ async fn canonical_browser_derivatives() {
     }
     let mut image = gpu
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
-    let version = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+    let version = gpu.texture_snapshot(image.as_com_ref()).unwrap();
     renderer.prepare_texture(version.clone()).unwrap();
     lose_test_context(&native);
     let late = renderer.core().check_error("WebGL diagnostic").unwrap_err();
@@ -1222,14 +1141,18 @@ impl IInputSink for ShortcutSink {
 fn browser_shortcuts_through_com() {
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
     let mut invalid = root
-        .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), Size { width: 8, height: 8 })
+        .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), Size { width: 8, height: 8 }, Default::default())
         .into_result()
         .unwrap();
     assert_eq!(invalid.take_window().into_result().err(), Some(NC_E_INVALID_ARG));
     let create = || {
-        root.create_window_result(NcCopyFromBufferOffset::new(0, b"browser shortcut contract"), Size { width: 8, height: 8 })
-            .into_result()
-            .unwrap()
+        root.create_window_result(
+            NcCopyFromBufferOffset::new(0, b"browser shortcut contract"),
+            Size { width: 8, height: 8 },
+            Default::default(),
+        )
+        .into_result()
+        .unwrap()
     };
     let document = web_sys::window().unwrap().document().unwrap();
     let mounted = || document.query_selector("canvas[aria-label='browser shortcut contract']").unwrap();
@@ -1251,11 +1174,8 @@ fn browser_shortcuts_through_com() {
     assert_eq!(extent.size().into_result().unwrap(), size);
     let image = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = device
-        .create_group(Default::default(), target.as_com_ref(), Default::default())
-        .into_result()
-        .unwrap();
-    let stream = surface_clear(&mut device, &group);
+
+    let stream = surface_clear(&mut device, &target);
     // Keep a real submission alive across destruction even when this
     // browser's default framebuffer does not support capture.
     let info = window.targets().into_result().unwrap().target_info(target.as_com_ref()).into_result().unwrap();
@@ -1316,7 +1236,7 @@ fn browser_shortcuts_through_com() {
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });
     check_outcome(&receipt, "draw").unwrap();
-    drop((clipboard, image, frame, stream, target, group));
+    drop((clipboard, image, frame, stream, target));
 }
 
 /// Full UTF-8 payloads reach the COM sink once. Either size refusal keeps its FIFO slot.
@@ -1549,8 +1469,12 @@ fn canvas_creation_failures() {
 
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
     let create = move || {
-        root.create_window_result(NcCopyFromBufferOffset::new(0, b"canvas allocation"), Size { width: 8, height: 8 })
-            .into_result()
+        root.create_window_result(
+            NcCopyFromBufferOffset::new(0, b"canvas allocation"),
+            Size { width: 8, height: 8 },
+            Default::default(),
+        )
+        .into_result()
     };
     for fault in [Some(CanvasTarget), None, Some(Owner), Some(Report)] {
         let attempt = create.clone();
@@ -1584,7 +1508,10 @@ fn canvas_creation_failures() {
         if fault == Some(CanvasTarget) {
             // A supplied canvas has no full-window report at this boundary.
             FAIL_ALLOCATION.set(Some(CanvasTarget));
-            assert_eq!(window::attach_canvas(&PlatformObject::new(), &canvas).err(), Some(NC_E_OUT_OF_MEMORY));
+            assert_eq!(
+                window::attach_canvas(&PlatformObject::new(), &canvas, Default::default()).err(),
+                Some(NC_E_OUT_OF_MEMORY)
+            );
             assert!(FAIL_ALLOCATION.get().is_none());
             drop(window::target(&canvas).unwrap());
         }
@@ -1612,7 +1539,7 @@ pub async fn run_platform_input_tests() {
     let calls = std::rc::Rc::new(Cell::new(0));
     let seen = calls.clone();
     let check = Closure::wrap(Box::new(move |canvas: HtmlCanvasElement| {
-        let mut result = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas).unwrap();
+        let mut result = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default()).unwrap();
         assert_eq!(result.take_device().into_result().err(), Some(PLATFORM_E_BUSY));
         seen.set(seen.get() + 1);
     }) as Box<dyn FnMut(HtmlCanvasElement)>);
@@ -1655,7 +1582,7 @@ pub async fn run_platform_input_tests() {
     canvas.set_height(200);
     canvas.style().set_css_text("width:100px;height:100px");
     document.body().unwrap().append_child(&canvas).unwrap();
-    let gpu = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
+    let gpu = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default())
         .unwrap()
         .take_device()
         .into_result()
@@ -1765,7 +1692,11 @@ async fn supplied_canvas() {
     let canvas = document.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
     canvas.style().set_css_text("width:24px;height:16px");
     document.body().unwrap().append_child(&canvas).unwrap();
-    let attach = || attach_canvas(&root, &canvas).unwrap();
+    let disabled = RenderBudget { resources: 0, ..Default::default() };
+    let mut rejected = attach_canvas(&root, &canvas, disabled).unwrap();
+    assert_eq!(rejected.take_device().into_result().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
+    let budget = RenderBudget { resources: 64, ..Default::default() };
+    let attach = || attach_canvas(&root, &canvas, budget).unwrap();
     let busy = || assert_eq!(attach().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     let unused = attach();
     check_outcome(&unused, "canvas").unwrap();
@@ -1773,6 +1704,7 @@ async fn supplied_canvas() {
     drop(unused);
     assert!(canvas.is_connected());
     let mut endpoint = attach().take_device().into_result().unwrap();
+    assert_eq!(endpoint.render_budget().into_result().unwrap(), budget);
     busy();
     let original = endpoint.driver_identity().into_result().unwrap();
     let initial = endpoint.synchronize_size().into_result().unwrap();

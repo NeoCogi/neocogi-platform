@@ -7,7 +7,7 @@ uniform layouts; Rust or generated ncidl record layout never defines GPU layout.
 Rust callers can publish initialized bytes with `source::Bytes` and typed pipeline
 arrays with `source::PipelineDesc`; these helpers define no semantic geometry.
 [Triangle](../../examples/native/triangle.rs) records a shader-generated triangle
-without a vertex stream. It uses the same group, pipeline and frame operations
+without a vertex stream. It uses the same device, pipeline and frame operations
 as the viewer.
 
 The standalone [glTF examples](../../examples/native/gltf/README.md)
@@ -34,13 +34,13 @@ native driver, the sole public identity, the extent observer and the
 [submission queue](../../crates/platform/src/gpu/endpoint/completion.rs). [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
 [ResourceManager](../../crates/platform/src/gpu/resource.rs) holds typed tables
-for groups, buffers, mappings, shared vertex storage, geometry, shaders,
+for buffers, mappings, shared vertex storage, geometry, shaders,
 samplers, pipelines, surfaces and recording handles. Device methods have
 exclusive access to the renderer and its resources.
 
 Borrow the host or encoder from the window, or use `query_mut` on a graphics-only device. The host
-creates targets and groups, maintains completed work and begins a frame.
-The encoder lets drawing code use a group, record commands and seal blocks.
+creates targets, maintains completed work and begins a frame.
+The encoder lets drawing code create resources, record commands and seal blocks.
 Lend one interface at a time. Borrowing the encoder gives a widget no access
 to presentation. Reentering the device from its own callback would require
 a second exclusive borrow. The device keeps both fields in place throughout
@@ -83,7 +83,7 @@ same opaque `IRenderDriverIdentity` for one compatible native driver instance.
 Independent devices/contexts return distinct retained tokens. Tokens own no native
 core or renderer authority and are process-local metadata, not persistent IDs.
 Matching public metadata never substitutes for construction-proven registration
-and same-device/domain admission. Portable byte sources and compiler artifacts
+and same-device registration. Portable byte sources and compiler artifacts
 remain independent of a driver.
 
 Call `IRenderHost::maintain` before allocating frame geometry.
@@ -98,8 +98,8 @@ frame return does not guarantee a nonzero pending balance. Retention assertions
 must precede that observation, while refund assertions follow completion and
 maintenance.
 
-Pass the group's `IRenderResources` first to both creation methods on
-`IRenderEncoder`. Each method returns an exclusive owner. `create_buffer`
+Create resources directly through the device's exclusive `IRenderEncoder`.
+Each creation returns an exclusive owner. `create_buffer`
 returns `IGpuBuffer` for a linear byte range. `create_texture` returns
 `IGpuTexture` for image data. Their corresponding `buffer_info` and
 `texture_info` methods return the creation descriptors. Use `create_image`
@@ -125,21 +125,20 @@ stride. Unbound slots use `GpuVertexStreamInfo::EMPTY`.
 Static resources require exact initial contents. Dynamic and streamed
 resources accept an optional exact source and otherwise start at zero.
 
-The group controller holds the only strong reference to its open state.
-Closing or dropping it revokes admission even when clients retain resources.
-Each operation checks the group and physical owner before selecting storage
-and the group again when selection succeeds. A provider failure keeps its
-own status. A successful selection that closes the group returns
-`NC_E_DROPPED` before writing data, filling caller output or registering a
-new owner. When storage selection or a static buffer source callback drops
-the recording frame, the resource operation releases its pending commands
-before returning, including on failure. A draw also checks that the recording
-frame survived selection and preserves the first draw error.
+Resource handles select typed registrations on one device. Physical ownership,
+usage and update mode determine which operations are available. Lending the
+encoder entrusts the caller with the shared budget. Application-owned scene
+objects can release their handles independently. Geometry preserves vertex
+registrations and sealed draws preserve the versions they captured.
+An expired binding cannot be reused to record another draw.
+If a storage or data provider drops the recording frame, the device discards
+its pending commands before returning, including on provider failure. Draws
+recheck the frame and bindings after selection and preserve the first error.
 
 Static creation reserves count and byte quotas before any bulk read. It
 reads the exact length into the candidate's storage and checks the length,
-storage and group again before registration. A failed read, changed length,
-revocation or registration failure releases the candidate and its charges.
+and storage again before registration. A failed read, changed length,
+driver error or registration failure releases the candidate and its charges.
 Before registration, the native driver reserves the complete physical storage
 for every linear slot, including geometry-owned index slots. A native failure
 returns `RENDER_E_BACKEND`. No partial handle escapes. Creation drains released
@@ -147,7 +146,7 @@ allocations to refund their charges without waiting for outstanding draws.
 
 `GpuBufferUpdate` controls who writes a resource and how updates preserve data.
 Buffer capacity is immutable. Creating a CPU-writable linear buffer reserves its
-entire fixed capacity against the group's live byte limit before reading any
+entire fixed capacity against the device's live byte limit before reading any
 provider input. A limit violation returns `NC_E_OUT_OF_RANGE`.
 
 | Linear buffer policy | Logical bytes charged at creation for length N | Update behavior |
@@ -175,8 +174,8 @@ Every version has a device-local storage ID and a revision. Successful
 nonempty writes advance the revision exactly once, even if the native
 allocation is reused. An exhausted counter rejects the write before mutation.
 Captured versions keep their exact bytes and charges. A slot's charge covers
-its CPU data and native counterpart together. The table describes group
-accounting, not total resident RAM and GPU memory.
+its CPU data and native counterpart together. These are device charges.
+Resident RAM and GPU memory can differ.
 
 Vulkan initializes its mapped allocations at creation. GLES, WebGL and wgpu
 reserve storage immediately and upload all bytes before the first native
@@ -295,7 +294,7 @@ a lower mip. Shader coordinates still use the logical width and height.
 A selected mip interval that begins with a partial block uses a private
 image starting at the original level zero. It contains levels through
 the last selected mip. A native texture view hides the earlier levels.
-The group reserves the entire private image, and releasing one selection
+The device reserves the entire private image, and releasing one selection
 cannot change a different selection's base mip.
 
 For a 12×8 ETC2 RGB8 texture with four levels, the block counts are
@@ -452,9 +451,9 @@ rectangle at the selected level with z = 0 and depth = 1. For width W and height
 check row_bytes ≥ 4 × W and slice_bytes ≥ H × row_bytes. The required byte
 extent is `offset + (H - 1) * row_bytes + 4 * W`. Extra bytes are allowed.
 Charge and read the complete bounded source once, recheck its length and
-the group after callbacks, then copy only active pixels. A dynamic upload
+destination after callbacks, then copy only active pixels. A dynamic upload
 preserves other pixels. A streamed upload zeroes them. Invalid pitches,
-short data, revoked authority and occupied slots leave the texture intact.
+short data, failed selection and occupied slots leave the texture intact.
 
 ### Selecting a mip interval
 
@@ -477,7 +476,7 @@ swaps red and blue and forces opaque alpha on a successful read.
 The binding keeps weak references to
 the resources. A nonempty draw captures the current texture revision.
 A complete selection uses that revision directly. A subrange shares
-its CPU bytes and charges the group for the selected levels of a
+its CPU bytes and charges the device for the selected levels of a
 separate native image. This allows simultaneous views of one texture
 even where base and maximum levels are texture parameters.
 
@@ -497,7 +496,7 @@ comparison can be described independently, but pairing one with a color
 image rejects the recording.
 
 ```rust
-let sampler = encoder.create_sampler(resources.as_com_ref(), GpuSamplerDesc {
+let sampler = encoder.create_sampler(GpuSamplerDesc {
     min_filter: GpuFilter::Linear,
     mag_filter: GpuFilter::Nearest,
     mipmap_filter: GpuMipmapFilter::None,
@@ -528,7 +527,7 @@ indices in the supplied source/destination slice. The authoritative interface is
 
 All offset/length arithmetic is checked before mutation or output. Empty transfers
 at capacity are valid; empty uploads are no-ops and do not need an idle slot.
-Static buffers and groups without write permission reject uploads, including empty
+Static buffers reject uploads, including empty
 ones. A nonempty streamed write or a new dynamic capture requires an
 eligible slot without recorded, prepared or submitted owners. A write
 to the dynamic shadow can proceed while all slots are in use.
@@ -577,7 +576,7 @@ offsets relative to the initial interval, whose length must be positive.
 | `Write` | Stage edits in isolated memory. May invalidate, explicitly flush or request unsynchronized staging |
 | `ReadWrite` | Read the original bytes and observe staged edits. Requires synchronized preserving access and implicit commit |
 
-Both writable modes require group write authority. Invalidation initializes
+Writable modes require a mappable update mode. Invalidation initializes
 the selected range or the whole candidate to zero. A streamed write clears
 omitted bytes on the first nonempty implicit edit or explicit flush. Scratch
 is charged against live bytes for the interval, twice for explicit flush.
@@ -587,7 +586,7 @@ retained by the caller.
 While mapped, direct access, new bindings and draws through existing bindings
 or geometry return `RENDER_E_BUSY`. Previous captures remain immutable.
 `end_map` publishes at most one revision and expires the map even if
-admission fails. `cancel_map`, dropping either owner or closing the group
+admission fails. `cancel_map`, or dropping either owner
 abandons pending edits. Maintenance and subsequent resource allocation
 reclaim abandoned scratch. A second end or cancel returns `RENDER_E_EXPIRED`.
 Foreign handles return `RENDER_E_OWNER`.
@@ -603,10 +602,9 @@ issuing an ordered queue fence. This path can copy unaligned bytes on
 all three native drivers. It does a full destination upload even for
 a small patch. It makes no claim of native GPU-to-GPU copy speed.
 
-Set `allow_transfers` and a positive `transfer_bytes` limit when
-creating the group. Use `write_resources` for destinations. All transfers
-require an idle recorder. A dropped group, foreign device, active mapping
-or cross-group copy rejects the operation. Copy sources need `COPY_SRC`.
+Choose a positive `transfer_bytes` limit when opening the device.
+Transfers require an idle recorder. A foreign handle or active mapping
+rejects the operation. Copy sources need `COPY_SRC`.
 Use `COPY_DST` and `GpuBufferUpdate::Device` for destinations. Device
 buffers start at zero, take no initial source and deny all direct CPU
 reads, uploads and mappings. They can also supply vertex and uniform
@@ -632,20 +630,20 @@ let state = device.query_mut::<IRenderCompletionAbi>()?
     .poll(work.as_com_ref()).into_result()?;
 ```
 
-The group pays for every retained version and readback under `live_bytes`.
+The device pays for every retained version and readback under `live_bytes`.
 It also pays for the requested interval under `transfer_bytes` until copy
 completion or release of a retired readback. A device buffer reserves
 three slots. Two weak references to byte receipts track older allocations
 without keeping them alive. The driver drains retired storage before
-admission and rechecks the group after the last native callback. Each copy
+admission and resolves the destination again for installation. Each copy
 retains the old revision and prepares a complete replacement with untouched
 bytes preserved. Pinned slots return `RENDER_E_BUSY` when the ring is
 full. A quota failure returns `NC_E_OUT_OF_RANGE`. A rejected issue
 leaves the old version unchanged. The new revision becomes visible to
 later ordered commands when the submission succeeds.
 
-Readback snapshots the exact submitted range. Releasing the group or
-changing the source after acceptance cannot change it. Reading a pending
+Readback snapshots the exact submitted range. Dropping or modifying the
+source after acceptance cannot change it. Reading a pending
 result returns `RENDER_E_BUSY`. After completion the host can read the
 same bytes repeatedly without issuing new work. A future writer that
 modifies only native storage must either synchronize its exact bytes
@@ -653,7 +651,7 @@ through a native readback path or reject this transfer.
 
 ## Ordered texture transfers
 
-The same host interfaces, group permissions and three-version limit
+The same host interfaces, usage checks and three-version limit
 apply to textures. Providers report `Emulated` for
 `GpuFeature::TextureCopy`. Read the per-format `copy_src`, `copy_dst`,
 `readback` and `mip_generation` results and check `texture_support` for
@@ -694,9 +692,9 @@ or fence leaves the old contents and selected views intact.
 ### Copying an imported image
 
 The renderer retains the imported revision. A shader
-binding requires `SAMPLED`. A read or copy requires `COPY_SRC`, the
-group's `allow_transfers` permission and a positive `transfer_bytes`
-limit. A destination must belong to that same group and allow writes.
+binding requires `SAMPLED`. A read or copy requires `COPY_SRC` and a
+positive `transfer_bytes` limit. A destination must belong to the same
+device and support the requested write.
 The image always identifies the exact stored version, even if the host
 renders to the attachment again or drops the surface.
 
@@ -719,9 +717,8 @@ without changing the destination. Retry the call on a later event loop
 turn. There is one pending rectangle per device. A matching source
 registration and rectangle reuse that read. Another request for a
 different imported rectangle can replace it once the read completes.
-No destination handle or write permission survives the call. Dropping
-the import or closing its group releases an abandoned read's charges
-once the device observes completion.
+No destination handle survives the call. Dropping the import releases
+an abandoned read's charges once the device observes completion.
 
 ### Generating mipmaps
 
@@ -768,14 +765,14 @@ let buffer = caps.buffer_support(GpuBufferDesc {
 `format` reports individual operations for a dimension and positive
 sample count. Unsupported tuples have all operations disabled. A zero
 sample count is invalid. The per-descriptor checks combine size, shape,
-usage and update policy for a group allocation with the required initial
-data. They check neither current quota nor live permissions. The report
+usage and update policy for a device allocation with the required initial
+data. They check no live reservations. The report
 describes the least direct requested operation. For example, a vertex
 buffer that can also be copied reports `Emulated` while copies use
 staging. Check `GpuFeature::BufferCopy` separately
 before submitting device copies. Texture copy flags require
 `GpuFeature::TextureCopy` and the corresponding per-format operations.
-A render-attachment flag on a group allocation is invalid.
+A render-attachment flag on a device allocation is invalid.
 With `RENDER_ATTACHMENT` in a descriptor, `texture_support`
 checks host allocation through `IRenderTargets::create_attachment`.
 The encoder keeps rejecting the flag even when this query succeeds.
@@ -789,7 +786,7 @@ let feedback = report.feature(GpuFeature::TransformFeedback).into_result()?;
 
 `limits` reports upper bounds. Check `max_2d` for 2D images and array layer extents,
 `max_layers` for the number of array layers, `max_cube` for a cube face and
-`max_3d` for all three axes of a volume. Every image must also fit `max_texture_bytes`. Group quotas, the selected format and native allocation
+`max_3d` for all three axes of a volume. Every image must also fit `max_texture_bytes`. Device quotas, the selected format and native allocation
 can constrain it further. The dimension comes from the current ES context,
 Vulkan physical device or granted wgpu device. Check before data callbacks
 and on resize, including the nonzero side of a suspended surface.
@@ -817,7 +814,7 @@ A query returns `GpuSupport::Native` for direct execution, `Emulated` for
 an exact alternative path or `Unsupported` for a known unavailable operation.
 The generated ABI rejects an unknown tag with `NC_E_INVALID_TAG`. A valid
 operation without an implementation has status `RENDER_E_UNSUPPORTED`
-(−1008). A group can deny even a supported operation. See
+(−1008). Device capacity and live usage can still limit a supported operation. See
 [renderer qualification](RENDERER_QUALIFICATION.md) for the tested scope.
 
 ## Explicit offscreen targets
@@ -825,7 +822,7 @@ operation without an implementation has status `RENDER_E_UNSUPPORTED`
 Query `IRenderTargets` on the same exclusive device. A host attachment identifies renderable
 storage. A target selects which slots and subresources a pass writes.
 Two targets may share storage. Blocks still belong to the exact surface
-selected when the host created their group.
+passed to begin_view.
 
 ```rust
 use neocogi_platform::gpu::source::TargetDesc;
@@ -951,22 +948,19 @@ pass.depth = ComOption::Some(GpuDepthOps {
 ```
 
 A depth-only pipeline uses `GpuBlendState::no_color()`, a fragment
-entry without color outputs and a group with `color_slots` set to zero.
-Enable depth writes on the pipeline and grant `write_depth` to the
-group. A comparison other than `Always` also requires `read_depth`.
+entry without color outputs and a depth attachment. Enable depth writes
+and select the depth comparison in the pipeline.
 Clear values must be finite and within [0,1]. `DontCare` initializes
 depth to one. A pass must specify depth operations exactly when a
 depth attachment is selected.
 
 To reuse the result, select the same depth storage alongside a color
 attachment of equal size and use `GpuLoad::Load` on depth. The new
-target requires its own groups and blocks. Alternatively, export the
-stored depth with `completed_attachment` and import the immutable
-snapshot into a group with `import_images` and `read_depth`. Both an
-explicit color-only target and `RenderSurfaceDesc::Image` can sample this
-snapshot as `texture_depth` or `texture_shadow`. These
-[permissions](RENDER_SURFACES.md#choose-permissions-independently) do not
-supply a local depth attachment. A subsequent discard prevents
+target needs blocks recorded against it. Alternatively, export the stored
+depth with `completed_attachment` and import the immutable snapshot on
+the same device. A color-only target and `RenderSurfaceDesc::Image` can
+sample this snapshot as `texture_depth` or `texture_shadow`. Sampling
+does not supply a local depth attachment. A subsequent discard prevents
 another load or export and leaves existing snapshots readable.
 
 ### Stencil and packed depth
@@ -975,7 +969,7 @@ another load or export and leaves existing snapshots readable.
 eight-bit plane with a private packed backing allocation. The device
 reserves space for up to eight bytes per pixel. Use only
 `GpuTextureUsage::RENDER_ATTACHMENT`. The hidden depth component is
-inaccessible to groups, host loads and image exports.
+inaccessible to application handles, host loads and image exports.
 
 For both aspects, select one `Depth24Stencil8` or `Depth32FloatStencil8`
 attachment at `GpuAttachmentPoint::DepthStencil`. Both entries in
@@ -1040,7 +1034,7 @@ and implement `IRenderEncoder::clear_stencil` in forwarding encoders.
 
 Use `GpuAttachmentInfo::mip` for the level and `layer` for the array
 layer, cube face or volume slice at that level. Use zero for a 2D
-layer. The selected extent determines the pass and group dimensions.
+layer. The selected extent determines the pass dimensions.
 Array and cube layers keep their count. A volume with depth four has
 four slices at mip zero, two at mip one and one at mip two. The
 following example writes two layers of a single texture.
@@ -1091,7 +1085,7 @@ immutable after subsequent writes.
 ### Route color outputs
 
 A target can leave gaps, including at slot zero. Each location keeps
-its index in the shader, target, group permissions and pass, regardless
+its index in the shader, target and pass, regardless
 of the order in which the host supplied the attachments. For example,
 to write a base color at 0 and a normal at 2, use the following setup
 on a device with at least three slots.
@@ -1113,8 +1107,7 @@ pass.colors[2] = ComOption::Some(GpuColorOps {
 });
 ```
 
-Use `color_slots = 0b0101` with `write_color` on the group and
-`blend.color_outputs = 0b0101` on the pipeline for this fragment entry.
+Use `blend.color_outputs = 0b0101` on the pipeline for this fragment entry.
 
 ```lisp
 (struct Colors (base vec4 (location 0)) (normal vec4 (location 2)))
@@ -1156,7 +1149,7 @@ pass.colors[2] = ComOption::Some(GpuColorOps {
 for the normalized outputs while integer outputs bypass blending.
 The global channel write mask still applies to every output.
 
-Release the targets borrow before creating a group or recording views.
+Release the targets borrow before recording views.
 After closing the frame, submit the sealed stream. A clear-only pass
 uses a zero block count and never calls the stream. Use a nonzero
 invocation and the exact selected extent.
@@ -1220,7 +1213,7 @@ these through to the attachment without an intermediate byte conversion.
 The driver handles clamping and encoding according to the actual format.
 The Vulkan and wgpu drivers choose a format the contract can
 represent. An unknown GLES default framebuffer format prevents explicit
-submission. The host chooses a finite normalized depth clear. All groups share the
+submission. The host chooses a finite normalized depth clear. All views share the
 resulting depth until another authorized clear or draw changes it.
 The following example uses the full drawable extent and one recorded block.
 
@@ -1284,7 +1277,7 @@ host can still draw a normal frame or blit to the window.
 
 The chosen path applies to all window submissions for that surface
 configuration. The device charges the full color image to its private
-blit group. After preparing both passes, it rechecks the original groups,
+blit budget. After preparing both passes, the device
 executes the input blocks once into the intermediate and records the
 requested copy there. A single fullscreen draw samples that version into
 the acquired image, followed by one presentation. An sRGB attachment
@@ -1314,11 +1307,10 @@ The window destination must be `Color(0)`. Its destination rectangle
 must fit the current drawable. The device initializes the full window
 to transparent black, draws inside the destination rectangle and
 presents once. RGB-only windows have opaque alpha. The destination
-format performs any sRGB conversion. A private host resource group
-retains the pipeline and clamp samplers. Each submission snapshots
-its source and rectangle transform. No group gains access to the
-original image. The transfer can be polled through its completion
-receipt.
+format performs any sRGB conversion. The private cache owns a pipeline
+and clamp samplers for each used output format. Each submission snapshots
+its source and rectangle transform. The source stays private. Poll the
+transfer through its completion receipt.
 
 ### Blit between offscreen surfaces
 
@@ -1407,7 +1399,7 @@ centers lose precision.
 
 The renderer reports `GpuFeature::PixelReadback` for single-sample
 color targets. A host can read a stored color attachment even when the
-attachment has no export rights. No texture handle or group permission
+attachment has no export rights. No texture registration
 is involved. The same call accepts a convenience image surface. The
 window framebuffer cannot be read through this operation.
 
@@ -1462,8 +1454,8 @@ test, which can return a false positive. A primitives-written query counts
 complete primitives emitted into transform feedback. With no active
 capture its answer is zero, even when the draw produces visible pixels.
 
-The host sets `allow_queries` and a nonzero `query_count` on the recording
-group. Start and end queries on the same view. Either visibility test may
+Choose a nonzero `query_count` at device creation. Start and end
+queries on the same view. Either visibility test may
 overlap one primitives-written query. Opening two visibility tests or
 two primitive counts rejects the view. A push or pop preserves both
 scopes. Reset and end_view require balanced scopes. Cancellation, expiration
@@ -1493,8 +1485,9 @@ position in this invocation. Submitting `[B, A, A]` where only `A` has
 operation 0 creates results at `(1, 0)` and `(2, 0)`. Those results can
 differ when the first execution writes depth. A subsequent `[A]` has only
 `(0, 0)` on its own receipt. Invalid indices return `NC_E_OUT_OF_RANGE`.
-Closing the group revokes reads with `NC_E_DROPPED`. The device retains
-the accepted work and its charges through retirement.
+Dropping scene handles leaves completed results readable. The device
+retains accepted work through retirement. When abandoning a receipt, use
+`maintain` to reclaim its retired charges before allocating more resources.
 
 Only user draws contribute. Each visible draw command inside an occlusion
 scope gets a separate native slot. The boolean result combines those slots
@@ -1504,7 +1497,7 @@ wgpu resolves one set and maps a separate staging copy. GLES polls query
 availability after its fence. Delayed results keep the whole submission
 pending, including any pixel readback.
 
-The group limit bounds both operations per recorded block and live
+The device limit bounds both operations per recorded block and live
 submitted results across receipts. Recording reserves command metadata.
 Each submitted occurrence reserves its own result count and storage.
 The device retires completed receipts abandoned by callbacks before
@@ -1513,15 +1506,16 @@ and known native storage separately, including both wgpu buffers.
 Prepared commands retain their charges through GPU retirement even
 if no receipt survives. The device allows up to 65,536 operations and 4,096 queried draw segments
 per pass. The latter fits one wgpu query set. Passes also sum
-the source draw and element costs of each occurrence against the group's
-`frame_draws` and `frame_indices`. The aggregate draw and regional clear
+the source draw and element costs of each occurrence against the device's
+`frame_draws` and `frame_elements`. The aggregate draw and regional clear
 count cannot exceed `MAX_RENDER_BLOCKS`. All checks precede acquisition
 and attachment writes.
 
 ## Transform feedback
 
-Query `GpuFeature::TransformFeedback` and grant `allow_feedback` with a
-positive `feedback_bytes` group budget. GLES checks all three
+Query `GpuFeature::TransformFeedback` and choose a positive
+`feedback_bytes` budget. Zero disables destination creation and capture
+even if a feedback-capable pipeline compiles. GLES checks all three
 limits at context creation. Vulkan requires `VK_EXT_transform_feedback`,
 the enabled feature, a usable stream zero and sufficient buffer and
 stride limits. Native wgpu reports `Unsupported` and
@@ -1548,7 +1542,7 @@ desc.state.feedback = ComOption::Some(GpuFeedbackState {
 });
 desc.feedback_varyings = vec![GpuFeedbackVarying::Location(16), GpuFeedbackVarying::Position];
 let source = desc.source()?;
-let pipeline = device.create_pipeline(group.as_com_ref(), source.as_com_ref(),
+let pipeline = device.create_pipeline(surface.as_com_ref(), source.as_com_ref(),
     vertex.as_com_ref(), fragment.as_com_ref()).into_result()?;
 device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
 let operation = device.begin_transform_feedback(
@@ -1574,7 +1568,7 @@ capture. `pause_transform_feedback` permits ordinary draws, clears and
 pipeline changes. Bind the original live pipeline before
 `resume_transform_feedback`. End can close either state. Queries and
 captures share operation numbers. A block can contain both, with separate
-permissions and quotas.
+limits.
 
 On active draws the device invokes a specialized vertex stage with
 rasterizer discard and the original nonindexed vertex order. It captures
@@ -1589,7 +1583,7 @@ count after completion. The fixed list calculation supplies the count
 on Vulkan devices without this query capability.
 
 Use the same submission and block index as for [query results](#queries-on-submitted-blocks).
-After successful completion, the group can reuse each nonempty stream.
+After successful completion, the application can reuse each nonempty stream.
 
 ```rust
 let index = GpuResultIndex { block_index: 0, operation };
@@ -1597,35 +1591,33 @@ let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
 let info = completion.feedback_info(work.as_com_ref(), index, 0).into_result()?;
 if info.element_count != 0 {
     let vertices = completion.feedback_buffer(
-        work.as_com_ref(), index, 0, group.as_com_ref(),
+        work.as_com_ref(), index, 0,
     ).into_result()?;
     let stream = GpuVertexStream {
         buffer: vertices.as_com_ref(), offset: 0,
         stride: info.stride, element_count: info.element_count,
     };
-    // Supply the stream to create_geometry in this group.
+    // Use the stream in a new geometry on this device.
 }
 ```
 
-The new registration contains just the written prefix. It has Device
-updates and VERTEX usage. COPY_SRC is present only with `allow_transfers`.
+The new registration contains just the written prefix. It uses Device
+updates with VERTEX and COPY_SRC usage. A transfer still needs capacity.
 Zero records still have a stride and return `NC_E_NOT_FOUND` for a buffer.
-Before returning a buffer, the device reserves its full native capacity
-and rechecks that the originating group is open. Three captured `vec4`
-positions reserve a 48-byte vertex store. The first draw may upload those
-bytes into that store. Native reservation failure returns `RENDER_E_BACKEND`
-without a handle. A controller closed during a successful reservation
-returns `NC_E_DROPPED`. A failed registration releases its provisional
-owners. The completed stream remains available for retry while its group
-and device remain usable.
+Before returning a buffer, the device reserves its full native capacity.
+Three captured `vec4` positions reserve a 48-byte vertex store. The first
+draw may upload those bytes into that store. Native reservation failure
+returns `RENDER_E_BACKEND` without a handle. A failed registration refunds
+its provisional charges. The completed stream remains available for retry
+through its receipt.
 
 Registration and store currently copy the completed bytes through charged
 host memory. `store_feedback_result(work, index, slot, dst, dst_offset)`
-requires `allow_transfers`, `write_resources` and a Device destination
-in the originating group with TRANSFORM_FEEDBACK usage. The offset must
+requires positive transfer capacity and a same-device Device destination
+with TRANSFORM_FEEDBACK usage. The offset must
 be four-byte aligned and the entire prefix must fit. It preserves other
 bytes, returns a separate submission and orders even an empty store.
-Ordinary copies still require COPY_DST. Closing the group revokes access.
+Ordinary copies still require COPY_DST.
 
 ## GPU completion
 
@@ -1694,8 +1686,8 @@ Other supported modes include
 points, lines, line strips, line loops, triangle strips and triangle fans.
 Set the same `GpuPrimitiveState` on the geometry and pipeline. Restart
 requires indexed geometry. The helper borrows the buffers and input only
-until that call returns. All resources must belong to the same device and
-open group. Rebuild clients and native plugins together for this ABI.
+until that call returns. All resources must belong to the same device.
+Rebuild clients and native plugins together for this ABI.
 The [Vulkan measurements](../benchmarks/geometry-2026-12-25.md) cover the
 dynamic viewer deployment and the cost of recording both glTF examples.
 
@@ -1784,7 +1776,7 @@ device caches up to 64 entries by pipeline generation, slot, source storage
 and revision, byte offset and declared record count. The immutable pipeline
 fixes stride, fields and divisor. An expanded prefix can serve shorter
 draws, and growth copies previous records before converting the suffix.
-Each allocation is limited to 64 MiB and charged against live group bytes.
+Each allocation is limited to 64 MiB and charged against live device bytes.
 Only a draw that passes every conversion installs cache entries. An upload,
 mapped write or device copy evicts the previous revision at commit, even
 when the physical upload slot stays the same. Dropping the last registration
@@ -1795,9 +1787,9 @@ until execution and retirement release them.
 
 `GpuPipelineInfo.depth` groups the viewport interval, depth comparison,
 write enable and polygon offset. Its default maps clip depth to [0, 1],
-uses `Always`, disables writes and applies no offset. Depth read and
-write permissions remain independent. Changing the viewport interval
-requires neither permission and works with a color-only target.
+uses `Always`, disables writes and applies no offset. A nontrivial depth
+test, depth writes, bias and fragment depth require a local depth attachment.
+Changing the viewport interval works with a color-only target.
 
 ```rust
 let state = GpuPipelineInfo {
@@ -1867,7 +1859,7 @@ Each compiled range reserves space for its longest possible list, including
 future edits that remove markers. Overlapping ranges count separately.
 For a source length N, a triangle strip or fan needs at most 3 × max(N−2, 0)
 elements. The total physical list is capped at 64 MiB per storage version.
-Editable expansions also charge the group for a 32-bit copy of each source
+Editable expansions also charge the device for a 32-bit copy of each source
 element and the physical range table, together capped at 64 MiB. Static
 expansions retain no editable copy. Dynamic edits rebuild intersected
 ranges. Streamed replacement resets the other indices and rebuilds all
@@ -1899,9 +1891,9 @@ Nonempty source ranges require sufficient instance records even when every
 index is a restart marker or all segments end with incomplete primitives.
 
 One attempt consumes one `frame_draws` unit before native context selection.
-A valid range also consumes `count * max(instances, 1)` from `frame_indices`.
+A valid range also consumes `count * max(instances, 1)` from `frame_elements`.
 An invalid owner or ordinal supplies no trusted count. Cancellation never
-refunds attempted work. Selection may close a group, abandon a frame or
+refunds attempted work. Selection may abandon a frame or
 expire a binding. After a successful callback, the device checks these
 again before capture. Each command holds just the selected versions and
 range. Replay never follows a public geometry handle or reads indices to
@@ -1915,8 +1907,8 @@ released as soon as the device collects the geometry.
 
 ### Updating indices
 
-Creation initializes the full slice even without `write_resources`.
-Subsequent writes require that permission. A static mesh rejects all index
+Creation initializes the full slice. The index update mode is independent
+of the vertex buffer mode. A static mesh rejects all index
 writes. `GpuBufferUpdate::Device` is invalid for geometry indices because
 all index values must pass CPU validation. Dynamic and streamed indices
 reserve three fixed physical slots at creation. Dynamic patches preserve
@@ -1928,20 +1920,20 @@ width, ranges or stream membership requires a new geometry.
 
 | Failure | Status |
 |---|---|
-| Foreign or unregistered object, wrong group | `RENDER_E_OWNER` |
-| Closed group, expired required binding or dropped frame | `NC_E_DROPPED` |
+| Foreign or unregistered object | `RENDER_E_OWNER` |
+| Expired required binding or dropped frame | `NC_E_DROPPED` |
 | Missing stream or pipeline, procedural draw with streams, index update on direct geometry | `RENDER_E_STATE` |
 | Extra stream, missing vertex usage, wrong stride or width, incompatible primitive state, restart on direct geometry, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
 | Unknown update tag rejected by the generated decoder before dispatch | `NC_E_INVALID_TAG` |
 | Invalid element, base, ordinal, extent, arithmetic or quota | `NC_E_OUT_OF_RANGE` |
-| Static indices or missing write permission | `RENDER_E_PERMISSION` |
+| Static indices | `RENDER_E_PERMISSION` |
 | All eligible versions still in use | `RENDER_E_BUSY` |
 
 ## Typed Rust buffers
 
-The upper-layer `TypedGpuBufferFactory` takes `ComArc<IRenderResourcesAbi>`. It
-borrows an encoder for each allocation and returns `TypedGpuBuffer<T>`
-with checked element capacity. Application
+Use `TypedGpuBuffer::<T>::create_static`, `create_dynamic` or
+`create_streamed` with a borrowed encoder. The returned buffer has a checked
+element capacity. Application
 vertex definitions and vertex factories belong above this layer. The unsafe
 `GpuElement` proof requires initialized unrestricted exact shader bytes, without
 padding or ownership. Typed Rust `upload(encoder, first, values)` and `read(encoder, first, output)`
@@ -1961,9 +1953,9 @@ declare those attributes at offsets 0 and 12 with stride 16.
 ```rust,no_run
 use neocogi_com_sdk::{ComArc, ComBox, ComMut, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform_contracts::render::{
-    abi::{GpuBufferUpdate, GpuDrawRange, IGpuGeometryAbi, IRenderEncoderAbi, IRenderResourcesAbi, IRenderViewAbi},
+    abi::{GpuBufferUpdate, GpuDrawRange, IGpuGeometryAbi, IRenderEncoderAbi, IRenderViewAbi},
     geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData},
-    buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory},
+    buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc},
 };
 
 #[repr(C)]
@@ -1981,11 +1973,9 @@ unsafe impl GpuElement for Vertex {}
 /// Creates the persistent owner and initializes its first selected range.
 fn create_vertices(
     mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    resources: ComArc<IRenderResourcesAbi>,
     frame_vertices: &[Vertex],
 ) -> Result<TypedGpuBuffer<Vertex>, NcStatus> {
-    let factory = TypedGpuBufferFactory::new(resources);
-    let mut vertices = factory.create_streamed::<Vertex>(
+    let mut vertices = TypedGpuBuffer::<Vertex>::create_streamed(
         encoder.as_com_mut(),
         TypedGpuBufferDesc::Vertex { element_count: 1024 },
     )?;
@@ -1996,7 +1986,6 @@ fn create_vertices(
 /// Build two submeshes over the first four complete records of a shared buffer.
 fn create_quad(
     mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    resources: &ComArc<IRenderResourcesAbi>,
     vertices: &TypedGpuBuffer<Vertex>,
 ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
     let streams = [Some(GpuVertexStream {
@@ -2007,7 +1996,6 @@ fn create_quad(
     })];
     create_geometry(
         &mut encoder,
-        resources.as_com_ref(),
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &streams,
@@ -2076,11 +2064,10 @@ cannot silently roll version B back to A or rewrite previously captured A draws.
 Ordinary immutable `ITexture` images from `create_image` and completed
 image surfaces support sampling and copies
 from the image. The trusted graphics host can import one as an
-`IGpuTexture` into a group with `import_images` enabled. A group without
-`allow_transfers` loses `COPY_SRC`. If no usage remains the import
-returns `RENDER_E_PERMISSION`. Inspect `texture_info` on the import
-for its effective usage. The resources handle
-alone does not expose imports. The imported resource exposes no conversion back to
+immutable `IGpuTexture` on the same device. Check `texture_info` for the
+actual export usage. Sampling requires `SAMPLED`. Copy and read operations
+require `COPY_SRC`. An encoder borrow alone cannot import an image.
+The imported resource exposes no conversion back to
 `ITexture`, native key or renderer capability, and cannot be uploaded to.
 
 At the Rust backend boundary, native images are opaque owned values. Every safe
@@ -2145,8 +2132,6 @@ least as many lanes as it stores. Extra lanes are ignored. Mismatches
 return `RENDER_E_UNSUPPORTED` before native preparation, even with
 writes disabled. A missing attachment or a
 mask that differs from the reflected outputs is `NC_E_INVALID_ARG`.
-A group lacking write permission for any written slot returns
-`RENDER_E_PERMISSION`.
 A fragment entry may also return an `f32` depth, or return depth
 alone or `void`. Set `GpuPipelineInfo.blend` to `GpuBlendState::no_color()` whenever the
 entry has no color result. The pipeline rejects any enabled channel in
@@ -2186,14 +2171,14 @@ adaptation recognizes complete builtin identifier tokens and preserves ordinary
 identifiers containing the same text.
 
 S-expression input is limited to one MiB. The selected artifact plus entry name is
-limited to four MiB per shader and the domain's remaining live-byte quota.
+limited to four MiB per shader and the remaining live bytes on the device.
 Each writer directly consumes the typed program. During COM import the
 provider and receiving copy each pay for their actual live code payload.
 Shaders retain both
 copies and the decoded program for specialization. Every dependent pipeline
 shares those same reservations. The [shader import rules](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
 describe when each allocation is released. A successful compilation can still
-exceed the group's remaining space during import. Reflection is independently
+exceed the device's remaining space during import. Reflection is independently
 bounded to 16 vertex attribute locations, up to 64 logical varyings
 and the shader profile's per-stage binding counts. Generated GLSL checks the output budget before growing its storage.
 Exhausted quota returns `NC_E_OUT_OF_RANGE`. Failed bounded allocation
@@ -2440,29 +2425,26 @@ A pipeline cannot bind another target, sample UI attachments, change submission
 order or acquire native frame state. The graphics profile exposes no storage
 writes or compute that could bypass attachment scissoring.
 
-A frame accumulates attempted work per group across widgets and sequential
+A frame accumulates attempted work per device across widgets and sequential
 views. Cancelling a view or resetting its stack leaves these charges in place.
 Aborting releases pending command storage. Ending the frame preserves
 transferred immutable blocks. Invocation-bound painter and view objects
 cannot regain authority through a later widget's valid public token.
 
-Application setup creates every resource group through the same
-`IRenderHost::create_group(limits, surface, permissions)` call. The
-surface selects an existing framebuffer view, an independently rendered image or an explicit attachment set.
-Permissions separately control regional color/depth clears, color/depth writes,
-depth comparisons, resource updates, image imports and initial depth clearing.
-Several groups can share a target while retaining separate resources and quotas.
-The convenience window path clears the whole depth attachment to one.
-An explicit window pass can choose its initial depth. Subsequent
-groups in that frame share the resulting depth until their own permitted depth
-commands change it. Image frames have only a color attachment.
-See [drawing targets and resource groups](RENDER_SURFACES.md) for the fields,
-target authentication and errors. There is no UI role test or alternate UI constructor.
+At setup choose a [device budget](RENDER_SURFACES.md#set-one-budget-for-a-device).
+Create a surface for each destination. The surface supplied to
+`create_pipeline` determines a detached output layout, while the surface
+passed to `begin_view` identifies the actual recording target.
+Pipeline state selects attachment writes, comparisons and masks. A
+convenience window pass clears the whole depth attachment to one. An
+explicit pass chooses its own load operations. All subsequent views share
+that depth until a clear or draw changes it. Convenience images are color-only.
 
-An overlay compositor normally enables color writes, resource updates and image imports,
-and disables all depth operations, including initial depth clearing. Its pipeline
-uses `Always` comparison and disables depth writes. A separate 3D group on the same
-framebuffer can enable depth. This preserves depth when a UI overlay follows it.
+A view records no implicit clear. To reset a 3D region, immediately call
+`clear_depth(view.as_com_mut(), 1.0)`. This consumes one draw and three
+elements. A UI overlay can preserve scene depth by omitting that command
+and using `Always` with depth writes disabled. The application is responsible
+for enforcing its widget policy when lending an encoder.
 
 ## Frame and view lifetime
 
@@ -2473,9 +2455,9 @@ widgets in painter order.
 1. Observe or synchronize the drawable size while idle. Call `maintain` and
    `begin_frame` on the device or a temporary host borrow. The returned
    `ComBox<IRenderRecordingFrameAbi>` owns this recording's lifetime.
-2. Borrow the encoder. Call `begin_view(frame, root, resources)` and lend
+2. Borrow the encoder. Call `begin_view(frame, surface, root)` and lend
    the encoder and the returned view to the drawing code. The application
-   keeps the frame, group controller and device. Only one view may be active.
+   keeps the frame, surface and device. Only one view may be active.
 3. Call `end_view(view)` with a balanced stack to seal the commands. Use
    `view_state(frame)` to inspect the result and `take_block(frame)` to take
    the immutable block once. Keep it alive through submission. A healthy
@@ -2502,7 +2484,7 @@ calls check again after storage selection and static buffer reads,
 before propagating any failure. Dropping a view alone
 frees a live-view slot. The frame still knows whether the view was unfinished,
 committed, cancelled or rejected. An expired view that a caller retains still
-counts against the group's live-view limit.
+counts against the device's live-view limit.
 
 An unfinished or untaken committed view prevents `end_frame`. Use
 `expire_view(frame)` to discard it explicitly. The first command error
@@ -2523,21 +2505,15 @@ A UI compositor owns its shader, packed vertex layout and geometry expansion. It
 UI triangles and ordinary immutable images through the same generic command
 vocabulary as callers. Shared triangle-aligned vertex buffers span UI operations;
 drawing contributions seal the preceding UI block and retain their original painter
-positions. Its chosen permissions disable depth tests, writes and clears, so the
-following UI overlay cannot disturb a drawing group's depth state. Image surfaces accept
-blocks bound to that exact image target, regardless of the group's purpose.
-The device authenticates each block as the stream lends it. It checks every
-group before validating physical owners and targets. A closed group takes
-precedence over a mismatched target. Preparation then resolves
-[linked shaders](SHADER_COMPILATION.md#linked-raster-stages) using only
-immutable snapshots. A writer can close an earlier block's group. The device
-therefore rechecks all groups after linking and after the final drawable
-callback. Vulkan checks the actual swapchain size during native preparation.
-
-The driver consumes the accepted snapshots only after these checks succeed.
-Closure during native preparation affects future submissions. The accepted
-frame can complete if the backend stays healthy. Scratch storage releases
-every snapshot on return or unwind and retains only its vector capacity.
+positions. A UI overlay that skips depth clears, tests and writes preserves
+the depth from earlier draws. Image surfaces accept only blocks bound to
+that exact target. The device authenticates each block through its typed
+table and checks ownership, bounds and cumulative cost. It resolves
+[linked shaders](SHADER_COMPILATION.md#linked-raster-stages) using immutable
+snapshots. A callback may release original scene handles without revoking
+captured commands. The last drawable check still applies. Vulkan checks
+the actual swapchain size during native preparation. Scratch storage
+releases every snapshot on return or unwind and retains vector capacity.
 
 Normalized graphics positions use positive Y upward and depth in `[0,1]`.
 Sampled texture row zero and fragment-position Y use the top-left convention.
@@ -2649,7 +2625,7 @@ The common resource, command and recording types are parameterized by one concre
 Authored COM declarations use derived contract signatures and contain no native
 handles. Each immutable version owns its native slot, and each pipeline version owns its target
 variants. Prepared objects retain native allocations and opaque accounting receipts,
-never the parent version or a resource group. Uniform payloads use the same mechanism.
+never the parent version or an application handle. Uniform payloads use the same mechanism.
 The device assigns storage IDs and revisions to distinguish content across
 in-place writes. Only its resource manager resolves logical registrations. Small host-only regional-clear variants are
 driver state, with no application resource identities.
@@ -2662,7 +2638,7 @@ native loss invalidates previously Ready slots and rejects future native realiza
 
 A last native backing owner transfers a sender-free owned packet through mpsc to
 the existing driver. Packets contain native handles, narrow physical lifetime and
-opaque reservations; they contain no driver, domain, source version or sender.
+opaque reservations without a driver, source version or sender.
 The physical core retains no device or submitted work. Completion retains the actual
 backing before native use, so final-owner notification is not proof of completion.
 Maintenance observes completion, releases its owners and drains retirement packets.

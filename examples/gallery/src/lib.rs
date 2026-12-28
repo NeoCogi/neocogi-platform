@@ -12,7 +12,8 @@ mod scenes;
 
 pub use controls::Scene;
 use controls::{Controls, Layout};
-use gpu::Group;
+/// A registered drawing target on the gallery window.
+type Surface = ComArc<IRenderSurfaceAbi>;
 use scenes::Exhibit;
 type Result<T> = std::result::Result<T, RenderError>;
 type Device = IRenderDeviceWrapper;
@@ -63,7 +64,7 @@ pub struct Gallery {
     /// Small UI renderer with a single shared draw.
     overlay: overlay::Overlay,
     /// Framebuffer resources for scene drawing and controls.
-    group: Group,
+    surface: Surface,
     /// Current user choices.
     controls: Controls,
     /// Platform callback and single-value mailbox.
@@ -91,26 +92,14 @@ impl Gallery {
         let mut device = window.device().into_result()?;
         let caps = device.capabilities().into_result()?;
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        let group = Group::new(
-            &mut device,
-            surface,
-            RenderGroupPermissions {
-                initialize_depth: false,
-                import_images: true,
-                allow_queries: true,
-                allow_feedback: true,
-                allow_transfers: true,
-                ..Default::default()
-            },
-        )?;
         let event = Rc::new(Cell::new(None));
         let sink = ComArc::try_new(controls::Input { event: event.clone() })?;
-        let overlay = overlay::Overlay::new(&mut window.encoder().into_result()?, &group)?;
+        let overlay = overlay::Overlay::new(&mut window.encoder().into_result()?, &surface)?;
         Ok(Self {
             frames: VecDeque::new(),
             active: None,
             overlay,
-            group,
+            surface,
             controls: Controls::new(scene),
             sink,
             event,
@@ -157,7 +146,7 @@ impl Gallery {
             if let Some((generation, scene)) = &mut self.active
                 && *generation == frame.generation
             {
-                scene.completed(device, &self.group, &frame.work)?;
+                scene.completed(device, &frame.work)?;
             }
             self.frames.pop_front();
         }
@@ -184,7 +173,7 @@ impl Gallery {
             if let Some((generation, scene)) = &mut self.active
                 && *generation == frame.generation
             {
-                scene.completed(device, &self.group, &frame.work)?;
+                scene.completed(device, &frame.work)?;
             }
             self.frames.pop_front();
         }
@@ -247,7 +236,7 @@ impl Gallery {
         let generation = self.controls.generation;
         if self.active.as_ref().is_none_or(|(g, _)| *g != generation) {
             self.active = None;
-            let exhibit = Exhibit::new(device, &self.group, &self.caps, self.controls.scene)?;
+            let exhibit = Exhibit::new(device, &self.surface, &self.caps, self.controls.scene)?;
             self.active = Some((generation, exhibit));
         }
         let (_, scene) = self.active.as_mut().ok_or(RENDER_E_STATE)?;
@@ -267,7 +256,7 @@ impl Gallery {
         // A candidate belongs to this attempt only. Every fallible step,
         // including overlay recording, shares the same discard path.
         let attempt = (|| -> Result<Work> {
-            scene.prepare(device, &self.group, &mut self.controls, layout.stage, self.invocation)?;
+            scene.prepare(device, &mut self.controls, layout.stage, self.invocation)?;
             self.overlay.prepare(
                 &mut device.encoder().into_result()?,
                 layout,
@@ -276,7 +265,7 @@ impl Gallery {
                 scene.detail(),
                 self.caps.limits().into_result()?,
             )?;
-            let stream = self.group.record(&mut *device.device().into_result()?, size, |device, view| {
+            let stream = gpu::record(&mut *device.device().into_result()?, self.surface.as_com_ref(), size, |device, view| {
                 device.push_view(view.as_com_mut(), layout.stage).into_result()?;
                 scene.draw(device, view, &self.controls)?;
                 device.pop(view.as_com_mut()).into_result()?;

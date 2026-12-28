@@ -34,9 +34,9 @@ struct Params {
 }
 impl Params {
     /// Create a new independently updated table.
-    fn new(device: &mut Window, group: &Group, stage: GpuShaderStage) -> Result<Self> {
+    fn new(device: &mut Window, stage: GpuShaderStage) -> Result<Self> {
         Ok(Self {
-            buffer: group.buffer(
+            buffer: gpu::buffer(
                 &mut device.encoder().into_result()?,
                 GpuBufferUsage::UNIFORM,
                 GpuBufferUpdate::Streamed,
@@ -75,8 +75,8 @@ struct Screen {
 }
 impl Screen {
     /// Fragment source defines its sampled inputs and entry point.
-    fn new(device: &mut Window, group: &Group, fragment: &str, textures: &[GpuSampledType], state: GpuPipelineInfo) -> Result<Self> {
-        let params = Params::new(device, group, GpuShaderStage::Fragment)?;
+    fn new(device: &mut Window, surface: &Surface, fragment: &str, textures: &[GpuSampledType], state: GpuPipelineInfo) -> Result<Self> {
+        let params = Params::new(device, GpuShaderStage::Fragment)?;
         let mut bindings = vec![params.binding()];
         for (i, &ty) in textures.iter().enumerate() {
             bindings.push(GpuShaderBinding {
@@ -87,7 +87,12 @@ impl Screen {
         }
         let desc = PipelineDesc { bindings, state, ..Default::default() };
         Ok(Self {
-            pipeline: group.pipeline(&mut device.encoder().into_result()?, &format!("(module {SCREEN}\n{fragment}\n)"), desc)?,
+            pipeline: gpu::pipeline(
+                &mut device.encoder().into_result()?,
+                surface.as_com_ref(),
+                &format!("(module {SCREEN}\n{fragment}\n)"),
+                desc,
+            )?,
             params,
         })
     }
@@ -144,24 +149,24 @@ pub(super) enum Exhibit {
 }
 impl Exhibit {
     /// Select a live technique using the particular device's reported support.
-    pub(super) fn new(d: &mut Window, g: &Group, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, surface: &Surface, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
         let supports = |feature| caps.feature(feature).into_result().map(|v| v != GpuSupport::Unsupported);
         Ok(match scene {
-            Scene::Orbit if supports(GpuFeature::PrimitiveRestart)? => Self::Orbit(orbit::Orbit::new(d, g)?),
+            Scene::Orbit if supports(GpuFeature::PrimitiveRestart)? => Self::Orbit(orbit::Orbit::new(d, surface)?),
             Scene::Orbit => Self::Unavailable("PRIMITIVE RESTART UNAVAILABLE"),
-            Scene::Coast if supports(GpuFeature::DepthBias)? && supports(GpuFeature::DepthRange)? => Self::Coast(coast::Coast::new(d, g)?),
+            Scene::Coast if supports(GpuFeature::DepthBias)? && supports(GpuFeature::DepthRange)? => Self::Coast(coast::Coast::new(d, surface)?),
             Scene::Coast => Self::Unavailable("DEPTH INTERVAL OR OFFSET UNAVAILABLE"),
-            Scene::Materials if supports(GpuFeature::TextureSwizzle)? => Self::Materials(materials::Materials::new(d, g)?),
+            Scene::Materials if supports(GpuFeature::TextureSwizzle)? => Self::Materials(materials::Materials::new(d, surface)?),
             Scene::Materials => Self::Unavailable("TEXTURE SWIZZLE UNAVAILABLE"),
-            Scene::Garden if supports(GpuFeature::DepthBias)? && garden::Garden::supported(caps)? => Self::Garden(garden::Garden::new(d, g)?),
+            Scene::Garden if supports(GpuFeature::DepthBias)? && garden::Garden::supported(caps)? => Self::Garden(garden::Garden::new(d, surface)?),
             Scene::Garden => Self::Unavailable("DEPTH COMPARISON OR BIAS UNAVAILABLE"),
-            Scene::Picking if picking::Picking::supported(caps)? => Self::Picking(picking::Picking::new(d, g)?),
+            Scene::Picking if picking::Picking::supported(caps)? => Self::Picking(picking::Picking::new(d, surface)?),
             Scene::Picking => Self::Unavailable("INTEGER MRT OR STENCIL UNAVAILABLE"),
-            Scene::Print if print::Print::supported(caps)? => Self::Print(print::Print::new(d, g)?),
+            Scene::Print if print::Print::supported(caps)? => Self::Print(print::Print::new(d, surface)?),
             Scene::Print => Self::Unavailable("RGBA8 MIPMAPS OR 4X RESOLVE UNAVAILABLE"),
-            Scene::Glitter if supports(GpuFeature::Divisor)? => Self::Glitter(glitter::Glitter::new(d, g)?),
+            Scene::Glitter if supports(GpuFeature::Divisor)? => Self::Glitter(glitter::Glitter::new(d, surface)?),
             Scene::Glitter => Self::Unavailable("INSTANCE DIVISORS UNAVAILABLE"),
-            Scene::Trails => Self::Trails(trails::Trails::new(d, g, supports(GpuFeature::TransformFeedback)?)?),
+            Scene::Trails => Self::Trails(trails::Trails::new(d, surface, supports(GpuFeature::TransformFeedback)?)?),
         })
     }
     /// Contextual hints and measured results appear below the technique name.
@@ -201,14 +206,14 @@ impl Exhibit {
     }
 
     /// Frame updates happen before the window view is opened.
-    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &mut Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &mut Controls, stage: Rect, invocation: u64) -> Result<()> {
         match self {
             Self::Orbit(s) => s.prepare(d, c, stage),
             Self::Trails(s) => s.prepare(d, c, stage),
-            Self::Glitter(s) => s.prepare(d, g, c, stage, invocation),
-            Self::Print(s) => s.prepare(d, g, c, stage, invocation),
-            Self::Picking(s) => s.prepare(d, g, c, stage, invocation),
-            Self::Garden(s) => s.prepare(d, g, c, stage, invocation),
+            Self::Glitter(s) => s.prepare(d, c, stage, invocation),
+            Self::Print(s) => s.prepare(d, c, stage, invocation),
+            Self::Picking(s) => s.prepare(d, c, stage, invocation),
+            Self::Garden(s) => s.prepare(d, c, stage, invocation),
             Self::Materials(s) => s.prepare(d, c, stage),
             Self::Coast(s) => s.prepare(d, c, stage),
             Self::Unavailable(_) => Ok(()),
@@ -229,19 +234,19 @@ impl Exhibit {
         }
     }
     /// Results belong to the scene generation that submitted them.
-    pub(super) fn completed(&mut self, d: &mut Window, g: &Group, work: &Work) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Window, work: &Work) -> Result<()> {
         if let Self::Trails(s) = self {
-            s.completed(d, g, work)?;
+            s.completed(d, work)?;
         }
         Ok(())
     }
 }
 
-/// Attachment storage, matching command group and the exact target extent.
+/// Attachment storage and the exact target extent.
 /// A stored version can be sampled immediately by a later pass in queue order.
 struct Target {
-    /// The group owns the complete attachment selection.
-    group: Group,
+    /// Holds the complete attachment selection.
+    surface: Surface,
     /// Producer handles needed to export immutable images.
     attachments: Vec<ComArc<IRenderAttachmentAbi>>,
     /// All planes share these pixel dimensions.
@@ -251,8 +256,8 @@ struct Target {
 }
 impl Target {
     /// Attach full level-zero images in the supplied order.
-    fn new(d: &mut Window, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32, permissions: RenderGroupPermissions) -> Result<Self> {
-        Self::with_copy_source(d, size, planes, samples, permissions, None)
+    fn new(d: &mut Window, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32) -> Result<Self> {
+        Self::with_copy_source(d, size, planes, samples, None)
     }
 
     /// Expose readback only for the requested single-sample color plane.
@@ -262,7 +267,6 @@ impl Target {
         size: Size,
         planes: &[(GpuAttachmentPoint, GpuTextureFormat)],
         samples: u32,
-        permissions: RenderGroupPermissions,
         copy: Option<GpuAttachmentPoint>,
     ) -> Result<Self> {
         if let Some(source) = copy
@@ -290,7 +294,7 @@ impl Target {
         let source = TargetDesc { attachments: selection }.source()?;
         let surface = targets.create_target(source.as_com_ref()).into_result()?;
         Ok(Self {
-            group: Group::new(&mut *d.host().into_result()?, surface, permissions)?,
+            surface,
             attachments,
             size,
             pending: VecDeque::new(),
@@ -310,30 +314,18 @@ impl Target {
     /// Keep receipts for delayed failures even when the following window draw is rejected.
     fn submit(&mut self, d: &mut Window, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<()> {
         self.retire_pending(d)?;
-        let stream = self.group.record(&mut *d.device().into_result()?, self.size, draw)?;
-        self.pending.push_back(self.group.submit(d, pass, stream)?);
+        let stream = gpu::record(&mut *d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
+        self.pending.push_back(gpu::submit(d, self.surface.as_com_ref(), pass, stream)?);
         Ok(())
     }
     /// Export this version only. A subsequent store cannot change an earlier draw.
-    fn import(&self, d: &mut Window, g: &Group, index: usize) -> Result<Texture> {
+    fn import(&self, d: &mut Window, index: usize) -> Result<Texture> {
         let image = d
             .targets()
             .into_result()?
             .completed_attachment(self.attachments[index].as_com_ref())
             .into_result()?;
-        d.device().into_result()?.import_texture(g.resources.as_com_ref(), image.as_com_ref())
-    }
-}
-
-/// Limit a color-only group to exactly the outputs used by the shader.
-fn color_permissions(slots: u8) -> RenderGroupPermissions {
-    RenderGroupPermissions {
-        clear_color: true,
-        write_color: true,
-        write_resources: true,
-        color_slots: slots,
-        import_images: true,
-        ..RenderGroupPermissions::none()
+        d.device().into_result()?.import_texture(image.as_com_ref())
     }
 }
 

@@ -2,9 +2,9 @@
 //! an actual linked vertex program. Validate results on the public ABI.
 use super::*;
 use crate::gpu::testing::feedback::{expected, pipeline, record};
-use neocogi_com_sdk::{NC_E_NOT_FOUND, NC_E_DROPPED, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{NC_E_NOT_FOUND, NC_E_OUT_OF_RANGE};
 type Device = ComBox<IRenderDeviceAbi>;
-type Resources = ComArc<IRenderResourcesAbi>;
+type Resources = ComArc<IRenderSurfaceAbi>;
 type Work = ComBox<IGpuSubmissionAbi>;
 
 /// Ordered readback through COPY_SRC checks the actual immutable registration.
@@ -42,7 +42,12 @@ impl IRenderStream for Repeat {
 #[ignore = "requires a native display and graphics adapter"]
 fn capture_complete_primitives_and_reuse_written_prefixes() {
     let _session = native_session();
-    let mut native = window();
+    let mut native = window_with_budget(RenderBudget {
+        query_count: 4,
+        feedback_bytes: 864,
+        transfer_bytes: 4096,
+        ..Default::default()
+    });
     let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
@@ -71,25 +76,7 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
         } else {
             FULL
         };
-        let mut group = device
-            .create_group(
-                RenderGroupLimits {
-                    query_count: 4,
-                    feedback_bytes: 864,
-                    transfer_bytes: 4096,
-                    ..Default::default()
-                },
-                target.as_com_ref(),
-                RenderGroupPermissions {
-                    allow_queries: true,
-                    allow_feedback: true,
-                    allow_transfers: true,
-                    ..color_permissions()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let resources = group.resources().into_result().unwrap();
+        let resources = target.clone();
         let stream = ComArc::<IRenderStreamAbi>::new(Repeat {
             block: record(device, &resources, separate, root),
         });
@@ -163,13 +150,10 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
                 assert_eq!(c.query_result(work.as_com_ref(), at(1)).into_result(), Err(NC_E_INVALID_ARG));
                 assert_eq!(c.feedback_info(work.as_com_ref(), at(0), 0).into_result(), Err(NC_E_INVALID_ARG));
                 assert_eq!(c.feedback_info(work.as_com_ref(), at(3), 0).into_result().unwrap().byte_len, 0);
-                assert_eq!(
-                    c.feedback_buffer(work.as_com_ref(), at(3), 0, resources.as_com_ref()).into_result().err(),
-                    Some(NC_E_NOT_FOUND)
-                );
+                assert_eq!(c.feedback_buffer(work.as_com_ref(), at(3), 0).into_result().err(), Some(NC_E_NOT_FOUND));
             }
             for slot in 0..if separate { 2 } else { 1 } {
-                check_slot(device, &resources, &work, at(1), slot, &expected(separate, slot));
+                check_slot(device, &work, at(1), slot, &expected(separate, slot));
             }
         }
         assert_eq!(read(device, &target, 0, NC_OK), vec![if separate || empty_root { [0; 4] } else { GREEN }; 8]);
@@ -178,14 +162,15 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
         let buffer = device
             .query_mut::<IRenderCompletionAbi>()
             .unwrap()
-            .feedback_buffer(work.as_com_ref(), index, slot, resources.as_com_ref())
+            .feedback_buffer(work.as_com_ref(), index, slot)
             .into_result()
             .unwrap();
         let replay = replay_positions(device, &resources, buffer, separate, 9);
         submit(device, &target, pass(1, 0), vec![replay], NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
-        group.close().into_result().unwrap();
-        assert_eq!(info(device), Err(NC_E_DROPPED));
+        drop((resources, stream));
+        device.maintain().unwrap();
+        assert!(info(device).is_ok());
     }
 }
 
@@ -196,7 +181,7 @@ fn capture_triangle(device: &mut Device, resources: &Resources) -> (ComArc<IRend
     let p = pipeline(device, resources, GpuFeedbackMode::Separate, true);
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();
@@ -222,132 +207,87 @@ fn feedback_buffer_reserves_before_return_and_retries() {
     use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
     let _session = native_session();
-    let mut native = window();
+    let mut native = window_with_budget(RenderBudget {
+        feedback_bytes: 72,
+        transfer_bytes: 48,
+        ..Default::default()
+    });
     let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     assert_eq!(caps.feature(GpuFeature::TransformFeedback).into_result(), Ok(GpuSupport::Native));
     let target = color_target(device, F::Rgba8Unorm);
-    let group = |device: &mut Device, allow_feedback| {
+    let resources = target.clone();
+    let (stream, index) = capture_triangle(device, &resources);
+    let work = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), stream.as_com_ref())
+        .into_result()
+        .unwrap();
+    let register = |device: &mut Device, slot| {
         device
-            .create_group(
-                RenderGroupLimits {
-                    feedback_bytes: 72,
-                    transfer_bytes: 48,
-                    ..Default::default()
-                },
-                target.as_com_ref(),
-                RenderGroupPermissions {
-                    allow_feedback,
-                    allow_transfers: true,
-                    ..color_permissions()
-                },
-            )
-            .into_result()
+            .query_mut::<IRenderCompletionAbi>()
             .unwrap()
+            .feedback_buffer(work.as_com_ref(), index, slot)
+            .into_result()
     };
-    // A disabled controller cannot create a feedback destination at all.
-    // Use a different enabled controller for the later cross-group rejection.
-    let disabled = group(device, false);
-    let destination = GpuBufferDesc {
-        byte_len: 48,
-        usage: GpuBufferUsage::TRANSFORM_FEEDBACK,
-        update: GpuBufferUpdate::Device,
+    let info = |device: &mut Device| {
+        device
+            .query_mut::<IRenderCompletionAbi>()
+            .unwrap()
+            .feedback_info(work.as_com_ref(), index, 1)
+            .into_result()
     };
+    assert_eq!(register(device, 1).err(), Some(RENDER_E_BUSY));
+    wait(device, &work, NC_OK);
+    let positions = info(device).unwrap();
+    assert_eq!((positions.byte_len, positions.stride, positions.element_count), (48, 16, 3));
+
+    // Drain earlier captures once. All subsequent charge checks are passive.
+    native.probe.live_bytes(device.as_com_mut()).unwrap();
+    let charges = native.probe.local(device.as_com_mut()).unwrap().observe_charges();
+    let baseline = charges();
     calls::take();
-    let denied = device.create_buffer(disabled.resources().into_result().unwrap().as_com_ref(), destination, ComOption::None);
-    assert_eq!(denied.into_result().err(), Some(RENDER_E_PERMISSION));
+    assert_eq!(register(device, 2).err(), Some(NC_E_OUT_OF_RANGE));
     assert_eq!(calls::take().vertex_stores_48(), 0);
-    let other = group(device, true);
-    let foreign = other.resources().into_result().unwrap();
-    // Revocation requires its own originating controller and completed result.
-    for revoke in [false, true] {
-        let controller = group(device, true);
-        let resources = controller.resources().into_result().unwrap();
-        let (stream, index) = capture_triangle(device, &resources);
-        let work = device
-            .query_mut::<IRenderTargetsAbi>()
-            .unwrap()
-            .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), stream.as_com_ref())
-            .into_result()
-            .unwrap();
-        let register = |device: &mut Device, group: &Resources, slot| {
-            device
-                .query_mut::<IRenderCompletionAbi>()
-                .unwrap()
-                .feedback_buffer(work.as_com_ref(), index, slot, group.as_com_ref())
-                .into_result()
-        };
-        let info = |device: &mut Device| {
-            device
-                .query_mut::<IRenderCompletionAbi>()
-                .unwrap()
-                .feedback_info(work.as_com_ref(), index, 1)
-                .into_result()
-        };
-        assert_eq!(register(device, &resources, 1).err(), Some(RENDER_E_BUSY));
-        wait(device, &work, NC_OK);
-        let positions = info(device).unwrap();
-        assert_eq!((positions.byte_len, positions.stride, positions.element_count), (48, 16, 3));
+    assert_eq!(charges(), baseline);
 
-        // Drain earlier captures once. All subsequent charge checks are passive.
-        native.probe.live_bytes(device.as_com_mut(), resources.as_com_ref()).unwrap();
-        let charges = native.probe.local(device.as_com_mut()).unwrap().observe_charges(resources.as_com_ref());
-        let baseline = charges();
-        calls::take();
-        if revoke {
-            native.probe.local(device.as_com_mut()).unwrap().close_after_reservation(controller);
-            assert_eq!(register(device, &resources, 1).err(), Some(NC_E_DROPPED));
-            assert_eq!(calls::take().vertex_stores_48(), 1);
-            assert_eq!(charges(), baseline);
-            assert_eq!(info(device), Err(NC_E_DROPPED));
-            continue;
-        }
-        assert_eq!(register(device, &foreign, 1).err(), Some(RENDER_E_OWNER));
-        assert_eq!(register(device, &resources, 2).err(), Some(NC_E_OUT_OF_RANGE));
-        assert_eq!(calls::take().vertex_stores_48(), 0);
+    for (inject, status, stores) in [
+        (NativeDevice::fail_next_reservation as fn(&mut NativeDevice), RENDER_E_BACKEND, 0),
+        (NativeDevice::fail_next_buffer_registration, NC_E_OUT_OF_MEMORY, 1),
+        (NativeDevice::fail_next_vertex_registration, NC_E_OUT_OF_MEMORY, 1),
+    ] {
+        inject(native.probe.local(device.as_com_mut()).unwrap());
+        assert_eq!(register(device, 1).err(), Some(status));
+        assert_eq!(calls::take().vertex_stores_48(), stores);
         assert_eq!(charges(), baseline);
-
-        for (inject, status, stores) in [
-            (NativeDevice::fail_next_reservation as fn(&mut NativeDevice), RENDER_E_BACKEND, 0),
-            (NativeDevice::fail_next_buffer_registration, NC_E_OUT_OF_MEMORY, 1),
-            (NativeDevice::fail_next_vertex_registration, NC_E_OUT_OF_MEMORY, 1),
-        ] {
-            inject(native.probe.local(device.as_com_mut()).unwrap());
-            assert_eq!(register(device, &resources, 1).err(), Some(status));
-            assert_eq!(calls::take().vertex_stores_48(), stores);
-            assert_eq!(charges(), baseline);
-            assert_eq!(info(device), Ok(positions));
-        }
-
-        let buffer = register(device, &resources, 1).unwrap();
-        assert_eq!(calls::take().vertex_stores_48(), 1);
-        assert_eq!(charges(), (baseline.0 + 1, baseline.1 + 48));
-        let replay = replay_positions(device, &resources, buffer, true, positions.element_count);
-        submit(device, &target, pass(1, 0), vec![replay], NC_OK);
-        assert_eq!(calls::take().vertex_stores_48(), 0);
-        assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
+        assert_eq!(info(device), Ok(positions));
     }
+
+    let buffer = register(device, 1).unwrap();
+    assert_eq!(calls::take().vertex_stores_48(), 1);
+    assert_eq!(charges(), (baseline.0 + 1, baseline.1 + 48));
+    let replay = replay_positions(device, &resources, buffer, true, positions.element_count);
+    submit(device, &target, pass(1, 0), vec![replay], NC_OK);
+    assert_eq!(calls::take().vertex_stores_48(), 0);
+    assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
 }
 
 /// A destination without ordinary COPY_DST still accepts the dedicated store.
-fn check_slot(device: &mut Device, resources: &Resources, work: &Work, index: GpuResultIndex, slot: u32, expected: &[u8]) {
+fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32, expected: &[u8]) {
     let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
     let info = completion.feedback_info(work.as_com_ref(), index, slot).into_result().unwrap();
     assert_eq!(
         (info.byte_len, info.stride, info.element_count),
         (expected.len() as u64, expected.len() as u32 / 9, 9)
     );
-    let buffer = completion
-        .feedback_buffer(work.as_com_ref(), index, slot, resources.as_com_ref())
-        .into_result()
-        .unwrap();
+    let buffer = completion.feedback_buffer(work.as_com_ref(), index, slot).into_result().unwrap();
     let desc = device.buffer_info(buffer.as_com_ref()).into_result().unwrap();
     assert_eq!(desc.usage, GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC);
     assert_eq!(desc.update, GpuBufferUpdate::Device);
     assert_eq!(bytes(device, &buffer), expected);
     let mut dst = device
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: info.byte_len + 8,
                 update: GpuBufferUpdate::Device,
@@ -368,7 +308,6 @@ fn check_slot(device: &mut Device, resources: &Resources, work: &Work, index: Gp
     // No other use supplies a native usage flag in this case.
     let mut only = device
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: info.byte_len,
                 update: GpuBufferUpdate::Device,
@@ -426,7 +365,6 @@ fn replay_positions(
     let (stride, offset) = if separate { (16, 0) } else { (24, 8) };
     let geometry = create_geometry(
         &mut device.query_mut::<IRenderEncoderAbi>().unwrap(),
-        resources.as_com_ref(),
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
@@ -447,11 +385,7 @@ fn replay_positions(
         (fragment fs () (returns vec4 (location 0)) (return (vec4 0.0 0.0 1.0 1.0))))"#
             .to_vec(),
     );
-    let mut shader = |stage, entry: &[u8]| {
-        device
-            .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, b"fs");
     let desc = PipelineDesc {
@@ -476,7 +410,7 @@ fn replay_positions(
         .unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -494,33 +428,21 @@ fn replay_positions(
 fn invalid_feedback_rejects_before_sealing() {
     use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuIndexData, GpuIndexDesc};
     let _session = native_session();
-    let mut native = window();
+    let mut native = window_with_budget(RenderBudget {
+        feedback_bytes: 256,
+        ..Default::default()
+    });
     let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     if caps.feature(GpuFeature::TransformFeedback).into_result().unwrap() != GpuSupport::Native {
         return;
     }
     let target = color_target(device, F::Rgba8Unorm);
-    let group = device
-        .create_group(
-            RenderGroupLimits {
-                feedback_bytes: 256,
-                ..Default::default()
-            },
-            target.as_com_ref(),
-            RenderGroupPermissions {
-                allow_feedback: true,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = target.clone();
     let p = pipeline(device, &resources, GpuFeedbackMode::Interleaved, false);
     let q = pipeline(device, &resources, GpuFeedbackMode::Interleaved, true);
     let indexed = create_geometry(
         &mut device.query_mut::<IRenderEncoderAbi>().unwrap(),
-        resources.as_com_ref(),
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[],
@@ -535,7 +457,7 @@ fn invalid_feedback_rejects_before_sealing() {
     for case in 0..13 {
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
             .into_result()
             .unwrap();
         device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();
@@ -586,4 +508,121 @@ fn invalid_feedback_rejects_before_sealing() {
         }
         let _ = device.abort_frame(frame.as_com_mut());
     }
+}
+
+/// Captures remain readable after their entire scene is gone. Even storing
+/// an empty prefix would issue a fence, so both stores need transfer capacity.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn completed_feedback_and_queries_outlive_the_scene_without_transfer_capacity() {
+    let _session = native_session();
+    let mut native = window_with_budget(RenderBudget { transfer_bytes: 0, ..Default::default() });
+    let device = &mut native.window.device;
+    if device
+        .capabilities()
+        .into_result()
+        .unwrap()
+        .feature(GpuFeature::TransformFeedback)
+        .into_result()
+        .unwrap()
+        == GpuSupport::Unsupported
+    {
+        return;
+    }
+    let work = {
+        let surface = color_target(device, F::Rgba8Unorm);
+        let blocks = stream(vec![record(device, &surface, false, FULL)]);
+        device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(surface.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), blocks.as_com_ref())
+            .into_result()
+            .unwrap()
+    };
+    wait(device, &work, NC_OK);
+    device.maintain().unwrap();
+    let at = |operation| GpuResultIndex { block_index: 0, operation };
+    let check = |device: &mut Device| {
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        assert_eq!(completion.query_result(work.as_com_ref(), at(2)).into_result(), Ok(3));
+        assert_eq!(completion.feedback_info(work.as_com_ref(), at(1), 0).into_result().unwrap().byte_len, 216);
+        assert_eq!(completion.feedback_info(work.as_com_ref(), at(3), 0).into_result().unwrap().byte_len, 0);
+    };
+    check(device);
+    let buffer = device
+        .query_mut::<IRenderCompletionAbi>()
+        .unwrap()
+        .feedback_buffer(work.as_com_ref(), at(1), 0)
+        .into_result()
+        .unwrap();
+    assert_eq!(device.buffer_info(buffer.as_com_ref()).into_result().unwrap().byte_len, 216);
+    drop(buffer);
+    let mut dst = device
+        .create_buffer(
+            GpuBufferDesc {
+                byte_len: 216,
+                usage: GpuBufferUsage::TRANSFORM_FEEDBACK,
+                update: GpuBufferUpdate::Device,
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    for operation in [3, 1] {
+        let rejected = device
+            .query_mut::<IRenderCompletionAbi>()
+            .unwrap()
+            .store_feedback_result(work.as_com_ref(), at(operation), 0, dst.as_com_mut(), 0)
+            .into_result()
+            .unwrap();
+        wait(device, &rejected, NC_E_OUT_OF_RANGE);
+        device.maintain().unwrap();
+        check(device);
+    }
+}
+
+/// A supported backend still applies the device limit, independently
+/// of the availability of ordinary vertex buffers or a linkable program.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn disabled_feedback_rejects_destinations_and_begin() {
+    let _session = native_session();
+    let mut native = window_with_budget(RenderBudget { feedback_bytes: 0, ..Default::default() });
+    let device = &mut native.window.device;
+    if device
+        .capabilities()
+        .into_result()
+        .unwrap()
+        .feature(GpuFeature::TransformFeedback)
+        .into_result()
+        .unwrap()
+        == GpuSupport::Unsupported
+    {
+        return;
+    }
+    let desc = GpuBufferDesc {
+        byte_len: 216,
+        usage: GpuBufferUsage::TRANSFORM_FEEDBACK,
+        update: GpuBufferUpdate::Device,
+    };
+    assert_eq!(device.create_buffer(desc, ComOption::None).into_result().err(), Some(NC_E_OUT_OF_RANGE));
+    let target = color_target(device, F::Rgba8Unorm);
+    let program = pipeline(device, &target, GpuFeedbackMode::Interleaved, false);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device
+        .begin_view(frame.as_com_mut(), target.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
+        .into_result()
+        .unwrap();
+    device.bind_pipeline(view.as_com_mut(), program.as_com_ref()).into_result().unwrap();
+    assert_eq!(
+        device
+            .begin_transform_feedback(
+                view.as_com_mut(),
+                GpuFeedbackPrimitive::Triangles,
+                neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[216])
+            )
+            .into_result(),
+        Err(NC_E_OUT_OF_RANGE)
+    );
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
 }

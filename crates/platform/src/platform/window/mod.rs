@@ -48,8 +48,12 @@ pub fn requirements(root: &PlatformObject) -> Result<DrawableRequest, NcStatus> 
 /// release must leave the selected context current. Never destroy, migrate
 /// or independently use these objects while attached. After terminal loss
 /// use a fresh generation. Keep input and render authority out of the drawable.
-pub unsafe fn attach_graphics(root: &PlatformObject, source: ComRef<'_, IDrawableSourceAbi>) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
-    factory(root)?.attach_graphics_result(source).into_result()
+pub unsafe fn attach_graphics(
+    root: &PlatformObject,
+    source: ComRef<'_, IDrawableSourceAbi>,
+    budget: RenderBudget,
+) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
+    factory(root)?.attach_graphics_result(source, budget).into_result()
 }
 
 /// Attach graphics and register input once, returning a one-shot window
@@ -62,8 +66,12 @@ pub unsafe fn attach_graphics(root: &PlatformObject, source: ComRef<'_, IDrawabl
 /// only its own route on drop. Keep the clipboard independent of all host,
 /// renderer and bootstrap capabilities. Never retain call-scoped input sinks
 /// or extents. Use and release all projections on the owner thread.
-pub unsafe fn attach_window(root: &PlatformObject, window: &ComArc<IHostWindowAbi>) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
-    factory(root)?.attach_window_result(SharedBorrow::from_arc(window)).into_result()
+pub unsafe fn attach_window(
+    root: &PlatformObject,
+    window: &ComArc<IHostWindowAbi>,
+    budget: RenderBudget,
+) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    factory(root)?.attach_window_result(SharedBorrow::from_arc(window), budget).into_result()
 }
 
 /// Confine the generated authority to these three entry points. Nothing
@@ -83,21 +91,27 @@ impl IWindowAttachmentFactory for Factory {
     fn requirements(&self) -> ComResult<DrawableRequest, NcStatus> {
         ComResult::Ok(binding::profile().drawable)
     }
-    fn attach_graphics_result(&self, source: ComRef<'_, IDrawableSourceAbi>) -> ComResult<ComBox<IRenderDeviceResultAbi>, NcStatus> {
+    fn attach_graphics_result(&self, source: ComRef<'_, IDrawableSourceAbi>, budget: RenderBudget) -> ComResult<ComBox<IRenderDeviceResultAbi>, NcStatus> {
         ComResult::from_fn(|| {
+            if let Err(status) = crate::gpu::budget::Account::validate(budget) {
+                return render_device_result(Err(status.into()));
+            }
             // SAFETY: only the unsafe linked entry point has this factory.
-            let device = match unsafe { self.services.acquire(source) } {
+            let device = match unsafe { self.services.acquire(source, budget) } {
                 Ok(opened) => Ok(opened.device),
                 Err(error) => Err(error.report()?),
             };
             render_device_result(device)
         })
     }
-    fn attach_window_result(&self, host: SharedBorrow<'_, IHostWindowAbi>) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    fn attach_window_result(&self, host: SharedBorrow<'_, IHostWindowAbi>, budget: RenderBudget) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
         ComResult::from_fn(|| {
+            if let Err(status) = crate::gpu::budget::Account::validate(budget) {
+                return window_report(Err(status.into()));
+            }
             let owner = host.try_retain()?;
             // SAFETY: the calling entry point vouches for this retained host.
-            let result = match unsafe { assemble(&self.services, owner) } {
+            let result = match unsafe { assemble(&self.services, owner, budget) } {
                 Ok(window) => Ok(window),
                 Err(error) => Err(error.report()?),
             };
@@ -111,10 +125,10 @@ impl IWindowAttachmentFactory for Factory {
 ///
 /// # Safety
 /// The host is dedicated, trusted and meets [`attach_window`]'s contract.
-pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>) -> Result<WindowObject, OpenError> {
+pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>, budget: RenderBudget) -> Result<WindowObject, OpenError> {
     let source = host.drawable_source().into_result()?;
     // SAFETY: the host owns the generation and implements exclusive acquisition.
-    let opened = unsafe { services.acquire(source.as_com_ref()) }?;
+    let opened = unsafe { services.acquire(source.as_com_ref(), budget) }?;
     drop(source);
     let extent = ComArc::try_new(Extent { observer: opened.extent })?;
     let registration = host.register_input().into_result()?;

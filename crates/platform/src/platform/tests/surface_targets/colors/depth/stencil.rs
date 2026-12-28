@@ -23,12 +23,12 @@ fn select(host: &mut Device, storage: &Attachment, color: Option<&Attachment>, p
         .unwrap()
 }
 
-/// A clear-only group can set the left nibble inside its clip without
+/// A regional stencil clear can set the left nibble inside its clip without
 /// receiving permission to compare stencil, sample images or draw.
-fn masked(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn masked(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     host.push_clip(view.as_com_mut(), Rect { width: 2, ..FULL }).into_result().unwrap();
@@ -99,31 +99,8 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
             .unwrap();
         assert_eq!(info.stencil, ComOption::Some(GpuTargetFormat::Texture(format)));
         assert_eq!(info.depth, if packed { info.stencil } else { ComOption::None });
-        let restricted = device
-            .create_group(
-                Default::default(),
-                only.as_com_ref(),
-                RenderGroupPermissions {
-                    clear_stencil: true,
-                    ..RenderGroupPermissions::none()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let group = device
-            .create_group(
-                Default::default(),
-                target.as_com_ref(),
-                RenderGroupPermissions {
-                    read_stencil: true,
-                    write_stencil: true,
-                    read_depth: packed,
-                    ..color_permissions()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let resources = group.resources().into_result().unwrap();
+        let restricted = only.clone();
+        let resources = target.clone();
         let make = |colors, z, s, store_z, store_s| {
             let mut p = pass(colors, 0);
             if packed {
@@ -137,7 +114,7 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
         use GpuStencilOp as Op;
         let load = make(1, L::Load, L::Load, S::Store, S::Store);
         submit(device, &target, load, vec![], RENDER_E_STATE);
-        let clear = masked(device, &restricted.resources().into_result().unwrap());
+        let clear = masked(device, &restricted.clone());
         submit(device, &only, make(0, L::Clear, L::Clear, S::Store, S::Store), vec![clear], NC_OK);
         // Compare against A5 after the masked clear. Only the matching
         // fragment samples update the stencil using the front face.
@@ -273,7 +250,7 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
 
 /// A depth comparison and a stencil comparison independently identify
 /// the two halves of the same packed image. Verify both after every copy.
-fn inspect(device: &mut Device, target: &Surface, resources: &ComArc<IRenderResourcesAbi>, pass: GpuPassInfo, left: [bool; 8]) {
+fn inspect(device: &mut Device, target: &Surface, resources: &ComArc<IRenderSurfaceAbi>, pass: GpuPassInfo, left: [bool; 8]) {
     if matches!(pass.stencil, ComOption::Some(_)) {
         let test = block(device, resources, equal(0xa5));
         submit(device, target, pass, vec![test], NC_OK);
@@ -335,34 +312,10 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
         };
         let source = make(false);
         let dst = make(true);
-        let from = device
-            .create_group(
-                Default::default(),
-                source.as_com_ref(),
-                RenderGroupPermissions {
-                    clear_depth: z,
-                    write_depth: z,
-                    clear_stencil: s,
-                    write_resources: true,
-                    ..RenderGroupPermissions::none()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let to = device
-            .create_group(
-                Default::default(),
-                dst.as_com_ref(),
-                RenderGroupPermissions {
-                    read_depth: z,
-                    read_stencil: s,
-                    ..color_permissions()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let from = from.resources().into_result().unwrap();
-        let to = to.resources().into_result().unwrap();
+        let from = source.clone();
+        let to = dst.clone();
+        let from = from.clone();
+        let to = to.clone();
         let mut clear = pass(0, 0);
         let mut load = pass(1, 0);
         if z {
@@ -548,18 +501,7 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
     let copy = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
     let target = select(device, &copy, Some(&color), false);
-    let group = device
-        .create_group(
-            Default::default(),
-            target.as_com_ref(),
-            RenderGroupPermissions {
-                read_stencil: true,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = target.clone();
     let mut load = pass(1, 0);
     load.stencil = ComOption::Some(GpuStencilOps {
         load: GpuLoad::Load,

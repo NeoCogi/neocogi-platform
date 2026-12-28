@@ -53,19 +53,15 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         let previous = target.read(&target.pixels);
         let baseline = core.memory_count.get();
         let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-        let controller = gpu
-            .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-            .unwrap();
-        let resources = controller.resources().into_result().unwrap();
+
         let image = gpu
             .create_texture(
-                resources.as_com_ref(),
                 GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
                 neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
             )
             .into_result()
             .unwrap();
-        let source = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        let source = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         executor.upload_failure = Some(failure);
         let error = match executor.upload_image(
             source.desc().size(),
@@ -80,7 +76,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         assert!(executor.unusable());
         assert_eq!(executor.transfers.len(), 1);
         drop((image, source));
-        assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 4);
+        assert_eq!(gpu.live_bytes().unwrap(), 4);
         assert_eq!(core.memory_count.get(), baseline + 2);
         assert!(
             executor
@@ -94,7 +90,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         // normal executor teardown performs its production idle-before-release path.
         unsafe { core.device.wait_for_fences(&[executor.transfers[0].fence], true, 5_000_000_000) }.unwrap();
         drop(executor);
-        assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
         assert_eq!(core.memory_count.get(), baseline);
     }
 }
@@ -173,7 +169,7 @@ impl Drop for Image {
 
 /// Serial native target supports color and depth readback without any backend-native callback seam.
 struct Target {
-    /// Device lifetime is independent of the renderer facade and resource group.
+    /// Device lifetime is independent of the renderer facade and application handles.
     core: Rc<Core>,
     /// Physical framebuffer dimensions.
     extent: vk::Extent2D,
@@ -399,7 +395,7 @@ const SHADER: &str = r#"(module
   (fragment fs () (returns vec4 (location 0)) (return (. fragment_values color))))"#;
 
 /// Builds a portable reflected pipeline through real generated COM calls.
-fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, mask: u8) -> ComBox<IGpuPipelineAbi> {
+fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>, mask: u8) -> ComBox<IGpuPipelineAbi> {
     pipeline_state(
         gpu,
         resources,
@@ -416,23 +412,13 @@ fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, mask: u8
 }
 
 /// Vary raster state without introducing a native-only test pipeline.
-fn pipeline_state(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, state: GpuPipelineInfo) -> ComBox<IGpuPipelineAbi> {
+fn pipeline_state(gpu: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>, state: GpuPipelineInfo) -> ComBox<IGpuPipelineAbi> {
     let source = Bytes::source(SHADER.as_bytes().to_vec());
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         state,
@@ -452,17 +438,11 @@ fn pipeline_state(gpu: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, st
         .unwrap()
 }
 /// Explicit initialized uniform bytes never borrow Rust structure storage.
-fn values(
-    gpu: &mut Fixture,
-    resources: &ComArc<IRenderResourcesAbi>,
-    view: &mut ComBox<IRenderViewAbi>,
-    color: [f32; 4],
-    depth: f32,
-) -> Vec<ComBox<IGpuBufferAbi>> {
+fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferAbi>> {
     let bytes: Vec<_> = color.into_iter().chain([depth, 0., 0., 0.]).flat_map(f32::to_le_bytes).collect();
     [GpuShaderStage::Vertex, GpuShaderStage::Fragment]
         .into_iter()
-        .map(|stage| crate::gpu::testing::bind_uniform(gpu, resources.as_com_ref(), view, stage, 0, &bytes).unwrap())
+        .map(|stage| crate::gpu::testing::bind_uniform(gpu, view, stage, 0, &bytes).unwrap())
         .collect()
 }
 
@@ -474,54 +454,54 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
     let mut target = Target::new(core.clone(), 64, 64);
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-    let controller = gpu
-        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-        .unwrap();
-    let resources = controller.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let pipeline = pipeline(&mut gpu, &resources, 15);
     let hidden = self::pipeline(&mut gpu, &resources, 0);
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let first = Rect { x: 2, y: 2, width: 28, height: 28 };
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: first, target: first }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: first, target: first })
         .into_result()
         .unwrap();
+    gpu.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &resources, &mut view, [1., 0., 0., 1.], 0.25);
+    let _uniforms = values(&mut gpu, &mut view, [1., 0., 0., 1.], 0.25);
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
     gpu.push_clip(view.as_com_mut(), Rect { x: 14, y: 0, width: 14, height: 28 })
         .into_result()
         .unwrap();
     gpu.clear_depth(view.as_com_mut(), 1.).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &resources, &mut view, [0., 0., 1., 1.], 0.75);
+    let _uniforms = values(&mut gpu, &mut view, [0., 0., 1., 1.], 0.75);
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     gpu.reset(view.as_com_mut()).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &resources, &mut view, [1., 1., 0., 1.], 0.9);
+    let _uniforms = values(&mut gpu, &mut view, [1., 1., 0., 1.], 0.9);
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let first = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     let second = Rect { x: 10, y: 10, width: 12, height: 12 };
     let mut second_view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: second, target: second }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: second, target: second })
         .into_result()
         .unwrap();
+    gpu.clear_depth(second_view.as_com_mut(), 1.0).into_result().unwrap();
     gpu.bind_pipeline(second_view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &resources, &mut second_view, [0., 1., 0., 1.], 0.75);
+    let _uniforms = values(&mut gpu, &mut second_view, [0., 1., 0., 1.], 0.75);
     gpu.draw(second_view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
     gpu.end_view(second_view.as_com_mut()).into_result().unwrap();
     let second = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     let third = Rect { x: 1, y: 1, width: 1, height: 1 };
     let mut third_view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: third, target: third }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: third, target: third })
         .into_result()
         .unwrap();
+    gpu.clear_depth(third_view.as_com_mut(), 1.0).into_result().unwrap();
     gpu.bind_pipeline(third_view.as_com_mut(), hidden.as_com_ref()).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &resources, &mut third_view, [1., 0., 1., 1.], 0.5);
+    let _uniforms = values(&mut gpu, &mut third_view, [1., 0., 1., 1.], 0.5);
     gpu.draw(third_view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
     gpu.clear_color(third_view.as_com_mut(), 0xffffffff).into_result().unwrap();
@@ -537,10 +517,10 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
         );
     }
     drop((first, second, third, view, second_view, third_view, frame, pipeline, hidden));
-    let charged = gpu.recording_usage(resources.as_com_ref()).unwrap().0;
+    let charged = gpu.recording_usage().unwrap().0;
     assert!(charged > 0);
     target.render(&mut executor, blocks, Size { width: 32, height: 32 });
-    assert_eq!(gpu.recording_usage(resources.as_com_ref()).unwrap(), (charged, 0));
+    assert_eq!(gpu.recording_usage().unwrap(), (charged, 0));
     let pixels = target.read(&target.pixels);
     let depth = target.read(&target.depths);
     let pixel = |x: usize, y: usize| &pixels[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
@@ -556,8 +536,8 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
     assert_eq!(z(24, 24), 0.75);
     assert_eq!(z(2, 2), 0.5);
     executor.collect().unwrap();
-    assert_eq!(gpu.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
-    assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// Untrusted dynamic indices cannot read outside uniform storage or write past private arrays.
@@ -568,10 +548,7 @@ fn generated_bounds_guards_execute_on_the_native_driver() {
     let mut target = Target::new(core.clone(), 8, 8);
     let mut executor = Executor::new(core).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-    let controller = gpu
-        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-        .unwrap();
-    let resources = controller.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let source = Bytes::source(
         br#"(module
   (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
@@ -586,20 +563,10 @@ fn generated_bounds_guards_execute_on_the_native_driver() {
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         bindings: vec![GpuShaderBinding {
@@ -618,7 +585,7 @@ fn generated_bounds_guards_execute_on_the_native_driver() {
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -626,7 +593,7 @@ fn generated_bounds_guards_execute_on_the_native_driver() {
     for index in [2u32, 999, 0, 0] {
         bytes.extend_from_slice(&index.to_le_bytes());
     }
-    let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &bytes).unwrap();
+    let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, &mut view, GpuShaderStage::Fragment, 0, &bytes).unwrap();
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniform);
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
@@ -659,23 +626,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     let mut target = Target::new(core.clone(), 8, 8);
     let mut executor = Executor::new(core).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-    let controller = if imported {
-        gpu.group(
-            RenderGroupLimits::default(),
-            neocogi_platform::render::abi::RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..neocogi_platform::render::abi::RenderGroupPermissions::none()
-            },
-        )
-    } else {
-        gpu.group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-    }
-    .unwrap();
-    let resources = controller.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let source = Bytes::source(
         br#"(module
   (struct Output (pos vec4 (builtin position)) (uv vec2 (location 0)) (color vec4 (location 1)))
@@ -693,20 +644,10 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         feedback_varyings: Vec::new(),
@@ -751,7 +692,6 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     let source = Bytes::source(vertex_bytes);
     let vertices = gpu
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::VERTEX,
@@ -765,7 +705,6 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     // A nonzero first index exercises element-to-byte conversion in native replay.
     let geometry = create_geometry(
         &mut gpu.encoder(),
-        resources.as_com_ref(),
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[
@@ -789,7 +728,6 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     .unwrap();
     let mut image = gpu
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Streamed),
             neocogi_com_sdk::ComOption::None,
         )
@@ -803,15 +741,15 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     )
     .unwrap();
     let mut image = if imported {
-        import_native_image(&mut gpu, &resources, &mut executor, image)
+        import_native_image(&mut gpu, &mut executor, image)
     } else {
         image
     };
-    let sampler = gpu.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let mut recording = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut view = gpu
-        .begin_view(recording.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(recording.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -826,7 +764,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     .into_result()
     .unwrap();
     let white: Vec<_> = [1.0f32; 4].into_iter().flat_map(f32::to_le_bytes).collect();
-    let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &white).unwrap();
+    let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, &mut view, GpuShaderStage::Fragment, 0, &white).unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 0, y: 0, width: 4, height: 8 })
         .into_result()
         .unwrap();
@@ -836,13 +774,12 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     let image_b = if imported {
         let pixel = gpu
             .create_texture(
-                resources.as_com_ref(),
                 GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
                 neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 16]).as_com_ref()),
             )
             .into_result()
             .unwrap();
-        let image_b = import_native_image(&mut gpu, &resources, &mut executor, pixel);
+        let image_b = import_native_image(&mut gpu, &mut executor, pixel);
         gpu.bind_texture(
             view.as_com_mut(),
             GpuShaderStage::Fragment,
@@ -859,7 +796,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         None
     };
     let magenta: Vec<_> = [1.0f32, 0., 1., 1.].into_iter().flat_map(f32::to_le_bytes).collect();
-    let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &magenta).unwrap();
+    let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, &mut view, GpuShaderStage::Fragment, 0, &magenta).unwrap();
     gpu.push_view(view.as_com_mut(), Rect { x: 4, y: 0, width: 4, height: 8 })
         .into_result()
         .unwrap();
@@ -888,8 +825,8 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     assert_eq!(pixel(6, 3), [255, 0, 255, 255]);
 
     executor.collect().unwrap();
-    assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
-    assert_eq!(gpu.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
+    assert_eq!(gpu.live_bytes().unwrap(), 0);
+    assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
 }
 
 /// Portable front-face state preserves winding across canonical-to-Vulkan coordinates.
@@ -900,10 +837,7 @@ fn front_face_and_culling_match_canonical_winding() {
     let mut target = Target::new(core.clone(), 8, 8);
     let mut executor = Executor::new(core).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-    let controller = gpu
-        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-        .unwrap();
-    let resources = controller.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     for (front_face, cull, visible) in [
         (GpuFrontFace::Ccw, GpuCullMode::Back, true),
         (GpuFrontFace::Cw, GpuCullMode::Back, false),
@@ -921,11 +855,11 @@ fn front_face_and_culling_match_canonical_winding() {
         let mut frame = gpu.begin_frame().into_result().unwrap();
         let root = Rect { x: 0, y: 0, width: 8, height: 8 };
         let mut view = gpu
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
             .into_result()
             .unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        let _uniforms = values(&mut gpu, &resources, &mut view, [1., 0., 0., 1.], 0.5);
+        let _uniforms = values(&mut gpu, &mut view, [1., 0., 0., 1.], 0.5);
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         drop(_uniforms);
         gpu.end_view(view.as_com_mut()).into_result().unwrap();
@@ -951,19 +885,16 @@ fn escaped_prepared_block_keeps_only_its_cache_free_native_core_alive() {
     let target = Target::new(core.clone(), 8, 8);
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-    let controller = gpu
-        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-        .unwrap();
-    let resources = controller.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let pipeline = pipeline(&mut gpu, &resources, 15);
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &resources, &mut view, [1., 0., 0., 1.], 0.5);
+    let _uniforms = values(&mut gpu, &mut view, [1., 0., 0., 1.], 0.5);
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
@@ -972,7 +903,7 @@ fn escaped_prepared_block_keeps_only_its_cache_free_native_core_alive() {
     let prepared = executor
         .prepare(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), target.pass, target.signature)
         .unwrap();
-    drop((owner, view, frame, pipeline, controller, resources, gpu));
+    drop((owner, view, frame, pipeline, resources, gpu));
     drop((executor, target, core));
     assert!(weak.upgrade().is_some(), "prepared native children must retain their device");
     drop(prepared);
@@ -1027,16 +958,12 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
         return;
     }
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-    let controller = gpu
-        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-        .unwrap();
-    let resources = controller.resources().into_result().unwrap();
+
     let bytes = Bytes::source(vec![255; width as usize * 4]);
     // The device now applies its reported limit at creation. Exercise the
     // driver's independent extent check without constructing an invalid image.
     let image = gpu
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc::sampled_2d(Size { width: width as i32, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
             neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()),
         )
@@ -1050,13 +977,12 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
     assert!(!executor.unusable());
     let valid = gpu
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
             neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
         )
         .into_result()
         .unwrap();
-    let version = gpu.texture_snapshot(resources.as_com_ref(), valid.as_com_ref()).unwrap();
+    let version = gpu.texture_snapshot(valid.as_com_ref()).unwrap();
     let native = version
         .native(&mut Preparation {
             executor: &mut executor,
@@ -1074,17 +1000,12 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
 }
 
 /// Initialize the native image and import it directly without creating a public `ITexture` handle.
-fn import_native_image(
-    gpu: &mut Fixture,
-    resources: &ComArc<IRenderResourcesAbi>,
-    executor: &mut Executor,
-    pixel: ComBox<IGpuTextureAbi>,
-) -> ComBox<IGpuTextureAbi> {
-    let source = gpu.texture_snapshot(resources.as_com_ref(), pixel.as_com_ref()).unwrap();
+fn import_native_image(gpu: &mut Fixture, executor: &mut Executor, pixel: ComBox<IGpuTextureAbi>) -> ComBox<IGpuTextureAbi> {
+    let source = gpu.texture_snapshot(pixel.as_com_ref()).unwrap();
     let native = executor
         .create_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap()), None)
         .unwrap();
-    gpu.import_native(resources.as_com_ref(), native).unwrap()
+    gpu.import_native(native).unwrap()
 }
 
 /// Production private-output pass and fence submission render initialized generic UI pixels.
@@ -1131,20 +1052,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         retired: executor.sender(),
     });
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
-    let domain = gpu
-        .group(
-            Default::default(),
-            neocogi_platform::render::abi::RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..neocogi_platform::render::abi::RenderGroupPermissions::none()
-            },
-        )
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let colors = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
     let owner = sampled::block(&mut gpu, &resources, Rect { x: 0, y: 0, width: 2, height: 2 }, size, &colors);
     let prepared = executor
@@ -1257,20 +1165,7 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
     let output = crate::gpu::backends::vulkan::offscreen::Offscreen::new(&core).unwrap();
     let offscreen = Signature::single(vk::Format::R8G8B8A8_UNORM, None);
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
-    let domain = gpu
-        .group(
-            Default::default(),
-            neocogi_platform::render::abi::RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..neocogi_platform::render::abi::RenderGroupPermissions::none()
-            },
-        )
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let mut other = Executor::new(self::core()).unwrap();
     let baseline = core.live_allocations();
     for _ in 0..8 {
@@ -1305,8 +1200,8 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         assert!(source.upgrade().is_none());
         drop((first, second, repeated));
         executor.collect().unwrap();
-        assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
-        assert_eq!(gpu.recording_usage(resources.as_com_ref()).unwrap(), (0, 0));
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
+        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
         // Retiring final native owners releases every resource allocation.
         assert_eq!(core.live_allocations(), baseline);
     }
@@ -1319,13 +1214,9 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
     let core = core();
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
-    let domain = gpu
-        .group(Default::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
+
     let buffer = gpu
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 16,
                 usage: GpuBufferUsage::VERTEX,
@@ -1335,7 +1226,7 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
         )
         .into_result()
         .unwrap();
-    let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
+    let source = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
     let native = source
         .native(&mut Preparation {
             executor: &mut executor,
@@ -1372,8 +1263,7 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut target = Target::new(core.clone(), 8, 8);
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
-    let domain = gpu.group(Default::default(), Default::default()).unwrap();
-    let resources = domain.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let owner = sampled::block(
         &mut gpu,
         &resources,
@@ -1402,7 +1292,7 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     drop((second, snapshot, owner));
     gpu.maintain().unwrap();
     executor.collect().unwrap();
-    assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    assert_eq!(gpu.live_bytes().unwrap(), 0);
     assert!(executor.pools.sets <= IDLE_DESCRIPTOR_SETS);
     assert_eq!(executor.pools.idle.len(), 2);
 }
@@ -1481,11 +1371,9 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     let core = core();
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
-    let domain = gpu.group(Default::default(), Default::default()).unwrap();
-    let resources = domain.resources().into_result().unwrap();
+
     let mut buffer = gpu
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 32,
                 usage: GpuBufferUsage::UNIFORM,
@@ -1501,7 +1389,6 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     let size = Size { width: 2 << mip, height: 2 << mip };
     let mut image = gpu
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc {
                 mip_count: mip + 1,
                 ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
@@ -1513,12 +1400,12 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     // Pin two linear captures and the first texture. The last slot
     // cannot be reused while its native owner survives.
     let pinned = (
-        gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap(),
+        gpu.buffer_snapshot(buffer.as_com_ref()).unwrap(),
         {
             crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[0]).unwrap();
-            gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap()
+            gpu.buffer_snapshot(buffer.as_com_ref()).unwrap()
         },
-        gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
+        gpu.texture_snapshot(image.as_com_ref()).unwrap(),
     );
     // Reserving native capacity must leave each unused slot immediately writable.
     for slot in [&pinned.0, &pinned.1] {
@@ -1529,8 +1416,8 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
-        let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
-        let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        let source = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+        let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         if handles.is_none() {
             executor.reserve_buffer(&source).unwrap();
             assert!(source.native.idle());
@@ -1567,7 +1454,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         );
         drop((source, pixels));
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
-        assert!(matches!(gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()), Err(RENDER_E_BUSY)));
+        assert!(matches!(gpu.buffer_snapshot(buffer.as_com_ref()), Err(RENDER_E_BUSY)));
         assert_eq!(
             crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
             Err(RENDER_E_BUSY)
@@ -1580,7 +1467,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     gpu.tables();
     executor.collect().unwrap();
     assert_eq!(core.live_allocations(), 0);
-    assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// A failed rewrite keeps the entire published slot alive, including its native allocation.
@@ -1592,11 +1479,9 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         let core = core();
         let mut executor = Executor::new(core.clone()).unwrap();
         let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
-        let domain = gpu.group(Default::default(), Default::default()).unwrap();
-        let resources = domain.resources().into_result().unwrap();
+
         let mut image = gpu
             .create_texture(
-                resources.as_com_ref(),
                 GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
                 neocogi_com_sdk::ComOption::None,
             )
@@ -1604,9 +1489,9 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
             .unwrap();
         let rect = Rect { x: 0, y: 0, width: 2, height: 2 };
         // Leave only one writable version while the native rewrite is outstanding.
-        let pinned = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        let pinned = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), rect, &[1; 16]).unwrap();
-        let first = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        let first = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         let native = first
             .native(&mut Preparation {
                 executor: &mut executor,
@@ -1616,7 +1501,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         let handle = native.native.raw;
         drop((first, native));
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), rect, &[2; 16]).unwrap();
-        let changed = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        let changed = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         executor.upload_failure = Some(failure);
         assert!(
             changed
@@ -1645,7 +1530,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         // the exact published owner and its uncertain command/staging aggregate.
         drop(executor);
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[2; 16]).unwrap();
-        let changed = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+        let changed = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         let native = changed
             .native(&mut Preparation {
                 executor: &mut compatible,
@@ -1657,7 +1542,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         gpu.maintain().unwrap();
         compatible.collect().unwrap();
         assert_eq!(core.live_allocations(), 0);
-        assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }
 

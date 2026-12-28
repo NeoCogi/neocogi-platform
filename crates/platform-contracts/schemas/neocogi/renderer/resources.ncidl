@@ -34,7 +34,7 @@ enum RenderSurfaceDesc: u8 {
     Image(Size),
 }
 
-/// Target handle. Groups retain their target after this handle drops.
+/// Public target registration. Sealed blocks retain the selected target independently.
 interface IRenderSurface: IRenderDriverBound {
     /// Distinguish the drawable from a separately rendered image.
     fn kind(&self) -> ComResult<RenderSurfaceKind, Status>;

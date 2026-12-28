@@ -1,4 +1,4 @@
-//! Construction-proven drawing targets shared by independently owned resource groups.
+//! Construction-proven drawing targets for recording and submission.
 //!
 //! A target records identity and attachment capabilities, not a native framebuffer.
 //! Framebuffer views are realized by their enclosing window frame. Image surfaces
@@ -85,10 +85,10 @@ impl PipelineTarget {
     }
 }
 
-/// Immutable identity for the surface selected when a resource group is created.
+/// Immutable identity for the surface selected for recording.
 /// Fields are private so a caller cannot change target identity or device ownership.
 /// Sharing this `Rc` selects the same image target; equal descriptors select nothing.
-/// Groups retain this metadata after the public surface is released, without keeping
+/// Recorded blocks retain this metadata after the public surface is released, without keeping
 /// its renderer, completed-image slot or canonical COM registration alive.
 pub struct SurfaceTarget<B: NativeResources> {
     /// Native device/context lifetime, without retaining a renderer facade or window interface.
@@ -111,7 +111,7 @@ pub(crate) enum SubmissionTarget<'a, B: NativeResources> {
 }
 
 impl<B: NativeResources> SubmissionTarget<'_, B> {
-    /// Checks immutable target compatibility. Callers separately handle domain closure.
+    /// Checks immutable target compatibility.
     pub(crate) fn check(&self, actual: &Rc<SurfaceTarget<B>>) -> Result<(), NcStatus> {
         let matches = match self {
             Self::Framebuffer => actual.kind() == RenderSurfaceKind::Framebuffer,
@@ -178,31 +178,13 @@ impl<B: NativeResources> SurfaceTarget<B> {
         })
     }
 
-    /// Reports an attachment capability, independent of a group's permission to use it.
-    /// Explicit targets have depth only when the host selected a depth plane.
-    pub fn has_depth(&self) -> bool {
-        if let Some(target) = &self.selection {
-            return matches!(target.info.depth, neocogi_com_sdk::ComOption::Some(_));
-        }
-        self.kind == RenderSurfaceKind::Framebuffer
-    }
-
-    /// Explicit MSAA is opt-in. Window and ordinary image groups expose
+    /// Explicit MSAA is opt-in. Windows and ordinary images expose
     /// only the single-sample pipeline state.
     pub(crate) fn samples(&self) -> u32 {
         if let Some(selected) = &self.selection {
             return selected.info.samples;
         }
         1
-    }
-
-    /// Only explicit targets can grant access to stencil. Window depth
-    /// formats can contain private stencil storage.
-    pub(crate) fn has_stencil(&self) -> bool {
-        if let Some(selected) = &self.selection {
-            return matches!(selected.info.stencil, neocogi_com_sdk::ComOption::Some(_));
-        }
-        false
     }
 
     /// Return the color encoding used for shader validation and host copies.
@@ -220,35 +202,6 @@ impl<B: NativeResources> SurfaceTarget<B> {
             None if i == 0 => Ok(self.single_color),
             None => Err(NC_E_INVALID_ARG),
         }
-    }
-
-    /// Active output locations, independent of the current group permissions.
-    pub(crate) fn color_mask(&self) -> u8 {
-        if let Some(selected) = &self.selection {
-            return selected.mask();
-        }
-        1
-    }
-
-    /// Rejects contradictory creation settings with `NC_E_INVALID_ARG` before group allocation.
-    /// Only imported depth samples may be read without a local depth attachment.
-    /// These checks grant no operations: immutable permission fields still gate recording/pipelines.
-    pub(crate) fn validate(&self, permissions: RenderGroupPermissions) -> Result<(), NcStatus> {
-        if permissions.color_slots & !self.color_mask() != 0
-            || (!self.has_stencil() && (permissions.read_stencil || permissions.write_stencil || permissions.clear_stencil))
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
-        if permissions.initialize_depth && !permissions.clear_depth {
-            return Err(NC_E_INVALID_ARG);
-        }
-        let sample_depth = permissions.import_images;
-        if !self.has_depth()
-            && ((permissions.read_depth && !sample_depth) || permissions.write_depth || permissions.clear_depth || permissions.initialize_depth)
-        {
-            return Err(NC_E_INVALID_ARG);
-        }
-        Ok(())
     }
 }
 

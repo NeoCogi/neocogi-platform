@@ -142,16 +142,13 @@ const SHADER: &[u8] = br#"(module
 /// The optional clipped depth/stencil clears leave only the left half eligible.
 fn masked(
     host: &mut Device,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     multisample: GpuMultisampleState,
     transparent: bool,
     packed: bool,
 ) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
     let source = Bytes::source(SHADER.to_vec());
-    let mut shader = |stage, entry: &[u8]| {
-        host.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| host.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, if transparent { b"transparent" } else { b"solid" });
     let mut desc = PipelineDesc::default();
@@ -170,7 +167,7 @@ fn masked(
         .into_result()?;
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     if packed {
@@ -200,18 +197,13 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
         coverage: ComOption::Some(GpuCoverage { value, invert }),
         ..Default::default()
     };
-    let group = host
-        .create_group(Default::default(), dst.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = dst.clone();
     assert_eq!(masked(host, &resources, state(0.5, false), false, false).err(), Some(RENDER_E_UNSUPPORTED));
     for format in [None, Some(F::Depth24Stencil8), Some(F::Depth32FloatStencil8)] {
         let packed = format.is_some();
         let mut rows = vec![(GpuAttachmentPoint::Color(0), &color)];
         let depth;
         let mut pass = GpuPassInfo::color(EXTENT, 1, 0, [0., 0., 0., 1.]);
-        let mut rights = color_permissions();
         if let Some(format) = format {
             if caps.texture_support(desc(format).texture, 4).into_result().unwrap() == GpuSupport::Unsupported {
                 continue;
@@ -229,14 +221,9 @@ fn coverage_inversion_alpha_and_clipped_depth_stencil_reach_resolved_pixels() {
                 store: GpuStore::Discard,
                 clear: 0,
             });
-            rights.read_depth = true;
-            rights.clear_depth = true;
-            rights.read_stencil = true;
-            rights.clear_stencil = true;
         }
         let src = select(host, &rows).unwrap();
-        let group = host.create_group(Default::default(), src.as_com_ref(), rights).into_result().unwrap();
-        let resources = group.resources().into_result().unwrap();
+        let resources = src.clone();
         assert_eq!(masked(host, &resources, state(f32::NAN, false), false, packed).err(), Some(NC_E_INVALID_ARG));
         if packed {
             let mut invalid = pass;
@@ -288,15 +275,8 @@ fn sparse_multisample_draws_resolve_each_location_independently() {
     let a = attachment(host, F::Rgba8Unorm);
     let b = attachment(host, F::Rgba8Unorm);
     let src = select(host, &[(GpuAttachmentPoint::Color(2), &b), (GpuAttachmentPoint::Color(0), &a)]).unwrap();
-    let group = host
-        .create_group(
-            Default::default(),
-            src.as_com_ref(),
-            RenderGroupPermissions { color_slots: 5, ..color_permissions() },
-        )
-        .into_result()
-        .unwrap();
-    let block = draw(host, &group.resources().into_result().unwrap(), true, NC_OK).unwrap();
+
+    let block = draw(host, &src, true, NC_OK).unwrap();
     submit(host, &src, pass(5, 0), vec![block], NC_OK);
     let dst = color_target(host, F::Rgba8Unorm);
     for (slot, expected) in [(0, WHITE), (2, GREEN)] {

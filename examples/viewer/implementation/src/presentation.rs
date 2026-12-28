@@ -7,7 +7,7 @@ use neocogi_com_sdk::{ComResult, ComMut, ComBox, ComArc, NcCopyFromBufferOffset,
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
 use neocogi_platform_contracts::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
-use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc, TypedGpuBufferFactory};
+use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc};
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
 use std::{
     cell::Cell,
@@ -160,15 +160,10 @@ fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
 }
 
 /// Pack and upload one atlas at a time. On failure the partial vector drops
-/// all previously created texture owners before the caller closes the group.
-fn upload_materials(
-    mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    layouts: Vec<AtlasLayout<'_>>,
-    resources: &ComArc<IRenderResourcesAbi>,
-) -> Result<Vec<GpuMaterial>, NcStatus> {
+/// all previously created texture owners.
+fn upload_materials(mut encoder: ComMut<'_, IRenderEncoderAbi>, layouts: Vec<AtlasLayout<'_>>) -> Result<Vec<GpuMaterial>, NcStatus> {
     let mut materials = Vec::new();
     materials.try_reserve_exact(layouts.len()).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
-    let factory = TypedGpuBufferFactory::new(resources.clone());
     for layout in layouts {
         let atlas = layout.pack()?;
         let size = Size {
@@ -177,9 +172,9 @@ fn upload_materials(
         };
         materials.push(GpuMaterial {
             description: atlas.description,
-            texture: texture(encoder.as_com_mut(), resources, size, atlas.pixels)?,
+            texture: texture(encoder.as_com_mut(), size, atlas.pixels)?,
             tiles: atlas.tiles,
-            parameters: factory.create_streamed(
+            parameters: TypedGpuBuffer::create_streamed(
                 encoder.as_com_mut(),
                 TypedGpuBufferDesc::Uniform {
                     element_count: u64::from(material::UNIFORM_BYTES),
@@ -224,24 +219,14 @@ impl Graphics {
         materials: Vec<AtlasLayout<'_>>,
         atlas_size: Size,
         pixels: Vec<u8>,
-        resources: &ComArc<IRenderResourcesAbi>,
+        surface: &ComArc<IRenderSurfaceAbi>,
     ) -> Result<Self, RenderError> {
         if materials.len() != scene.materials.len() {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
         }
         let code = Bytes::source(shaders::mesh().into_bytes());
-        let vs = encoder.create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )?;
-        let fs = encoder.create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )?;
+        let vs = encoder.create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
+        let fs = encoder.create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
         let mut bindings = vec![
             GpuShaderBinding {
                 stage: GpuShaderStage::Vertex,
@@ -301,15 +286,15 @@ impl Graphics {
             }
             .source()?;
             Ok(encoder
-                .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+                .create_pipeline(surface.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
                 .into_result()?)
         };
         let mesh_ccw = pipeline(GpuFrontFace::Ccw, GpuCullMode::Back)?;
         let mesh_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::Back)?;
         let mesh_two_sided_ccw = pipeline(GpuFrontFace::Ccw, GpuCullMode::None)?;
         let mesh_two_sided_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::None)?;
-        let factory = TypedGpuBufferFactory::new(resources.clone());
-        let uniform = |encoder: ComMut<'_, IRenderEncoderAbi>, size| factory.create_streamed(encoder, TypedGpuBufferDesc::Uniform { element_count: size });
+        let uniform =
+            |encoder: ComMut<'_, IRenderEncoderAbi>, size| TypedGpuBuffer::create_streamed(encoder, TypedGpuBufferDesc::Uniform { element_count: size });
         let mut meshes = Vec::new();
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
@@ -320,7 +305,7 @@ impl Graphics {
                 usage: GpuBufferUsage::VERTEX,
                 update: GpuBufferUpdate::Static,
             };
-            let vertices = buffer(encoder.as_com_mut(), resources, shape, vertices)?;
+            let vertices = buffer(encoder.as_com_mut(), shape, vertices)?;
             let streams = [Some(GpuVertexStream {
                 buffer: vertices.as_com_ref(),
                 offset: 0,
@@ -330,7 +315,6 @@ impl Graphics {
             let count = primitive.indices.len().try_into().map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_RANGE)?;
             let geometry = create_geometry(
                 &mut encoder.as_com_mut(),
-                resources.as_com_ref(),
                 GpuGeometryDesc {
                     primitive: Default::default(),
                     streams: &streams,
@@ -348,22 +332,12 @@ impl Graphics {
                 geometry,
             });
         }
-        let gpu_materials = upload_materials(encoder.as_com_mut(), materials, resources)?;
-        let environment_texture = texture(encoder.as_com_mut(), resources, atlas_size, pixels)?;
-        let sampler = encoder.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result()?;
+        let gpu_materials = upload_materials(encoder.as_com_mut(), materials)?;
+        let environment_texture = texture(encoder.as_com_mut(), atlas_size, pixels)?;
+        let sampler = encoder.create_sampler(GpuSamplerDesc::default()).into_result()?;
         let sky_code = Bytes::source(shaders::skybox().into_bytes());
-        let sky_vs = encoder.create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            sky_code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )?;
-        let sky_fs = encoder.create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            sky_code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )?;
+        let sky_vs = encoder.create_shader(GpuShaderStage::Vertex, sky_code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
+        let sky_fs = encoder.create_shader(GpuShaderStage::Fragment, sky_code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
         let sky_description = PipelineDesc {
             bindings: vec![
                 GpuShaderBinding {
@@ -386,7 +360,7 @@ impl Graphics {
         }
         .source()?;
         let sky_pipeline = encoder
-            .create_pipeline(resources.as_com_ref(), sky_description.as_com_ref(), sky_vs.as_com_ref(), sky_fs.as_com_ref())
+            .create_pipeline(surface.as_com_ref(), sky_description.as_com_ref(), sky_vs.as_com_ref(), sky_fs.as_com_ref())
             .into_result()?;
         Ok(Self {
             pose: scene.sampler()?,
@@ -535,61 +509,35 @@ impl Graphics {
 }
 
 /// Publishes complete initialized buffer bytes; the caller retains the returned exclusive owner.
-fn buffer(
-    mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    resources: &ComArc<IRenderResourcesAbi>,
-    desc: GpuBufferDesc,
-    bytes: Vec<u8>,
-) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+fn buffer(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: GpuBufferDesc, bytes: Vec<u8>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
     encoder
-        .create_buffer(
-            resources.as_com_ref(),
-            desc,
-            neocogi_com_sdk::ComOption::Some(Bytes::source(bytes).as_com_ref()),
-        )
+        .create_buffer(desc, neocogi_com_sdk::ComOption::Some(Bytes::source(bytes).as_com_ref()))
         .into_result()
 }
 
 /// Uploads one tightly packed UNORM image. Color conversion belongs to the example shader.
-fn texture(
-    mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    resources: &ComArc<IRenderResourcesAbi>,
-    size: Size,
-    pixels: Vec<u8>,
-) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
+fn texture(mut encoder: ComMut<'_, IRenderEncoderAbi>, size: Size, pixels: Vec<u8>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
     encoder
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
             neocogi_com_sdk::ComOption::Some(Bytes::source(pixels).as_com_ref()),
         )
         .into_result()
 }
 
-/// Host-owned native target and its resource-group admission controller, separate from scene resources.
+/// The window and its registered framebuffer target.
 struct Target {
     /// Owns input and the only rendering device for this session.
     window: ComBox<IPlatformWindowAbi>,
-    /// Identifies the resource group to the encoder.
-    resources: ComArc<IRenderResourcesAbi>,
-    /// Keeps the group open while the application records and submits frames.
-    _domain: ComBox<IRenderResourceGroupAbi>,
+    /// Identifies the exact destination of recorded views.
+    surface: ComArc<IRenderSurfaceAbi>,
 }
 impl Target {
-    /// Selects a view of this window's existing framebuffer before creating the scene's resource group.
-    /// Default permissions allow depth-tested 3D drawing and buffer updates for animation. The temporary
-    /// surface can drop after construction because the group retains its target metadata.
+    /// Select the framebuffer once for this session.
     fn new(mut window: ComBox<IPlatformWindowAbi>) -> Result<Self, NcStatus> {
         let mut device = window.device().into_result()?;
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        let domain = device
-            .create_group(RenderGroupLimits::default(), surface.as_com_ref(), RenderGroupPermissions::default())
-            .into_result()?;
-        Ok(Self {
-            resources: domain.resources().into_result()?,
-            _domain: domain,
-            window,
-        })
+        Ok(Self { window, surface })
     }
 
     /// Validate the camera before maintenance, recording or upload.
@@ -618,12 +566,9 @@ impl Target {
             height: size.height,
         };
         let mut view = encoder
-            .begin_view(
-                frame.as_com_mut(),
-                RenderViewRoot { local: bounds, target: bounds },
-                self.resources.as_com_ref(),
-            )
+            .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
             .into_result()?;
+        encoder.clear_depth(view.as_com_mut(), 1.0).into_result()?;
         record(encoder.as_com_mut(), view.as_com_mut())?;
         encoder.end_view(view.as_com_mut()).into_result()?;
         let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
@@ -664,7 +609,7 @@ fn present(
     let (mut target, mut graphics) = (|| -> Result<_, RenderError> {
         let window = platform.create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)?;
         let mut target = Target::new(window)?;
-        let graphics = Graphics::new(target.window.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.resources)?;
+        let graphics = Graphics::new(target.window.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.surface)?;
         Ok((target, graphics))
     })()
     .map_err(|error| error.to_string())?;

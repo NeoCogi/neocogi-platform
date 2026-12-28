@@ -65,8 +65,8 @@ pub(super) fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
 struct Input {
     /// Separate shared observer of the physical viewport.
     extent: ComArc<IRenderExtentAbi>,
-    /// The group handle carries no driver access.
-    editing: ComArc<IRenderResourcesAbi>,
+    /// The surface carries no driver access.
+    editing: ComArc<IRenderSurfaceAbi>,
     /// Release an image from inside the first callback.
     retire: RefCell<Option<ComArc<ITextureAbi>>>,
     /// Count actual generated calls.
@@ -116,7 +116,7 @@ fn info() -> RenderInfo {
     }
 }
 /// Captures a generic procedural triangle; all application shader semantics live in this fixture.
-fn graphics(resources: &ComArc<IRenderResourcesAbi>, device: &mut IRenderDeviceWrapper, root: RenderViewRoot) -> ComBox<IRenderViewBlockAbi> {
+fn graphics(resources: &ComArc<IRenderSurfaceAbi>, device: &mut IRenderDeviceWrapper, root: RenderViewRoot) -> ComBox<IRenderViewBlockAbi> {
     let code = Bytes::source(
         br#"(module
   (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
@@ -126,20 +126,10 @@ fn graphics(resources: &ComArc<IRenderResourcesAbi>, device: &mut IRenderDeviceW
             .to_vec(),
     );
     let vs = device
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = device
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let descriptor = PipelineDesc::default().source().unwrap();
     let pipeline = device
@@ -147,22 +137,13 @@ fn graphics(resources: &ComArc<IRenderResourcesAbi>, device: &mut IRenderDeviceW
         .into_result()
         .unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), root, resources.as_com_ref()).into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), resources.as_com_ref(), root).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
     let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     block
-}
-/// Construct an explicit framebuffer-view target and independently controlled group through COM.
-fn framebuffer_group(
-    factory: &mut IRenderDeviceWrapper,
-    limits: RenderGroupLimits,
-    permissions: RenderGroupPermissions,
-) -> neocogi_com_sdk::ComBox<IRenderResourceGroupAbi> {
-    let surface = factory.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    factory.create_group(limits, surface.as_com_ref(), permissions).into_result().unwrap()
 }
 
 /// Real native resources survive reentry, owner rejection, retries and public-window release with exact cleanup.
@@ -184,8 +165,7 @@ fn native_order_ownership_reentry_and_final_release() {
     let extent = device.extent().into_result().unwrap();
     assert_no_bootstrap(&extent.query().unwrap());
     assert!(extent.query::<IPlatformWindowAbi>().is_err());
-    let controller = framebuffer_group(&mut device, Default::default(), Default::default());
-    let resources = controller.resources().into_result().unwrap();
+    let resources = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let driver = device.driver_identity().into_result().unwrap();
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&resources.driver_identity().into_result().unwrap()));
@@ -236,25 +216,14 @@ fn native_order_ownership_reentry_and_final_release() {
     let foreign_device = unsafe { testing::NativeProbe::observe(&mut foreign.device) };
     let mut other = foreign.device().into_result().unwrap();
     assert!(probe.local(other.as_com_mut()).is_err());
-    let foreign_controller = framebuffer_group(&mut other, Default::default(), Default::default());
-    let foreign_resources = foreign_controller.resources().into_result().unwrap();
+    let foreign_resources = other.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let foreign_block = graphics(&foreign_resources, &mut other, RenderViewRoot { local: root, target: root });
     let foreign_texture = other.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
-    let ui_domain = framebuffer_group(
-        &mut device,
-        RenderGroupLimits::default(),
-        RenderGroupPermissions {
-            import_images: true,
-            ..RenderGroupPermissions::none()
-        },
-    );
     assert!(matches!(
-        device
-            .import_texture(ui_domain.resources().into_result().unwrap().as_com_ref(), foreign_texture.as_com_ref())
-            .map_err(|error| error.status),
+        device.import_texture(foreign_texture.as_com_ref()).map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     ));
-    drop((ui_domain, foreign_texture));
+    drop(foreign_texture);
     let foreign_stream = ComArc::<IRenderStreamAbi>::new(Stream {
         block: foreign_block,
         input: input.clone(),
@@ -286,7 +255,6 @@ fn native_order_ownership_reentry_and_final_release() {
     let target = other.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let mut buffer = other
         .create_buffer(
-            foreign_resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 16,
                 usage: GpuBufferUsage::UNIFORM,
@@ -348,7 +316,7 @@ fn native_order_ownership_reentry_and_final_release() {
     // A stale block cannot be replayed or disturb the surviving context.
     let failure = device.render_window(info(), foreign_stream.as_com_ref()).unwrap_err();
     assert_eq!(failure.status, RENDER_E_OWNER);
-    drop((foreign_resources, foreign_controller, foreign_stream));
+    drop((foreign_resources, foreign_stream));
     device.render_window(info(), stream.as_com_ref()).unwrap();
     let open = device.begin_frame().into_result().unwrap();
     drop((window, platform));
@@ -358,7 +326,7 @@ fn native_order_ownership_reentry_and_final_release() {
     assert_eq!(identity(&driver), identity(&background.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
-    drop((stream, background, open, input, resources, controller, extent));
+    drop((stream, background, open, input, resources, extent));
     assert!(!probe.native_alive());
 }
 

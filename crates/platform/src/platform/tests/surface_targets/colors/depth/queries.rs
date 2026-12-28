@@ -1,6 +1,6 @@
 //! Exercise results through real render passes and completion receipts.
 use super::*;
-use neocogi_com_sdk::{NC_E_DROPPED, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{NC_E_OUT_OF_RANGE};
 
 #[com_object(persist = false, interfaces(IRenderStream))]
 /// Reuse the same sealed contribution, varying only the stream position.
@@ -24,13 +24,9 @@ impl IRenderStream for Repeat {
     }
 }
 
-fn record(device: &mut Device, resources: &ComArc<IRenderResourcesAbi>, kind: GpuQuery) -> ComBox<IRenderViewBlockAbi> {
+fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, kind: GpuQuery) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(SOURCE.to_vec());
-    let mut shader = |stage, entry: &[u8]| {
-        device
-            .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, b"test");
     let mut desc = PipelineDesc::default();
@@ -41,7 +37,7 @@ fn record(device: &mut Device, resources: &ComArc<IRenderResourcesAbi>, kind: Gp
         .unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -70,22 +66,6 @@ fn record(device: &mut Device, resources: &ComArc<IRenderResourcesAbi>, kind: Gp
     block
 }
 
-fn owner(device: &mut Device, surface: &Surface) -> ComBox<IRenderResourceGroupAbi> {
-    device
-        .create_group(
-            RenderGroupLimits { query_count: 8, ..Default::default() },
-            surface.as_com_ref(),
-            RenderGroupPermissions {
-                allow_queries: true,
-                clear_depth: true,
-                read_depth: true,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap()
-}
-
 fn answer(device: &mut Device, work: &ComBox<IGpuSubmissionAbi>, block_index: u32, operation: u32) -> Result<u64, NcStatus> {
     device
         .query_mut::<IRenderCompletionAbi>()
@@ -98,7 +78,7 @@ fn answer(device: &mut Device, work: &ComBox<IGpuSubmissionAbi>, block_index: u3
 #[ignore = "requires a native display and graphics adapter"]
 fn replay_uses_stream_positions_and_counts_only_user_draws() {
     let _session = native_session();
-    let mut native = window();
+    let mut native = window_with_budget(RenderBudget { query_count: 8, ..Default::default() });
     let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let exact = caps.feature(GpuFeature::Occlusion).into_result().unwrap() == GpuSupport::Native;
@@ -116,7 +96,7 @@ fn replay_uses_stream_positions_and_counts_only_user_draws() {
     // Repeat the budget and callback lifetime checks on a window even
     // when this adapter offers no readable offscreen depth format.
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    replay(device, &framebuffer, kind, true);
+    replay(device, framebuffer, kind, true);
     let Some(depth) = depth else { return };
     let depth = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(depth).into_result().unwrap();
     let color = device
@@ -126,18 +106,16 @@ fn replay_uses_stream_positions_and_counts_only_user_draws() {
         .into_result()
         .unwrap();
     let target = select_depth(device, &depth, Some(&color));
-    replay(device, &target, kind, false);
+    replay(device, target, kind, false);
 }
 
-fn replay(device: &mut Device, target: &Surface, kind: GpuQuery, window: bool) {
+fn replay(device: &mut Device, target: Surface, kind: GpuQuery, window: bool) {
     let exact = kind == GpuQuery::AnySamplesPassed;
-    let mut group = owner(device, target);
-    let resources = group.resources().into_result().unwrap();
     let release = std::rc::Rc::new(std::cell::Cell::new(None));
     let stream = ComArc::<IRenderStreamAbi>::new(Repeat {
         release: release.clone(),
-        clear: clear_block(device, &resources, FULL, 0xff000000),
-        test: record(device, &resources, kind),
+        clear: clear_block(device, &target, FULL, 0xff000000),
+        test: record(device, &target, kind),
     });
     let submit = |device: &mut Device, invocation, count| {
         if window {
@@ -184,8 +162,9 @@ fn replay(device: &mut Device, target: &Surface, kind: GpuQuery, window: bool) {
     wait(device, &new, NC_OK);
     assert_eq!(answer(device, &new, 0, 0), Ok(1));
     assert_eq!(answer(device, &new, 1, 0), Err(NC_E_OUT_OF_RANGE));
-    group.close().into_result().unwrap();
-    assert_eq!(answer(device, &new, 0, 0), Err(NC_E_DROPPED));
+    drop((stream, target));
+    device.maintain().unwrap();
+    assert_eq!(answer(device, &new, 0, 0), Ok(1));
 }
 
 #[test]
@@ -195,8 +174,7 @@ fn window_results_share_completion_with_a_cropped_capture() {
     let mut native = window();
     let device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = owner(device, &surface);
-    let resources = group.resources().into_result().unwrap();
+    let resources = surface.clone();
     let blocks = stream(vec![record(device, &resources, GpuQuery::AnySamplesPassedConservative)]);
     let old = RenderInfo {
         size: SIZE,
@@ -248,8 +226,7 @@ fn queried_windows_collect_native_storage_before_new_reservations() {
     let mut native = window();
     let device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = owner(device, &surface);
-    let resources = group.resources().into_result().unwrap();
+    let resources = surface.clone();
     let stream = ComArc::<IRenderStreamAbi>::new(Repeat {
         release: Default::default(),
         clear: clear_block(device, &resources, FULL, 0xff000000),

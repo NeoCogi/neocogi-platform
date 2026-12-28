@@ -30,7 +30,7 @@ const PITCH: GpuImageLayout = GpuImageLayout {
 
 /// Exercise both read paths and the different destination byte offsets.
 /// The texture copy writes an interior mip and a nonzero array layer.
-fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, group: &ComArc<IRenderResourcesAbi>, source: &ComBox<IGpuTextureAbi>, format: F, pixels: &[u8]) {
+fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuTextureAbi>, format: F, pixels: &[u8]) {
     let mut pitched = vec![0u8; 20];
     pitched[1..9].copy_from_slice(&pixels[4..12]);
     pitched[12..20].copy_from_slice(&pixels[20..28]);
@@ -42,7 +42,6 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, group: &ComArc<IRenderRe
         .unwrap();
     let mut buffer = device
         .create_buffer(
-            group.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 23,
                 usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC,
@@ -73,7 +72,7 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, group: &ComArc<IRenderRe
         usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
         ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, format, GpuBufferUpdate::Device)
     };
-    let mut texture = device.create_texture(group.as_com_ref(), desc, ComOption::None).into_result().unwrap();
+    let mut texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let region = GpuTextureCopy {
         src: SLICE,
         dst: GpuTextureRegion { mip: 1, z: 1, ..SLICE },
@@ -113,31 +112,12 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, group: &ComArc<IRenderRe
 
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
-fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
+fn exported_images_preserve_usage_and_copy_exact_native_revisions() {
     let _session = native_session();
     let mut native = window();
     let device = &mut native.window.device;
     let surface = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
-    let group = device
-        .create_group(
-            RenderGroupLimits {
-                transfer_bytes: 256,
-                ..Default::default()
-            },
-            surface.as_com_ref(),
-            RenderGroupPermissions {
-                allow_transfers: true,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let r = group.resources().into_result().unwrap();
-    let limited = device
-        .create_group(Default::default(), surface.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let restricted = limited.resources().into_result().unwrap();
+    let r = surface.clone();
     let read = GpuTextureUsage::COPY_SRC;
     let sample = GpuTextureUsage::SAMPLED;
     let both = read | sample;
@@ -154,9 +134,9 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
             .usage,
         both
     );
-    let input = device.import_texture(r.as_com_ref(), image.as_com_ref()).unwrap();
+    let input = device.import_texture(image.as_com_ref()).unwrap();
     drop((image, bytes));
-    copy_snapshot(device, &r, &input, F::Rgba8Unorm, &pixels);
+    copy_snapshot(device, &input, F::Rgba8Unorm, &pixels);
 
     let caps = device.capabilities().into_result().unwrap();
     for (mask, format) in [(sample, F::Rgba8Unorm), (read, F::Rgba8Unorm), (both, F::Rgba8Unorm), (read, F::R32Uint)] {
@@ -200,20 +180,14 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
                 .usage,
             mask
         );
-        let reduced = device.import_texture(restricted.as_com_ref(), image.as_com_ref());
-        if mask == read {
-            assert_eq!(reduced.err().unwrap().status, RENDER_E_PERMISSION);
-        } else {
-            assert_eq!(device.texture_info(reduced.unwrap().as_com_ref()).into_result().unwrap().usage, sample);
-        }
-        let mut source = device.import_texture(r.as_com_ref(), image.as_com_ref()).unwrap();
+        let mut source = device.import_texture(image.as_com_ref()).unwrap();
         assert_eq!(device.texture_info(source.as_com_ref()).into_result().unwrap().usage, mask);
-        device.prepare_texture(r.as_com_ref(), source.as_com_ref()).unwrap();
+        device.prepare_texture(source.as_com_ref()).unwrap();
         if mask == read {
-            let sampler = device.create_sampler(r.as_com_ref(), Default::default()).into_result().unwrap();
+            let sampler = device.create_sampler(Default::default()).into_result().unwrap();
             let mut frame = device.begin_frame().into_result().unwrap();
             let mut view = device
-                .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, r.as_com_ref())
+                .begin_view(frame.as_com_mut(), r.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
                 .into_result()
                 .unwrap();
             assert_eq!(
@@ -258,7 +232,7 @@ fn exported_images_intersect_rights_and_copy_exact_native_revisions() {
         }
         drop((image, color, target));
         if mask.contains(read) {
-            copy_snapshot(device, &r, &source, format, &expected.repeat(8));
+            copy_snapshot(device, &source, format, &expected.repeat(8));
         } else {
             let denied = device
                 .query_mut::<IRenderTransferAbi>()

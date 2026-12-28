@@ -26,8 +26,7 @@ fn wide_view_edges_draw_and_recover_through_generated_com() {
     let device = &mut native.device;
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(device) };
-    let controller = framebuffer_group(device, RenderGroupLimits::default(), RenderGroupPermissions::default());
-    let resources = controller.resources().into_result().unwrap();
+    let resources = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let bounds = Rect { x: 0, y: 0, width: 32, height: 32 };
     let info = RenderInfo {
         size,

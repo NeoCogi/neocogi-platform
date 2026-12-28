@@ -71,11 +71,11 @@ impl IRenderStream for ResizingStream {
 }
 
 /// Records a small regional red clear through the real generated COM broker and resources.
-fn clear_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn clear_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
     let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
         .into_result()
         .unwrap();
     host.clear_color(view.as_com_mut(), 0xff0000ff).into_result().unwrap();
@@ -152,19 +152,7 @@ pub(super) fn run() {
         let window = device.extent().into_result().unwrap();
         let before = device.synchronize_size().into_result().unwrap();
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        let group = device
-            .create_group(
-                Default::default(),
-                surface.as_com_ref(),
-                RenderGroupPermissions {
-                    color_slots: 1,
-                    clear_color: true,
-                    ..RenderGroupPermissions::none()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let resources = group.resources().into_result().unwrap();
+        let resources = surface.clone();
         let observed = Rc::new(Observed {
             calls: Cell::new(0),
             size: Cell::new(before),
@@ -271,7 +259,7 @@ fn callback_drawable_changes_reject_before_native_clear_and_recover() {
 }
 
 #[com_object(persist = false, interfaces(IRenderStream))]
-/// Real contributions from independent groups sharing one window depth attachment.
+/// Real contributions from independent views sharing one window depth attachment.
 struct DepthBlocks {
     /// Keeps each sealed production block live through synchronous submission.
     blocks: Vec<ComBox<IRenderViewBlockAbi>>,
@@ -284,8 +272,8 @@ impl IRenderStream for DepthBlocks {
     }
 }
 
-/// Generates real GLES/WebGL shaders and seals a draw with no group depth clear.
-fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, size: Size, near: bool) -> ComBox<IRenderViewBlockAbi> {
+/// Generates real GLES/WebGL shaders and seals a draw with no regional depth clear.
+fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, size: Size, near: bool) -> ComBox<IRenderViewBlockAbi> {
     use neocogi_platform::render::source::{Bytes, PipelineDesc};
     let (depth, color, compare) = if near {
         ("0.25", "1.0 0.0 0.0 1.0", GpuCompare::Always)
@@ -303,20 +291,10 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         .into_bytes(),
     );
     let vs = host
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = host
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         state: GpuPipelineInfo {
@@ -343,7 +321,7 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         height: size.height,
     };
     let mut view = host
-        .begin_view(recording.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .begin_view(recording.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -354,7 +332,7 @@ fn depth_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     block
 }
 
-/// Independent groups share near depth within a frame. The next frame starts at
+/// Independent views share near depth within a frame. The next frame starts at
 /// one even when the last pipeline of the previous frame disabled depth writes.
 pub(super) fn run_window_depth() {
     let mut object = PlatformObject::new()
@@ -367,27 +345,8 @@ pub(super) fn run_window_depth() {
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let size = device.synchronize_size().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let mut group = |near: bool| {
-        device
-            .create_group(
-                Default::default(),
-                surface.as_com_ref(),
-                RenderGroupPermissions {
-                    color_slots: 1,
-                    write_color: true,
-                    read_depth: !near,
-                    write_depth: near,
-                    ..RenderGroupPermissions::none()
-                },
-            )
-            .into_result()
-            .unwrap()
-    };
-    let near_domain = group(true);
-    let far_domain = group(false);
-    let near = depth_block(device, &near_domain.resources().into_result().unwrap(), size, true);
-    let far_resources = far_domain.resources().into_result().unwrap();
-    let farther = |device: &mut IRenderDeviceWrapper| depth_block(device, &far_resources, size, false);
+    let near = depth_block(device, &surface, size, true);
+    let farther = |device: &mut IRenderDeviceWrapper| depth_block(device, &surface, size, false);
     let submit = |blocks: Vec<ComBox<IRenderViewBlockAbi>>, invocation, device: &mut ComBox<IRenderDeviceAbi>| {
         let info = RenderInfo {
             size,

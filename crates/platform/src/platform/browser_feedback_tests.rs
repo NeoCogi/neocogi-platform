@@ -38,29 +38,8 @@ pub(super) async fn run() {
         let source = TargetDesc::color(color).source().unwrap();
         targets.create_target(source.as_com_ref()).into_result().unwrap()
     };
-    let group = device
-        .create_group(
-            RenderGroupLimits {
-                transfer_bytes: 4096,
-                query_count: 4,
-                feedback_bytes: 864,
-                ..Default::default()
-            },
-            target.as_com_ref(),
-            RenderGroupPermissions {
-                color_slots: 1,
-                write_color: true,
-                write_resources: true,
-                allow_queries: true,
-                allow_feedback: true,
-                allow_transfers: true,
-                ..RenderGroupPermissions::none()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
-    let versions = crate::gpu::testing::transfers::issue(device, &resources);
+    let resources = target.clone();
+    let versions = crate::gpu::testing::transfers::issue(device);
     for version in versions.into_iter().rev() {
         complete(device, &version.read).await;
         if let Some(copy) = &version.copy {
@@ -91,7 +70,7 @@ pub(super) async fn run() {
         let buffer = device
             .query_mut::<IRenderCompletionAbi>()
             .unwrap()
-            .feedback_buffer(work.as_com_ref(), at(1), slot, resources.as_com_ref())
+            .feedback_buffer(work.as_com_ref(), at(1), slot)
             .into_result()
             .unwrap();
         let read = device

@@ -110,6 +110,7 @@ impl NativeDevice {
         actual: Size,
         profile: BackendProfile,
         compiler: ComArc<ShaderCompilerAbi>,
+        budget: RenderBudget,
     ) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
         let request = profile.drawable;
         if actual.width <= 0 || actual.height <= 0 {
@@ -150,6 +151,8 @@ impl NativeDevice {
         let source = Rc::new(ExtentSource::Native(drawable));
         let extent = source.observer(identity.clone())?;
         let device = Self {
+            account: Account::new(budget).map_err(|s| OpenError::Rejected(s.into()))?,
+            blit_account: Account::blits(),
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             #[cfg(feature = "wgpu")]
             limits: GpuLimits {
@@ -185,6 +188,7 @@ impl NativeDevice {
         drawable: ComArc<IDrawableAbi>,
         profile: BackendProfile,
         compiler: ComArc<ShaderCompilerAbi>,
+        budget: RenderBudget,
     ) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
         if !matches!(profile.drawable, DrawableRequest::WebGl2) {
             return Err("incompatible canvas profile".into());
@@ -207,6 +211,8 @@ impl NativeDevice {
         let source = Rc::new(ExtentSource::Canvas(core));
         let extent = source.observer(identity.clone())?;
         let device = Self {
+            account: Account::new(budget).map_err(|s| OpenError::Rejected(s.into()))?,
+            blit_account: Account::blits(),
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
             work: completion::Queue::new(),
@@ -334,7 +340,7 @@ impl Driver<Backend> for Renderer {
         self.prepare_transfer_buffer(source)
     }
     fn prepare_image(&mut self, texture: Rc<TextureVersion<Backend>>) -> Result<(), String> {
-        // The caller just selected and rechecked this resource group.
+        // The caller already authenticated the texture and selected its context.
         self.prepare_texture(texture)
     }
     fn prepare(
@@ -349,8 +355,8 @@ impl Driver<Backend> for Renderer {
             width: dimensions.width,
             height: dimensions.height,
         };
-        let (prepared, destination) = batch.into_parts();
-        let bindings = query::Results::prepare(queries, prepared, size, |count, storage, batch| {
+        let (prepared, destination, account) = batch.into_parts();
+        let bindings = query::Results::prepare(queries, prepared, size, &account, |count, storage, batch| {
             QueryPool::new(self.core_ref().clone(), count, storage, batch)
         })?;
         let offscreen = destination == prepared::Destination::Offscreen;
@@ -525,8 +531,8 @@ impl NativeDevice {
             pipelines,
         } = sample;
         self.render.require_idle()?;
-        let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), SubmissionTarget::Framebuffer).map_err(|error| error.status)?;
-        let (blocks, _) = batch.into_parts();
+        let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), SubmissionTarget::Framebuffer, &self.account).map_err(|error| error.status)?;
+        let (blocks, _, _) = batch.into_parts();
         self.driver.select().map_err(|_| RENDER_E_BACKEND)?;
         // SAFETY: The live owning GL context is selected throughout this measurement.
         let adapter = unsafe { self.driver.core_ref().dispatch().get_parameter_string(glow::RENDERER) };

@@ -60,8 +60,8 @@ pub(crate) struct Trails {
 }
 impl Trails {
     /// Declare the exact capture order consumed by the replay geometry.
-    pub(super) fn new(d: &mut Window, g: &Group, feedback: bool) -> Result<Self> {
-        let params = Params::new(d, g, GpuShaderStage::Vertex)?;
+    pub(super) fn new(d: &mut Window, surface: &Surface, feedback: bool) -> Result<Self> {
+        let params = Params::new(d, GpuShaderStage::Vertex)?;
         let state = GpuPipelineInfo { blend: additive(), ..Default::default() };
         let mut desc = PipelineDesc {
             state,
@@ -74,8 +74,9 @@ impl Trails {
                 mode: GpuFeedbackMode::Interleaved,
                 varying_count: 0,
             });
-            let replay = g.pipeline(
+            let replay = gpu::pipeline(
                 &mut d.encoder().into_result()?,
+                surface.as_com_ref(),
                 REPLAY,
                 PipelineDesc {
                     state,
@@ -92,7 +93,7 @@ impl Trails {
         } else {
             (None, "DIRECT DRAW / FEEDBACK UNAVAILABLE / NO ECHO")
         };
-        let pipeline = g.pipeline(&mut d.encoder().into_result()?, SOURCE, desc)?;
+        let pipeline = gpu::pipeline(&mut d.encoder().into_result()?, surface.as_com_ref(), SOURCE, desc)?;
         Ok(Self {
             params,
             pipeline,
@@ -102,7 +103,7 @@ impl Trails {
     }
     /// Reuse captured output directly, without copying it through the client.
     /// A partial primitive count or incorrect stride is a real failure.
-    pub(super) fn completed(&mut self, d: &mut Window, g: &Group, work: &Work) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Window, work: &Work) -> Result<()> {
         let Some(capture) = &mut self.capture else {
             return Ok(());
         };
@@ -113,10 +114,8 @@ impl Trails {
         if primitives != u64::from(RECORDS / 3) || info.stride != 32 || info.element_count != RECORDS {
             return Err(RenderError::new(RENDER_E_STATE, "Unexpected particle feedback result"));
         }
-        let buffer = completion
-            .feedback_buffer(work.as_com_ref(), index(0), 0, g.resources.as_com_ref())
-            .into_result()?;
-        capture.echo = Some(g.geometry(
+        let buffer = completion.feedback_buffer(work.as_com_ref(), index(0), 0).into_result()?;
+        capture.echo = Some(gpu::geometry(
             &mut d.encoder().into_result()?,
             &buffer,
             info.stride,

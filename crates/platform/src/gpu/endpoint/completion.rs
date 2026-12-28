@@ -302,7 +302,7 @@ impl<F: Fence> Queue<F> {
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Reserve a receipt before the first stream callback or acquisition.
-    /// The ordinary window path handles late resize, revocation and cleanup.
+    /// The ordinary window path handles late resize, target checks and cleanup.
     /// Its cleanup may retire work but never consumes the reserved slot.
     pub(super) fn submit_window(&mut self, request: Window<'_>, capture: neocogi_com_sdk::ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let Some(mut reservation) = self.work.reserve(&self.success)? else {
@@ -310,18 +310,25 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         };
         let result = (|| {
             let internal;
-            let (pass, stream) = match request {
-                Window::Draw(pass, stream) => (pass, stream),
+            let (pass, stream, account) = match request {
+                Window::Draw(pass, stream) => (pass, stream, self.account.clone()),
                 Window::Blit(src, blit) => {
                     let (pass, blocks) = self.prepare_window_blit(src, blit)?;
                     internal = blocks;
-                    (pass, internal.as_com_ref())
+                    (pass, internal.as_com_ref(), self.blit_account.clone())
                 }
             };
             let (info, frame) = targets::window_pass(pass)?;
             let (fence, result) = match capture {
                 neocogi_com_sdk::ComOption::None => {
-                    self.submit(SubmissionTarget::Framebuffer, info, stream, Some(frame), Some(&mut reservation.queries), None)?;
+                    self.submit(
+                        SubmissionTarget::Framebuffer,
+                        account,
+                        info,
+                        stream,
+                        Some(WindowPass { frame, queries: &mut reservation.queries }),
+                        None,
+                    )?;
                     (transfer::SubmissionFence::standalone(self.driver.fence().map_err(failure)?), None)
                 }
                 neocogi_com_sdk::ComOption::Some(rect) => {
@@ -333,10 +340,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     let bytes = crate::gpu::resource::zeroed(capture.read.len)?;
                     let source = self.submit(
                         SubmissionTarget::Framebuffer,
+                        account,
                         info,
                         stream,
-                        Some(frame),
-                        Some(&mut reservation.queries),
+                        Some(WindowPass { frame, queries: &mut reservation.queries }),
                         Some(&mut capture),
                     )?;
                     let copy = capture.fence.ok_or(RENDER_E_BACKEND)?;

@@ -16,7 +16,7 @@ pub(crate) struct QueryPool {
     staging: wgpu::Buffer,
     /// wgpu may deliver the single mapping callback on another thread.
     mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
-    /// One native allocation charge per contributing resource group occurrence.
+    /// One native allocation charge per contributing block occurrence.
     _storage: Vec<crate::gpu::budget::ByteCharge>,
 }
 impl QueryPool {

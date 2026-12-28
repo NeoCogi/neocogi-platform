@@ -55,18 +55,16 @@ impl<B: NativeResources> PipelineVersion<B> {
 
     /// Both reports are imported without a registry or native cache borrow.
     /// A rejected second stage releases the first and leaves the slot vacant.
-    pub(crate) fn prepare_link(&self, group: &ResourceGroup<B>) -> Result<(), RenderError> {
+    pub(crate) fn prepare_link(&self, account: &Rc<Account>) -> Result<(), RenderError> {
         if !self.needs_link() {
             return Ok(());
         }
-        group.ensure_open()?;
-        if !Rc::ptr_eq(&self.core, &group.target.core) {
+        if !Rc::ptr_eq(&self.core, &self.vertex.core) || !Rc::ptr_eq(&self.core, &self.fragment.core) {
             return Err(RENDER_E_OWNER.into());
         }
         if let Some(layout) = self.feedback.layout() {
             let rows = crate::render::compiler::variant::capture_map(&self.vertex.artifact, &layout.selectors, B::interstage_components(&self.core))?;
-            let vertex = self.vertex.link_stage(group, &rows, Some(layout))?;
-            group.ensure_open()?;
+            let vertex = self.vertex.link_stage(account, &rows, Some(layout))?;
             return self.raster.set(Raster { vertex, fragment: None }).map_err(|_| RenderError::from(RENDER_E_BUSY));
         }
         // Pipeline creation matched every active fragment input against
@@ -76,9 +74,8 @@ impl<B: NativeResources> PipelineVersion<B> {
             B::interstage_components(&self.core),
             self.info.primitive.topology == GpuPrimitiveTopology::Points,
         )?;
-        let vertex = self.vertex.link_stage(group, &rows, None)?;
-        let fragment = self.fragment.link_stage(group, &rows, None)?;
-        group.ensure_open()?;
+        let vertex = self.vertex.link_stage(account, &rows, None)?;
+        let fragment = self.fragment.link_stage(account, &rows, None)?;
         self.raster.set(Raster { vertex, fragment }).map_err(|_| RenderError::from(RENDER_E_BUSY))
     }
 }
@@ -86,16 +83,13 @@ impl<B: NativeResources> PipelineVersion<B> {
 impl<B: NativeResources> ShaderVersion<B> {
     /// Recheck the provider identity before and after specialization. A
     /// changing profile must never reinterpret code as a different encoding.
-    fn check_report(&self, group: &ResourceGroup<B>) -> Result<(), RenderError> {
+    fn check_report(&self) -> Result<(), RenderError> {
         let source = &self.compilation;
         let status = source.report.status().into_result()?;
-        group.ensure_open()?;
         if status != NC_OK.code() || source.report.header().into_result()? != source.header {
             return Err(NC_E_INVALID_ARG.into());
         }
-        group.ensure_open()?;
         let entry = source.report.entry_point().into_result()?.to_string_bounded(128)?;
-        group.ensure_open()?;
         if entry != self.artifact.entry {
             return Err(NC_E_INVALID_ARG.into());
         }
@@ -107,19 +101,19 @@ impl<B: NativeResources> ShaderVersion<B> {
     /// creation. The writer checks the supplied projection independently.
     fn link_stage(
         &self,
-        group: &ResourceGroup<B>,
+        account: &Rc<Account>,
         rows: &[ShaderVaryingAssignment],
         capture: Option<&crate::gpu::feedback::Layout>,
     ) -> Result<Option<Stage>, RenderError> {
-        self.check_report(group)?;
+        self.check_report()?;
         let source = &self.compilation;
-        let cap = group.account.remaining_bytes().min(source.max_code_bytes as u64) as usize;
+        let cap = account.remaining_bytes().min(source.max_code_bytes as u64) as usize;
         if cap == 0 {
             return Err(NC_E_OUT_OF_RANGE.into());
         }
         // Keep the incoming export covered until after the last Release.
         // The supplier's original code ceiling also applies to a later link.
-        let mut provider = group.account.bytes(cap)?;
+        let mut provider = account.bytes(cap)?;
         let result = source
             .report
             .specialize_result(
@@ -136,9 +130,7 @@ impl<B: NativeResources> ShaderVersion<B> {
                 cap as u64,
             )
             .into_result()?;
-        group.ensure_open()?;
         let status = NcStatus::from_code(result.status().into_result()?);
-        group.ensure_open()?;
         if status.is_err() {
             let message = result
                 .message()
@@ -153,21 +145,17 @@ impl<B: NativeResources> ShaderVersion<B> {
             return Err(NC_E_INVALID_ARG.into());
         }
         let payload = result.code().into_result()?;
-        group.ensure_open()?;
         let length = usize::try_from(payload.len()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
-        group.ensure_open()?;
         provider.shrink(length)?;
-        let charge = group.account.bytes(length)?;
+        let charge = account.bytes(length)?;
         let code = ShaderCode::copy_export(&payload, source.header.target, length)?;
-        group.ensure_open()?;
         if result.status().into_result()? != NC_OK.code() {
             return Err(NC_E_INVALID_ARG.into());
         }
         drop(payload);
         drop(result);
         drop(provider);
-        group.ensure_open()?;
-        self.check_report(group)?;
+        self.check_report()?;
         if code == self.artifact.code {
             return Ok(None);
         }

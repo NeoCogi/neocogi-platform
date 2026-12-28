@@ -22,139 +22,101 @@ impl IRenderStream for Stream {
     }
 }
 
-/// Sole permission group for a surface. Its controller lives through the
-/// last submission and goes away with the scene or window.
-pub(crate) struct Group {
-    /// Owner of the group's lifetime.
-    _owner: ComBox<IRenderResourceGroupAbi>,
-    /// Authorizes new immutable captures.
-    pub(crate) resources: ComArc<IRenderResourcesAbi>,
-    /// Opaque compatible surface.
-    pub(crate) surface: ComArc<IRenderSurfaceAbi>,
+/// Use a single producer and explicitly named stage entries.
+pub(crate) fn pipeline(device: &mut Encoder<'_>, surface: ComRef<'_, IRenderSurfaceAbi>, source: &str, desc: PipelineDesc) -> Result<Pipeline> {
+    let code = Bytes::source(source.as_bytes().to_vec());
+    let mut shader = |stage, name: &[u8]| device.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name));
+    let vs = shader(GpuShaderStage::Vertex, b"vs")?;
+    let fs = shader(GpuShaderStage::Fragment, b"fs")?;
+    Ok(device
+        .create_pipeline(surface, desc.source()?.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()?)
 }
-impl Group {
-    /// Select only permissions needed by a given pass.
-    pub(crate) fn new(device: &mut IRenderHostWrapper, surface: ComArc<IRenderSurfaceAbi>, permissions: RenderGroupPermissions) -> Result<Self> {
-        let limits = RenderGroupLimits {
-            transfer_bytes: 32 << 20,
-            feedback_bytes: 2 << 20,
-            query_count: 64,
-            ..Default::default()
-        };
-        let owner = device.create_group(limits, surface.as_com_ref(), permissions).into_result()?;
-        Ok(Self {
-            resources: owner.resources().into_result()?,
-            surface,
-            _owner: owner,
-        })
-    }
-    /// Use a single producer and explicitly named stage entries.
-    pub(crate) fn pipeline(&self, device: &mut Encoder<'_>, source: &str, desc: PipelineDesc) -> Result<Pipeline> {
-        let code = Bytes::source(source.as_bytes().to_vec());
-        let mut shader = |stage, name: &[u8]| device.create_shader(self.resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name));
-        let vs = shader(GpuShaderStage::Vertex, b"vs")?;
-        let fs = shader(GpuShaderStage::Fragment, b"fs")?;
-        Ok(device
-            .create_pipeline(self.resources.as_com_ref(), desc.source()?.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
-            .into_result()?)
-    }
-    /// Allocate an initialized static stream or bounded mutable storage.
-    pub(crate) fn buffer(
-        &self,
-        device: &mut Encoder<'_>,
-        usage: GpuBufferUsage,
-        update: GpuBufferUpdate,
-        len: usize,
-        bytes: Option<Vec<u8>>,
-    ) -> Result<Buffer> {
-        let source = bytes.map(Bytes::source);
-        Ok(device
-            .create_buffer(
-                self.resources.as_com_ref(),
-                GpuBufferDesc { usage, update, byte_len: len as u64 },
-                source.as_ref().map(|s| s.as_com_ref()).into(),
-            )
-            .into_result()?)
-    }
-    /// Create a resident texture including any complete supplied mip pyramid.
-    pub(crate) fn texture(&self, device: &mut Encoder<'_>, desc: GpuTextureDesc, bytes: Option<Vec<u8>>) -> Result<Texture> {
-        let source = bytes.map(Bytes::source);
-        Ok(device
-            .create_texture(self.resources.as_com_ref(), desc, source.as_ref().map(|s| s.as_com_ref()).into())
-            .into_result()?)
-    }
-    /// The texture stays immutable while switching between sampler policies.
-    pub(crate) fn sampler(&self, device: &mut Encoder<'_>, desc: GpuSamplerDesc) -> Result<Sampler> {
-        Ok(device.create_sampler(self.resources.as_com_ref(), desc).into_result()?)
-    }
-    /// A geometry owns its private indices. Its vertex registration
-    /// remains live even after the original public buffer goes away.
-    pub(crate) fn geometry(
-        &self,
-        device: &mut Encoder<'_>,
-        vertices: &Buffer,
-        stride: u32,
-        indices: Option<&[u16]>,
-        primitive: GpuPrimitiveState,
-        range: GpuDrawRange,
-    ) -> Result<Geometry> {
-        let desc = device.buffer_info(vertices.as_com_ref()).into_result()?;
-        let records = (desc.byte_len / u64::from(stride)) as u32;
-        let streams = [Some(GpuVertexStream {
-            buffer: vertices.as_com_ref(),
-            offset: 0,
-            stride,
-            element_count: records,
-        })];
-        let indices = indices.map(|i| GpuIndexDesc {
-            data: GpuIndexData::U16(i),
-            update: GpuBufferUpdate::Static,
-        });
-        Ok(create_geometry(
-            device,
-            self.resources.as_com_ref(),
-            GpuGeometryDesc {
-                primitive,
-                streams: &streams,
-                indices,
-                ranges: &[range],
-            },
-        )?)
-    }
-    /// Record the whole pass or abandon it on the first failure.
-    pub(crate) fn record(&self, device: &mut Device, size: Size, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<ComArc<IRenderStreamAbi>> {
-        let mut frame = device.begin_frame().into_result()?;
-        let result = (|| {
-            let bounds = rect(size);
-            let mut view = device
-                .begin_view(
-                    frame.as_com_mut(),
-                    RenderViewRoot { local: bounds, target: bounds },
-                    self.resources.as_com_ref(),
-                )
-                .into_result()?;
-            draw(device, &mut view)?;
-            device.end_view(view.as_com_mut()).into_result()?;
-            let block = device.take_block(frame.as_com_mut()).into_result()?;
-            Ok(ComArc::try_new(Stream { block })?)
-        })();
-        if result.is_err() {
-            let _ = device.abort_frame(frame.as_com_mut());
-        } else {
-            device.end_frame(frame.as_com_mut()).into_result()?;
-        }
-        result
-    }
-    /// Offscreen work uses the same explicit result path as presentation.
-    pub(crate) fn submit(&self, device: &mut Window, pass: GpuPassInfo, stream: ComArc<IRenderStreamAbi>) -> Result<Work> {
-        let work = device
-            .targets()
-            .into_result()?
-            .submit_result(self.surface.as_com_ref(), pass, stream.as_com_ref())
+/// Allocate an initialized static stream or bounded mutable storage.
+pub(crate) fn buffer(device: &mut Encoder<'_>, usage: GpuBufferUsage, update: GpuBufferUpdate, len: usize, bytes: Option<Vec<u8>>) -> Result<Buffer> {
+    let source = bytes.map(Bytes::source);
+    Ok(device
+        .create_buffer(
+            GpuBufferDesc { usage, update, byte_len: len as u64 },
+            source.as_ref().map(|s| s.as_com_ref()).into(),
+        )
+        .into_result()?)
+}
+/// Create a resident texture including any complete supplied mip pyramid.
+pub(crate) fn texture(device: &mut Encoder<'_>, desc: GpuTextureDesc, bytes: Option<Vec<u8>>) -> Result<Texture> {
+    let source = bytes.map(Bytes::source);
+    Ok(device.create_texture(desc, source.as_ref().map(|s| s.as_com_ref()).into()).into_result()?)
+}
+/// The texture stays immutable while switching between sampler policies.
+pub(crate) fn sampler(device: &mut Encoder<'_>, desc: GpuSamplerDesc) -> Result<Sampler> {
+    Ok(device.create_sampler(desc).into_result()?)
+}
+/// A geometry owns its private indices. Its vertex registration
+/// remains live even after the original public buffer goes away.
+pub(crate) fn geometry(
+    device: &mut Encoder<'_>,
+    vertices: &Buffer,
+    stride: u32,
+    indices: Option<&[u16]>,
+    primitive: GpuPrimitiveState,
+    range: GpuDrawRange,
+) -> Result<Geometry> {
+    let desc = device.buffer_info(vertices.as_com_ref()).into_result()?;
+    let records = (desc.byte_len / u64::from(stride)) as u32;
+    let streams = [Some(GpuVertexStream {
+        buffer: vertices.as_com_ref(),
+        offset: 0,
+        stride,
+        element_count: records,
+    })];
+    let indices = indices.map(|i| GpuIndexDesc {
+        data: GpuIndexData::U16(i),
+        update: GpuBufferUpdate::Static,
+    });
+    Ok(create_geometry(
+        device,
+        GpuGeometryDesc {
+            primitive,
+            streams: &streams,
+            indices,
+            ranges: &[range],
+        },
+    )?)
+}
+/// Record the whole pass or abandon it on the first failure.
+pub(crate) fn record(
+    device: &mut Device,
+    surface: ComRef<'_, IRenderSurfaceAbi>,
+    size: Size,
+    draw: impl FnOnce(&mut Device, &mut View) -> Result<()>,
+) -> Result<ComArc<IRenderStreamAbi>> {
+    let mut frame = device.begin_frame().into_result()?;
+    let result = (|| {
+        let bounds = rect(size);
+        let mut view = device
+            .begin_view(frame.as_com_mut(), surface, RenderViewRoot { local: bounds, target: bounds })
             .into_result()?;
-        check_outcome(&work, "submit gallery pass")?;
-        Ok(work)
+        draw(device, &mut view)?;
+        device.end_view(view.as_com_mut()).into_result()?;
+        let block = device.take_block(frame.as_com_mut()).into_result()?;
+        Ok(ComArc::try_new(Stream { block })?)
+    })();
+    if result.is_err() {
+        let _ = device.abort_frame(frame.as_com_mut());
+    } else {
+        device.end_frame(frame.as_com_mut()).into_result()?;
     }
+    result
+}
+/// Offscreen work uses the same explicit result path as presentation.
+pub(crate) fn submit(device: &mut Window, surface: ComRef<'_, IRenderSurfaceAbi>, pass: GpuPassInfo, stream: ComArc<IRenderStreamAbi>) -> Result<Work> {
+    let work = device
+        .targets()
+        .into_result()?
+        .submit_result(surface, pass, stream.as_com_ref())
+        .into_result()?;
+    check_outcome(&work, "submit gallery pass")?;
+    Ok(work)
 }
 
 /// Rectangle in renderer top-left pixel coordinates.

@@ -91,7 +91,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
         }
         self.driver.retire().map_err(failure)?;
-        let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(&surface))?;
+        let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(&surface), &self.account)?;
         let write = self.resources.images.blit_write(destination)?;
         let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
         let (images, fence) = execute_offscreen(

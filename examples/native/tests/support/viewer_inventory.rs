@@ -63,7 +63,7 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
         assert_eq!(scene.materials.len(), 1);
@@ -333,7 +333,7 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
         assert_eq!((graphics.materials.len(), graphics.meshes.len()), (3, 4));
@@ -383,7 +383,7 @@ fn failed_material_upload_stops_before_any_palette_capture() {
         prepare_materials(&scene).unwrap(),
         atlas_size,
         atlas_pixels,
-        &target.resources,
+        &target.surface,
     )
     .unwrap();
     let calls = Rc::new(RefCell::new(Vec::new()));
@@ -452,9 +452,9 @@ fn malformed_selected_dependencies_fail_before_publication() {
     }
 }
 
-/// A one-material group admits its atlas and parameter stream, then rejects the
+/// A two-resource device admits its atlas and parameter stream, then rejects the
 /// next atlas. The same
-/// factory must then admit a fresh upload and report zero retained bytes after drop.
+/// device must then admit a fresh upload and report zero retained bytes after drop.
 #[cfg(feature = "test-support")]
 #[test]
 #[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
@@ -463,36 +463,24 @@ fn late_atlas_upload_failure_refunds_every_completed_owner() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let dir = tempfile::tempdir().unwrap();
     let scene = Scene::load(&shared_scene(dir.path())).unwrap();
-    let native = neocogi_platform_examples::sdk::platform::testing::window("bounded atlas upload", Size { width: 64, height: 64 }).unwrap();
+    let native = neocogi_platform_examples::sdk::platform::testing::window_with_budget(
+        "bounded atlas upload",
+        Size { width: 64, height: 64 },
+        RenderBudget { resources: 2, ..Default::default() },
+    )
+    .unwrap();
     let mut window = native.window;
-    let mut device = window.device().into_result().unwrap();
-    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let domain = device
-        .create_group(
-            RenderGroupLimits { resources: 2, ..Default::default() },
-            surface.as_com_ref(),
-            RenderGroupPermissions::default(),
-        )
-        .into_result()
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
     assert_eq!(
-        upload_materials(window.encoder().into_result().unwrap(), prepare_materials(&scene).unwrap(), &resources).err(),
+        upload_materials(window.encoder().into_result().unwrap(), prepare_materials(&scene).unwrap()).err(),
         Some(NC_E_OUT_OF_RANGE)
     );
-    assert_eq!(
-        native.probe.live_bytes(window.device().into_result().unwrap(), resources.as_com_ref()).unwrap(),
-        0
-    );
+    assert_eq!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap(), 0);
     let mut first = prepare_materials(&scene).unwrap();
     first.truncate(1);
-    let retry = upload_materials(window.encoder().into_result().unwrap(), first, &resources).unwrap();
-    assert!(native.probe.live_bytes(window.device().into_result().unwrap(), resources.as_com_ref()).unwrap() > 0);
+    let retry = upload_materials(window.encoder().into_result().unwrap(), first).unwrap();
+    assert!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap() > 0);
     drop(retry);
-    assert_eq!(
-        native.probe.live_bytes(window.device().into_result().unwrap(), resources.as_com_ref()).unwrap(),
-        0
-    );
+    assert_eq!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap(), 0);
 }
 
 /// A truncated environment fails after the scene textures have uploaded.
@@ -517,20 +505,14 @@ fn failed_environment_upload_releases_scene_owners() {
             prepare_materials(&scene).unwrap(),
             size,
             pixels,
-            &target.resources,
+            &target.surface,
         );
         if short {
             assert_eq!(result.err().unwrap().status, NC_E_INVALID_ARG);
         } else {
             drop(result.unwrap());
         }
-        assert_eq!(
-            native
-                .probe
-                .live_bytes(target.window.device().into_result().unwrap(), target.resources.as_com_ref())
-                .unwrap(),
-            0
-        );
+        assert_eq!(native.probe.live_bytes(target.window.device().into_result().unwrap()).unwrap(), 0);
     }
 }
 
@@ -541,7 +523,7 @@ fn failed_environment_upload_releases_scene_owners() {
 fn visible_geometry_still_obeys_the_normal_resource_limit() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
-    let count = RenderGroupLimits::default().resources / 2 + 1;
+    let count = RenderBudget::default().resources / 2 + 1;
     let scene = triangle_scene(None, None, |_, document, _| {
         document["nodes"] = serde_json::Value::Array(vec![serde_json::json!({"mesh":0}); count as usize]);
         document["scenes"][0]["nodes"] = serde_json::json!((0..count).collect::<Vec<_>>());
@@ -557,14 +539,8 @@ fn visible_geometry_still_obeys_the_normal_resource_limit() {
         prepare_materials(&scene).unwrap(),
         atlas_size,
         atlas_pixels,
-        &target.resources,
+        &target.surface,
     );
     assert_eq!(result.err().unwrap().status, NC_E_OUT_OF_RANGE);
-    assert_eq!(
-        native
-            .probe
-            .live_bytes(target.window.device().into_result().unwrap(), target.resources.as_com_ref())
-            .unwrap(),
-        0
-    );
+    assert_eq!(native.probe.live_bytes(target.window.device().into_result().unwrap()).unwrap(), 0);
 }

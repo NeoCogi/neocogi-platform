@@ -49,7 +49,7 @@ pub(crate) struct Coast {
 }
 impl Coast {
     /// Offset only triangles, using whole units accepted across the native backends.
-    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let mut state = GpuPipelineInfo {
             depth: GpuDepthState {
                 write: true,
@@ -60,14 +60,14 @@ impl Coast {
             },
             ..Default::default()
         };
-        let land = Screen::new(d, g, LAND, &[], state)?;
+        let land = Screen::new(d, surface, LAND, &[], state)?;
         state.depth = GpuDepthState {
             compare: GpuCompare::Less,
             ..Default::default()
         };
         Ok(Self {
             land,
-            water: Screen::new(d, g, WATER, &[], state)?,
+            water: Screen::new(d, surface, WATER, &[], state)?,
         })
     }
     /// Both surfaces use the same clock.

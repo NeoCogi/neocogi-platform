@@ -13,12 +13,19 @@ fn backend_error(message: impl Into<String>) -> RenderError {
 impl PlatformObject {
     /// Allocates an independent canvas for each COM window; no two devices accidentally share
     /// one WebGL context. Applications style canvas elements using ordinary page CSS.
+    #[cfg(any(test, all(feature = "test-support", target_arch = "wasm32")))]
     pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
+        self.window_with_budget(title, size, RenderBudget::default())
+    }
+
+    /// Validate the immutable limits before acquiring a window, input or graphics context.
+    pub(super) fn window_with_budget(&self, title: &str, size: Size, budget: RenderBudget) -> Result<WindowObject, RenderError> {
+        crate::gpu::budget::Account::validate(budget)?;
         let services = self.selection.services()?;
         let window = Self::mount(title, size)?;
         let target = &window.target;
         // SAFETY: both handles identify this newly appended, dedicated canvas.
-        let opened = unsafe { services.open(target, &window) }?;
+        let opened = unsafe { services.open(target, budget, &window) }?;
         let drawable = opened.extent.clone();
         let input = input::BrowserInputHost::new(&window, drawable).map_err(backend_error)?;
         #[cfg(any(test, feature = "test-support"))]

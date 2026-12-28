@@ -1217,7 +1217,7 @@ then shrinks C to actual code payload P.
 the nine selected program tables. It excludes allocator overhead, scratch
 and wire conversion buffers. Reports without a retained program return zero.
 The importer rejects values above 64 MiB. Devices require a retained
-program and reserve those bytes once against the resource group before
+program and reserve those bytes once against the device budget before
 admitting the receiving copy. The four MiB artifact ceiling still measures
 only the entry and code.
 
@@ -1227,7 +1227,7 @@ Text must be valid UTF-8. SPIR-V must contain at least five complete
 little-endian words and have the correct magic. The importer compares the
 header, reflection and retained lengths again. On failure, provider objects
 release before their reservations. After releasing temporary exports the
-device checks that the group is still open before registering the shader.
+device discards any recording abandoned by a callback before returning.
 
 A shader retains the compilation report and pays `2P + program_bytes`.
 Dependent pipelines share that version. The last version owner releases the
@@ -1244,7 +1244,7 @@ matching subset to the fragment writer. Stages without any linkage use
 their standalone code. The device holds no registry borrow
 during the calls. It checks the report identities and entry points before
 and after each specialization, imports code using the stage's original
-format and byte limit, and checks the group after releasing the exports.
+format and byte limit and retains both stages only after successful import.
 
 A recorded pipeline fixes the device, programs, writer identities, target,
 revision and ordered assignments. Blocks can share that pipeline. A
@@ -1254,14 +1254,14 @@ slot empty. No draw can use a partially prepared pair. Replaying an accepted
 pair requires no more writer calls.
 
 The device collects dropped resource handles after the last stream
-callback. It reserves at most the remaining group bytes for the incoming
+callback. It reserves at most the remaining device bytes for the incoming
 export. `IShaderCompilation::specialize_result(request, assignments,
 captures, max_code_bytes)` takes that current allowance as its final
 argument, excluding the entry point. The compiler passes the smaller of
 this amount and its original code ceiling to the writer. The caller can
 reduce this limit for a single emission without changing the report.
 
-The group pays for the actual incoming bytes and an independent receiving
+The device budget pays for the actual incoming bytes and an independent receiving
 allocation before copying. If a stage matches the standalone bytes, both
 temporary charges are released. Otherwise the native pipeline uses the replacement
 and keeps its receiving charge through retirement. Both code paths retain
@@ -1329,7 +1329,7 @@ allocation remain fallible. An export failure never falls back to the input.
 
 Shader creation returns the exclusive shader or an owned `RenderError`. The
 renderer reads the compilation report before publishing its creation result.
-Failure text remains valid after later calls and compiler/resource-group release.
+Failure text remains valid after later calls and release of the compiler and resources.
 No shader operation reads, clears, or replaces a device-wide diagnostic.
 
 NCIDL identities and exact signatures are derived from the contract by the pinned

@@ -575,7 +575,7 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     #[cfg(test)]
     pub(super) submit_failure: bool,
 }
-/// A host-created exact replacement pipeline; never exposed as a group resource.
+/// A host-created exact replacement pipeline; private to this renderer.
 struct ClearPipeline {
     /// Color writes or depth writes are selected at creation, independently of draw masks.
     raw: wgpu::RenderPipeline,
@@ -675,7 +675,7 @@ struct Submitted {
     _attachments: Vec<Rc<Image>>,
 }
 
-/// Exact typed backing references for asynchronous initialization; none owns a resource group.
+/// Exact typed backing references for asynchronous initialization; none owns a public registration.
 enum Upload {
     /// Vertex/index logical bytes remain charged while the native upload is in flight.
     Buffer { _resource: Rc<Buffer> },

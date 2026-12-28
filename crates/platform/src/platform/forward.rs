@@ -31,7 +31,7 @@ pub(super) fn check_observer<T: ComInterface>(owner: &ComArc<T>, extra: &[&NcInt
         &IRenderTargetsAbi::INTERFACE_ID,
         &IRenderTransferAbi::INTERFACE_ID,
         &IRenderCompletionAbi::INTERFACE_ID,
-        &IRenderResourcesAbi::INTERFACE_ID,
+        &IRenderSurfaceAbi::INTERFACE_ID,
         &ShaderCompilerFactoryAbi::INTERFACE_ID,
         &ShaderCompilerAbi::INTERFACE_ID,
         &IWindowExtentAbi::INTERFACE_ID,

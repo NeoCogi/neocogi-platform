@@ -15,7 +15,7 @@ pub(crate) struct QueryPool {
     count: u32,
     /// Per-execution vertex capture streams and optional counters.
     pub(super) feedback: super::generic::feedback::Buffers,
-    /// One native allocation charge per contributing resource group occurrence.
+    /// One native allocation charge per submitted block occurrence.
     _storage: Vec<crate::gpu::budget::ByteCharge>,
 }
 impl QueryPool {

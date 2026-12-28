@@ -67,7 +67,7 @@ fn state(face: GpuStencilFace) -> GpuPipelineInfo {
     }
 }
 
-/// Window-group imports for one candidate presentation.
+/// Sampled images for one candidate presentation.
 struct PickFrame {
     /// Flower colors used only to draw this candidate.
     color: Texture,
@@ -110,22 +110,16 @@ impl Picking {
                 .all(|v| v != GpuSupport::Unsupported))
     }
     /// A new selection begins with one outlined object.
-    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let planes = [
             (GpuAttachmentPoint::Color(0), GpuTextureFormat::Rgba8Unorm),
             (ID, GpuTextureFormat::R32Uint),
             (GpuAttachmentPoint::Stencil, GpuTextureFormat::Stencil8),
         ];
-        let permissions = RenderGroupPermissions {
-            read_stencil: true,
-            write_stencil: true,
-            clear_stencil: true,
-            ..color_permissions(3)
-        };
-        let target = Target::with_copy_source(d, SIZE, &planes, 1, permissions, Some(ID))?;
+        let target = Target::with_copy_source(d, SIZE, &planes, 1, Some(ID))?;
         let petals = Screen::new(
             d,
-            &target.group,
+            &target.surface,
             PETALS,
             &[],
             state(GpuStencilFace {
@@ -136,7 +130,7 @@ impl Picking {
         )?;
         let hatch = Screen::new(
             d,
-            &target.group,
+            &target.surface,
             HATCH,
             &[],
             state(GpuStencilFace {
@@ -152,12 +146,12 @@ impl Picking {
                 sample: GpuSampleType::Uint,
             },
         ];
-        let show = Screen::new(d, g, SHOW, &types, Default::default())?;
+        let show = Screen::new(d, surface, SHOW, &types, Default::default())?;
         Ok(Self {
             petals,
             hatch,
             show,
-            nearest: g.sampler(&mut d.encoder().into_result()?, Default::default())?,
+            nearest: gpu::sampler(&mut d.encoder().into_result()?, Default::default())?,
             accepted_ids: None,
             candidate: None,
             read: None,
@@ -230,7 +224,7 @@ impl Picking {
     }
 
     /// Store both planes and import them together for the window pass.
-    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         self.label = format!("CLICK A FLOWER / R32UINT + STENCIL / ID {:02}", self.selected);
         let mut data = settings(c, stage);
         self.petals.params.set(d, data)?;
@@ -253,8 +247,8 @@ impl Picking {
             self.hatch.draw(d, v, &[])
         })?;
         self.candidate = Some(PickFrame {
-            color: self.target.import(d, g, 0)?,
-            ids: self.target.import(d, g, 1)?,
+            color: self.target.import(d, 0)?,
+            ids: self.target.import(d, 1)?,
         });
         Ok(())
     }

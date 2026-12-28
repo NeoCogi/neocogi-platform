@@ -170,7 +170,7 @@ pub struct CommandCharge {
 }
 
 impl<B: crate::gpu::native::NativeResources> Command<B> {
-    /// Keeps accounting alive through native lowering/completion without retaining a resource group.
+    /// Keeps accounting alive through native lowering/completion without retaining public registrations.
     pub fn retain_capacity(&self) -> CommandCharge {
         match self {
             Self::Draw(draw) => CommandCharge { _charge: draw._charge.clone() },

@@ -28,7 +28,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `compiler`, `sexp_compiler`, `compiler_plugin` and `shader_optimization` with validators | Passed | Passed | Passed | ES 300 draw tests only |
 | `application_submits_layers_after_borrowed_widget_and_compositor_calls` with SDL offscreen | Native | Pending | Pending | Outside SDL deployment |
 | Uncapped dynamic glTF launch with NCB and runtime serialization | Native | Native | Native | Outside native deployment |
-| `reduced_texture_limit_is_enforced_and_independent_of_device_lifetime`, `framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles` and group permissions | Passed | Passed | Passed | Framebuffer and image selection only |
+| `reduced_texture_limit_is_enforced_and_independent_of_device_lifetime`, `framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles` and target compatibility | Passed | Passed | Passed | Framebuffer and image selection only |
 | Standalone fence, GPU wait, positive CPU wait and retirement after early release | Native | Native | Native | Poll, zero timeout, GPU wait and early drop. Positive CPU wait unsupported |
 | `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_stay_charged_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |

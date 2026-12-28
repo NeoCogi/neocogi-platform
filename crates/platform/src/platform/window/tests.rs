@@ -149,7 +149,7 @@ impl IInputSink for Sink {
 
 /// Exercise ordered image work on a real driver. No public registration
 /// survives until the host observes the submitted texture and buffer.
-fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>, resources: &ComArc<crate::render::abi::IRenderResourcesAbi>) {
+fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcOutputBuffer};
     let desc = GpuTextureDesc {
@@ -161,7 +161,7 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>, resources: &ComArc
         .device()
         .into_result()
         .unwrap()
-        .create_texture(resources.as_com_ref(), desc, Some(data.as_com_ref()).into())
+        .create_texture(desc, Some(data.as_com_ref()).into())
         .into_result()
         .unwrap();
     let mut texture = window
@@ -169,7 +169,6 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>, resources: &ComArc
         .into_result()
         .unwrap()
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc {
                 update: GpuBufferUpdate::Device,
                 usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
@@ -185,7 +184,6 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>, resources: &ComArc
         .into_result()
         .unwrap()
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 usage: GpuBufferUsage::COPY_SRC | GpuBufferUsage::COPY_DST,
                 byte_len: 7,
@@ -250,10 +248,20 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         source: source.clone(),
         state: state.clone(),
     });
+    let invalid = RenderBudget { resources: 0, ..Default::default() };
+    // SAFETY: Both attempts use the same trusted source. An invalid budget must fail before registration.
+    let mut failure = unsafe { attach_window(&root, &host, invalid) }.unwrap();
+    assert_eq!(failure.take_window().into_result().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
+    assert!(!state.active.get());
+    assert_eq!(state.released.get(), 0);
+    // SAFETY: The same dedicated SDL drawable is still unclaimed.
+    let mut failure = unsafe { attach_graphics(&root, source.as_com_ref(), invalid) }.unwrap();
+    assert_eq!(failure.take_device().into_result().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
+    let budget = RenderBudget { resources: 17, ..Default::default() };
     // SAFETY: trusted SDL generation with independent route and no external use.
-    let attach = || unsafe { attach_window(&root, &host) };
+    let attach = || unsafe { attach_window(&root, &host, budget) };
     // SAFETY: the same exclusive source and owner thread as above.
-    let graphics = || unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap();
+    let graphics = || unsafe { attach_graphics(&root, source.as_com_ref(), Default::default()) }.unwrap();
     state.fail.set(true);
     assert_eq!(attach().err(), Some(NC_E_DROPPED));
     assert!(!state.active.get());
@@ -290,6 +298,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(state.ime.get(), Some(size));
     drop(sink);
     let mut window = Rc::try_unwrap(window).ok().unwrap();
+    assert_eq!(window.device().into_result().unwrap().render_budget().into_result().unwrap().resources, 17);
     let original = window.as_raw().object;
     let address = window.device().into_result().unwrap().as_raw().object;
     assert_ne!(address, original);
@@ -337,36 +346,13 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         assert_eq!(projection.as_raw().object, address);
         assert_eq!(identity(&first), identity(&projection.driver_identity().into_result().unwrap()));
         // Map and read through the same borrowed encoder on this device.
-        use crate::render::abi::{GpuBufferDesc, GpuInvalidate, GpuMapInfo, GpuMapMode, RenderSurfaceDesc};
+        use crate::render::abi::{GpuBufferDesc, GpuInvalidate, GpuMapInfo, GpuMapMode};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
-        let target = window
-            .device()
-            .into_result()
-            .unwrap()
-            .create_surface(RenderSurfaceDesc::Framebuffer)
-            .into_result()
-            .unwrap();
-        let group = window
-            .device()
-            .into_result()
-            .unwrap()
-            .create_group(
-                crate::render::abi::RenderGroupLimits { transfer_bytes: 64, ..Default::default() },
-                target.as_com_ref(),
-                crate::render::abi::RenderGroupPermissions {
-                    allow_transfers: true,
-                    ..Default::default()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let resources = group.resources().into_result().unwrap();
         let mut buffer = window
             .device()
             .into_result()
             .unwrap()
             .create_buffer(
-                resources.as_com_ref(),
                 GpuBufferDesc {
                     byte_len: 16,
                     usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
@@ -397,7 +383,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             encoder.read_buffer(buffer.as_com_ref(), bytes.output(5, 5)).into_result().unwrap();
             assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
         }
-        texture_transfers(&mut window, &resources);
+        texture_transfers(&mut window);
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::{GpuBufferCopy, GpuCompletion};
@@ -410,7 +396,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .device()
             .into_result()
             .unwrap()
-            .create_buffer(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
+            .create_buffer(desc, neocogi_com_sdk::ComOption::None)
             .into_result()
             .unwrap();
         let mut transfer = window.transfer().into_result().unwrap();
@@ -439,7 +425,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .into_result()
             .unwrap();
         let read = transfer.read_buffer_result(dst.as_com_ref(), 0, 13).into_result().unwrap();
-        drop((dst, buffer, group));
+        drop((dst, buffer));
         let mut completion = window.completion().into_result().unwrap();
         for work in [&first, &second, &read] {
             check_outcome(work, "linear transfer").unwrap();
@@ -449,32 +435,12 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         completion.readback(read.as_com_ref(), bytes.output(0, 13)).into_result().unwrap();
         assert_eq!(bytes.as_slice(), &[0, 3, 3, 3, 0, 0, 0, 0, 0, 3, 3, 3, 0]);
 
-        // Only two versions fit. A retired native owner must refund its
-        // charge before the next copy, including after a full rotation.
-        let tight = window
-            .device()
-            .into_result()
-            .unwrap()
-            .create_group(
-                crate::render::abi::RenderGroupLimits {
-                    live_bytes: 16,
-                    transfer_bytes: 8,
-                    ..Default::default()
-                },
-                target.as_com_ref(),
-                crate::render::abi::RenderGroupPermissions {
-                    allow_transfers: true,
-                    ..Default::default()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let factory = tight.resources().into_result().unwrap();
+        // Repeated copies rotate the existing device storage.
         let mut small = window
             .device()
             .into_result()
             .unwrap()
-            .create_buffer(factory.as_com_ref(), GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
+            .create_buffer(GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
             .into_result()
             .unwrap();
         for _ in 0..9 {
@@ -550,12 +516,14 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
 /// The fixture must satisfy attach_graphics on this thread.
 #[cfg(target_os = "linux")]
 pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSourceAbi>) -> ComBox<IRenderDeviceAbi> {
+    let budget = RenderBudget { resources: 11, ..Default::default() };
     // SAFETY: the fixture supplies a dedicated physical generation.
-    let attach = || unsafe { attach_graphics(root, source.as_com_ref()) }.unwrap();
+    let attach = || unsafe { attach_graphics(root, source.as_com_ref(), budget) }.unwrap();
     let mut result = attach();
     check_outcome(&result, "external graphics").unwrap();
     assert_eq!(attach().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     let mut endpoint = result.take_device().into_result().unwrap();
+    assert_eq!(endpoint.render_budget().into_result().unwrap().resources, 11);
     assert_eq!(result.take_device().into_result().err(), Some(RENDER_E_STATE));
 
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);

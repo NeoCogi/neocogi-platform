@@ -330,7 +330,7 @@ as position (12 bytes), normal (12), UV (8), u32 joints (16), f32 weights (16).
 Matrices are explicitly encoded column-major, 64 bytes each; Rust struct layout
 never defines a GPU payload.
 
-The viewer owns the domain controller and immutable GPU buffers/textures for the
+The viewer retains the framebuffer surface, GPU buffers and textures for the
 entire loop. Setup moves the lighting atlas into a single upload and retains
 only its region layout and settings for lighting. Each frame uploads the
 lighting uniforms once for both passes, along with camera, material and

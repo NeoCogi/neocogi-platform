@@ -36,7 +36,15 @@ pub fn observe<T: Observe>(mut inner: ComBox<IPlatformWindowAbi>, observer: T) -
     let extent = device.extent().into_result().unwrap();
     let caps = device.capabilities().into_result().unwrap();
     let identity = device.driver_identity().into_result().unwrap();
-    let device = ComBox::new(Observed { inner, observer, extent, caps, identity });
+    let budget = device.render_budget().into_result().unwrap();
+    let device = ComBox::new(Observed {
+        budget,
+        inner,
+        observer,
+        extent,
+        caps,
+        identity,
+    });
     ComBox::new(Window::<T> { device, script: std::marker::PhantomData })
 }
 
@@ -100,6 +108,8 @@ struct Observed<T: Observe> {
     inner: ComBox<IPlatformWindowAbi>,
     /// Read-only metadata projected at construction for shared methods.
     extent: ComArc<IRenderExtentAbi>,
+    /// The device budget is immutable for the lifetime of this window.
+    budget: RenderBudget,
     /// Device capabilities remain immutable.
     caps: ComArc<IGpuCapabilitiesAbi>,
     /// Stable identity returned by the original device.
@@ -152,6 +162,9 @@ impl<T: Observe> IRenderDriverBound for Observed<T> {
     }
 }
 impl<T: Observe> IRenderHost for Observed<T> {
+    fn render_budget(&self) -> ComResult<RenderBudget, NcStatus> {
+        ComResult::Ok(self.budget)
+    }
     forward! {
         maintain_result() -> ComArc<IRenderOutcomeAbi>;
         create_surface(desc: RenderSurfaceDesc) -> ComArc<IRenderSurfaceAbi>;
@@ -159,9 +172,9 @@ impl<T: Observe> IRenderHost for Observed<T> {
         resize(surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ();
         completed_image(surface: ComRef<'_, IRenderSurfaceAbi>) -> ComArc<ITextureAbi>;
         render_image_result(surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComArc<IRenderOutcomeAbi>;
-        create_group(limits: RenderGroupLimits, surface: ComRef<'_, IRenderSurfaceAbi>, permissions: RenderGroupPermissions) -> ComBox<IRenderResourceGroupAbi>;
-        import_texture_result(resources: ComRef<'_, IRenderResourcesAbi>, image: ComRef<'_, ITextureAbi>) -> ComBox<ITextureImportResultAbi>;
-        prepare_texture_result(resources: ComRef<'_, IRenderResourcesAbi>, texture: ComRef<'_, IGpuTextureAbi>) -> ComArc<IRenderOutcomeAbi>;
+
+        import_texture_result(image: ComRef<'_, ITextureAbi>) -> ComBox<ITextureImportResultAbi>;
+        prepare_texture_result(texture: ComRef<'_, IGpuTextureAbi>) -> ComArc<IRenderOutcomeAbi>;
         begin_frame() -> ComBox<IRenderRecordingFrameAbi>;
     }
 }
@@ -219,12 +232,12 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
     fn begin_view(
         &mut self,
         frame: ComMut<'_, IRenderRecordingFrameAbi>,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
         root: RenderViewRoot,
-        resources: ComRef<'_, IRenderResourcesAbi>,
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         self.observer.enter("begin_view");
         self.observer.view(root);
-        ComResult::from_fn(|| self.inner.device().into_result()?.begin_view(frame, root, resources).into_result())
+        ComResult::from_fn(|| self.inner.device().into_result()?.begin_view(frame, surface, root).into_result())
     }
     forward! {
         begin_map(buffer: ComMut<'_, IGpuBufferAbi>, info: GpuMapInfo) -> ComBox<IGpuMappingAbi>;
@@ -232,13 +245,13 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         flush_map(map: ComMut<'_, IGpuMappingAbi>, offset: u64, byte_len: u64) -> ();
         end_map(map: ComMut<'_, IGpuMappingAbi>) -> ();
         cancel_map(map: ComMut<'_, IGpuMappingAbi>) -> ();
-        create_buffer(resources: ComRef<'_,IRenderResourcesAbi>, desc: GpuBufferDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuBufferAbi>;
-        create_texture(resources: ComRef<'_,IRenderResourcesAbi>, desc:GpuTextureDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuTextureAbi>;
+        create_buffer(desc: GpuBufferDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuBufferAbi>;
+        create_texture(desc:GpuTextureDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuTextureAbi>;
         texture_info(texture: ComRef<'_,IGpuTextureAbi>)->GpuTextureDesc;
         upload_texture(texture: ComMut<'_,IGpuTextureAbi>,region:GpuTextureRegion,layout:GpuImageLayout,data:ComRef<'_,IGpuDataSourceAbi>)->();
-        create_sampler(resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuSamplerDesc) -> ComBox<IGpuSamplerAbi>;
-        create_shader_result(resources: ComRef<'_, IRenderResourcesAbi>, stage: GpuShaderStage, code: ComRef<'_, IGpuDataSourceAbi>, entry: NcCopyFromBufferOffset<'_, u8>) -> ComBox<IShaderCreationResultAbi>;
-        create_pipeline(resources: ComRef<'_, IRenderResourcesAbi>, desc: ComRef<'_, IGpuPipelineSourceAbi>, vertex: ComRef<'_, IGpuShaderAbi>, fragment: ComRef<'_, IGpuShaderAbi>) -> ComBox<IGpuPipelineAbi>;
+        create_sampler(desc: GpuSamplerDesc) -> ComBox<IGpuSamplerAbi>;
+        create_shader_result(stage: GpuShaderStage, code: ComRef<'_, IGpuDataSourceAbi>, entry: NcCopyFromBufferOffset<'_, u8>) -> ComBox<IShaderCreationResultAbi>;
+        create_pipeline(surface: ComRef<'_, IRenderSurfaceAbi>, desc: ComRef<'_, IGpuPipelineSourceAbi>, vertex: ComRef<'_, IGpuShaderAbi>, fragment: ComRef<'_, IGpuShaderAbi>) -> ComBox<IGpuPipelineAbi>;
         buffer_info(buffer: ComRef<'_, IGpuBufferAbi>) -> GpuBufferDesc;
         view_state(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> RenderViewState;
         take_block(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComBox<IRenderViewBlockAbi>;
@@ -258,8 +271,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         end_query(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
         bind_pipeline(view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
         create_geometry(
-            resources: ComRef<'_, IRenderResourcesAbi>,
-        primitive: GpuPrimitiveState,
+            primitive: GpuPrimitiveState,
             slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -280,8 +292,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         ) -> ComBox<IGpuGeometryAbi>;
         create_indexed_geometry_u8(
-            resources: ComRef<'_, IRenderResourcesAbi>,
-        primitive: GpuPrimitiveState,
+            primitive: GpuPrimitiveState,
             slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -304,8 +315,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             indices: NcCopyFromBufferOffset<'_, u8>,
         ) -> ComBox<IGpuGeometryAbi>;
         create_indexed_geometry_u16(
-            resources: ComRef<'_, IRenderResourcesAbi>,
-        primitive: GpuPrimitiveState,
+            primitive: GpuPrimitiveState,
             slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -328,8 +338,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             indices: NcCopyFromBufferOffset<'_, u16>,
         ) -> ComBox<IGpuGeometryAbi>;
         create_indexed_geometry_u32(
-            resources: ComRef<'_, IRenderResourcesAbi>,
-        primitive: GpuPrimitiveState,
+            primitive: GpuPrimitiveState,
             slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
             slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,

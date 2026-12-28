@@ -7,25 +7,13 @@ mod colors;
 #[com_object(persist = false, interfaces(IRenderStream))]
 /// Owns complete sealed contributions until the synchronous renderer consumes their snapshots.
 struct Blocks {
-    /// Every block was recorded through the production broker and its selected resource group.
+    /// Every block was recorded against an authenticated surface.
     blocks: Vec<ComBox<IRenderViewBlockAbi>>,
 }
 impl IRenderStream for Blocks {
     /// Return a block borrowed from the stream's `ComBox`.
     fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
         self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
-    }
-}
-
-/// No depth permission is needed for composing color into either kind of surface.
-fn color_permissions() -> RenderGroupPermissions {
-    RenderGroupPermissions {
-        color_slots: 1,
-        clear_color: true,
-        write_color: true,
-        write_resources: true,
-        import_images: true,
-        ..RenderGroupPermissions::none()
     }
 }
 
@@ -38,7 +26,10 @@ struct Fixture {
     probe: testing::NativeProbe,
 }
 fn window() -> Fixture {
-    let mut window = PlatformObject::new().window("explicit surface target", SIZE).unwrap();
+    window_with_budget(RenderBudget::default())
+}
+fn window_with_budget(budget: RenderBudget) -> Fixture {
+    let mut window = PlatformObject::new().window_with_budget("explicit surface target", SIZE, budget).unwrap();
     // SAFETY: this direct constructor uses the selected in-process backend.
     let probe = unsafe { testing::NativeProbe::observe(&mut window.device) };
     Fixture { window, probe }
@@ -52,11 +43,11 @@ fn pixel(device: &mut ComBox<IRenderDeviceAbi>, probe: &crate::platform::testing
     pixels[offset..offset + 4].try_into().unwrap()
 }
 
-/// Record a regional clear. Its group grants clearing separately from shader writes or depth access.
-fn clear_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, bounds: Rect, rgba: u32) -> ComBox<IRenderViewBlockAbi> {
+/// Record a clear clipped to the selected view.
+fn clear_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, bounds: Rect, rgba: u32) -> ComBox<IRenderViewBlockAbi> {
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
         .into_result()
         .unwrap();
     host.clear_color(view.as_com_mut(), rgba).into_result().unwrap();
@@ -66,13 +57,13 @@ fn clear_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     block
 }
 
-/// Exact stream owner used by both image submission and the enclosing window frame.
+/// Exact stream owner used by both image submission and the enreleasing window frame.
 fn stream(blocks: Vec<ComBox<IRenderViewBlockAbi>>) -> ComArc<IRenderStreamAbi> {
     ComArc::new(Blocks { blocks })
 }
 
-/// Import a completed image using the group's explicit permission, then sample it through ordinary shaders.
-fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, image: &ComArc<ITextureAbi>) -> ComBox<IRenderViewBlockAbi> {
+/// Sample the published version using ordinary shaders.
+fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, image: &ComArc<ITextureAbi>) -> ComBox<IRenderViewBlockAbi> {
     image_with_depth(host, resources, image, false)
 }
 
@@ -80,16 +71,13 @@ fn image_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// the host's initial depth observable independently of regional clears.
 fn image_with_depth(
     host: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     image: &ComArc<ITextureAbi>,
     compare: bool,
 ) -> ComBox<IRenderViewBlockAbi> {
     use crate::render::abi::{GpuPipelineInfo, GpuDepthState, GpuCompare};
-    let imported = host
-        .import_texture(resources.as_com_ref(), image.as_com_ref())
-        .map_err(|error| error.status)
-        .unwrap();
-    let sampler = host.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let imported = host.import_texture(image.as_com_ref()).map_err(|error| error.status).unwrap();
+    let sampler = host.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let source = Bytes::source(
         br#"(module
   (texture image fragment 0)
@@ -101,20 +89,10 @@ fn image_with_depth(
             .to_vec(),
     );
     let vs = host
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = host
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let description = PipelineDesc {
         state: GpuPipelineInfo {
@@ -140,7 +118,7 @@ fn image_with_depth(
     let mut frame = host.begin_frame().into_result().unwrap();
     let bounds = Rect { x: 0, y: 0, width: 64, height: 64 };
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -162,7 +140,7 @@ fn image_with_depth(
 }
 
 /// Current-framebuffer views share the parent's target and cannot independently acquire/present a frame.
-/// Image groups instead select an exact output; a retained old image must still sample its original
+/// A block for an image selects its exact output. A retained old image must still sample its original
 /// pixels after another frame publishes a new one. Glow readback checks actual preserved colors.
 #[test]
 #[ignore = "requires a native display; GL also supports SDL_VIDEODRIVER=offscreen"]
@@ -191,27 +169,11 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
     ));
     assert_eq!(device.resize(framebuffer.as_com_ref(), SIZE), ComResult::Err(NC_E_INVALID_ARG));
-    let first = device
-        .create_group(Default::default(), framebuffer.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let second = device
-        .create_group(Default::default(), framebuffer.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
+    let first = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let second = framebuffer.clone();
     let blocks = stream(vec![
-        clear_block(
-            device,
-            &first.resources().into_result().unwrap(),
-            Rect { x: 0, y: 0, width: 32, height: 64 },
-            0xff0000ff,
-        ),
-        clear_block(
-            device,
-            &second.resources().into_result().unwrap(),
-            Rect { x: 8, y: 8, width: 16, height: 16 },
-            0xffff0000,
-        ),
+        clear_block(device, &first, Rect { x: 0, y: 0, width: 32, height: 64 }, 0xff0000ff),
+        clear_block(device, &second, Rect { x: 8, y: 8, width: 16, height: 16 }, 0xffff0000),
     ]);
     device
         .render_window(
@@ -233,14 +195,14 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         assert_eq!(
             pixel(device, &probe, 50, 32),
             [0, 255, 0, 255],
-            "view clears preserve the rest of the enclosing framebuffer"
+            "view clears preserve the rest of the enreleasing framebuffer"
         );
     }
     let key = identity(&framebuffer);
-    drop(framebuffer);
+    drop((framebuffer, second));
     assert!(
         !probe.contains_surface(device.as_com_mut(), key),
-        "group target metadata must not keep a released surface address registered"
+        "sealed commands must not keep public surface registrations alive"
     );
 
     let extent = Size { width: 32, height: 32 };
@@ -250,27 +212,9 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         device.completed_image(image.as_com_ref(),),
         ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
     ));
-    let first_image_group = device
-        .create_group(Default::default(), image.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let second_image_group = device
-        .create_group(Default::default(), image.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
     let image_blocks = stream(vec![
-        clear_block(
-            device,
-            &first_image_group.resources().into_result().unwrap(),
-            Rect { x: 0, y: 0, width: 16, height: 32 },
-            0xff0000ff,
-        ),
-        clear_block(
-            device,
-            &second_image_group.resources().into_result().unwrap(),
-            Rect { x: 4, y: 4, width: 8, height: 8 },
-            0xffff0000,
-        ),
+        clear_block(device, &image, Rect { x: 0, y: 0, width: 16, height: 32 }, 0xff0000ff),
+        clear_block(device, &image, Rect { x: 4, y: 4, width: 8, height: 8 }, 0xffff0000),
     ]);
     device
         .render_image(
@@ -313,7 +257,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     };
     let original = capture(device);
     let old_identity = identity(&old);
-    // A group cannot substitute another image merely because its size and device match.
+    // Identical size and device cannot substitute a different image.
     let other = device.create_surface(RenderSurfaceDesc::Image(extent)).into_result().unwrap();
     assert_eq!(
         device
@@ -367,7 +311,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
         .unwrap();
     assert_ne!(old_identity, identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     assert_eq!(old.size().into_result().unwrap(), extent);
-    let picture = stream(vec![image_block(device, &first.resources().into_result().unwrap(), &old)]);
+    let picture = stream(vec![image_block(device, &first, &old)]);
     device
         .render_window(
             RenderInfo {
@@ -434,7 +378,7 @@ impl IRenderDriverBound for ForgedSurface {
 /// Both windows share one SDL owner but have distinct devices; public metadata is intentionally plausible.
 #[test]
 #[ignore = "requires a native display; GL also supports SDL_VIDEODRIVER=offscreen"]
-fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
+fn begin_view_authenticates_surface_ownership_without_foreign_calls() {
     let _session = native_session();
     let platform = PlatformObject::new();
     let mut _local = platform.window("local surface", SIZE).unwrap();
@@ -448,10 +392,14 @@ fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
     });
     let other_surface = foreign.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     for invalid in [&forged, &other_surface] {
-        assert!(matches!(
-            device.create_group(Default::default(), invalid.as_com_ref(), color_permissions()),
-            ComResult::Err(RENDER_E_OWNER)
-        ));
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
+        let root = RenderViewRoot { local: bounds, target: bounds };
+        assert_eq!(
+            device.begin_view(frame.as_com_mut(), invalid.as_com_ref(), root).into_result().err(),
+            Some(RENDER_E_OWNER)
+        );
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
     }
     assert_eq!(metadata_calls.get(), 0, "authentication must not invoke foreign surface metadata");
     for (invalid, expected) in [
@@ -465,72 +413,51 @@ fn group_creation_authenticates_surface_ownership_and_attachment_permissions() {
         );
     }
     let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
-    for depth in [
-        RenderGroupPermissions {
-            read_depth: true,
-            import_images: false,
-            ..color_permissions()
-        },
-        RenderGroupPermissions { write_depth: true, ..color_permissions() },
-        RenderGroupPermissions { clear_depth: true, ..color_permissions() },
-        RenderGroupPermissions {
-            initialize_depth: true,
-            clear_depth: true,
-            ..color_permissions()
-        },
-    ] {
-        assert!(matches!(
-            device.create_group(Default::default(), image.as_com_ref(), depth),
-            ComResult::Err(NC_E_INVALID_ARG)
-        ));
+    let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
+    for stencil in [false, true] {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let root = RenderViewRoot { local: bounds, target: bounds };
+        let mut view = device.begin_view(frame.as_com_mut(), image.as_com_ref(), root).into_result().unwrap();
+        let result = if stencil {
+            device.clear_stencil(view.as_com_mut(), 1, 0)
+        } else {
+            device.clear_depth(view.as_com_mut(), 1.0)
+        };
+        assert_eq!(result.into_result(), Err(NC_E_INVALID_ARG));
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
-    // Rejections must not poison factory state; a correct color-only group remains constructible.
-    assert!(
-        device
-            .create_group(Default::default(), image.as_com_ref(), color_permissions())
-            .into_result()
-            .is_ok()
-    );
 }
 
 #[com_object(persist = false, interfaces(IRenderStream))]
-/// Closes an earlier group from the final foreign accessor, after its block was initially accepted.
-struct ClosingStream {
+/// Release an extra surface reference from the final foreign accessor.
+struct ReleasingStream {
     /// Real sealed owners survive through synchronous submission and the final admission check.
     blocks: Vec<ComBox<IRenderViewBlockAbi>>,
-    /// Shared COM callbacks take this controller once; its final release runs outside the short borrow
-    /// and closes the first block's group without affecting the second group's ownership.
-    close: RefCell<Option<ComBox<IRenderResourceGroupAbi>>>,
+    /// Taken once without borrowing across the final release.
+    release: Cell<Option<ComArc<IRenderSurfaceAbi>>>,
 }
-impl IRenderStream for ClosingStream {
-    /// The final callback invalidates earlier admission; the renderer must recheck every block.
+impl IRenderStream for ReleasingStream {
+    /// Release after the renderer has read the first block.
     fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
         ComResult::from_fn(|| {
             if index == 1 {
-                let controller = self.close.borrow_mut().take();
-                drop(controller);
+                drop(self.release.take());
             }
             self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG)
         })
     }
 }
 
-/// A late group closure rejects image submission before allocation, preserving the previous output.
+/// Surface release leaves both captured blocks valid.
 #[test]
 #[ignore = "requires a native display; GL also supports SDL_VIDEODRIVER=offscreen"]
-fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
+fn image_submission_survives_surface_reference_release_in_the_last_callback() {
     let _session = native_session();
     let mut native = window();
     let device = &mut native.window.device;
     let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
-    let first = device
-        .create_group(Default::default(), image.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let second = device
-        .create_group(Default::default(), image.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
+    let first = image.clone();
+    let second = image.clone();
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -538,27 +465,27 @@ fn image_submission_rechecks_group_closure_after_the_final_stream_callback() {
         height: SIZE.height,
     };
     let blocks = vec![
-        clear_block(device, &first.resources().into_result().unwrap(), bounds, 0xff0000ff),
-        clear_block(device, &second.resources().into_result().unwrap(), bounds, 0xffff0000),
+        clear_block(device, &first, bounds, 0xff0000ff),
+        clear_block(device, &second, bounds, 0xffff0000),
     ];
     device
         .render_image(image.as_com_ref(), RenderInfo { block_count: 0, ..info() }, stream(Vec::new()).as_com_ref())
         .map_err(|error| error.status)
         .unwrap();
     let completed = device.completed_image(image.as_com_ref()).into_result().unwrap();
-    let source: ComArc<IRenderStreamAbi> = ComArc::new(ClosingStream { blocks, close: RefCell::new(Some(first)) });
+    let source: ComArc<IRenderStreamAbi> = ComArc::new(ReleasingStream { blocks, release: Cell::new(Some(first)) });
     assert_eq!(
         device
             .render_image(image.as_com_ref(), RenderInfo { block_count: 2, ..info() }, source.as_com_ref())
             .map_err(|error| error.status),
-        Err(neocogi_com_sdk::NC_E_DROPPED)
+        Ok(())
     );
-    assert_eq!(
+    assert_ne!(
         identity(&completed),
         identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap())
     );
-    // The other group and the surface remain usable after the failed frame.
-    let valid = stream(vec![clear_block(device, &second.resources().into_result().unwrap(), bounds, 0xff00ffff)]);
+    // A later render can replace that completed image again.
+    let valid = stream(vec![clear_block(device, &second, bounds, 0xff00ffff)]);
     device
         .render_image(image.as_com_ref(), info(), valid.as_com_ref())
         .map_err(|error| error.status)
@@ -625,7 +552,7 @@ fn glow_image_publication_requires_successful_finish_retirement() {
 }
 
 /// Exercise the public target, storage and completion projections on one device.
-/// The second surface shares storage, but groups may only submit to the surface
+/// Two surfaces may share storage, but a sealed block still selects the surface
 /// used during registration. Retain the first image through discard and reuse.
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
@@ -644,11 +571,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         let second = targets.create_target(source.as_com_ref()).into_result().unwrap();
         (attachment, first, second)
     };
-    let group = device
-        .create_group(Default::default(), first.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = first.clone();
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -683,21 +606,17 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     submit(device, &first, load, &blocks, RENDER_E_STATE);
     submit(device, &first, pass, &blocks, NC_OK);
     submit(device, &second, pass, &blocks, RENDER_E_OWNER);
-    // The last stream callback closes an earlier group before admission.
-    // No output from this rejected pass can replace the first stored image.
-    let revoked = device
-        .create_group(Default::default(), first.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let closing: ComArc<IRenderStreamAbi> = ComArc::new(ClosingStream {
+    // Releasing an extra surface owner in the stream does not revoke either clear.
+    let extra = first.clone();
+    let releasing: ComArc<IRenderStreamAbi> = ComArc::new(ReleasingStream {
         blocks: vec![
-            clear_block(device, &revoked.resources().into_result().unwrap(), bounds, 0xffff0000),
-            clear_block(device, &resources, bounds, 0xff00ff00),
+            clear_block(device, &extra, bounds, 0xffff0000),
+            clear_block(device, &resources, bounds, 0xff0000ff),
         ],
-        close: RefCell::new(Some(revoked)),
+        release: Cell::new(Some(extra)),
     });
-    submit(device, &first, GpuPassInfo { block_count: 2, ..pass }, &closing, neocogi_com_sdk::NC_E_DROPPED);
-    drop(closing);
+    submit(device, &first, GpuPassInfo { block_count: 2, ..pass }, &releasing, NC_OK);
+    drop(releasing);
     let old = {
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
         let image = targets.completed_attachment(attachment.as_com_ref()).into_result().unwrap();
@@ -755,16 +674,8 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
     assert_eq!(pixels(device), expected);
     // Load previous contents through the other target. Replace a small
     // region, leaving the rest of both the clear and the prior draw intact.
-    let other = device
-        .create_group(Default::default(), second.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let edits = stream(vec![clear_block(
-        device,
-        &other.resources().into_result().unwrap(),
-        Rect { x: 0, y: 0, width: 2, height: 2 },
-        0xffff0000,
-    )]);
+    let other = second.clone();
+    let edits = stream(vec![clear_block(device, &other, Rect { x: 0, y: 0, width: 2, height: 2 }, 0xffff0000)]);
     submit(device, &second, load, &edits, NC_OK);
     let loaded = device
         .query_mut::<IRenderTargetsAbi>()
@@ -843,16 +754,12 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         .completed_attachment(attachment.as_com_ref())
         .into_result()
         .unwrap();
-    drop((attachment, blocks, group, resources, second));
+    drop((attachment, blocks, resources, second));
     // Selecting a target keeps its storage alive after public handle release.
     submit(device, &first, solid, &empty, NC_OK);
     drop(first);
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = device
-        .create_group(Default::default(), framebuffer.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = framebuffer.clone();
     for (index, image) in [old, latest].iter().enumerate() {
         let picture = stream(vec![image_block(device, &resources, image)]);
         device
@@ -895,11 +802,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
         let target = targets.create_target(source.as_com_ref()).into_result().unwrap();
         (attachment, target)
     };
-    let group = device
-        .create_group(Default::default(), target.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = target.clone();
     let bounds = Rect { x: 0, y: 0, width: 6, height: 7 };
     let blocks = stream(vec![clear_block(device, &resources, bounds, 0xff0000ff)]);
     let empty = stream(vec![]);
@@ -1004,7 +907,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
     submit(device, GpuPassInfo::color(SIZE, 2, 0, [0., 0., 1., 1.]), &empty);
     let blue = capture(device, &target, point, rect, layout, NC_OK);
     drop(capture(device, &target, point, rect, layout, NC_OK));
-    drop((blocks, group, resources, attachment, target));
+    drop((blocks, resources, attachment, target));
     let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
     let mut expected = [0u8; 22];
     for (work, first, rest) in [(&blue, [0, 0, 255, 255], [0, 0, 255, 255]), (&red, [255, 0, 0, 255], [0, 255, 0, 128])] {
@@ -1039,11 +942,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     let size = Size { width: 8, height: 6 };
     let src = device.create_surface(RenderSurfaceDesc::Image(two)).into_result().unwrap();
     let window = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let group = device
-        .create_group(Default::default(), src.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = src.clone();
     let (dst, alias) = {
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
         let mut desc = GpuAttachmentDesc::color(size);
@@ -1177,13 +1076,27 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     #[cfg(feature = "glow")]
     {
         // Native charges can survive completion of the public receipt. A
-        // maintenance error must occur before even creating the private group.
+        // maintenance error must occur before even building a private blit program.
         native.probe.local(device.as_com_mut()).unwrap().reject_next_retirement();
         present(device, &src, blit, RENDER_E_BACKEND);
         assert!(!native.probe.local(device.as_com_mut()).unwrap().has_window_blit_resources());
         assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before);
     }
+    // Neither a failed private compilation nor the successful retry may
+    // borrow bytes from the application, even with no application space left.
+    let baseline = native.probe.live_bytes(device.as_com_mut()).unwrap();
+    let private = native.probe.local(device.as_com_mut()).unwrap().fill_blit_budget();
+    present(device, &src, blit, NC_E_OUT_OF_RANGE);
+    assert_eq!(native.probe.live_bytes(device.as_com_mut()).unwrap(), baseline);
+    drop(private);
+    let public = native.probe.local(device.as_com_mut()).unwrap().fill_application_budget();
     present(device, &src, blit, NC_OK);
+    assert_eq!(
+        native.probe.live_bytes(device.as_com_mut()).unwrap(),
+        device.render_budget().into_result().unwrap().live_bytes
+    );
+    drop(public);
+    assert_eq!(native.probe.live_bytes(device.as_com_mut()).unwrap(), baseline);
     #[cfg(feature = "glow")]
     assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before + 1);
     if info.window_capture != GpuSupport::Unsupported {
@@ -1364,15 +1277,7 @@ fn explicit_window_pass_validates_before_presenting_once() {
         #[cfg(feature = "glow")]
         use crate::platform::window::sdl::gles::SWAPS;
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        let group = device
-            .create_group(
-                Default::default(),
-                surface.as_com_ref(),
-                RenderGroupPermissions { read_depth: true, ..color_permissions() },
-            )
-            .into_result()
-            .unwrap();
-        let resources = group.resources().into_result().unwrap();
+        let resources = surface.clone();
         let source = Bytes::source([0, 255, 0, 255].repeat((SIZE.width * SIZE.height) as usize));
         let image = device.create_image(SIZE, ComOption::Some(source.as_com_ref())).unwrap();
         let blocks = stream(vec![image_with_depth(device, &resources, &image, true)]);
@@ -1505,18 +1410,7 @@ fn capture_window_pixels(render_only: bool) {
     if info.window_capture == GpuSupport::Unsupported {
         return;
     }
-    let group = device
-        .create_group(
-            Default::default(),
-            surface.as_com_ref(),
-            RenderGroupPermissions {
-                read_depth: render_only,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = surface.clone();
     let rect = Rect { x: 3, y: 9, width: 2, height: 2 };
     let first = Rect { width: 1, height: 1, ..rect };
     let last = Rect { x: 4, y: 10, ..first };

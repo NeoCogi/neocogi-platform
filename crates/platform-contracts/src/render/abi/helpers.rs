@@ -27,7 +27,7 @@ pub const RENDER_E_STATE: NcStatus = NcStatus::from_code(-1004);
 /// A renderer backend failed; the operation error owns its concrete detail.
 pub const RENDER_E_BACKEND: NcStatus = NcStatus::from_code(-1005);
 
-/// The resource group's immutable creation permissions forbid this operation.
+/// The declared usage, update mode or export policy forbids this operation.
 pub const RENDER_E_PERMISSION: NcStatus = NcStatus::from_code(-1006);
 
 /// Window work could not start, including a positive requested size that
@@ -261,62 +261,21 @@ impl GpuImageLayout {
     }
 }
 
-impl Default for RenderGroupLimits {
-    /// Finite domain defaults; related widgets sharing a factory share these quotas.
+impl Default for RenderBudget {
+    /// Finite per-device limits. Lower the optional transfer and feedback
+    /// ceilings too when choosing a smaller live byte budget. Zero disables each.
     fn default() -> Self {
         Self {
             resources: 1024,
             live_bytes: 256 * 1024 * 1024,
             pending_bytes: 8 * 1024 * 1024,
             frame_draws: 16_384,
-            frame_indices: 64 * 1024 * 1024,
+            frame_elements: 64 * 1024 * 1024,
             live_views: 256,
             stack_depth: 64,
-            query_count: 0,
-            feedback_bytes: 0,
-            transfer_bytes: 0,
-        }
-    }
-}
-
-impl RenderGroupPermissions {
-    /// Deny every optional operation; callers explicitly enable the operations they delegate.
-    pub const fn none() -> Self {
-        Self {
-            clear_color: false,
-            clear_depth: false,
-            write_color: false,
-            write_depth: false,
-            read_depth: false,
-            write_resources: false,
-            import_images: false,
-            initialize_depth: false,
-            read_stencil: false,
-            write_stencil: false,
-            clear_stencil: false,
-            color_slots: 0,
-            allow_queries: false,
-            allow_feedback: false,
-            allow_transfers: false,
-        }
-    }
-}
-
-impl Default for RenderGroupPermissions {
-    /// Ordinary programmable framebuffer drawing, including regional depth initialization.
-    /// Image import is an independent permission and is denied unless explicitly requested.
-    fn default() -> Self {
-        Self {
-            clear_color: true,
-            clear_depth: true,
-            write_color: true,
-            write_depth: true,
-            read_depth: true,
-            write_resources: true,
-            import_images: false,
-            initialize_depth: true,
-            color_slots: 1,
-            ..Self::none()
+            query_count: 64,
+            feedback_bytes: 2 << 20,
+            transfer_bytes: 32 << 20,
         }
     }
 }

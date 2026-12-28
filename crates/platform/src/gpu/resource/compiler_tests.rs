@@ -5,7 +5,7 @@ use neocogi_com_sdk::NcCopyFromBufferOffset;
 use crate::render::shader::ShaderTarget;
 /// Binary transfer probes use a SPIR-V backend family without adding a native GPU.
 fn new_device(compiler: ComArc<ShaderCompilerAbi>) -> Fixture {
-    crate::gpu::testing::device_with_target(compiler, ShaderTarget::SpirV)
+    crate::gpu::testing::device_with_target(compiler, ShaderTarget::SpirV, Default::default()).unwrap()
 }
 type Fixture = crate::gpu::testing::TestDevice<crate::gpu::testing::Backend>;
 use neocogi_platform::render::abi::*;
@@ -22,27 +22,20 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
     use crate::render::compiler::CompilerObject;
     let compiler = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
     let mut gpu = new_device(compiler);
-    let controller = gpu.group(Default::default(), Default::default()).unwrap();
-    let factory = controller.resources().into_result().unwrap();
+
     let source = crate::render::source::Bytes::source(SOURCE.as_bytes().to_vec());
     for _ in 0..2 {
         let error = gpu
-            .create_shader(
-                factory.as_com_ref(),
-                GpuShaderStage::Vertex,
-                source.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, b"vs"),
-            )
+            .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap_err();
         assert_eq!(error.status, NC_E_INVALID_ARG);
-        assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
         assert!(gpu.tables().shaders.entries.is_empty());
     }
     // Rejection restores the operation gate and all input/provider reservations.
     let bytes = crate::render::source::Bytes::source(vec![0; 4]);
     let buffer = gpu
         .create_buffer(
-            factory.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
@@ -53,7 +46,7 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
         .into_result()
         .unwrap();
     drop(buffer);
-    assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
+    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// Production device composition chooses its compiler without receiving one from a caller.
@@ -65,22 +58,16 @@ fn device_owned_compilers_follow_their_immutable_backend_format() {
     }
     for target in targets {
         let mut gpu = Fixture::new(crate::gpu::testing::Core::with_target(target)).unwrap();
-        let controller = gpu.group(Default::default(), Default::default()).unwrap();
-        let factory = controller.resources().into_result().unwrap();
+
         let source = crate::render::source::Bytes::source(SOURCE.as_bytes().to_vec());
         let shader = gpu
-            .create_shader(
-                factory.as_com_ref(),
-                GpuShaderStage::Vertex,
-                source.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, b"vs"),
-            )
+            .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap();
-        let snapshot = gpu.shader_snapshot(factory.as_com_ref(), shader.as_com_ref()).unwrap();
+        let snapshot = gpu.shader_snapshot(shader.as_com_ref()).unwrap();
         assert_eq!(snapshot.artifact.code.target(), target);
-        assert!(gpu.live_bytes(factory.as_com_ref()).unwrap() > 0);
+        assert!(gpu.live_bytes().unwrap() > 0);
         drop((snapshot, shader));
-        assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }
 
@@ -89,10 +76,7 @@ fn device_owned_compilers_follow_their_immutable_backend_format() {
 fn inactive_profile_violations_reject_through_the_resource_factory() {
     let compiler = ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::SpirV).unwrap());
     let mut gpu = new_device(compiler);
-    let controller = gpu
-        .group(RenderGroupLimits::default(), neocogi_platform::render::abi::RenderGroupPermissions::default())
-        .unwrap();
-    let factory = controller.resources().into_result().unwrap();
+
     // Input syntax is independent of the provider's output format.
     for (code, accepted) in [
         (SOURCE, true),
@@ -104,12 +88,7 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
     ] {
         let source = crate::gpu::source::Bytes::source(code.as_bytes().to_vec());
         let mut result = gpu
-            .create_shader_result(
-                factory.as_com_ref(),
-                GpuShaderStage::Vertex,
-                source.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, b"vs"),
-            )
+            .create_shader_result(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .into_result()
             .unwrap();
         let status = result.status().into_result().unwrap();
@@ -121,40 +100,30 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
             assert_eq!(status, NC_E_INVALID_ARG.code());
             assert!(!result.message().into_result().unwrap().to_string().unwrap().is_empty());
         }
-        assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
     for case in admission::cases() {
         let source = crate::gpu::source::Bytes::source(case.source.into_bytes());
         for (stage, entry) in [(GpuShaderStage::Vertex, "selected"), (case.stage, "outside")] {
             assert_eq!(
-                gpu.create_shader(
-                    factory.as_com_ref(),
-                    stage,
-                    source.as_com_ref(),
-                    NcCopyFromBufferOffset::new(0, entry.as_bytes())
-                )
-                .map_err(|error| error.status)
-                .unwrap_err(),
+                gpu.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry.as_bytes()))
+                    .map_err(|error| error.status)
+                    .unwrap_err(),
                 NC_E_INVALID_ARG,
                 "{} / {entry}",
                 case.name
             );
-            assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
+            assert_eq!(gpu.live_bytes().unwrap(), 0);
         }
     }
     let source = crate::gpu::source::Bytes::source(admission::valid_mixed_module().into_bytes());
     for (stage, entry) in [(GpuShaderStage::Vertex, "selected"), (GpuShaderStage::Fragment, "outside")] {
         let shader = gpu
-            .create_shader(
-                factory.as_com_ref(),
-                stage,
-                source.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, entry.as_bytes()),
-            )
+            .create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry.as_bytes()))
             .unwrap();
-        assert!(gpu.live_bytes(factory.as_com_ref()).unwrap() > 0);
+        assert!(gpu.live_bytes().unwrap() > 0);
         drop(shader);
-        assert_eq!(gpu.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }
 /// One observable intervention at a legitimate foreign-call boundary.
@@ -206,12 +175,12 @@ enum Fault {
     ChangedProgram,
     /// Supply a standalone-only provider to a linking device.
     MissingProgram,
-    /// Closure during a getter.
-    CloseGetter,
-    /// Closure during final report Release.
-    CloseRelease,
-    /// Closure during release of the temporary code export.
-    CloseExport,
+    /// Release a surface from a getter.
+    ReleaseGetter,
+    /// Release a surface from final report Release.
+    ReleaseReport,
+    /// Release a surface together with the temporary code export.
+    ReleaseExport,
     /// Oversized observed code length, with valid backing.
     HugeLength,
     /// Length changes after an initialized successful copy.
@@ -237,16 +206,16 @@ enum Fault {
     /// Item belongs to the wrong entry direction.
     LocationDirection,
 }
-/// Weak target avoids retaining device/domain through its own compiler dependency.
+/// Observe charges without retaining the driver through its compiler.
 struct Probe {
-    /// Domain becomes known after the injected device constructs it.
-    domain: RefCell<Weak<ResourceGroup<crate::gpu::testing::Backend>>>,
-    /// Keep the real controller for closure from a provider callback.
-    controller: RefCell<Option<ComBox<IRenderResourceGroupAbi>>>,
+    /// Device account is installed after construction.
+    account: RefCell<Weak<Account>>,
+    /// The provider can drop a public surface from any callback.
+    released_surface: RefCell<Option<ComArc<IRenderSurfaceAbi>>>,
     /// Chosen fault, immutable for a test.
     fault: Fault,
-    /// Real COM factory reached through a weak capability, avoiding a strong cycle.
-    factory: RefCell<Option<neocogi_com_sdk::ComWeak<IRenderResourcesAbi>>>,
+    /// Allow reentrant queries after the provider releases its owner.
+    surface: RefCell<Option<neocogi_com_sdk::ComWeak<IRenderSurfaceAbi>>>,
     /// Count provider and report callbacks.
     calls: Cell<u32>,
     /// Shared synchronous writer callbacks can observe the retry order
@@ -256,11 +225,11 @@ struct Probe {
     release_bytes: Cell<u64>,
 }
 impl Probe {
-    /// A retained group cannot recover execution through any callback.
+    /// A surface never grants access to an exclusive encoder.
     fn call(&self) {
-        if self.domain.borrow().upgrade().is_some() {
-            if let Some(factory) = self.factory.borrow().as_ref().and_then(|weak| weak.upgrade().unwrap()) {
-                assert_eq!(factory.query::<IRenderEncoderAbi>().unwrap_err(), neocogi_com_sdk::NC_E_NOINTERFACE);
+        if self.account.borrow().upgrade().is_some() {
+            if let Some(surface) = self.surface.borrow().as_ref().and_then(|weak| weak.upgrade().unwrap()) {
+                assert_eq!(surface.query::<IRenderEncoderAbi>().unwrap_err(), neocogi_com_sdk::NC_E_NOINTERFACE);
             }
             self.calls.set(self.calls.get() + 1);
         }
@@ -308,10 +277,10 @@ struct ReportProxy {
 impl Drop for ReportProxy {
     fn drop(&mut self) {
         self.probe.call();
-        if let Some(domain) = self.probe.domain.borrow().upgrade() {
-            self.probe.release_bytes.set(domain.account.live_bytes());
-            if matches!(self.probe.fault, Fault::CloseRelease) {
-                self.probe.controller.borrow_mut().as_mut().unwrap().close().into_result().unwrap();
+        if let Some(account) = self.probe.account.borrow().upgrade() {
+            self.probe.release_bytes.set(account.live_bytes());
+            if matches!(self.probe.fault, Fault::ReleaseReport) {
+                drop(self.probe.released_surface.borrow_mut().take());
             }
         }
     }
@@ -378,8 +347,8 @@ impl IShaderCompilation for ReportProxy {
             if matches!(self.probe.fault, Fault::MissingCode) {
                 return Err(NC_E_INVALID_ARG);
             }
-            if matches!(self.probe.fault, Fault::CloseGetter) && self.probe.domain.borrow().upgrade().is_some() {
-                self.probe.controller.borrow_mut().as_mut().unwrap().close().into_result().unwrap();
+            if matches!(self.probe.fault, Fault::ReleaseGetter) && self.probe.account.borrow().upgrade().is_some() {
+                drop(self.probe.released_surface.borrow_mut().take());
             }
             if matches!(self.probe.fault, Fault::Binary) {
                 use neocogi_com_sdk::ComBytesExt;
@@ -389,7 +358,7 @@ impl IShaderCompilation for ReportProxy {
             let bytes = self.inner.code().into_result()?;
             if matches!(
                 self.probe.fault,
-                Fault::CloseExport | Fault::HugeLength | Fault::ChangingLength | Fault::CopyError
+                Fault::ReleaseExport | Fault::HugeLength | Fault::ChangingLength | Fault::CopyError
             ) {
                 Ok(ExportProbe::create(bytes, self.probe.clone()))
             } else {
@@ -424,35 +393,38 @@ impl IShaderCompilation for ReportProxy {
         self.inner.sampled_textures()
     }
 }
-/// Publishes the fixture's weak domain only after construction has finished.
-fn fixture(target: ShaderTarget, fault: Fault, limit: u64) -> (Fixture, ComArc<IRenderResourcesAbi>, Rc<Probe>) {
+/// The callback gets access to actual device charges after construction.
+fn fixture(target: ShaderTarget, fault: Fault, limit: u64) -> (Fixture, ComArc<IRenderSurfaceAbi>, Rc<Probe>) {
     let probe = Rc::new(Probe {
-        domain: RefCell::new(Weak::new()),
-        controller: RefCell::new(None),
+        account: RefCell::new(Weak::new()),
+        released_surface: RefCell::new(None),
         fault,
-        factory: RefCell::new(None),
+        surface: RefCell::new(None),
         calls: Cell::new(0),
         links: Cell::new(0),
         release_bytes: Cell::new(0),
     });
     let inner = ComArc::new(crate::render::compiler::CompilerObject::new(target).unwrap());
     let root = ComArc::new(CompilerProxy { inner, probe: probe.clone() });
-    let mut device = crate::gpu::testing::device_with_target(root, target);
-    let domain = device
-        .group(
-            RenderGroupLimits { live_bytes: limit, ..Default::default() },
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
-    let factory = domain.resources().into_result().unwrap();
-    *probe.factory.borrow_mut() = Some(factory.downgrade());
-    *probe.domain.borrow_mut() = Rc::downgrade(&device.domain(factory.as_com_ref()).unwrap());
-    *probe.controller.borrow_mut() = Some(domain);
-    (device, factory, probe)
+    let mut device = Fixture::with_compiler_and_budget(
+        crate::gpu::testing::Core::with_target(target),
+        root,
+        RenderBudget {
+            live_bytes: limit,
+            transfer_bytes: 0,
+            feedback_bytes: 0,
+            ..Default::default()
+        },
+    );
+    let surface = device.framebuffer().unwrap();
+    *probe.surface.borrow_mut() = Some(surface.downgrade());
+    *probe.account.borrow_mut() = Rc::downgrade(&device.account().unwrap());
+    *probe.released_surface.borrow_mut() = Some(surface.clone());
+    (device, surface, probe)
 }
-/// Every failure rolls back bytes/owners, and late closure is checked after Release.
+/// Every failure rolls back both charges after releasing provider objects.
 #[test]
-fn transfer_failures_reentry_and_release_close_are_atomic() {
+fn transfer_failures_and_reentry_are_atomic() {
     for (fault, expected) in [
         (Fault::MissingCode, NC_E_INVALID_ARG),
         (Fault::Binary, NC_E_INVALID_ARG),
@@ -474,11 +446,9 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::HeaderTag, neocogi_com_sdk::NC_E_INVALID_TAG),
         (Fault::ChangedStage, NC_E_INVALID_ARG),
         (Fault::ChangedTarget, NC_E_INVALID_ARG),
-        (Fault::CloseGetter, NC_E_DROPPED),
         (Fault::HugeProgram, NC_E_OUT_OF_RANGE),
         (Fault::ChangedProgram, NC_E_INVALID_ARG),
         (Fault::MissingProgram, RENDER_E_UNSUPPORTED),
-        (Fault::CloseExport, NC_E_DROPPED),
         (Fault::HugeLength, NC_E_OUT_OF_RANGE),
         (Fault::ChangingLength, NC_E_INVALID_ARG),
         (Fault::CopyError, NC_E_INVALID_ARG),
@@ -500,24 +470,35 @@ fn transfer_failures_reentry_and_release_close_are_atomic() {
         (Fault::DuplicateLocation, NC_E_INVALID_ARG),
         (Fault::LocationDirection, NC_E_INVALID_ARG),
     ] {
-        let (mut device, factory, probe) = fixture(ShaderTarget::SpirV, fault, 8 * 1024 * 1024);
+        let (mut device, _surface, probe) = fixture(ShaderTarget::SpirV, fault, 8 * 1024 * 1024);
         let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
         assert_eq!(
             device
-                .create_shader(
-                    factory.as_com_ref(),
-                    GpuShaderStage::Vertex,
-                    source.as_com_ref(),
-                    NcCopyFromBufferOffset::new(0, b"vs")
-                )
+                .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
                 .map_err(|error| error.status)
                 .err(),
             Some(expected)
         );
-        assert_eq!(probe.domain.borrow().upgrade().unwrap().account.live_bytes(), 0);
+        assert_eq!(probe.account.borrow().upgrade().unwrap().live_bytes(), 0);
         assert!(probe.calls.get() >= 3);
         assert!(probe.release_bytes.get() > 0);
         assert!(device.tables().shaders.entries.is_empty());
+    }
+}
+/// Valid shader exports stay valid across a callback that drops the final surface reference.
+#[test]
+fn shader_creation_survives_surface_release() {
+    for fault in [Fault::ReleaseGetter, Fault::ReleaseExport] {
+        let (mut device, surface, probe) = fixture(ShaderTarget::SpirV, fault, 8 * 1024 * 1024);
+        drop(surface);
+        let data = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
+        let shader = device
+            .create_shader(GpuShaderStage::Vertex, data.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+            .unwrap();
+        assert!(probe.released_surface.borrow().is_none());
+        assert!(device.live_bytes().unwrap() > 0);
+        drop(shader);
+        assert_eq!(device.live_bytes().unwrap(), 0);
     }
 }
 /// A successful provider can exceed receiving-copy headroom; its foreign payload
@@ -529,18 +510,14 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
         "(set n (% n 3)) ".repeat(3000)
     );
     for (target, input) in [(ShaderTarget::SpirV, SOURCE), (ShaderTarget::Wgsl, large.as_str())] {
-        let (mut device, factory, probe) = fixture(target, Fault::None, 8 * 1024 * 1024);
+        let (mut device, _surface, probe) = fixture(target, Fault::None, 8 * 1024 * 1024);
         let source = crate::gpu::source::Bytes::source(input.as_bytes().to_vec());
         let shader = device
-            .create_shader(
-                factory.as_com_ref(),
-                GpuShaderStage::Vertex,
-                source.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, b"vs"),
-            )
+            .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap();
-        let group = device.domain(factory.as_com_ref()).unwrap();
-        let current = device.tables().shader(&group, shader.as_com_ref()).unwrap();
+        let account = device.account().unwrap();
+        let core = device.core();
+        let current = device.tables().shader(&core, shader.as_com_ref()).unwrap();
         let p = current.artifact.byte_len() as u64;
         if target == ShaderTarget::Wgsl {
             assert!(p > 1024 * 1024);
@@ -549,67 +526,47 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
             let rows = u64::from(current.compilation.report.header().into_result().unwrap().program_bytes);
             assert!(rows > 0);
             assert_eq!(probe.release_bytes.get(), 0);
-            assert_eq!(group.account.live_bytes(), 2 * p + rows);
+            assert_eq!(account.live_bytes(), 2 * p + rows);
             rows
         };
         drop(current);
         drop(shader);
-        assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert_eq!(device.live_bytes().unwrap(), 0);
         assert_eq!(probe.release_bytes.get(), 2 * p + rows);
         drop(probe);
-        let (mut device, factory, probe) = fixture(target, Fault::None, p * 2 + rows - 1);
+        let (mut device, _surface, probe) = fixture(target, Fault::None, p * 2 + rows - 1);
         assert_eq!(
             device
-                .create_shader(
-                    factory.as_com_ref(),
-                    GpuShaderStage::Vertex,
-                    source.as_com_ref(),
-                    NcCopyFromBufferOffset::new(0, b"vs")
-                )
+                .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
                 .map_err(|error| error.status)
                 .err(),
             Some(NC_E_OUT_OF_RANGE)
         );
         assert_eq!(probe.release_bytes.get(), p + rows);
-        assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+        assert_eq!(device.live_bytes().unwrap(), 0);
         assert!(device.tables().shaders.entries.is_empty());
     }
 }
 /// Failure text remains owned after success, another failure, and final device destruction.
 #[test]
 fn shader_errors_outlive_success_and_device_destruction() {
-    let (mut device, factory, _probe) = fixture(ShaderTarget::SpirV, Fault::None, 8 * 1024 * 1024);
+    let (mut device, surface, _probe) = fixture(ShaderTarget::SpirV, Fault::None, 8 * 1024 * 1024);
     let bad = crate::gpu::source::Bytes::source(b"invalid S-expression".to_vec());
     let error = device
-        .create_shader(
-            factory.as_com_ref(),
-            GpuShaderStage::Vertex,
-            bad.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, bad.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap_err();
     assert_eq!(error.status, NC_E_INVALID_ARG);
     assert!(error.message.contains("invalid"));
     let good = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
     drop(
         device
-            .create_shader(
-                factory.as_com_ref(),
-                GpuShaderStage::Vertex,
-                good.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, b"vs"),
-            )
+            .create_shader(GpuShaderStage::Vertex, good.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap(),
     );
     let second = device
-        .create_shader(
-            factory.as_com_ref(),
-            GpuShaderStage::Vertex,
-            good.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"missing"),
-        )
+        .create_shader(GpuShaderStage::Vertex, good.as_com_ref(), NcCopyFromBufferOffset::new(0, b"missing"))
         .unwrap_err();
-    drop((factory, device));
+    drop((surface, device));
     assert!(error.message.contains("invalid"));
     assert!(!second.message.is_empty());
 }
@@ -618,15 +575,10 @@ fn shader_errors_outlive_success_and_device_destruction() {
 #[test]
 fn failed_diagnostic_exports_preserve_compilation_status() {
     for fault in [Fault::Diagnostic, Fault::LongDiagnostic] {
-        let (mut device, factory, _probe) = fixture(ShaderTarget::SpirV, fault, 8 * 1024 * 1024);
+        let (mut device, _surface, _probe) = fixture(ShaderTarget::SpirV, fault, 8 * 1024 * 1024);
         let bad = crate::gpu::source::Bytes::source(b"invalid S-expression".to_vec());
         let error = device
-            .create_shader(
-                factory.as_com_ref(),
-                GpuShaderStage::Vertex,
-                bad.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, b"vs"),
-            )
+            .create_shader(GpuShaderStage::Vertex, bad.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap_err();
         assert_eq!(error.status, NC_E_INVALID_ARG);
         assert!(error.message.contains("error text unavailable"));
@@ -639,7 +591,7 @@ fn failed_diagnostic_exports_preserve_compilation_status() {
 struct ExportProbe {
     /// Real independently owned immutable bytes.
     inner: ComArc<INcBytesAbi>,
-    /// Destructor/reentry observations; contains only weak domain/factory links.
+    /// Destructor/reentry observations; contains a weak account and a releasable surface.
     probe: Rc<Probe>,
     /// Length becomes inconsistent only after an otherwise complete copy.
     copied: Cell<bool>,
@@ -667,10 +619,10 @@ impl ExportProbe {
 impl Drop for ExportProbe {
     fn drop(&mut self) {
         self.probe.call();
-        if let Some(domain) = self.probe.domain.borrow().upgrade() {
-            self.probe.release_bytes.set(domain.account.live_bytes());
-            if matches!(self.probe.fault, Fault::CloseExport) {
-                self.probe.controller.borrow_mut().as_mut().unwrap().close().into_result().unwrap();
+        if let Some(account) = self.probe.account.borrow().upgrade() {
+            self.probe.release_bytes.set(account.live_bytes());
+            if matches!(self.probe.fault, Fault::ReleaseExport) {
+                drop(self.probe.released_surface.borrow_mut().take());
             }
         }
     }
@@ -801,55 +753,45 @@ fn import_checks_each_location_qualifier() {
     use ShaderQualifier as Q;
     for scalar in [ShaderScalar::Float32, ShaderScalar::Uint32, ShaderScalar::Sint32] {
         for qualifier in [Q::Flat, Q::PerspectiveCenter, Q::PerspectiveCentroid] {
-            let (mut device, factory, _) = fixture(ShaderTarget::SpirV, Fault::Qualifier(scalar, qualifier), 8 * 1024 * 1024);
+            let (mut device, _surface, _) = fixture(ShaderTarget::SpirV, Fault::Qualifier(scalar, qualifier), 8 * 1024 * 1024);
             let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
-            let result = device.create_shader(
-                factory.as_com_ref(),
-                GpuShaderStage::Vertex,
-                source.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, b"vs"),
-            );
+            let result = device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"));
             if scalar != ShaderScalar::Float32 && qualifier != Q::Flat {
                 assert_eq!(result.unwrap_err().status, NC_E_INVALID_ARG);
             } else {
                 let shader = result.unwrap();
-                let snapshot = device.shader_snapshot(factory.as_com_ref(), shader.as_com_ref()).unwrap();
+                let snapshot = device.shader_snapshot(shader.as_com_ref()).unwrap();
                 assert_eq!(snapshot.artifact.inputs[0].qualifier, qualifier);
             }
-            assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+            assert_eq!(device.live_bytes().unwrap(), 0);
         }
     }
 }
 
-/// The final compiler Release can close the group. No driver-only
-/// receipt may retain that report or observe a stale shader registration.
+/// Only shader versions keep the compilation report. Final release may drop a surface.
 #[test]
 fn compilation_report_lives_until_the_last_shader_version_owner() {
-    let (mut device, factory, probe) = fixture(ShaderTarget::SpirV, Fault::CloseRelease, 8 * 1024 * 1024);
-    let group = device.domain(factory.as_com_ref()).unwrap();
+    let (mut device, _surface, probe) = fixture(ShaderTarget::SpirV, Fault::ReleaseReport, 8 * 1024 * 1024);
+    let account = device.account().unwrap();
+    let core = device.core();
     let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
     let shader = device
-        .create_shader(
-            factory.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
-    let version = device.tables().shader(&group, shader.as_com_ref()).unwrap();
-    let retained = group.account.live_bytes();
+    let version = device.tables().shader(&core, shader.as_com_ref()).unwrap();
+    let retained = account.live_bytes();
     let code = version.artifact.byte_len() as u64;
     let receipt = version.receipt();
     drop(shader);
     assert!(device.tables().shaders.entries.is_empty());
     assert_eq!(probe.release_bytes.get(), 0);
-    assert_eq!(group.account.live_bytes(), retained);
-    assert!(group.ensure_open().is_ok());
+    assert_eq!(account.live_bytes(), retained);
+    assert!(probe.released_surface.borrow().is_some());
     drop(version);
     assert_eq!(probe.release_bytes.get(), retained);
-    assert_eq!(group.ensure_open(), Err(NC_E_DROPPED));
-    assert_eq!(group.account.live_bytes(), code);
+    assert!(probe.released_surface.borrow().is_none());
+    assert_eq!(account.live_bytes(), code);
     drop(receipt);
-    assert_eq!(group.account.live_bytes(), 0);
+    assert_eq!(account.live_bytes(), 0);
 }
 mod link;

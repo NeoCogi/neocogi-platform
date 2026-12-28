@@ -58,7 +58,12 @@ pub struct NativeProbe {
 
 /// Construct the direct built-in device. A foreign plugin cannot supply this result.
 pub fn window(title: &str, size: Size) -> Result<NativeWindow, RenderError> {
-    let mut native = PlatformObject::new().window(title, size)?;
+    window_with_budget(title, size, RenderBudget::default())
+}
+
+/// Construct the observed window with explicit application limits on this device.
+pub fn window_with_budget(title: &str, size: Size, budget: RenderBudget) -> Result<NativeWindow, RenderError> {
+    let mut native = PlatformObject::new().window_with_budget(title, size, budget)?;
     // SAFETY: the direct platform constructs the selected NativeDevice in this library.
     let probe = unsafe { NativeProbe::observe(&mut native.device) };
     Ok(NativeWindow { window: ComBox::try_new(native)?, probe })
@@ -99,8 +104,8 @@ impl NativeProbe {
         self.core.strong_count() > 0
     }
     /// Count storage still retained by live versions.
-    pub fn live_bytes(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, resources: ComRef<'_, IRenderResourcesAbi>) -> Result<u64, NcStatus> {
-        self.local(device)?.live_bytes(resources)
+    pub fn live_bytes(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) -> Result<u64, NcStatus> {
+        self.local(device)?.live_bytes()
     }
     /// Observe a particular image registration.
     pub fn contains_image(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, key: usize) -> bool {

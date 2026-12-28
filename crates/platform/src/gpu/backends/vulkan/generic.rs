@@ -487,7 +487,7 @@ macro_rules! notifying {
     };
 }
 
-/// Raw device/instance ownership is independent of presentation, caches and resource groups.
+/// Raw device/instance ownership is independent of presentation, caches and application registrations.
 pub struct Core {
     /// A native device-loss observation permanently invalidates every old slot.
     lost: Cell<bool>,
@@ -710,7 +710,7 @@ impl Drop for Memory {
     }
 }
 
-/// Shared native sampler owner enforces the physical count independently of group quotas.
+/// Shared native sampler owner enforces the physical count independently of device quotas.
 pub(in crate::gpu::backends::vulkan) struct NativeSampler {
     /// Cache-free device remains live for destruction.
     core: Rc<Core>,
@@ -1059,7 +1059,7 @@ impl Drop for Image {
 
 /// Sender-free image packet shares raw storage without retaining a source version or public image.
 pub struct TextureAllocation {
-    /// Canonical host encoding for snapshots and immutable group imports.
+    /// Canonical host encoding for snapshots and immutable imports.
     format: GpuTextureFormat,
     /// Shared raw image owner contains neither a sender nor a logical source.
     pub(in crate::gpu::backends::vulkan) native: Rc<Image>,
@@ -1380,7 +1380,7 @@ struct Transfer {
     /// blocks another compatible executor from refreshing the same staging or
     /// destination while submission/completion remains uncertain.
     _published: Option<Rc<Texture>>,
-    /// Generic allocations retain accounting; ordinary native images have no group charge.
+    /// Generic allocations retain accounting; ordinary native images have no application charge.
     _receipt: Option<BackingCharge>,
     /// Original block capacity follows a failed preparatory upload through uncertain completion.
     _capacity: Vec<CommandCharge>,
@@ -1405,7 +1405,7 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
     retired_tx: Sender<Retirement>,
     /// Drained after completion, failures, maintenance and shutdown, never owned by Core.
     retired_rx: Receiver<Retirement>,
-    /// Native completion retains private backing/receipts without retaining resource group authority.
+    /// Native completion retains private backing/receipts without retaining application registrations.
     submitted: Vec<Submitted>,
     /// Descriptor capacity follows the same final-owner and completion boundary as buffers.
     pools: DescriptorPools,

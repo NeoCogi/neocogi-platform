@@ -73,26 +73,13 @@ impl IRenderHost for Device {
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn create_group(
-        &mut self,
-        _limits: RenderGroupLimits,
-        _surface: ComRef<'_, IRenderSurfaceAbi>,
-        _permissions: RenderGroupPermissions,
-    ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
+    fn render_budget(&self) -> ComResult<RenderBudget, NcStatus> {
+        ComResult::Ok(RenderBudget::default())
+    }
+    fn import_texture_result(&mut self, _image: ComRef<'_, ITextureAbi>) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn import_texture_result(
-        &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
-        _image: ComRef<'_, ITextureAbi>,
-    ) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn prepare_texture_result(
-        &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
-        _texture: ComRef<'_, IGpuTextureAbi>,
-    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn prepare_texture_result(&mut self, _texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
@@ -103,17 +90,11 @@ impl IRenderEncoder for Device {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
         ComResult::Err(RENDER_E_UNSUPPORTED)
     }
-    fn create_buffer(
-        &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
-        _desc: GpuBufferDesc,
-        _initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>,
-    ) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn create_buffer(&mut self, _desc: GpuBufferDesc, _initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_texture(
         &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
         _desc: GpuTextureDesc,
         _initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
@@ -131,12 +112,11 @@ impl IRenderEncoder for Device {
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn create_sampler(&mut self, _resources: ComRef<'_, IRenderResourcesAbi>, _desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
+    fn create_sampler(&mut self, _desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_shader_result(
         &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
         _stage: GpuShaderStage,
         _code: ComRef<'_, IGpuDataSourceAbi>,
         _entry: NcCopyFromBufferOffset<'_, u8>,
@@ -145,7 +125,7 @@ impl IRenderEncoder for Device {
     }
     fn create_pipeline(
         &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
+        _surface: ComRef<'_, IRenderSurfaceAbi>,
         _desc: ComRef<'_, IGpuPipelineSourceAbi>,
         _vertex: ComRef<'_, IGpuShaderAbi>,
         _fragment: ComRef<'_, IGpuShaderAbi>,
@@ -182,8 +162,8 @@ impl IRenderEncoder for Device {
     fn begin_view(
         &mut self,
         _frame: ComMut<'_, IRenderRecordingFrameAbi>,
+        _surface: ComRef<'_, IRenderSurfaceAbi>,
         _root: RenderViewRoot,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -245,7 +225,6 @@ impl IRenderEncoder for Device {
     }
     fn create_geometry(
         &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
         _primitive: GpuPrimitiveState,
         _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -270,7 +249,6 @@ impl IRenderEncoder for Device {
     }
     fn create_indexed_geometry_u8(
         &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
         _primitive: GpuPrimitiveState,
         _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -297,7 +275,6 @@ impl IRenderEncoder for Device {
     }
     fn create_indexed_geometry_u16(
         &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
         _primitive: GpuPrimitiveState,
         _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -324,7 +301,6 @@ impl IRenderEncoder for Device {
     }
     fn create_indexed_geometry_u32(
         &mut self,
-        _resources: ComRef<'_, IRenderResourcesAbi>,
         _primitive: GpuPrimitiveState,
         _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,

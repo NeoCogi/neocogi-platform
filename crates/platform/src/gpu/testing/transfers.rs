@@ -1,6 +1,6 @@
 //! Retain three different pitched readbacks while rotating the same texture.
 use crate::gpu::abi::*;
-use neocogi_com_sdk::{ComArc, ComBox, ComOption, NcCopyFromBufferOffset, NcOutputBuffer, NC_OK};
+use neocogi_com_sdk::{ComBox, ComOption, NcCopyFromBufferOffset, NcOutputBuffer, NC_OK};
 
 /// Queue positions for one revision. The handles outlive their resources.
 pub(crate) struct Revision {
@@ -29,20 +29,20 @@ impl Revision {
 
 /// Three unpolled transfers through the same two-layer array. No CPU
 /// mapping of the device texture can supply the expected result.
-pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>, resources: &ComArc<IRenderResourcesAbi>) -> [Revision; 3] {
+pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
     let desc = GpuTextureDesc {
         dimension: GpuTextureDimension::D2Array,
         depth_or_layers: 2,
         usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
         ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::R8Unorm, GpuBufferUpdate::Device)
     };
-    let mut image = device.create_texture(resources.as_com_ref(), desc, ComOption::None).into_result().unwrap();
+    let mut image = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let buffer = GpuBufferDesc {
         usage: GpuBufferUsage::COPY_SRC,
         byte_len: 8,
         update: GpuBufferUpdate::Streamed,
     };
-    let mut src = device.create_buffer(resources.as_com_ref(), buffer, ComOption::None).into_result().unwrap();
+    let mut src = device.create_buffer(buffer, ComOption::None).into_result().unwrap();
     let region = GpuTextureRegion {
         mip: 0,
         x: 0,

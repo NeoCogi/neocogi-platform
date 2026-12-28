@@ -285,6 +285,18 @@ fn pre_geometry_platform_is_rejected_before_root_acquisition() {
     );
 }
 
+/// This provider uses group-based resource creation and the old window vtable.
+/// Binding must fail before a caller could pass a budget to that vtable.
+#[test]
+#[ignore = "set NEOCOGI_PRE_BUDGET_DYLIB to the trusted Vulkan library built from ef99176"]
+fn pre_budget_platform_is_rejected_before_root_acquisition() {
+    reject_old_renderer(
+        "pre_budget_platform_is_rejected_before_root_acquisition",
+        "NEOCOGI_PRE_BUDGET_DYLIB",
+        "neocogi.platform.vulkan",
+    );
+}
+
 /// Give each incompatible module a fresh runtime. Do not acquire its root.
 fn reject_old_renderer(test: &str, variable: &str, plugin_name: &str) {
     const CHILD: &str = "NEOCOGI_OLD_RENDERER_CHILD";

@@ -44,7 +44,7 @@ pub fn run(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<(), Render
 }
 
 /// Draws into an existing window using the same public COM path for linked and shared-library assembly.
-/// The caller retains application bootstrap ownership; this function owns the resource group and sealed work.
+/// The caller retains application bootstrap ownership; this function owns the surface and sealed work.
 /// Query physical pixels before each recording, using that one value for both view bounds and submission.
 /// Zero dimensions suspend the loop without counting a frame. Negative dimensions are invalid.
 /// Close ends the run successfully with the number of accepted submissions.
@@ -52,26 +52,12 @@ pub fn render_frames(mut window: ComBox<IPlatformWindowAbi>, frames: u32) -> Res
     use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
     let mut device = window.device().into_result()?;
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-    let domain = device
-        .create_group(RenderGroupLimits::default(), surface.as_com_ref(), RenderGroupPermissions::default())
-        .into_result()?;
-    let resources = domain.resources().into_result()?;
     let source = Bytes::source(neocogi_platform_examples::shaders::TRIANGLE.as_bytes().to_vec());
-    let vertex = device.create_shader(
-        resources.as_com_ref(),
-        GpuShaderStage::Vertex,
-        source.as_com_ref(),
-        NcCopyFromBufferOffset::new(0, b"vs"),
-    )?;
-    let fragment = device.create_shader(
-        resources.as_com_ref(),
-        GpuShaderStage::Fragment,
-        source.as_com_ref(),
-        NcCopyFromBufferOffset::new(0, b"fs"),
-    )?;
+    let vertex = device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
+    let fragment = device.create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
     let description = PipelineDesc::default().source()?;
     let pipeline = device
-        .create_pipeline(resources.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+        .create_pipeline(surface.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
         .into_result()?;
     let input: ComArc<IInputSinkAbi> = ComArc::try_new(Input {})?;
     let mut rendered = 0;
@@ -105,8 +91,9 @@ pub fn render_frames(mut window: ComBox<IPlatformWindowAbi>, frames: u32) -> Res
             height: size.height,
         };
         let mut view = device
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: bounds, target: bounds }, resources.as_com_ref())
+            .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
             .into_result()?;
+        device.clear_depth(view.as_com_mut(), 1.0).into_result()?;
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
         device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
         device.end_view(view.as_com_mut()).into_result()?;

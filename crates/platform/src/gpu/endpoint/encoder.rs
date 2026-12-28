@@ -13,20 +13,13 @@ use neocogi_com_sdk::{ComOption, ComMut, NcCopyFromBufferOffset, NcOutputWriter,
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Encoder calls return a status. Keep the owned diagnostic on host operations only.
     #[inline(never)]
-    fn select_storage(&mut self, group: &ResourceGroup<B>) -> Result<(), NcStatus> {
-        self.select_resource_storage(group).map_err(|e| e.status)
-    }
-
-    /// A dropped registration can enqueue its final native byte receipt.
-    /// Drain completed owners before testing the next creation against quota.
-    fn reclaim_for_buffer(&mut self, group: &ResourceGroup<B>) -> Result<(), NcStatus> {
-        self.collect_storage()?;
-        group.ensure_open()
+    fn select_storage(&mut self) -> Result<(), NcStatus> {
+        self.select_resource_storage().map_err(|e| e.status)
     }
 
     /// No public registration exists while the physical slots are reserved.
     /// The caller drops every provisional owner before draining on failure.
-    fn reserve_slots(&mut self, group: &ResourceGroup<B>, slots: &[Rc<BufferVersion<B>>]) -> Result<(), NcStatus> {
+    fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>]) -> Result<(), NcStatus> {
         for slot in slots {
             #[cfg(not(all(test, feature = "glow", target_os = "linux")))]
             let result = self.driver.reserve_buffer(slot);
@@ -34,36 +27,31 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let result = match self.next_reservation.take() {
                 None => self.driver.reserve_buffer(slot),
                 Some(ReservationTest::Fail) => Err("injected buffer reservation failure".into()),
-                Some(ReservationTest::CloseAfterSuccess(mut controller)) => self.driver.reserve_buffer(slot).map(|()| {
-                    controller.close().into_result().unwrap();
-                }),
             };
-            // A native context provider may have abandoned recording or
-            // closed the group. Never start another allocation in that case.
+            // A context provider can abandon the current recording during selection.
             self.render.discard_dropped_frame();
             result.map_err(|_| RENDER_E_BACKEND)?;
-            group.ensure_open()?;
         }
         Ok(())
     }
 
     /// Authorize storage before allocating or reading data. The final check
     /// follows the last source callback and precedes registration of any bytes.
-    fn allocate_buffer(
+    pub(super) fn allocate_buffer(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
+        account: &Rc<Account>,
         desc: GpuBufferDesc,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         self.render.discard_dropped_frame();
-        let group = self.resources.resource_group(resources)?;
         desc.checked_len()?;
-        self.select_storage(&group)?;
-        self.reclaim_for_buffer(&group)?;
+        self.select_storage()?;
+        self.collect_storage()?;
         // A failed source read skips the second storage selection.
-        let buffer = BufferObject::create(&group, self.resources.content_key()?, desc, source).inspect_err(|_| self.render.discard_dropped_frame())?;
+        let buffer = BufferObject::create(self.driver.core_ref(), account, self.resources.content_key()?, desc, source)
+            .inspect_err(|_| self.render.discard_dropped_frame())?;
         if source.is_some() {
-            self.select_storage(&group)?;
+            self.select_storage()?;
         }
         self.reserve_and_register_buffer(buffer)
     }
@@ -73,20 +61,17 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// so failure releases it before collection drains native byte receipts.
     pub(super) fn reserve_and_register_buffer(&mut self, buffer: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         (|| {
-            buffer.domain.ensure_open()?;
-            self.reserve_slots(&buffer.domain, buffer.slots())?;
+            self.reserve_slots(buffer.slots())?;
             self.resources.register_buffer(self.identity.clone(), buffer)
         })()
         .inspect_err(|_| self.collect())
     }
 
-    /// The first lookup retains only group settings. A provider can drop
-    /// the frame holding the last busy slot, or close the group itself.
+    /// Check the public registration before asking a provider to select storage.
     fn check_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>) -> Result<(), NcStatus> {
         self.render.discard_dropped_frame();
-        let group = self.resources.buffer(buffer)?.domain.clone();
-        self.select_storage(&group)?;
-        group.ensure_open()
+        self.resources.buffer(buffer)?;
+        self.select_storage()
     }
 
     /// Restrict closures to local validation and recording. Provider calls
@@ -110,33 +95,38 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// The only observable geometry is fully initialized and registered.
     fn make_geometry(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
         primitive: GpuPrimitiveState,
-        inputs: VertexInputs<'_>,
+        inputs: VertexBuffers<'_>,
         streams: [GpuVertexStreamInfo; 16],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         indices: Option<(GpuBufferUpdate, u64, IndexData<'_>)>,
     ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
         self.render.discard_dropped_frame();
         // All widths enter the same cleanup path before rejecting an offset.
-        // Retain the original index-offset error precedence over group lookup.
         let indices = match indices {
             None => None,
             Some((update, 0, data)) => Some((update, data)),
             Some(_) => return Err(NC_E_INVALID_ARG),
         };
-        let group = self.resources.resource_group(resources)?;
         if ranges.offset() != 0 {
             return Err(NC_E_INVALID_ARG);
         }
-        self.select_storage(&group)?;
-        self.reclaim_for_buffer(&group)?;
+        self.select_storage()?;
+        self.collect_storage()?;
         if inputs.iter().skip(self.limits.streams as usize).any(Option::is_some) {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let geometry = Geometry::new(&mut self.resources, group, primitive, inputs, streams, ranges.as_slice(), indices)?;
+        let geometry = Geometry::new(
+            &mut self.resources,
+            self.driver.core_ref(),
+            &self.account,
+            primitive,
+            VertexInputs { buffers: inputs, spans: streams },
+            ranges.as_slice(),
+            indices,
+        )?;
         (|| {
-            self.reserve_slots(&geometry.domain, geometry.index_slots())?;
+            self.reserve_slots(geometry.index_slots())?;
             self.resources.register_geometry(self.identity.clone(), geometry)
         })()
         .inspect_err(|_| {
@@ -144,49 +134,45 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         })
     }
 
-    /// Recheck group authority after selecting the owning context, as for buffer metadata.
+    /// Revalidate the live registration after selecting the owning context.
     fn geometry(&mut self, handle: ComRef<'_, IGpuGeometryAbi>) -> Result<&Geometry<B>, NcStatus> {
-        let group = self.resources.geometries.get(handle)?.domain.clone();
-        self.select_storage(&group)?;
-        group.ensure_open()?;
+        self.resources.geometries.get(handle)?;
+        self.select_storage()?;
         self.resources.geometries.get(handle)
     }
 
     /// Never hold a mutable storage borrow across the selection callback.
     fn update_indices(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
         self.render.discard_dropped_frame();
-        let group = self.resources.geometries.get(geometry)?.domain.clone();
-        self.select_storage(&group)?;
+        self.resources.geometries.get(geometry)?;
+        self.select_storage()?;
         self.resources.geometries.get_mut(geometry)?.update_indices(first, data)
     }
 
     /// Count the attempt exactly once, select storage, then revalidate
     /// the frame and resolve all weak bindings before appending a command.
     fn record_draw(&mut self, view: &ViewKey, request: DrawRequest<'_>) -> Result<(), NcStatus> {
-        let group = self.render.command(view, |work, r| {
+        self.render.command(view, |work, r| {
             // A bad range or owner still consumes a draw attempt. Never
             // charge an untrusted count or let cancellation erase that debit.
             let (count, instances) = match &request {
                 DrawRequest::Procedural { count, instances, .. } => (Ok(*count), *instances),
                 DrawRequest::Geometry { geometry, range_index, instances } => {
-                    let count = self.resources.geometries.get(*geometry).and_then(|mesh| {
-                        same_domain(&r.domain, &mesh.domain)?;
-                        mesh.count(*range_index)
-                    });
+                    let count = self.resources.geometries.get(*geometry).and_then(|mesh| mesh.count(*range_index));
                     (count, *instances)
                 }
             };
             r.charge(work, u64::from(count.unwrap_or(0)) * u64::from(instances.max(1)))?;
             count?;
-            Ok(r.domain.clone())
+            Ok(())
         })?;
-        let result = self.check_group_and_storage(&group);
+        let result = self.check_storage();
         if let Err(error) = result {
             self.render.reject_draw(view, error.status);
             return Err(error.status);
         }
         // Storage selection can release handles. Run destructors before
-        // the final frame, permission and binding checks. A destructor
+        // the final frame and binding checks. A destructor
         // can also release a resource from a table already visited.
         while self.resources.has_dropped_resources() {
             if let Err(error) = self.reclaim_recording() {
@@ -196,93 +182,25 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         self.render.command(view, |work, r| r.draw(&mut self.resources, request, work))
     }
-}
-
-impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
-    fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
-        capabilities::export(self.limits, self.sampled_formats.clone()).into()
-    }
-    fn create_buffer(
-        &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-        desc: GpuBufferDesc,
-        initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>,
-    ) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
-        self.allocate_buffer(resources, desc, initial_data.into()).into()
-    }
-    fn create_texture(
-        &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-        desc: GpuTextureDesc,
-        initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>,
-    ) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let domain = self.resources.resource_group(resources)?;
-            let source = Option::from(initial_data);
-            let len = crate::gpu::resource::texture_bytes(desc, source.is_some())?;
-            capabilities::check_texture_extent(&self.limits, desc)?;
-            if !self.sampled_formats.supports(desc) {
-                return Err(RENDER_E_UNSUPPORTED);
-            }
-            self.select_storage(&domain)?;
-            self.collect_storage()?;
-            domain.ensure_open()?;
-            let value =
-                TextureObject::create(&domain, self.resources.content_key()?, desc, len, source).inspect_err(|_| self.render.discard_dropped_frame())?;
-            if source.is_some() {
-                self.select_storage(&domain)?;
-            }
-            self.resources.register_gpu_texture(self.identity.clone(), value)
-        })
-    }
-    fn texture_info(&mut self, texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<GpuTextureDesc, NcStatus> {
-        ComResult::from_fn(|| {
-            let group = self.resources.gpu_textures.get(texture)?.domain.clone();
-            self.select_storage(&group)?;
-            Ok(self.resources.gpu_textures.get(texture)?.texture()?.desc())
-        })
-    }
-    fn upload_texture(
-        &mut self,
-        texture: ComMut<'_, IGpuTextureAbi>,
-        region: GpuTextureRegion,
-        layout: GpuImageLayout,
-        data: ComRef<'_, IGpuDataSourceAbi>,
-    ) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            let handle = texture.as_com_ref();
-            let entry = self.resources.gpu_textures.get(handle)?;
-            let domain = entry.domain.clone();
-            let desc = entry.texture()?.desc();
-            self.select_storage(&domain)?;
-            let upload =
-                TextureUpload::read(&domain, desc, region, layout, data, || self.collect_storage()).inspect_err(|_| self.render.discard_dropped_frame())?;
-            self.select_storage(&domain)?;
-            self.collect_storage()?;
-            domain.ensure_open()?;
-            self.resources.gpu_textures.get_mut(handle)?.upload(upload)
-        })
-    }
-    fn create_sampler(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
+    /// Private blits and application samplers share the validated allocation path.
+    pub(super) fn sampler_for(&mut self, account: &Rc<Account>, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
-            let domain = self.resources.resource_group(resources)?;
             sampler_desc(desc)?;
-            let owner = domain.account.resource()?;
+            let owner = account.resource()?;
             let current = Rc::new(SamplerVersion {
                 core: self.driver.core_ref().clone(),
                 native: NativeSlot::default(),
                 desc,
-                _charge: Rc::new(domain.account.bytes(std::mem::size_of::<GpuSamplerDesc>())?),
+                _charge: Rc::new(account.bytes(std::mem::size_of::<GpuSamplerDesc>())?),
             });
-            self.resources
-                .register_sampler(self.identity.clone(), SamplerObject { domain, current, _owner: owner })
+            self.resources.register_sampler(self.identity.clone(), SamplerObject { current, _owner: owner })
         })
     }
-    fn create_shader_result(
+    /// Keep provider and imported program charges on the same selected budget.
+    pub(super) fn shader_for(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
+        account: &Rc<Account>,
         stage: GpuShaderStage,
         code: ComRef<'_, IGpuDataSourceAbi>,
         entry: NcCopyFromBufferOffset<'_, u8>,
@@ -290,7 +208,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         let source = code;
         let result = (|| -> Result<_, RenderError> {
             self.collect_storage()?;
-            let domain = self.resources.resource_group(resources)?;
             // Keep provider and consumer copies charged until their respective final releases.
             let imported = (|| -> Result<_, RenderError> {
                 if entry.offset() != 0 {
@@ -308,22 +225,20 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 expected[..entry.len()].copy_from_slice(entry);
                 let len = usize::try_from(source.byte_count().into_result()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
                 self.collect_storage()?;
-                domain.ensure_open()?;
                 if len == 0 || len > shader::MAX_SHADER_SOURCE_BYTES {
                     return Err(NC_E_OUT_OF_RANGE.into());
                 }
-                let owner = domain.account.resource()?;
-                let input_charge = domain.account.bytes(len)?;
+                let owner = account.resource()?;
+                let input_charge = account.bytes(len)?;
                 let mut bytes = zeroed(len)?;
-                read_bytes(Some(&domain), source, &mut bytes)?;
+                read_bytes(source, &mut bytes)?;
                 self.collect_storage()?;
-                domain.ensure_open()?;
-                let cap = (domain.account.remaining_bytes().min(shader::MAX_SHADER_ARTIFACT_BYTES as u64)) as usize;
-                let mut provider_charge = domain.account.bytes(cap)?;
+                let cap = (account.remaining_bytes().min(shader::MAX_SHADER_ARTIFACT_BYTES as u64)) as usize;
+                let mut provider_charge = account.bytes(cap)?;
                 // Declare both reservations before the report so failed
                 // imports release the provider before refunding its bytes.
                 let program_charge;
-                let target = B::shader_target(&domain.target.core);
+                let target = B::shader_target(self.driver.core_ref());
                 let result = self.compiler.compile_result(
                     neocogi_platform::render::abi::ShaderCompileRequest { stage, max_output_bytes: cap as u64 },
                     NcCopyFromBufferOffset::new(0, &bytes),
@@ -335,21 +250,20 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                 shader::check_compilation(&report)?;
                 let prepared = shader::PreparedShader::new(report, stage, target, &expected[..entry.len()], cap)?;
                 self.collect_storage()?;
-                domain.ensure_open()?;
                 provider_charge.shrink(prepared.byte_len())?;
                 {
                     let bytes = prepared.program_bytes();
                     if bytes == 0 {
                         return Err(RENDER_E_UNSUPPORTED.into());
                     }
-                    program_charge = domain.account.bytes(bytes)?;
+                    program_charge = account.bytes(bytes)?;
                 }
-                let charge = domain.account.bytes(prepared.byte_len())?;
+                let charge = account.bytes(prepared.byte_len())?;
                 let artifact = prepared.copy()?;
                 // An offline compiler can accept more slots than the
                 // physical device grants after private reservations.
                 {
-                    let limits = B::binding_limits(&domain.target.core);
+                    let limits = B::binding_limits(self.driver.core_ref());
                     if artifact.uniforms.iter().any(|u| u.slot >= limits.uniforms) || artifact.textures.iter().any(|t| t.slots().end > limits.textures) {
                         return Err(NC_E_OUT_OF_RANGE.into());
                     }
@@ -362,41 +276,147 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                     _payload: provider_charge,
                     _program: program_charge,
                 };
-                // Releasing temporary exports may close the resource group.
-                domain.ensure_open()?;
                 let current = Rc::new(ShaderVersion {
-                    core: domain.target.core.clone(),
+                    core: self.driver.core_ref().clone(),
                     compilation,
                     artifact,
                     _charge: Rc::new(charge),
                 });
                 Ok((owner, current))
             })();
-            let (owner, current) = imported?;
+            // A provider can drop a recording even when import fails.
             self.render.discard_dropped_frame();
-            domain.ensure_open()?;
+            let (owner, current) = imported?;
             self.resources
-                .register_shader(self.identity.clone(), ShaderObject { domain, current, _owner: owner })
+                .register_shader(self.identity.clone(), ShaderObject { current, _owner: owner })
                 .map_err(RenderError::from)
         })();
         ComResult::Ok(shader_creation_result(result.map_err(|error| error.context("create shader"))))
     }
-    fn create_pipeline(
+    /// Only a trusted layout value enters the callback-heavy pipeline builder.
+    pub(super) fn pipeline_for(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
+        account: &Rc<Account>,
+        layout: crate::gpu::target::PipelineTarget,
         desc: ComRef<'_, IGpuPipelineSourceAbi>,
         vertex: ComRef<'_, IGpuShaderAbi>,
         fragment: ComRef<'_, IGpuShaderAbi>,
     ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
-            let group = self.resources.resource_group(resources)?;
-            let info = desc.info().into_result()?;
+            let info = desc.info().into_result().inspect_err(|_| self.render.discard_dropped_frame())?;
             self.collect_storage()?;
-            let pipeline = crate::gpu::pipeline::create(&self.resources, &group, info, &self.limits, desc, vertex, fragment)?;
+            let pipeline = crate::gpu::pipeline::create(
+                &self.resources,
+                self.driver.core_ref(),
+                account,
+                layout,
+                info,
+                &self.limits,
+                desc,
+                vertex,
+                fragment,
+            );
             self.render.discard_dropped_frame();
-            group.ensure_open()?;
-            self.resources.register_pipeline(self.identity.clone(), pipeline)
+            self.resources.register_pipeline(self.identity.clone(), pipeline?)
+        })
+    }
+    /// Synthetic host blits and authenticated user views share recorder construction.
+    pub(super) fn begin_view_on(
+        &mut self,
+        frame: ComMut<'_, IRenderRecordingFrameAbi>,
+        root: RenderViewRoot,
+        target: Rc<SurfaceTarget<B>>,
+        account: &Rc<Account>,
+    ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            // Recording can continue without presentation or maintenance.
+            // Return pending bytes of released blocks before charging this view.
+            self.resources.blocks.collect();
+            self.render.discard_dropped_frame();
+            let frame = self.resources.frames.binding(frame.as_com_ref())?;
+            self.render.can_begin_view(&frame)?;
+            let (handle, key) = self.resources.create_view_handle(account)?;
+            self.render.begin_view(&frame, key, root, target, account)?;
+            Ok(handle)
+        })
+    }
+}
+
+impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
+    fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
+        capabilities::export(self.limits, self.sampled_formats.clone()).into()
+    }
+    fn create_buffer(&mut self, desc: GpuBufferDesc, initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+        self.allocate_buffer(&self.account.clone(), desc, initial_data.into()).into()
+    }
+    fn create_texture(&mut self, desc: GpuTextureDesc, initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.render.discard_dropped_frame();
+            let source = Option::from(initial_data);
+            let len = crate::gpu::resource::texture_bytes(desc, source.is_some())?;
+            capabilities::check_texture_extent(&self.limits, desc)?;
+            if !self.sampled_formats.supports(desc) {
+                return Err(RENDER_E_UNSUPPORTED);
+            }
+            self.select_storage()?;
+            self.collect_storage()?;
+            let value = TextureObject::create(self.driver.core_ref(), &self.account, self.resources.content_key()?, desc, len, source)
+                .inspect_err(|_| self.render.discard_dropped_frame())?;
+            if source.is_some() {
+                self.select_storage()?;
+            }
+            self.resources.register_gpu_texture(self.identity.clone(), value)
+        })
+    }
+    fn texture_info(&mut self, texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<GpuTextureDesc, NcStatus> {
+        ComResult::from_fn(|| {
+            self.resources.gpu_textures.get(texture)?;
+            self.select_storage()?;
+            Ok(self.resources.gpu_textures.get(texture)?.texture()?.desc())
+        })
+    }
+    fn upload_texture(
+        &mut self,
+        texture: ComMut<'_, IGpuTextureAbi>,
+        region: GpuTextureRegion,
+        layout: GpuImageLayout,
+        data: ComRef<'_, IGpuDataSourceAbi>,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            let handle = texture.as_com_ref();
+            let entry = self.resources.gpu_textures.get(handle)?;
+            let account = self.account.clone();
+            let desc = entry.texture()?.desc();
+            self.select_storage()?;
+            let upload =
+                TextureUpload::read(&account, desc, region, layout, data, || self.collect_storage()).inspect_err(|_| self.render.discard_dropped_frame())?;
+            self.select_storage()?;
+            self.collect_storage()?;
+            self.resources.gpu_textures.get_mut(handle)?.upload(upload)
+        })
+    }
+    fn create_sampler(&mut self, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
+        self.sampler_for(&self.account.clone(), desc)
+    }
+    fn create_shader_result(
+        &mut self,
+        stage: GpuShaderStage,
+        code: ComRef<'_, IGpuDataSourceAbi>,
+        entry: NcCopyFromBufferOffset<'_, u8>,
+    ) -> ComResult<ComBox<IShaderCreationResultAbi>, NcStatus> {
+        self.shader_for(&self.account.clone(), stage, code, entry)
+    }
+    fn create_pipeline(
+        &mut self,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
+        desc: ComRef<'_, IGpuPipelineSourceAbi>,
+        vertex: ComRef<'_, IGpuShaderAbi>,
+        fragment: ComRef<'_, IGpuShaderAbi>,
+    ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            let layout = self.resources.surfaces.get(surface)?.target.pipeline_target()?;
+            self.pipeline_for(&self.account.clone(), layout, desc, vertex, fragment).into_result()
         })
     }
     fn buffer_info(&mut self, buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferDesc, NcStatus> {
@@ -415,7 +435,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ComResult::from_fn(|| {
             self.check_buffer(buffer.as_com_ref())?;
             let storage = self.resources.buffer_mut(buffer.as_com_ref())?;
-            storage.domain.ensure_open()?;
             let old = storage.content_key();
             storage.write_bytes(data.offset(), data.as_slice())?;
             if storage.content_key() != old {
@@ -426,7 +445,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     }
     fn create_geometry(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
         primitive: GpuPrimitiveState,
         slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -451,11 +469,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11, slot12, slot13, slot14, slot15,
         ]
         .map(Option::from);
-        self.make_geometry(resources, primitive, inputs, streams, ranges, None).into()
+        self.make_geometry(primitive, inputs, streams, ranges, None).into()
     }
     fn create_indexed_geometry_u8(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
         primitive: GpuPrimitiveState,
         slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -483,12 +500,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ]
         .map(Option::from);
         let data = IndexData::U8(indices.as_slice());
-        self.make_geometry(resources, primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
+        self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
             .into()
     }
     fn create_indexed_geometry_u16(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
         primitive: GpuPrimitiveState,
         slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -516,12 +532,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ]
         .map(Option::from);
         let data = IndexData::U16(indices.as_slice());
-        self.make_geometry(resources, primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
+        self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
             .into()
     }
     fn create_indexed_geometry_u32(
         &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
         primitive: GpuPrimitiveState,
         slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
         slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -549,7 +564,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ]
         .map(Option::from);
         let data = IndexData::U32(indices.as_slice());
-        self.make_geometry(resources, primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
+        self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
             .into()
     }
     fn geometry_info(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>) -> ComResult<GpuGeometryInfo, NcStatus> {
@@ -576,20 +591,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn begin_view(
         &mut self,
         frame: ComMut<'_, IRenderRecordingFrameAbi>,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
         root: RenderViewRoot,
-        resources: ComRef<'_, IRenderResourcesAbi>,
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            // Recording can continue without presentation or maintenance.
-            // Return pending bytes of released blocks before charging this view.
-            self.resources.blocks.collect();
-            self.render.discard_dropped_frame();
-            let frame = self.resources.frames.binding(frame.as_com_ref())?;
-            self.render.can_begin_view(&frame)?;
-            let group = self.resources.resource_group(resources)?;
-            let (handle, key) = self.resources.create_view_handle(&group)?;
-            self.render.begin_view(&frame, key, root, group)?;
-            Ok(handle)
+            let target = self.resources.surfaces.get(surface)?.target.clone();
+            self.begin_view_on(frame, root, target, &self.account.clone()).into_result()
         })
     }
     fn view_state(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<RenderViewState, NcStatus> {
@@ -785,7 +792,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ComResult::from_fn(|| {
             // Expire the token before any fallible selection or version admission.
             let mapping = self.resources.take_mapping(map.as_com_ref())?;
-            self.select_storage(mapping.group())?;
+            self.select_storage()?;
             self.resources.commit_mapping(mapping)
         })
     }

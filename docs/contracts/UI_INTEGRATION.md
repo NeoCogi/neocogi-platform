@@ -12,20 +12,19 @@ the pair that the compositor binds for the widget.
 ## Passing a frame through the compositor
 
 The application owns the window and borrows its private device. The UI runtime
-and compositor retain their group controllers, resource handles, immutable
+and compositor retain their selected surfaces, resource handles, immutable
 images and geometry buffers. They borrow the device for each phase. Rebuild
 the compositor and runtime schemas together with their implementations.
 The separate 0.4 UI contracts cannot consume a 0.5 platform object.
 
 1. Borrow `IRenderHost` from the device for maintenance, surface selection,
-   group creation, atlas import and texture preparation. Select color slot zero
-   (`color_slots: 1`), color writes, updates and imports for the overlay. Leave
-   depth, stencil, queries, feedback and explicit transfers disabled. Begin
-   one recording frame and return the host borrow.
+   atlas import and texture preparation. Use color slot zero and a pipeline
+   with depth writes disabled. Omit regional depth clears to preserve scene
+   depth. Begin one frame and return the host borrow.
 2. Borrow `IRenderEncoder` from the same owner. Lend the encoder and the
    frame to the compositor. It opens one view per contribution and lends
    each widget just that view and a reborrow of the encoder. A widget can
-   keep its own `IRenderResources` handle. End or cancel the view before
+   retain its own resources. End or cancel the view before
    returning. The compositor takes each committed block in painter order.
 3. Return the blocks to the application. On a recording error abort the
    frame and discard the collected blocks. Otherwise resolve the last
@@ -41,7 +40,7 @@ checking the overlap order of two layers on the next frame.
 The [viewer](../../examples/viewer/implementation/src/presentation.rs)
 demonstrates lending the encoder and view while keeping submission in the
 application. See [device ownership](GPU_RENDERING.md#one-device-owns-execution-and-resources)
-and [target selection](RENDER_SURFACES.md#select-the-target-before-creating-a-group).
+and [target selection](RENDER_SURFACES.md#select-a-surface).
 
 ## Embedded input and host updates
 

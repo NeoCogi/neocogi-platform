@@ -5,15 +5,15 @@ use neocogi_platform::gpu::{
     source::{Bytes, PipelineDesc},
 };
 
-/// Record one full-root sampled contribution. The caller keeps its domain controller alive.
-pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, root: Rect, size: Size, pixels: &[u8]) -> ComBox<IRenderViewBlockAbi> {
+/// Record one full-root sampled contribution. The block retains the sampled storage.
+pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, root: Rect, size: Size, pixels: &[u8]) -> ComBox<IRenderViewBlockAbi> {
     block_initial(gpu, resources, root, size, Some(pixels))
 }
 
 /// Records the same real public shader/image path with explicitly optional initial contents.
 pub fn block_initial(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     size: Size,
     pixels: Option<&[u8]>,
@@ -24,7 +24,7 @@ pub fn block_initial(
 /// Builds the same real resource path with an explicit fragment result.
 fn block_fragment(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     size: Size,
     pixels: Option<&[u8]>,
@@ -32,7 +32,6 @@ fn block_fragment(
 ) -> ComBox<IRenderViewBlockAbi> {
     let texture = gpu
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
             neocogi_com_sdk::ComOption::Some(
                 Bytes::source(pixels.map_or_else(|| vec![0; (size.width * size.height * 4) as usize], |pixels| pixels.to_vec())).as_com_ref(),
@@ -54,7 +53,7 @@ fn block_fragment(
 /// Sample an existing texture through actual shader/pipeline and COM recording calls.
 pub fn buffer_block(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     texture: ComRef<'_, IGpuTextureAbi>,
 ) -> ComBox<IRenderViewBlockAbi> {
@@ -72,7 +71,7 @@ pub fn buffer_block(
 /// Recording owns immutable snapshots independently of how the caller created its texture.
 fn record_fragment(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     texture: ComRef<'_, IGpuTextureAbi>,
     selections: &[GpuTextureView],
@@ -112,20 +111,10 @@ fn record_fragment(
         .replace("REPLACEMENT", expression);
     let code = Bytes::source(source.into_bytes());
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         bindings: (0..selections.len() as u32)
@@ -143,10 +132,10 @@ fn record_fragment(
         .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let sampler = gpu.create_sampler(resources.as_com_ref(), sampling).into_result().unwrap();
+    let sampler = gpu.create_sampler(sampling).into_result().unwrap();
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -843,7 +832,7 @@ pub fn load_cases(_gpu: &mut IRenderDeviceWrapper) -> Vec<LoadCase> {
 /// Only a wide second line covers the sampled pixel center at x=4.5.
 fn fixed_state_block(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     state: GpuPipelineInfo,
     start: Option<u32>,
@@ -861,16 +850,11 @@ fn fixed_state_block(
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     let identity = GpuBlendEquation::Add {
@@ -885,12 +869,7 @@ fn fixed_state_block(
     let seed = GpuPipelineInfo { blend: seed, ..Default::default() };
     for (entry, state, first) in [(b"initial".as_slice(), seed, 0), (last, state, start.unwrap_or(0))] {
         let fs = gpu
-            .create_shader(
-                resources.as_com_ref(),
-                GpuShaderStage::Fragment,
-                source.as_com_ref(),
-                NcCopyFromBufferOffset::new(0, entry),
-            )
+            .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
             .unwrap();
         let desc = PipelineDesc { state, ..Default::default() }.source().unwrap();
         let pipeline = gpu
@@ -915,7 +894,7 @@ fn fixed_state_block(
 /// For projected reads the first test only passes after dividing by q.
 fn depth_block(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     desc: GpuTextureDesc,
     retained: &mut Option<ComBox<IGpuTextureAbi>>,
@@ -941,9 +920,7 @@ fn depth_block(
         let start = bytes.len() - usize::from(info.bytes);
         bytes[start..].copy_from_slice(&pixel(0.5));
         let initial = Bytes::source(bytes);
-        gpu.create_texture(resources.as_com_ref(), desc, Some(initial.as_com_ref()).into())
-            .into_result()
-            .unwrap()
+        gpu.create_texture(desc, Some(initial.as_com_ref()).into()).into_result().unwrap()
     });
     let mut sampling = GpuSamplerDesc {
         mipmap_filter: GpuMipmapFilter::Nearest,
@@ -1002,7 +979,7 @@ fn depth_block(
 /// texture for all three uploads to exercise creation and refresh.
 fn compressed_block(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     desc: GpuTextureDesc,
     retained: &mut Option<ComBox<IGpuTextureAbi>>,
@@ -1012,11 +989,7 @@ fn compressed_block(
     use GpuTextureFormat as F;
     let format = desc.format;
     let info = format.info().unwrap();
-    let texture = retained.get_or_insert_with(|| {
-        gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
-            .into_result()
-            .unwrap()
-    });
+    let texture = retained.get_or_insert_with(|| gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap());
     let mut block = vec![0; usize::from(info.bytes)];
     let high = draw != 1;
     let signed = matches!(format, F::EacR11Snorm | F::EacRg11Snorm);
@@ -1116,7 +1089,7 @@ fn compressed_block(
 /// Compare in the integer domain, including values that would be
 /// rounded through binary32. Inspect missing lanes and the native
 /// alpha of expanded RGB through a reversed view.
-fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, root: Rect, format: GpuTextureFormat) -> ComBox<IRenderViewBlockAbi> {
+fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, root: Rect, format: GpuTextureFormat) -> ComBox<IRenderViewBlockAbi> {
     let info = format.info().unwrap();
     let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Static);
     let support = gpu
@@ -1143,10 +1116,7 @@ fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResou
     components[n..].copy_from_slice(&[0, 0, 0, 1][n..]);
     let [r, g, b, a] = components;
     let expected = format!("({ty} {a}{suffix} {b}{suffix} {g}{suffix} {r}{suffix})");
-    let texture = gpu
-        .create_texture(resources.as_com_ref(), desc, Some(Bytes::source(data).as_com_ref()).into())
-        .into_result()
-        .unwrap();
+    let texture = gpu.create_texture(desc, Some(Bytes::source(data).as_com_ref()).into()).into_result().unwrap();
     let mut test = format!("(== (load-offset image (ivec2 -1 0) (ivec2 1 0)) {expected})");
     let sampling = gpu
         .capabilities()
@@ -1187,7 +1157,7 @@ fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResou
 /// retirement. Failed attempts must leave the expected pixel unchanged.
 pub fn load_block(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     case: &mut LoadCase,
     _draw: usize,
 ) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
@@ -1231,11 +1201,7 @@ pub fn load_block(
             let support = capabilities.format(format, GpuTextureDimension::D2, 1).into_result().unwrap();
             assert_eq!(support.sampled, expected);
             assert_eq!(support.linear_filter, if info.filterable { expected } else { GpuSupport::Unsupported });
-            let texture = retained.get_or_insert_with(|| {
-                gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
-                    .into_result()
-                    .unwrap()
-            });
+            let texture = retained.get_or_insert_with(|| gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap());
             let mut pixel = vec![0; info.bytes as usize];
             let signed = matches!(
                 format,
@@ -1294,7 +1260,7 @@ pub fn load_block(
             pixels.extend([0, 0, 255, 255]);
             let data = Bytes::source(pixels);
             let mut texture = gpu
-                .create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::Some(data.as_com_ref()))
+                .create_texture(desc, neocogi_com_sdk::ComOption::Some(data.as_com_ref()))
                 .into_result()
                 .unwrap();
             let patch = Bytes::source(vec![5, 6, 7, 8, 0, 255, 0, 255, 0, 255, 0, 255]);
@@ -1365,7 +1331,6 @@ pub fn load_block(
             let checker = Bytes::source(vec![0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]);
             let texture = gpu
                 .create_texture(
-                    resources.as_com_ref(),
                     GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
                     neocogi_com_sdk::ComOption::Some(checker.as_com_ref()),
                 )
@@ -1382,7 +1347,7 @@ pub type StorageCase = (ComBox<IRenderViewBlockAbi>, fn(&[u8]));
 
 /// Observe initialized vertex/index storage and same-frame uniform revisions
 /// through the actual renderer after their public resource owners are gone.
-pub fn storage_cases(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> [StorageCase; 2] {
+pub fn storage_cases(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> [StorageCase; 2] {
     [
         (zero_storage_block(gpu, resources), assert_zero_storage_pixels),
         (uniform_update_block(gpu, resources), assert_uniform_update_pixels),
@@ -1392,7 +1357,7 @@ pub fn storage_cases(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderR
 /// Draw eight adjacent columns in a single recording. Each policy is bound
 /// just once. A draw must keep the bytes visible at that draw, even if the
 /// same buffer changes before the driver sees any commands.
-pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
     use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
     use super::write_buffer;
     let source = Bytes::source(
@@ -1407,16 +1372,9 @@ pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &C
     );
     let stage = GpuShaderStage::Fragment;
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
-    let fs = gpu
-        .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
-        .unwrap();
+    let fs = gpu.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs")).unwrap();
     let desc = PipelineDesc {
         bindings: vec![GpuShaderBinding {
             stage,
@@ -1434,7 +1392,6 @@ pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &C
     let initial = Bytes::source([1.0f32, 0., 1., 1.].into_iter().flat_map(f32::to_ne_bytes).collect());
     let mut buffer = |update| {
         gpu.create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 16,
                 usage: GpuBufferUsage::UNIFORM,
@@ -1451,7 +1408,7 @@ pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &C
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -1526,7 +1483,7 @@ fn assert_uniform_update_pixels(pixels: &[u8]) {
 /// One block exercises direct vertices, streamed U16 and all three index widths on the same instance-only pipeline.
 /// The left half preserves initially zero vertices and degenerate indices.
 /// The right half draws updated red vertices and a second blue instance.
-pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(
         br#"(module
   (struct V (p vec4 (builtin position)) (color vec4 (location 0)))
@@ -1537,20 +1494,10 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         vertex_buffers: vec![GpuVertexBufferLayout {
@@ -1569,7 +1516,6 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .unwrap();
     let mut vertices = gpu
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 16 * 65536,
                 // A uniform-capable allocation must also work as a vertex stream.
@@ -1590,7 +1536,6 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     };
     let direct = gpu
         .create_geometry(
-            resources.as_com_ref(),
             Default::default(),
             Stream(vertices.as_com_ref()),
             Empty,
@@ -1618,7 +1563,6 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     let middle = [GpuDrawRange { first: 3, count: 3 }];
     let mut indexed = gpu
         .create_indexed_geometry_u16(
-            resources.as_com_ref(),
             Default::default(),
             Stream(vertices.as_com_ref()),
             Empty,
@@ -1677,7 +1621,6 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     );
     let instances = gpu
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::VERTEX,
@@ -1695,7 +1638,6 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     macro_rules! instance_mesh {
         ($method:ident, $first:expr) => {
             gpu.$method(
-                resources.as_com_ref(),
                 Default::default(),
                 Empty,
                 Empty,
@@ -1728,7 +1670,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -1807,7 +1749,7 @@ pub fn assert_zero_storage_pixels(pixels: &[u8]) {
 /// A standalone vertex stage also declares seventeen unused vec3 values.
 /// The raster link must drop them before asking the GPU for a pipeline.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, first_provoking: bool) -> ComBox<IRenderViewBlockAbi> {
+pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, first_provoking: bool) -> ComBox<IRenderViewBlockAbi> {
     use GpuPrimitiveTopology as T;
     let source = Bytes::source(
         br#"(module
@@ -1851,60 +1793,30 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let control = Bytes::source(crate::render::shader::testing::STRUCTURED_FRAGMENT.as_bytes().to_vec());
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            control.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, control.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let math = Bytes::source(crate::render::shader::testing::MATH_FRAGMENT.as_bytes().to_vec());
     let math_fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            math.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, math.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let outputs = Bytes::source(crate::render::shader::testing::OUTPUT_FRAGMENT.as_bytes().to_vec());
     let output_fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            outputs.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, outputs.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let flat_vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vsflat"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vsflat"))
         .unwrap();
     let flat_fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fsflat"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fsflat"))
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     for (y, (topology, first, count)) in [
@@ -1959,7 +1871,6 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
             macro_rules! strip {
                 ($method:ident,$marker:expr) => {
                     gpu.$method(
-                        resources.as_com_ref(),
                         primitive,
                         Empty,
                         Empty,
@@ -2009,12 +1920,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     // Exercise an output-free fragment stage after the known color pattern.
     // The unused input forces projection and the WGSL entry wrapper.
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"no_color"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"no_color"))
         .unwrap();
     for color_write in [1, 0] {
         let desc = PipelineDesc {
@@ -2041,12 +1947,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     // Pixel centers give alpha 0.25 and 0.75. A discard reached through
     // both kinds of call must preserve the first white pixel.
     let coverage = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"coverage"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"coverage"))
         .unwrap();
     let desc = PipelineDesc::default().source().unwrap();
     let pipeline = gpu
@@ -2063,12 +1964,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
     // The non-void helper must compile even through wgpu's GLSL backend.
     // Every invocation terminates before its caller can modify the pattern.
     let kill = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"kill_all"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"kill_all"))
         .unwrap();
     let pipeline = gpu
         .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), kill.as_com_ref())
@@ -2114,7 +2010,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
 /// Draw five points from three records. A second pipeline changes both
 /// constant attributes and overwrites only the sixth pixel of the stretch.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let code = Bytes::source(
         br#"(module
@@ -2126,20 +2022,10 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let primitive = GpuPrimitiveState {
         topology: GpuPrimitiveTopology::Points,
@@ -2152,7 +2038,6 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     let data = Bytes::source(values);
     let buffer = gpu
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 12,
                 usage: GpuBufferUsage::VERTEX,
@@ -2167,7 +2052,6 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     spans[2] = GpuVertexStreamInfo { offset: 8, stride: 4, element_count: 1 };
     let mesh = gpu
         .create_geometry(
-            resources.as_com_ref(),
             primitive,
             Stream(buffer.as_com_ref()),
             Empty,
@@ -2254,7 +2138,7 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// consumes a distinct uniform component. If the fragment base aliases
 /// the vertex range or a descriptor is missing the resulting pixel differs.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
     use neocogi_com_sdk::ComOption;
     let limits = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap();
     let textures = limits.textures_per_stage;
@@ -2265,22 +2149,12 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     eprintln!("granted bindings per stage: {textures} textures and {uniforms} public blocks");
     let code = Bytes::source(crate::render::shader::testing::binding_source(textures, uniforms).into_bytes());
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
-    let sampler = gpu.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let mut bindings = Vec::new();
     let mut images = Vec::new();
     let mut buffers = Vec::new();
@@ -2290,7 +2164,6 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
     ] {
         let image = gpu
             .create_texture(
-                resources.as_com_ref(),
                 GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
                 ComOption::Some(Bytes::source(pixel.to_vec()).as_com_ref()),
             )
@@ -2312,14 +2185,14 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
         }
         images.push(image);
         let bytes = tint.into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
-        let buffer = super::bind_uniform(gpu, resources.as_com_ref(), view, stage, 0, &bytes).unwrap();
+        let buffer = super::bind_uniform(gpu, view, stage, 0, &bytes).unwrap();
         for slot in 0..uniforms {
             let size = if slot == 3 {
                 // A mat2 uses two padded columns. A dense read would
                 // leak the nonzero padding into the expected color.
                 let columns = [tint[0], tint[1], -7.0, -7.0, tint[2], tint[3], -7.0, -7.0];
                 let bytes = columns.into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
-                buffers.push(super::bind_uniform(gpu, resources.as_com_ref(), view, stage, slot, &bytes).unwrap());
+                buffers.push(super::bind_uniform(gpu, view, stage, slot, &bytes).unwrap());
                 32
             } else {
                 gpu.bind_uniform_buffer(view.as_com_mut(), stage, slot, buffer.as_com_ref(), 0, 16)
@@ -2352,35 +2225,27 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResour
 /// each supply a channel. The inactive middle image would saturate every
 /// channel if the native writer compacted the bindings incorrectly.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
     let first = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap().textures_per_stage - 3;
     let source = crate::render::shader::testing::array_source(first);
     let code = Bytes::source(source.into_bytes());
     let stage = GpuShaderStage::Fragment;
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            code.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
-    let fs = gpu
-        .create_shader(resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
-        .unwrap();
-    let sampler = gpu.create_sampler(resources.as_com_ref(), GpuSamplerDesc::default()).into_result().unwrap();
+    let fs = gpu.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs")).unwrap();
+    let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let mut bindings = vec![GpuShaderBinding {
         stage,
         slot: 0,
         kind: GpuBindingKind::Uniform(16),
     }];
     let bytes = [0.0f32, 0., 0., 1.].into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
-    let _uniform = super::bind_uniform(gpu, resources.as_com_ref(), view, stage, 0, &bytes).unwrap();
+    let _uniform = super::bind_uniform(gpu, view, stage, 0, &bytes).unwrap();
     let mut images = Vec::new();
     for (slot, pixel) in [(first, [32, 0, 0, 0]), (first + 2, [0, 64, 0, 0]), (0, [0, 0, 128, 0]), (first + 1, [255; 4])] {
         let image = gpu
             .create_texture(
-                resources.as_com_ref(),
                 GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
                 neocogi_com_sdk::ComOption::Some(Bytes::source(pixel.to_vec()).as_com_ref()),
             )
@@ -2429,7 +2294,7 @@ fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderReso
     all(test, any(feature = "glow", feature = "vulkan")),
     all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
 ))]
-pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>) -> Option<ComBox<IRenderViewBlockAbi>> {
+pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> Option<ComBox<IRenderViewBlockAbi>> {
     let caps = gpu.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     let supported = caps.feature(GpuFeature::PointSize).into_result().unwrap();
@@ -2446,10 +2311,7 @@ pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             (return (vec4 (step (vec2 0.5) uv) 1.0 1.0))))"#
             .to_vec(),
     );
-    let mut shader = |stage, name: &[u8]| {
-        gpu.create_shader(resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
-            .unwrap()
-    };
+    let mut shader = |stage, name: &[u8]| gpu.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, b"fs");
     let mut desc = PipelineDesc::default();
@@ -2468,7 +2330,7 @@ pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -2502,7 +2364,7 @@ pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
 /// reversed viewport uses the complementary clip depth to produce
 /// the same fragment position. A missing range yields a different blue.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
     let reversed = gpu
         .capabilities()
         .into_result()
@@ -2523,10 +2385,7 @@ fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
             (return (vec4 (. v lo) (+ (. v lo) (abs (. r z))) (. (. v p) z) 1.0))))"#
             .to_vec(),
     );
-    let mut shader = |stage, entry: &[u8]| {
-        gpu.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| gpu.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vertex = shader(GpuShaderStage::Vertex, b"vs");
     let fragment = shader(GpuShaderStage::Fragment, b"fs");
     for reverse in [false, true] {
@@ -2570,7 +2429,7 @@ fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
 /// Draw one changes the colors. Draw two also changes the opaque corner.
 fn stack_block(
     gpu: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     dimension: GpuTextureDimension,
     retained: &mut Option<ComBox<IGpuTextureAbi>>,
@@ -2591,9 +2450,7 @@ fn stack_block(
     let texture = retained.get_or_insert_with(|| {
         let caps = gpu.capabilities().into_result().unwrap();
         assert_eq!(caps.texture_support(desc, 1).into_result(), Ok(GpuSupport::Native));
-        gpu.create_texture(resources.as_com_ref(), desc, neocogi_com_sdk::ComOption::None)
-            .into_result()
-            .unwrap()
+        gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap()
     });
     let depth = if dimension == D::D3 { 2 } else { desc.depth_or_layers };
     let corner = draw;

@@ -45,21 +45,9 @@ impl<'a, B: NativeResources> Submission<'a, B> {
         }
         Ok(())
     }
-    /// Preparing a second internal draw can run the shader writer.
-    /// Retain the original groups for a final revocation check afterwards.
-    #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-    pub(super) fn retain_blocks(&self) -> Result<Vec<Rc<Block<B>>>, NcStatus> {
-        let mut blocks = Vec::new();
-        blocks.try_reserve_exact(self.0.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        blocks.extend_from_slice(self.0);
-        Ok(blocks)
-    }
-
-    /// This check is deliberately separate from intake. Even the last size
-    /// callback can revoke a group used by the first block. A closed group
-    /// takes precedence over any target mismatch regardless of painter order.
-    pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>) -> Result<ValidatedBlocks<'_, B>, RenderError> {
-        ValidatedBlocks::new(self.0, core, target)
+    /// Validate authenticated snapshots after all stream callbacks return.
+    pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<ValidatedBlocks<'_, B>, RenderError> {
+        ValidatedBlocks::new(self.0, core, target, account)
     }
 }
 
@@ -83,31 +71,26 @@ pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
     blocks: &'a [Rc<Block<B>>],
     /// Derived from the same target used for every compatibility check.
     destination: Destination,
+    /// The device selects the allocation budget for links and per-execution results.
+    account: Rc<Account>,
 }
 impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     /// The test-only measurement path also receives immutable snapshots.
     /// Check the entire list before either caller selects a context.
-    pub(super) fn new(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>) -> Result<Self, RenderError> {
-        for block in blocks {
-            block.admit().map_err(preparation_error)?;
-        }
+    pub(super) fn new(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<Self, RenderError> {
         for block in blocks {
             block.admit_on(core)?;
             target.check(block.target())?;
         }
         {
-            crate::gpu::record::FrameCounters::validate_stream(blocks)?;
+            crate::gpu::record::FrameCounters::validate_stream(blocks, &account.limits)?;
             for block in blocks {
-                block.prepare_links()?;
-            }
-            // A late writer may close any controller, including one whose
-            // blocks have already completed their own specialization.
-            for block in blocks {
-                block.admit().map_err(preparation_error)?;
+                block.prepare_links(account)?;
             }
         }
         Ok(ValidatedBlocks {
             blocks,
+            account: account.clone(),
             destination: if matches!(target, SubmissionTarget::Exact(_)) {
                 Destination::Offscreen
             } else {
@@ -121,26 +104,17 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         self.blocks.iter().any(|block| !block.operations.is_empty())
     }
 
-    /// The final drawable callback follows the writer calls and can still
-    /// revoke any earlier block before driver work begins.
-    pub(super) fn recheck(&self) -> Result<(), RenderError> {
-        for block in self.blocks {
-            block.admit().map_err(preparation_error)?;
-        }
-        Ok(())
-    }
-
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-    pub(super) fn present(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>) -> Result<Self, RenderError> {
-        let mut validated = Self::new(blocks, core, SubmissionTarget::Framebuffer)?;
+    pub(super) fn present(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, account: &Rc<Account>) -> Result<Self, RenderError> {
+        let mut validated = Self::new(blocks, core, SubmissionTarget::Framebuffer, account)?;
         validated.destination = Destination::Present;
         Ok(validated)
     }
 
     /// Hand the accepted list and destination class to the selected renderer.
-    pub(super) fn into_parts(self) -> (&'a [Rc<Block<B>>], Destination) {
-        (self.blocks, self.destination)
+    pub(super) fn into_parts(self) -> (&'a [Rc<Block<B>>], Destination, Rc<Account>) {
+        (self.blocks, self.destination, self.account)
     }
 }
 

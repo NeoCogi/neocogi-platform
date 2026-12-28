@@ -1,22 +1,22 @@
 //! Stream validation owns no public handles and cannot leak snapshots.
 use super::*;
 use crate::gpu::testing::{Backend, TestDevice};
-use neocogi_com_sdk::NC_E_DROPPED;
-use std::cell::{Cell, RefCell};
+
+use std::cell::Cell;
 type Fixture = TestDevice<Backend>;
 
 fn fixture() -> Fixture {
     Fixture::new(crate::gpu::testing::Core::new()).unwrap()
 }
 #[com_object(persist = false, interfaces(IRenderStream))]
-/// A foreign source may fail or close an earlier domain from a later accessor.
+/// A stream can release the first surface while lending the final block.
 struct Stream {
     /// Exclusive owners stay alive only until this source is released.
     blocks: Vec<ComBox<IRenderViewBlockAbi>>,
     /// Independent invocation trace detects callbacks before count validation.
     calls: Rc<Cell<u32>>,
-    /// Optional controller is closed while retrieving the last block.
-    close: RefCell<Option<ComBox<IRenderResourceGroupAbi>>>,
+    /// The last callback consumes this surface owner exactly once.
+    release: Cell<Option<ComArc<IRenderSurfaceAbi>>>,
 }
 impl IRenderStream for Stream {
     fn view(&self, invocation: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
@@ -24,7 +24,7 @@ impl IRenderStream for Stream {
             assert_eq!(invocation, 1);
             self.calls.set(self.calls.get() + 1);
             if index as usize + 1 == self.blocks.len() {
-                drop(self.close.borrow_mut().take());
+                drop(self.release.take());
             }
             self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG)
         })
@@ -36,7 +36,7 @@ struct Forged;
 impl IRenderViewBlock for Forged {}
 
 /// Capture a real bounded contribution through generated recording calls.
-fn block(device: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, target: Rect) -> ComBox<IRenderViewBlockAbi> {
+fn block(device: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>, target: Rect) -> ComBox<IRenderViewBlockAbi> {
     let mut frame = device.begin_frame().into_result().unwrap();
     let local = Rect {
         x: 0,
@@ -45,7 +45,7 @@ fn block(device: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, target: 
         height: target.height,
     };
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local, target }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local, target })
         .into_result()
         .unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -54,12 +54,12 @@ fn block(device: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>, target: 
     block
 }
 /// Publish owned blocks with independently observed foreign callback counts.
-fn source(blocks: Vec<ComBox<IRenderViewBlockAbi>>, close: Option<ComBox<IRenderResourceGroupAbi>>) -> (ComArc<IRenderStreamAbi>, Rc<Cell<u32>>) {
+fn source(blocks: Vec<ComBox<IRenderViewBlockAbi>>, release: Option<ComArc<IRenderSurfaceAbi>>) -> (ComArc<IRenderStreamAbi>, Rc<Cell<u32>>) {
     let calls = Rc::new(Cell::new(0));
     let stream = ComArc::new(Stream {
         blocks,
         calls: calls.clone(),
-        close: RefCell::new(close),
+        release: Cell::new(release),
     });
     (stream, calls)
 }
@@ -80,8 +80,7 @@ const ROOT: Rect = Rect { x: 0, y: 0, width: 10, height: 10 };
 fn retained_block_is_inert_after_device_teardown() {
     let mut device = fixture();
     let core = Rc::downgrade(&device.core());
-    let group = device.group(Default::default(), Default::default()).unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = device.framebuffer().unwrap();
     let owner = block(&mut device, &resources, ROOT);
     let snapshot = Rc::downgrade(&device.tables().block_snapshot(owner.as_com_ref()).unwrap());
     assert!(snapshot.upgrade().is_some());
@@ -95,26 +94,24 @@ fn retained_block_is_inert_after_device_teardown() {
 #[test]
 fn recording_reclaims_dead_blocks_at_exact_quota_without_maintenance() {
     let mut device = fixture();
-    let group = device.group(Default::default(), Default::default()).unwrap();
-    let r = group.resources().into_result().unwrap();
+    let r = device.framebuffer().unwrap();
     let first = block(&mut device, &r, ROOT);
-    let exact = device.recording_usage(r.as_com_ref()).unwrap().0;
+    let exact = device.recording_usage().unwrap().0;
     assert!(exact > 0);
     drop(first);
-    let restricted = device
-        .group(
-            RenderGroupLimits {
-                pending_bytes: exact,
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap();
-    let r = restricted.resources().into_result().unwrap();
+    let mut device = Fixture::with_budget(
+        crate::gpu::testing::Core::new(),
+        RenderBudget {
+            pending_bytes: exact,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r = device.framebuffer().unwrap();
     for _ in 0..64 {
         drop(block(&mut device, &r, ROOT));
     }
-    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+    assert_eq!(device.recording_usage().unwrap(), (0, 0));
 }
 
 /// Two recorder bases exactly fill the budget. Dropping one after the
@@ -122,25 +119,23 @@ fn recording_reclaims_dead_blocks_at_exact_quota_without_maintenance() {
 #[test]
 fn releasing_a_block_mid_view_refunds_command_bytes() {
     let mut device = fixture();
-    let group = device.group(Default::default(), Default::default()).unwrap();
-    let r = group.resources().into_result().unwrap();
+    let r = device.framebuffer().unwrap();
     let sample = block(&mut device, &r, ROOT);
-    let base = device.recording_usage(r.as_com_ref()).unwrap().0;
+    let base = device.recording_usage().unwrap().0;
     drop(sample);
-    let group = device
-        .group(
-            RenderGroupLimits {
-                pending_bytes: base * 2,
-                ..Default::default()
-            },
-            Default::default(),
-        )
-        .unwrap();
-    let r = group.resources().into_result().unwrap();
+    let mut device = Fixture::with_budget(
+        crate::gpu::testing::Core::new(),
+        RenderBudget {
+            pending_bytes: base * 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r = device.framebuffer().unwrap();
     let first = block(&mut device, &r, ROOT);
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: ROOT, target: ROOT }, r.as_com_ref())
+        .begin_view(frame.as_com_mut(), r.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
         .into_result()
         .unwrap();
     drop(first);
@@ -149,7 +144,7 @@ fn releasing_a_block_mid_view_refunds_command_bytes() {
     let sealed = device.take_block(frame.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop((view, sealed));
-    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+    assert_eq!(device.recording_usage().unwrap(), (0, 0));
 }
 
 /// Empty, malformed and oversized frames are checked before any stream entry.
@@ -171,7 +166,13 @@ fn envelope_limits_precede_stream_callbacks() {
     let mut storage = Vec::new();
     let mut batch = Submission::new(&mut storage);
     batch.read(info(0), stream.as_com_ref(), device.tables()).unwrap();
-    assert!(batch.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap().blocks.is_empty());
+    assert!(
+        batch
+            .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
+            .unwrap()
+            .blocks
+            .is_empty()
+    );
 }
 
 /// A caller can observe the same old size again after a transient resize.
@@ -228,24 +229,26 @@ fn window_suspension_differs_from_invalid_dimensions() {
 #[test]
 fn ordered_snapshots_clear_after_a_driver_unwind() {
     let mut device = fixture();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let r = owner.resources().into_result().unwrap();
+    let owner = device.framebuffer().unwrap();
+    let r = owner.clone();
     let other = Rect { width: 4, ..ROOT };
     let (stream, calls) = source(vec![block(&mut device, &r, ROOT), block(&mut device, &r, other)], None);
     let mut storage = Vec::new();
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut submission = Submission::new(&mut storage);
         submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
-        let batch = submission.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap();
+        let batch = submission
+            .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
+            .unwrap();
         drop(stream);
         assert_eq!(batch.blocks.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
-        assert!(device.recording_usage(r.as_com_ref()).unwrap().0 > 0);
+        assert!(device.recording_usage().unwrap().0 > 0);
         panic!("injected driver failure");
     }));
     assert_eq!(unwind.unwrap_err().downcast_ref::<&str>(), Some(&"injected driver failure"));
     assert_eq!(calls.get(), 2);
     assert!(storage.is_empty() && storage.capacity() >= 2);
-    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+    assert_eq!(device.recording_usage().unwrap(), (0, 0));
 }
 
 /// A malformed second item may never retain the valid prefix.
@@ -253,10 +256,10 @@ fn ordered_snapshots_clear_after_a_driver_unwind() {
 fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
     let mut device = fixture();
     let mut other = fixture();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let foreign = other.group(Default::default(), Default::default()).unwrap();
-    let r = owner.resources().into_result().unwrap();
-    let f = foreign.resources().into_result().unwrap();
+    let owner = device.framebuffer().unwrap();
+    let foreign = other.framebuffer().unwrap();
+    let r = owner.clone();
+    let f = foreign.clone();
     let mut storage = Vec::new();
     for case in 0..4 {
         // Construct one candidate at a time so a later test case cannot
@@ -280,40 +283,36 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
         assert_eq!(calls.get(), 2);
         drop(stream);
         assert!(storage.is_empty());
-        assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+        assert_eq!(device.recording_usage().unwrap(), (0, 0));
     }
 }
 
-/// A later callback can invalidate either group. Check every group before
-/// reporting target mismatch even when the bad target appears first.
+/// Releasing a surface from a later callback cannot change the target check.
 #[test]
-fn closure_precedes_target_mismatch_in_either_order() {
+fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
     for reverse in [true, false] {
-        for close in [false, true] {
+        for release in [false, true] {
             let mut device = fixture();
             let image = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
-            let wrong = device
-                .create_group(Default::default(), image.as_com_ref(), RenderGroupPermissions::none())
-                .into_result()
-                .unwrap();
-            let owner = device.group(Default::default(), Default::default()).unwrap();
-            let r = owner.resources().into_result().unwrap();
-            let group = device.domain(r.as_com_ref()).unwrap();
-            let mut blocks = vec![
-                block(&mut device, &wrong.resources().into_result().unwrap(), ROOT),
-                block(&mut device, &r, ROOT),
-            ];
+            let wrong = image.clone();
+            let owner = device.framebuffer().unwrap();
+            let r = owner.clone();
+            let account = device.account().unwrap();
+            let mut blocks = vec![block(&mut device, &wrong, ROOT), block(&mut device, &r, ROOT)];
+            drop(r);
             if reverse {
                 blocks.reverse()
             }
-            let (stream, calls) = source(blocks, if close { Some(owner) } else { None });
+            let (stream, calls) = source(blocks, if release { Some(owner) } else { None });
             let mut storage = Vec::new();
             {
                 let mut submission = Submission::new(&mut storage);
                 submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
-                let error = submission.validate(&device.core(), SubmissionTarget::Framebuffer).err().unwrap();
-                assert_eq!(error.status, if close { NC_E_DROPPED } else { RENDER_E_OWNER });
-                assert_eq!(error.message.contains("frame preparation"), close);
+                let error = submission
+                    .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
+                    .err()
+                    .unwrap();
+                assert_eq!(error.status, RENDER_E_OWNER);
             }
             drop(stream);
             // Dropping a public marker cannot invoke backend destruction.
@@ -321,7 +320,7 @@ fn closure_precedes_target_mismatch_in_either_order() {
             device.maintain().unwrap();
             assert_eq!(calls.get(), 2);
             assert!(storage.is_empty());
-            assert_eq!(group.account.pending_bytes(), 0);
+            assert_eq!(account.pending_bytes(), 0);
         }
     }
 }
@@ -329,29 +328,31 @@ fn closure_precedes_target_mismatch_in_either_order() {
 /// Frame counters are local to recording. Replaying the same sealed block on
 /// a submission consumes its full share of both limits on every occurrence.
 #[test]
-fn replay_counts_draws_and_elements_including_implicit_clears() {
-    let mut device = fixture();
-    for (frame_draws, frame_indices, accepted) in [(2, 6, true), (1, 6, false), (2, 5, false)] {
-        let owner = device
-            .group(
-                RenderGroupLimits {
-                    frame_draws,
-                    frame_indices,
-                    ..Default::default()
-                },
-                RenderGroupPermissions {
-                    initialize_depth: true,
-                    clear_depth: true,
-                    ..Default::default()
-                },
-            )
+fn replay_counts_draws_and_elements_including_regional_clears() {
+    for (frame_draws, frame_elements, accepted) in [(2, 6, true), (1, 6, false), (2, 5, false)] {
+        let mut device = Fixture::with_budget(
+            crate::gpu::testing::Core::new(),
+            RenderBudget {
+                frame_draws,
+                frame_elements,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let surface = device.framebuffer().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut clear = device
+            .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+            .into_result()
             .unwrap();
-        let resources = owner.resources().into_result().unwrap();
-        let view = block(&mut device, &resources, ROOT);
+        device.clear_depth(clear.as_com_mut(), 1.).into_result().unwrap();
+        device.end_view(clear.as_com_mut()).into_result().unwrap();
+        let view = device.take_block(frame.as_com_mut()).into_result().unwrap();
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
         let snapshot = device.block_snapshot(view.as_com_ref()).unwrap();
         let blocks = [snapshot.clone(), snapshot];
         for count in [1, 2] {
-            let result = ValidatedBlocks::new(&blocks[..count], &device.core(), SubmissionTarget::Framebuffer);
+            let result = ValidatedBlocks::new(&blocks[..count], &device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap());
             assert_eq!(
                 result.err().map(|error| error.status),
                 (count == 2 && !accepted).then_some(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
@@ -371,23 +372,12 @@ fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
     let selected = device.tables().surfaces.get(image.as_com_ref()).unwrap().target.clone();
     let wrong = device.tables().surfaces.get(second.as_com_ref()).unwrap().target.clone();
     assert!(selected.pipeline_target().unwrap() == wrong.pipeline_target().unwrap());
-    let owner = device
-        .create_group(
-            Default::default(),
-            image.as_com_ref(),
-            RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                ..RenderGroupPermissions::none()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = owner.resources().into_result().unwrap();
+    let owner = image.clone();
+    let resources = owner.clone();
     for clear in [false, true] {
         let mut frame = device.begin_frame().into_result().unwrap();
         let root = RenderViewRoot { local: ROOT, target: ROOT };
-        let mut view = device.begin_view(frame.as_com_mut(), root, resources.as_com_ref()).into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), resources.as_com_ref(), root).into_result().unwrap();
         if clear {
             device.clear_color(view.as_com_mut(), 0xff00ff00).into_result().unwrap();
         }
@@ -398,10 +388,10 @@ fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
         let captured = [device.block_snapshot(block.as_com_ref()).unwrap()];
         assert_eq!(captured[0].commands.len(), usize::from(clear));
         for _ in 0..2 {
-            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&selected)).unwrap();
+            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&selected), &device.account().unwrap()).unwrap();
         }
         assert_eq!(
-            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&wrong))
+            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&wrong), &device.account().unwrap())
                 .err()
                 .unwrap()
                 .status,

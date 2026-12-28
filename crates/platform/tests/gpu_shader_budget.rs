@@ -51,32 +51,28 @@ const EXPANDING: &str = r#"(module
     (set (index values (u32 (. p x))) (vec4 0.25))
     (return (index values 0))))"#;
 
-/// The factory must stop output expansion before allocating the artifact it cannot admit.
+/// The device must stop output expansion before allocating the artifact it cannot admit.
 #[test]
-fn generated_output_obeys_remaining_domain_quota_before_large_allocation() {
+fn generated_output_obeys_remaining_device_quota_before_large_allocation() {
     let mut device = neocogi_platform::gpu::testing::device_with_target(
         neocogi_com_sdk::ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::GlslEs300).unwrap(),
         ),
         neocogi_platform::render::shader::ShaderTarget::GlslEs300,
-    );
-    let domain = device
-        .group(
-            RenderGroupLimits { live_bytes: 8192, ..Default::default() },
-            neocogi_platform::render::abi::RenderGroupPermissions::default(),
-        )
-        .unwrap();
-    let factory = domain.resources().into_result().unwrap();
+        RenderBudget {
+            live_bytes: 8192,
+            transfer_bytes: 0,
+            feedback_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
     let source = Bytes::source(EXPANDING.as_bytes().to_vec());
     LARGEST.with(|largest| largest.set(0));
     OBSERVING.with(|observing| observing.set(true));
     let result = device
-        .create_shader(
-            factory.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .map_err(|error| error.status);
     OBSERVING.with(|observing| observing.set(false));
     let largest = LARGEST.with(Cell::get);
@@ -84,7 +80,7 @@ fn generated_output_obeys_remaining_domain_quota_before_large_allocation() {
     // Leave room for compiler scratch allocations: this measures actual early rejection,
     // rather than merely observing the status returned after an unbounded String grows.
     assert!(largest <= 256 * 1024, "compiler requested {largest} bytes before quota rejection");
-    assert_eq!(device.live_bytes(factory.as_com_ref()).unwrap(), 0);
+    assert_eq!(device.live_bytes().unwrap(), 0);
     let root: neocogi_com_sdk::ComArc<neocogi_platform::render::abi::ShaderCompilerAbi> = neocogi_com_sdk::ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::GlslEs300).unwrap(),
     );

@@ -86,22 +86,7 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
     let mut native = window();
     let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
-    let destination = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
-    let group = device
-        .create_group(
-            RenderGroupLimits {
-                transfer_bytes: 4096,
-                ..Default::default()
-            },
-            destination.as_com_ref(),
-            RenderGroupPermissions {
-                allow_transfers: true,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+
     for (dimension, depth_or_layers) in [(D::D2, 1), (D::D2Array, 3), (D::Cube, 6), (D::D3, 4)] {
         let mut desc = GpuAttachmentDesc::color(Size { width: 4, height: 4 });
         desc.texture.dimension = dimension;
@@ -148,9 +133,9 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
                 .unwrap(),
             expected
         );
-        let old = device.import_texture(resources.as_com_ref(), snapshot.as_com_ref()).unwrap();
+        let old = device.import_texture(snapshot.as_com_ref()).unwrap();
         let previous = snapshot;
-        device.prepare_texture(resources.as_com_ref(), old.as_com_ref()).unwrap();
+        device.prepare_texture(old.as_com_ref()).unwrap();
         let selected = target(device, &attachment, &[(0, 1, 0)]).unwrap();
         let size = Size { width: 2, height: 2 };
         let replacement = GpuPassInfo::color(size, 1, 0, [0., 0., 1., 1.]);
@@ -160,7 +145,7 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
             sample(device, &previous, texel(1, 0));
             sample(device, &snapshot, BLUE);
         }
-        let new = device.import_texture(resources.as_com_ref(), snapshot.as_com_ref()).unwrap();
+        let new = device.import_texture(snapshot.as_com_ref()).unwrap();
         for mip in 0..3 {
             let depth = desc.texture.level_extent(mip).unwrap()[2];
             let mut colors: Vec<_> = (0..depth).map(|layer| texel(mip, layer)).collect();
@@ -224,12 +209,9 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
 /// the shader must see this mip even after we replace the original plane.
 fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) {
     let surface = color_target(host, F::Rgba8Unorm);
-    let owner = host
-        .create_group(Default::default(), surface.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    let resources = owner.resources().into_result().unwrap();
-    let source = host.import_texture(resources.as_com_ref(), snapshot.as_com_ref()).unwrap();
+    let owner = surface.clone();
+    let resources = owner.clone();
+    let source = host.import_texture(snapshot.as_com_ref()).unwrap();
     let shader = Bytes::source(
         br#"(module
         (texture_2d_array image fragment 0)
@@ -241,20 +223,10 @@ fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) 
             .to_vec(),
     );
     let vs = host
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            shader.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, shader.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = host
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            shader.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, shader.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let mut desc = PipelineDesc::default();
     desc.bindings.push(GpuShaderBinding {
@@ -269,10 +241,10 @@ fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) 
         .create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let sampler = host.create_sampler(resources.as_com_ref(), Default::default()).into_result().unwrap();
+    let sampler = host.create_sampler(Default::default()).into_result().unwrap();
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();

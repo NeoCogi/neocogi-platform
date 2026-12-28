@@ -40,7 +40,7 @@ enum Draw<'a> {
     /// Test, update or inspect the stencil plane at a known depth.
     Stencil(GpuStencilState, GpuFrontFace, GpuCompare),
 }
-fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<'_>) -> ComBox<IRenderViewBlockAbi> {
+fn block(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, draw: Draw<'_>) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(SOURCE.to_vec());
     let mut desc = PipelineDesc::default();
     let mut pair = None;
@@ -63,8 +63,8 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
             b"test"
         }
         Draw::Sample(image) => {
-            let imported = host.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
-            let sampler = host.create_sampler(resources.as_com_ref(), Default::default()).into_result().unwrap();
+            let imported = host.import_texture(image.as_com_ref()).unwrap();
+            let sampler = host.create_sampler(Default::default()).into_result().unwrap();
             pair = Some((imported, sampler));
             desc.bindings.push(GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
@@ -77,10 +77,7 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
             b"sample_z"
         }
     };
-    let mut compile = |stage, entry: &[u8]| {
-        host.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut compile = |stage, entry: &[u8]| host.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = compile(GpuShaderStage::Vertex, b"vs");
     let fs = compile(GpuShaderStage::Fragment, entry);
     let pipeline = host
@@ -89,7 +86,7 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
         .unwrap();
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -117,43 +114,11 @@ fn block(host: &mut Device, resources: &ComArc<IRenderResourcesAbi>, draw: Draw<
     block
 }
 
-/// Depth imports require read_depth even when the destination has no depth plane.
-/// Keep the group alive through submission of its independently recorded block.
-fn sample_on_color_target(
-    device: &mut Device,
-    destination: &Surface,
-    image: &ComArc<ITextureAbi>,
-) -> (ComBox<IRenderResourceGroupAbi>, ComBox<IRenderViewBlockAbi>) {
-    let denied = device
-        .create_group(Default::default(), destination.as_com_ref(), color_permissions())
-        .into_result()
-        .unwrap();
-    assert_eq!(
-        device
-            .import_texture(denied.resources().into_result().unwrap().as_com_ref(), image.as_com_ref())
-            .err()
-            .unwrap()
-            .status,
-        RENDER_E_PERMISSION
-    );
-    let allowed = device
-        .create_group(
-            Default::default(),
-            destination.as_com_ref(),
-            RenderGroupPermissions { read_depth: true, ..color_permissions() },
-        )
-        .into_result()
-        .unwrap();
-    let resources = allowed.resources().into_result().unwrap();
-
-    // The group can read imported depth. A local comparison still needs an
+/// Depth sampling works on a color target. Local depth comparisons still need an attachment.
+fn sample_on_color_target(device: &mut Device, destination: &Surface, image: &ComArc<ITextureAbi>) -> ComBox<IRenderViewBlockAbi> {
     // attachment. Vary only the compare function on an otherwise valid pipeline.
     let source = Bytes::source(SOURCE.to_vec());
-    let mut compile = |stage, entry: &[u8]| {
-        device
-            .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut compile = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = compile(GpuShaderStage::Vertex, b"vs");
     let fs = compile(GpuShaderStage::Fragment, b"test");
     let mut pipeline = |compare| {
@@ -161,13 +126,12 @@ fn sample_on_color_target(
         desc.state.depth.compare = compare;
         desc.state.depth.write = false;
         device
-            .create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .create_pipeline(destination.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result()
     };
     assert_eq!(pipeline(GpuCompare::Less).err(), Some(NC_E_INVALID_ARG));
     drop(pipeline(GpuCompare::Always).unwrap());
-    let sample = block(device, &resources, Draw::Sample(image));
-    (allowed, sample)
+    block(device, destination, Draw::Sample(image))
 }
 
 #[test]
@@ -207,29 +171,9 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
             .unwrap();
         assert_eq!(info.depth, ComOption::Some(GpuTargetFormat::Texture(format)));
         assert!(info.colors.iter().all(|v| matches!(v, ComOption::None)));
-        let group = device
-            .create_group(
-                Default::default(),
-                only.as_com_ref(),
-                RenderGroupPermissions {
-                    write_depth: true,
-                    clear_depth: true,
-                    write_resources: true,
-                    ..RenderGroupPermissions::none()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let z = group.resources().into_result().unwrap();
-        let normal = device
-            .create_group(
-                Default::default(),
-                both.as_com_ref(),
-                RenderGroupPermissions { read_depth: true, ..color_permissions() },
-            )
-            .into_result()
-            .unwrap();
-        let c = normal.resources().into_result().unwrap();
+        let z = only.clone();
+        let normal = both.clone();
+        let c = normal.clone();
         let mut pre = pass(0, 0);
         pre.depth = ComOption::Some(GpuDepthOps {
             load: GpuLoad::Clear,
@@ -273,8 +217,8 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
         assert_eq!(read(device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
         let destination = color_target(device, F::Rgba8Unorm);
         let convenience = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
-        let (_explicit_group, sample) = sample_on_color_target(device, &destination, &image);
-        let (_image_group, image_sample) = sample_on_color_target(device, &convenience, &image);
+        let sample = sample_on_color_target(device, &destination, &image);
+        let image_sample = sample_on_color_target(device, &convenience, &image);
         drop(image);
         submit(device, &destination, pass(1, 0), vec![sample], NC_OK);
         assert_eq!(read(device, &destination, 0, NC_OK), [[64, 191, 0, 255]; 8]);

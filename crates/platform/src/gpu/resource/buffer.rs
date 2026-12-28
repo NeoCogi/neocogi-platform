@@ -138,22 +138,21 @@ impl<B: NativeResources> Version for TextureVersion<B> {
 /// Reserve the full slot before invoking any provider. Only the logical
 /// bytes are read, even for expanded native images. A mutable allocation
 /// may start from a complete payload or entirely initialized zeroes.
-pub(super) fn initial_bytes<B: NativeResources>(
-    domain: &ResourceGroup<B>,
+pub(super) fn initial_bytes(
+    account: &Rc<Account>,
     len: usize,
     reservation: usize,
     update: GpuBufferUpdate,
     source: Option<ComRef<'_, IGpuDataSourceAbi>>,
 ) -> Result<(VersionBytes, Rc<ByteCharge>), NcStatus> {
-    let charge = Rc::new(domain.account.bytes(reservation)?);
+    let charge = Rc::new(account.bytes(reservation)?);
     let mut data = UploadBytes::new(len)?;
     if let Some(source) = source {
         let actual = source.byte_count().into_result()?;
-        domain.ensure_open()?;
         if actual != len as u64 {
             return Err(NC_E_INVALID_ARG);
         }
-        read_bytes(Some(domain), source, data.bytes_mut())?;
+        read_bytes(source, data.bytes_mut())?;
     }
     let bytes = if matches!(update, GpuBufferUpdate::Static | GpuBufferUpdate::Device) {
         VersionBytes::Owned(data.bytes)
@@ -174,8 +173,6 @@ pub(crate) fn check_initial(update: GpuBufferUpdate, supplied: bool) -> Result<(
 
 /// One persistent driver-created resource with bounded reusable physical backing.
 pub(crate) struct BufferObject<B: NativeResources> {
-    /// Public authority ends with this object, not with retained snapshots.
-    pub(crate) domain: Rc<ResourceGroup<B>>,
     /// Immutable shape and creation/update policy.
     info: GpuBufferDesc,
     /// A weak transaction link blocks new uses until end, cancellation or drop.
@@ -196,31 +193,31 @@ impl<B: NativeResources> BufferObject<B> {
 
     /// Creates all upload capacity and logical reservations before publishing an owner.
     pub(crate) fn create(
-        domain: &Rc<ResourceGroup<B>>,
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
         key: ContentKey,
         desc: GpuBufferDesc,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> Result<Self, NcStatus> {
-        domain.ensure_open()?;
         let len = desc.checked_len()?;
         if desc.update == GpuBufferUpdate::Device {
             if source.is_some() {
                 return Err(NC_E_INVALID_ARG);
             }
             if desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
-                if !B::transform_feedback(&domain.target.core) {
+                if !B::transform_feedback(core) {
                     return Err(RENDER_E_UNSUPPORTED);
                 }
-                if !domain.permissions.allow_feedback {
-                    return Err(RENDER_E_PERMISSION);
+                if account.limits.feedback_bytes == 0 {
+                    return Err(NC_E_OUT_OF_RANGE);
                 }
             }
         } else {
             check_initial(desc.update, source.is_some())?;
         }
-        let owner = domain.account.resource()?;
+        let owner = account.resource()?;
         let mut shadow = if desc.update == GpuBufferUpdate::Dynamic {
-            Some(Shadow::new(&domain.account, key, len, source.is_some())?)
+            Some(Shadow::new(account, key, len, source.is_some())?)
         } else {
             None
         };
@@ -228,23 +225,15 @@ impl<B: NativeResources> BufferObject<B> {
             desc.update,
             len,
             || {
-                let (bytes, charge) = initial_bytes(domain, len, len, desc.update, source)?;
-                Ok(BufferVersion::linear(
-                    &domain.target.core,
-                    key,
-                    LinearRole::Buffer(desc.usage),
-                    desc.update,
-                    bytes,
-                    charge,
-                ))
+                let (bytes, charge) = initial_bytes(account, len, len, desc.update, source)?;
+                Ok(BufferVersion::linear(core, key, LinearRole::Buffer(desc.usage), desc.update, bytes, charge))
             },
-            &domain.account,
+            account,
         )?;
         if let Some(shadow) = shadow.as_mut().filter(|_| source.is_some()) {
             shadow.initialize(storage.capture().bytes.as_slice());
         }
         Ok(Self {
-            domain: domain.clone(),
             info: desc,
             shadow,
             storage,
@@ -252,27 +241,21 @@ impl<B: NativeResources> BufferObject<B> {
             owner,
         })
     }
-    /// A completed capture is immutable Device storage. Only the explicit
-    /// transfer permission can make these bytes available for a later read.
-    pub(crate) fn feedback(domain: &Rc<ResourceGroup<B>>, key: ContentKey, data: &crate::gpu::feedback::Data) -> Result<Self, NcStatus> {
-        data.authorize(domain)?;
+    /// Copy a completed, nonempty capture into immutable vertex storage.
+    pub(crate) fn feedback(core: &Rc<B::Core>, account: &Rc<Account>, key: ContentKey, data: &crate::gpu::feedback::Data) -> Result<Self, NcStatus> {
         let len = data.bytes.len();
         if len == 0 {
             return Err(neocogi_com_sdk::NC_E_NOT_FOUND);
         }
-        let owner = domain.account.resource()?;
-        let charge = Rc::new(domain.account.bytes(len)?);
+        let owner = account.resource()?;
+        let charge = Rc::new(account.bytes(len)?);
         let mut bytes = zeroed(len)?;
         bytes.copy_from_slice(&data.bytes);
-        let mut usage = GpuBufferUsage::VERTEX;
-        if domain.permissions.allow_transfers {
-            usage = usage | GpuBufferUsage::COPY_SRC;
-        }
+        let usage = GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC;
         let update = GpuBufferUpdate::Device;
         let info = GpuBufferDesc { usage, update, byte_len: len as u64 };
-        let version = BufferVersion::linear(&domain.target.core, key, LinearRole::Buffer(usage), update, VersionBytes::Owned(bytes), charge);
+        let version = BufferVersion::linear(core, key, LinearRole::Buffer(usage), update, VersionBytes::Owned(bytes), charge);
         Ok(Self {
-            domain: domain.clone(),
             info,
             shadow: None,
             storage: VersionedStorage::immutable(Rc::new(version)),
@@ -283,7 +266,6 @@ impl<B: NativeResources> BufferObject<B> {
     /// Old captures stay valid. New uses must wait for an outstanding map.
     pub(super) fn ensure_unmapped(&self) -> Result<(), NcStatus> {
         if self.mapping.upgrade().is_some_and(|link| link.active()) {
-            self.domain.ensure_open()?;
             return Err(RENDER_E_BUSY);
         }
         Ok(())
@@ -327,14 +309,13 @@ impl<B: NativeResources> BufferObject<B> {
 
     /// Capture the current linear revision after verifying liveness and map state.
     pub(crate) fn linear(&mut self) -> Result<&Rc<BufferVersion<B>>, NcStatus> {
-        self.domain.ensure_open()?;
         self.ensure_unmapped()?;
         if let Some(shadow) = &mut self.shadow {
             shadow.capture(&mut self.storage)?;
         }
         Ok(self.storage.capture())
     }
-    /// Tests can inspect the committed bytes after revocation without
+    /// Tests can inspect the committed bytes after release without
     /// reopening the public read path or keeping the slot busy.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn committed_bytes(&self) -> Vec<u8> {
@@ -388,7 +369,7 @@ impl<B: NativeResources> BufferObject<B> {
 
     /// Write only an idle CPU version. The next native use refreshes it.
     pub(crate) fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<(), NcStatus> {
-        if matches!(self.info.update, GpuBufferUpdate::Static | GpuBufferUpdate::Device) || !self.domain.permissions.write_resources {
+        if matches!(self.info.update, GpuBufferUpdate::Static | GpuBufferUpdate::Device) {
             return Err(RENDER_E_PERMISSION);
         }
         let range = self.range(offset, data.len())?;

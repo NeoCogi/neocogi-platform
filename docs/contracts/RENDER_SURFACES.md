@@ -1,10 +1,9 @@
-# Drawing targets and resource groups
+# Drawing targets and device budgets
 
-`IRenderSurface` selects where a resource group's commands draw: a view of the
-window's existing framebuffer or an independently rendered image. Creating either
-kind acquires no frame, clears no pixels and presents nothing. The window lends its device's host interface to
-create surfaces and resource groups. Rebuild schemas, plugins and callers
-together for this breaking change.
+`IRenderSurface` selects a window framebuffer, a convenience image or an
+explicit attachment set. Creating one acquires no frame, clears no pixels
+and presents nothing. The host creates surfaces and the encoder records
+commands against them. Rebuild schemas, plugins and callers together.
 
 ## Window and device identity
 
@@ -62,7 +61,7 @@ use neocogi_platform::{platform::window, render::abi::check_outcome};
 
 // SAFETY: the source owns the dedicated physical objects on this thread
 // and keeps them valid and exclusive through the last dependent release.
-let mut report = unsafe { window::attach_graphics(&root, source.as_com_ref()) }?;
+let mut report = unsafe { window::attach_graphics(&root, source.as_com_ref(), Default::default()) }?;
 check_outcome(&report, "attach graphics")?;
 let mut device = report.take_device().into_result()?;
 let extent = device.extent().into_result()?;
@@ -86,7 +85,7 @@ After a failed selection or swap, retire the generation. Never retry an
 ambiguous presentation. A new physical generation needs its own source.
 
 For a full window, implement `IHostWindow` and call the unsafe
-`window::attach_window(&root, &host)`. Check the report and call `take_window` once.
+`window::attach_window(&root, &host, Default::default())`. Check the report and call `take_window` once.
 The host supplies the same kind of source, registers input only after
 successful graphics setup and returns a unique registration owner. Failed
 registration must leave no live route. The window drops the registration
@@ -95,7 +94,7 @@ the independent read-only extent are borrowed for the callback. Return
 only an independent text clipboard without host or graphics capabilities.
 Graphics-only attachment leaves all input and clipboard handling to the host.
 
-On Wasm call [`window::attach_canvas(&root, &canvas)`](../../crates/platform/src/platform/window/canvas.rs)
+On Wasm call [`window::attach_canvas(&root, &canvas, Default::default())`](../../crates/platform/src/platform/window/canvas.rs)
 and take the device as above. The page owns input and DOM lifetime.
 Set both CSS dimensions independently of the backing width and height.
 `device.synchronize_size()` and window submission synchronize the backing
@@ -122,39 +121,47 @@ For a page-owned element, `attach_canvas` returns a completed device report
 with `PLATFORM_E_BUSY` on duplicate attachment. Allocation failure during
 reservation is an outer error. The page keeps its element in both cases.
 
-## Select the target before creating a group
+## Select a surface
 
-Call `host.create_surface(desc)`, then
-`host.create_group(limits, surface.as_com_ref(), permissions)`. The exclusive
-`IRenderResourceGroup` controller keeps the group open. Pass its shared
-`resources()` handle and a borrowed encoder to drawing code.
-Several groups can share a target. Each has separate resource ownership,
-quotas, permissions and closure state.
+Call `create_pipeline(surface, desc, vertex, fragment)` to validate the
+outputs against a registered surface on this device. The pipeline copies
+the logical window kind or an offscreen layout including every occupied
+color slot, holes, formats, sample count and depth/stencil aspects. It
+holds no surface registration, selected mip, layer, dimensions or storage.
+Compatible targets can reuse it after the original surface is gone.
+A bind with the wrong layout returns `NC_E_INVALID_ARG`.
+
+Call `begin_view(frame, surface, root)` to record against an **exact**
+target. The block keeps that identity through execution and replay. Multiple
+views of one window share the same logical target. Two offscreen targets
+remain distinct even if both select the same pixels. The rule applies to
+empty and clear-only blocks too. A driver token alone cannot prove membership.
+The device authenticates every handle through the appropriate typed table.
 
 The generated COM boundary rejects unknown enum tags with `NC_E_INVALID_TAG`.
 On both image creation and resize, invalid dimensions or a size exceeding
 the portable RGBA byte budget return `NC_E_INVALID_ARG` first. An otherwise
 valid image with a side above `GpuLimits::max_2d` returns `NC_E_OUT_OF_RANGE`.
-A failed resize preserves the previous dimensions and completed image. Group
+A failed resize preserves the previous dimensions and completed image. Device
 quotas and native allocations are checked by the operations that consume them.
 
 | Descriptor | Dimensions | Submission | Local depth |
 | --- | --- | --- | --- |
 | `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(info, stream)` | Window depth attachment |
-| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | None. A group may sample imported depth |
+| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | None. May sample imported depth |
 | `IRenderTargets::create_target` | [Selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) share one fixed extent. Up to four normalized or integer color slots | `targets.submit_result(surface, pass, stream)` | Present when selected. Depth-only targets and shared depth storage depend on device capabilities |
 
-[Group permissions](#choose-permissions-independently) govern access to local
-attachments and [stored depth images](GPU_RENDERING.md#depth-only-and-combined-passes)
-independently.
+Local depth and stencil operations require the selected aspects. A sampled
+[stored depth image](GPU_RENDERING.md#depth-only-and-combined-passes)
+can be used independently of local depth.
 
 The device owns framebuffer acquisition, the initial whole-frame clear and
 presentation. View commands join its normal order. Regional clears affect
 only the recorded view rectangle. For this target `host.resize(surface, size)`
 rejects and `host.completed_image(surface)` returns `NC_E_NOT_FOUND`.
-Releasing the public view leaves its groups usable.
+Releasing the public framebuffer view leaves existing captures usable.
 
-An image surface accepts blocks only from groups bound to that exact target.
+An image surface accepts only blocks recorded against that exact target.
 A matching size or driver token cannot authorize a different image. Framebuffer
 and image blocks cannot be exchanged.
 
@@ -162,8 +169,8 @@ and image blocks cannot be exchanged.
 
 An exclusive device borrow covers submission from the first size check
 through retirement. A stream or extent provider can observe shared metadata
-but cannot start another frame on that device. The caller may still close a
-group or drop a controller during a callback.
+but cannot start another frame on that device. A callback may drop scene
+handles. Recorded work already owns the versions it needs.
 
 The device checks the envelope before reading a stream. Each returned block
 must belong to this device and fit the submitted bounds. The device retains
@@ -181,13 +188,14 @@ A nonpositive request or malformed pass stays invalid. A matching extent
 does not excuse malformed commands. A later size query cannot establish
 what caused an earlier error, even if the window has since changed back.
 
-After the last provider callback the device checks all groups, then every
-physical owner and target. A closed group takes precedence over a mismatched
-target in either order. Native preparation receives only an accepted batch.
-If context selection later closes a group, already accepted work may complete.
-The next submission using that group fails. The device releases its temporary
-snapshots on every exit, preserving the first error. A failed cleanup takes
-precedence over a retry because another frame may no longer be safe.
+The device checks physical ownership, exact target identity and total
+work across all occurrences before issuing the batch. Linking uses the
+captured shader versions. Dropping a scene from a stream, writer, extent
+or context callback cannot revoke a sealed block. At an unchanged extent
+both synchronous rendering and receipt-based submission remain valid.
+The final drawable check and Vulkan swapchain negotiation still apply.
+Preparation releases temporary snapshots on all exits. A cleanup failure
+takes precedence over a retry because another frame may no longer be safe.
 
 `window.size()` and `extent.size()` observe the current size without changing
 the canvas. Call `device.synchronize_size()` before recording. It requires
@@ -235,93 +243,90 @@ loss and uncertain acquired-frame ownership produce terminal backend errors.
 Surface identity is authenticated through the creating device's local registration;
 an external implementation cannot substitute matching public metadata.
 
-## Choose permissions independently
+## Set one budget for a device
 
-`RenderGroupPermissions` describes operations without assigning a UI or
-application role. Disabled operations return `RENDER_E_PERMISSION`.
-
-| Field | Operation permitted |
-| --- | --- |
-| `color_slots` | Bit mask of accessible attachment indices. Windows and convenience images expose bit zero. Explicit targets expose the selected color locations. |
-| `read_stencil` | Stencil comparisons other than `Always` and enabled increment, decrement and invert operations |
-| `write_stencil` | A nonzero effective write mask with any operation other than `Keep` |
-| `clear_stencil` | Masked replacement inside the current clip |
-| `allow_queries`, `allow_feedback`, `allow_transfers` | Independent delegation for optional operations, subject to device support and group quotas |
-| `clear_color` | Explicit regional color clears |
-| `clear_depth` | Explicit regional depth clears |
-| `write_color` | Pipelines with a nonzero color write mask |
-| `write_depth` | Pipelines that write depth |
-| `read_depth` | Depth comparisons other than `Always` and imports of stored depth images |
-| `write_resources` | Buffer, texture and geometry index updates. Initial creation remains allowed without it. |
-| `import_images` | The trusted host may import an authenticated immutable image into this group |
-| `initialize_depth` | Insert a depth-one clear at the start of each recorded view, within its root rectangle |
-
-Stencil permissions require a selected stencil aspect. Each face is
-checked independently. A clear-only group can initialize a region
-without permission to read or update stencil through draws.
-
-A color clear requires `clear_color` and bit zero of `color_slots`. A pipeline
-with enabled color writes requires `write_color` and every declared color
-location in `color_slots`. A group cannot request missing slots. An empty
-slot mask is valid and denies both. The ordinary default selects slot zero.
-`RenderGroupPermissions::none()` selects no slots. Both defaults disable
-stencil, queries, feedback and explicit transfers.
-
-Optional group limits default to zero. `query_count` permits at most 65,536
-live results. `feedback_bytes` and `transfer_bytes` each fit within `live_bytes`.
-The host can reserve ceilings for later use even on a device without those
-features. Quotas authorize no access and allocate no backing on their own.
-
-Testing against depth, writing it, clearing it and initializing it all need
-a local depth attachment. `initialize_depth` also requires `clear_depth`.
-On a color-only target, requesting `read_depth` without `import_images`
-fails group creation with `NC_E_INVALID_ARG`. With `import_images` alone,
-the group is valid but importing depth returns `RENDER_E_PERMISSION`.
-Both permissions allow sampling stored depth. A pipeline that compares
-against local depth still fails with `NC_E_INVALID_ARG`, even with writes
-disabled.
-
-Clear and draw-write permissions are independent: allowing a clear does not allow
-a pipeline to write that attachment, or conversely.
-
-A UI compositor normally enables color writes, resource updates and image imports,
-leaving depth tests, depth writes, depth clears and initialization off:
+`Platform::create_window(title, size)` selects `RenderBudget::default()`.
+Use `create_window_with_budget(title, size, budget)` to override it. The raw
+`create_window_result` and linked window, graphics and canvas entry points
+require the final budget argument. An invalid budget yields a completed
+failure report with `NC_E_OUT_OF_RANGE` before input, source, context or
+mount side effects. A transport error creating the report remains separate.
+The trusted backend receives the validated value through the one-use open
+request. Two windows on one Platform can have different budgets.
 
 ```rust
-let permissions = RenderGroupPermissions {
-    color_slots: 1,
-    write_color: true,
-    write_resources: true,
-    import_images: true,
-    ..RenderGroupPermissions::none()
+let budget = RenderBudget {
+    live_bytes: 16 << 20,
+    transfer_bytes: 2 << 20,
+    feedback_bytes: 0,
+    query_count: 0,
+    ..RenderBudget::default()
 };
+let mut window = platform.create_window_with_budget(title, size, budget)?;
+let mut device = window.device().into_result()?;
+assert_eq!(device.render_budget().into_result()?, budget);
+let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
 ```
 
-Enable `clear_color` as well if that compositor needs regional clears. These
-permissions work for either target kind. A 3D widget can use a separate group on
-the same framebuffer with depth enabled. A following UI overlay then leaves the
-widget's depth values intact. Permissions allow operations; pipeline settings
-still determine which operations a particular draw uses.
+| Capacity | Default | Accepted range |
+|---|---|---|
+| `resources` | 1,024 | 1 to 65,536 |
+| `live_bytes` | 256 MiB | 1 byte to 1 GiB |
+| `pending_bytes` | 8 MiB | 1 byte to 64 MiB |
+| `frame_draws` | 16,384 | Positive `u32` |
+| `frame_elements` | 67,108,864 | Positive `u64` |
+| `live_views` | 256 | Positive within the wire type |
+| `stack_depth` | 64 | 1 to 64 including root |
+| `query_count` | 64 | 0 to 65,536 |
+| `transfer_bytes` | 32 MiB | 0 through `live_bytes` |
+| `feedback_bytes` | 2 MiB | 0 through `live_bytes` |
 
-The Rust `Default` permission set supports framebuffer drawing, resource updates
-and initial regional depth clearing, with imports disabled. Image resource groups
-must disable local depth operations. `none()` disables all optional operations.
+Reduce both optional byte ceilings when lowering live capacity. Zero
+disables the corresponding operation. Driver capabilities still apply.
+Charges for attempts span the frame, across surfaces and views. Replay
+counts each occurrence. Clipping, zero instances, cancellation and reset
+do not return attempted work. Dropping the last user handle lets the device
+collect a registration. Geometry, sealed blocks, in-flight work and readable
+results can keep versions charged longer. Call `maintain` to retire completed
+work and release abandoned receipts. Ordinary allocation alone does not
+poll that queue.
+
+## Record explicit operations
+
+An encoder borrower can create resources, use its device's registered
+handles and consume the common budget. This is a trusted application API.
+The host retains surface creation, import and submission. Use a narrower
+application interface for untrusted contributors. Resource usage, update
+mode, format support, attachment presence and export usage remain enforced.
+Private presentation and blit resources have their own bounded device
+account. They confer no application access to unexported attachments.
+
+Beginning a view records no commands. A window pass initializes its whole
+depth attachment. Explicit passes specify load and clear values. For a
+regional reset immediately after opening a view, call
+`clear_depth(view.as_com_mut(), 1.0)`. It obeys the active clip and consumes
+one draw and three elements. To preserve depth for an overlay, omit this
+clear and use an always-pass pipeline with depth writes disabled. The
+pipeline controls masks, comparisons, stencil operations and bias.
+Clear commands separately validate the target aspect, including a
+zero-mask stencil clear. Color clear selects float-class slot zero.
+A depth-only pass uses no color outputs.
+
 
 ## Independent image lifetime
 
 Image sizes are physical pixels. Negative or oversized dimensions reject; a zero
 component suspends rendering. Resize changes the next requested extent without
 modifying completed images. Rendering requires an exact positive size and opaque
-frame clear color. The initial whole-image clear is a host operation; a group's
-regional-clear permission does not control it.
+frame clear color. The initial whole-image clear belongs to the host pass.
 
 `host.completed_image(surface)` returns `NC_E_NOT_FOUND` before the first successful frame.
 After success it returns an ordinary immutable `ITexture`, with top-left UVs and
 nearest filtering. Retained outputs remain unchanged after later frames, resize
 or surface release. Failed rendering preserves the previous completed image.
-Sampling an output requires a same-device import into a group with `import_images`
-enabled. A group with `allow_transfers` can also copy or read
-the image within its transfer budget. An explicit attachment exports
+To sample an output, import it on the same device with `SAMPLED` usage.
+Reads and copies require `COPY_SRC` and available transfer capacity.
+An explicit attachment exports
 only the usages selected by the host. Imported images remain immutable.
 See [copying an imported image](GPU_RENDERING.md#copying-an-imported-image).
 
@@ -374,15 +379,18 @@ an image.
 
 ## Acceptance checks
 
-Platform acceptance exercises generated COM calls, several groups sharing each
+Platform acceptance exercises generated COM calls, shared resources across each
 target kind, regional clears, target rejection, immutable outputs and surface
 release. Glow also reads native pixels in the platform test. Backend suites read
 native image pixels for Glow, WGPU and Vulkan.
 
 The [EGL callback tests](../../crates/platform/src/platform/window/egl/tests/callbacks.rs)
-exercise group closure and controller drop during context selection. They
-also cover the first and final extent reads, both block orders, frame
-abandonment and a backend failure concurrent with group revocation.
+exercise surface release during context selection. They cover extent
+callbacks, both block orders, frame abandonment, replay and simultaneous
+backend failure. To test the last incompatible provider, set
+`NEOCOGI_PRE_BUDGET_DYLIB` to the trusted Vulkan library from `ef99176`
+and run the ignored `pre_budget_platform_is_rejected_before_root_acquisition`
+test in `compiler_plugin`.
 
 To verify an upgrade, build a trusted Glow library from `cfea5f5` in an
 isolated checkout. Set `NEOCOGI_PRE_DEVICE_DYLIB` to that library and run

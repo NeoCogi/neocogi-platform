@@ -89,7 +89,7 @@ pub(crate) struct Materials {
 }
 impl Materials {
     /// Upload all layers at creation. Read the green channel as red in the volume.
-    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let mut make = |dimension, width, depth_or_layers, mip_count| -> Result<_> {
             let desc = GpuTextureDesc {
                 dimension,
@@ -105,11 +105,11 @@ impl Materials {
             if dimension == Dim::D3 {
                 view.swizzle[0] = GpuSwizzle::G;
             }
-            Ok((g.texture(&mut d.encoder().into_result()?, desc, Some(pixels(desc)))?, view))
+            Ok((gpu::texture(&mut d.encoder().into_result()?, desc, Some(pixels(desc)))?, view))
         };
         let images = [make(Dim::Cube, 64, 6, 6)?, make(Dim::D2Array, 64, 3, 1)?, make(Dim::D3, 32, 32, 1)?];
         let types = [Dim::Cube, Dim::D2Array, Dim::D3].map(|dimension| GpuSampledType { dimension, sample: GpuSampleType::Float });
-        let screen = Screen::new(d, g, FRAGMENT, &types, Default::default())?;
+        let screen = Screen::new(d, surface, FRAGMENT, &types, Default::default())?;
         let linear = GpuSamplerDesc {
             min_filter: GpuFilter::Linear,
             mag_filter: GpuFilter::Linear,
@@ -118,8 +118,8 @@ impl Materials {
         Ok(Self {
             screen,
             images,
-            linear: g.sampler(&mut d.encoder().into_result()?, linear)?,
-            glossy: g.sampler(
+            linear: gpu::sampler(&mut d.encoder().into_result()?, linear)?,
+            glossy: gpu::sampler(
                 &mut d.encoder().into_result()?,
                 GpuSamplerDesc {
                     mipmap_filter: GpuMipmapFilter::Linear,

@@ -5,7 +5,7 @@
 use super::{
     abi::*,
     native::NativeResources,
-    resource::{PipelineVersion, ResourceGroup, MAX_BUFFER_BYTES},
+    resource::{PipelineVersion, MAX_BUFFER_BYTES},
 };
 use neocogi_com_sdk::{ComOption, ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_INVALID_TAG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
@@ -45,12 +45,9 @@ pub(crate) struct Layout {
 }
 impl Layout {
     /// Validate counts before any bulk producer callback or allocation.
-    pub(crate) fn count(state: GpuFeedbackState, limits: &GpuLimits, permissions: RenderGroupPermissions) -> Result<usize, NcStatus> {
+    pub(crate) fn count(state: GpuFeedbackState, limits: &GpuLimits) -> Result<usize, NcStatus> {
         if limits.feedback_buffers == 0 {
             return Err(RENDER_E_UNSUPPORTED);
-        }
-        if !permissions.allow_feedback {
-            return Err(RENDER_E_PERMISSION);
         }
         let max = match state.mode {
             GpuFeedbackMode::Interleaved => limits.feedback_components.min(64),
@@ -99,7 +96,7 @@ impl Layout {
 /// the sibling's receipt even after its public parent is released.
 pub(crate) fn pipeline<B: NativeResources>(
     parent: &PipelineVersion<B>,
-    group: &ResourceGroup<B>,
+    account: &Rc<Account>,
     limits: &GpuLimits,
     source: ComRef<'_, IGpuPipelineSourceAbi>,
     bytes: usize,
@@ -107,13 +104,10 @@ pub(crate) fn pipeline<B: NativeResources>(
     let ComOption::Some(state) = parent.info.feedback else {
         return Ok(Pipeline::Ordinary);
     };
-    let count = Layout::count(state, limits, group.permissions)?;
-    let charge = group
-        .account
-        .bytes(bytes + count * size_of::<GpuFeedbackVarying>() + size_of::<PipelineVersion<B>>())?;
+    let count = Layout::count(state, limits)?;
+    let charge = account.bytes(bytes + count * size_of::<GpuFeedbackVarying>() + size_of::<PipelineVersion<B>>())?;
     let mut selectors = NcOutputBuffer::new();
     source.feedback_varyings(selectors.output(0, count)).into_result()?;
-    group.ensure_open()?;
     let layout = Layout::new(state, selectors.into_vec(), &parent.vertex.artifact, limits)?;
     let mut info = parent.info;
     info.rasterization.discard = true;
@@ -162,13 +156,13 @@ impl Plan {
         pipeline: &PipelineVersion<B>,
         primitive: GpuFeedbackPrimitive,
         capacities: &[u64],
-        group: &ResourceGroup<B>,
+        account: &Rc<Account>,
     ) -> Result<Self, NcStatus> {
-        if !B::transform_feedback(&group.target.core) {
+        if !B::transform_feedback(&pipeline.core) {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        if !group.permissions.allow_feedback {
-            return Err(RENDER_E_PERMISSION);
+        if account.limits.feedback_bytes == 0 {
+            return Err(NC_E_OUT_OF_RANGE);
         }
         let layout = pipeline.feedback.sibling()?.feedback.layout().ok_or(RENDER_E_STATE)?;
         let (topology, arity) = match primitive {
@@ -193,7 +187,7 @@ impl Plan {
             }
             *dst = n;
         }
-        if slots.iter().sum::<u64>() > group.account.limits.feedback_bytes {
+        if slots.iter().sum::<u64>() > account.limits.feedback_bytes {
             return Err(NC_E_OUT_OF_RANGE);
         }
         Ok(Self {
@@ -231,25 +225,10 @@ use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 pub(crate) struct Data {
     /// Exact written prefix, in original vertex order.
     pub(crate) bytes: Vec<u8>,
-    /// Local authority for same-group export.
-    account: Rc<Account>,
     /// Includes retained metadata and the written prefix.
     _storage: ByteCharge,
     /// The native and logical owners share a single capacity debit.
     _capacity: Rc<FeedbackCharge>,
-}
-impl Data {
-    /// No export into another group, including groups on the same device.
-    pub(crate) fn authorize<B: NativeResources>(&self, group: &ResourceGroup<B>) -> Result<(), NcStatus> {
-        group.ensure_open()?;
-        if !Rc::ptr_eq(&self.account, &group.account) {
-            return Err(RENDER_E_OWNER);
-        }
-        if !group.permissions.allow_feedback {
-            return Err(RENDER_E_PERMISSION);
-        }
-        Ok(())
-    }
 }
 
 /// Metadata is available even when an operation wrote zero vertices.
@@ -312,7 +291,6 @@ impl Batch {
                     element_count: plan.records,
                 },
                 data: Rc::new(Data {
-                    account: account.clone(),
                     bytes: super::resource::zeroed(byte_len as usize)?,
                     _storage: storage,
                     _capacity: charge.clone(),

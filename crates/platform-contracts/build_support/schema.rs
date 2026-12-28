@@ -19,7 +19,7 @@ pub use neocogi_idl::cargo::{BuildError, BuildOutput, SharedSources};
 /// A namespace whose ordinary Rust definitions have one established library location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Module {
-    /// Renderer values, compiler results, resource groups and recording in render::abi.
+    /// Renderer values, compiler results, device budgets and recording in render::abi.
     Renderer,
     /// Independent PCM interfaces, types, limits and validation in audio.
     Audio,

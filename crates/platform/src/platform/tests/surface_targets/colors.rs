@@ -180,13 +180,10 @@ const SOURCE: &[u8] = br#"(module
         (return (vec4 1.0 0.0 0.0 1.0))))"#;
 
 /// Record one shader that writes both colors or only location two. An
-/// inconsistent mask and a restricted group's pipeline must fail at creation.
-fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, both: bool, expected: NcStatus) -> Option<ComBox<IRenderViewBlockAbi>> {
+/// inconsistent mask and a pipeline with missing outputs must fail at creation.
+fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, both: bool, expected: NcStatus) -> Option<ComBox<IRenderViewBlockAbi>> {
     let source = Bytes::source(SOURCE.to_vec());
-    let mut shader = |stage, entry: &[u8]| {
-        host.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| host.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, if both { b"both" } else { b"one" });
     let mask = if both { 5 } else { 4 };
@@ -211,7 +208,7 @@ fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>
     let pipeline = pipeline(mask).unwrap();
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -233,20 +230,7 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
     }
     let colors = attachments(device);
     let surface = select(device, &colors, 5);
-    let mut group = |color_slots| {
-        device
-            .create_group(
-                Default::default(),
-                surface.as_com_ref(),
-                RenderGroupPermissions { color_slots, ..color_permissions() },
-            )
-            .into_result()
-    };
-    assert_eq!(group(7).err(), Some(NC_E_INVALID_ARG));
-    let limited = group(1).unwrap();
-    let full = group(5).unwrap();
-    draw(device, &limited.resources().into_result().unwrap(), true, RENDER_E_PERMISSION);
-    let resources = full.resources().into_result().unwrap();
+    let resources = surface.clone();
     let both = draw(device, &resources, true, NC_OK).unwrap();
     submit(device, &surface, pass(5, 0), vec![both], NC_OK);
     assert_eq!(read(device, &surface, 0, NC_OK), [WHITE; 8]);
@@ -387,10 +371,7 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
             .create_target(source.as_com_ref())
             .into_result()
             .unwrap();
-        let group = device
-            .create_group(Default::default(), surface.as_com_ref(), color_permissions())
-            .into_result()
-            .unwrap();
+
         let mut first = pass(1, 0);
         let ComOption::Some(op) = &mut first.colors[0] else { unreachable!() };
         let mut pixel = vec![0; info.bytes as usize];
@@ -426,9 +407,7 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
             (image, meta)
         };
         assert_eq!(meta.format, format);
-        let imported = device
-            .import_texture(group.resources().into_result().unwrap().as_com_ref(), export.as_com_ref())
-            .unwrap();
+        let imported = device.import_texture(export.as_com_ref()).unwrap();
         assert_eq!(device.texture_info(imported.as_com_ref()).into_result(), Ok(meta));
         let dest = color_target(device, format);
         let can_blit = support.blit_src != GpuSupport::Unsupported && support.blit_dst != GpuSupport::Unsupported;
@@ -461,14 +440,11 @@ const PICKING: &[u8] = br#"(module
 /// that must bypass blending. A second program samples the old immutable ID.
 fn picking_block(
     host: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     previous: Option<&ComArc<ITextureAbi>>,
 ) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(PICKING.to_vec());
-    let mut shader = |stage, entry: &[u8]| {
-        host.create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| host.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, if previous.is_some() { b"copy" } else { b"pick" });
     let mut desc = PipelineDesc::default();
@@ -498,13 +474,13 @@ fn picking_block(
         .into_result()
         .unwrap();
     let input = previous.map(|image| {
-        let imported = host.import_texture(resources.as_com_ref(), image.as_com_ref()).unwrap();
-        let sampler = host.create_sampler(resources.as_com_ref(), Default::default()).into_result().unwrap();
+        let imported = host.import_texture(image.as_com_ref()).unwrap();
+        let sampler = host.create_sampler(Default::default()).into_result().unwrap();
         (imported, sampler)
     });
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -551,15 +527,7 @@ fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot()
         colors[index] = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
     }
     let surface = select(device, &colors, 13);
-    let group = device
-        .create_group(
-            Default::default(),
-            surface.as_com_ref(),
-            RenderGroupPermissions { color_slots: 13, ..color_permissions() },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = surface.clone();
     // A floating shader may not write an integer target.
     draw(device, &resources, true, RENDER_E_UNSUPPORTED);
     let block = picking_block(device, &resources, None);
@@ -772,20 +740,8 @@ fn three_queued_texture_revisions_keep_their_pitched_readbacks() {
     let _session = native_session();
     let mut native = window();
     let device = &mut native.window.device;
-    let target = color_target(device, F::Rgba8Unorm);
-    let group = device
-        .create_group(
-            RenderGroupLimits { transfer_bytes: 64, ..Default::default() },
-            target.as_com_ref(),
-            RenderGroupPermissions {
-                allow_transfers: true,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
-    let versions = crate::gpu::testing::transfers::issue(device, &resources);
+
+    let versions = crate::gpu::testing::transfers::issue(device);
     for version in versions.into_iter().rev() {
         wait(device, &version.read, NC_OK);
         if let Some(copy) = &version.copy {

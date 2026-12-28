@@ -39,7 +39,7 @@ Ring Light takes inspiration from NVIDIA's [Shiny Sprites Using Quads](https://d
 
 ### Ownership and timing
 
-The window owns one device. Each offscreen pass has a compatible surface and resource group. A stored attachment becomes an immutable texture in the window's group. Printing resolves multisampled color before scaling. Picking retains the integer ID texture of the last window submission accepted by the device. This is the presentation boundary available to the gallery. A later offscreen store followed by a rejected presentation leaves that texture selectable. A click before the first accepted frame waits for it. While a one-pixel read is pending, the latest new click is queued and input polling continues.
+The window owns one device. Each offscreen pass records against its own surface. Stored attachments can be imported as immutable textures on the same device. Scene resources share the window's budget. Printing resolves multisampled color before scaling. Picking retains the integer ID texture of the last window submission accepted by the device. This is the presentation boundary available to the gallery. A later offscreen store followed by a rejected presentation leaves that texture selectable. A click before the first accepted frame waits for it. While a one-pixel read is pending, the latest new click is queued and input polling continues.
 
 The selected scene owns all its resources and the window holds at most two outstanding presentations. Picking allows one per scene generation so the accepted image, the latest store and the next candidate fit the three available versions. Results from an earlier selection cannot reach a newly selected scene. The host polls pending work on subsequent ticks.
 

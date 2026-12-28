@@ -32,8 +32,8 @@ impl IWidget for Widget {
 #[com_object(persist=false,interfaces(ICompositor),ownership=exclusive)]
 /// A layer compositor receives separate setup and paint calls.
 struct Compositor {
-    /// The application keeps the group's exclusive controller.
-    resources: ComArc<IRenderResourcesAbi>,
+    /// Framebuffer selected by this compositor.
+    surface: ComArc<IRenderSurfaceAbi>,
     /// Only a fully prepared atlas can replace the previous one.
     atlas: Option<ComBox<IGpuTextureAbi>>,
 }
@@ -41,9 +41,8 @@ impl ICompositor for Compositor {
     fn prepare(&mut self, mut host: ComMut<'_, IRenderHostAbi>, atlas: ComRef<'_, ITextureAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             host.maintain().map_err(|err| err.status)?;
-            let image = host.import_texture(self.resources.as_com_ref(), atlas).map_err(|err| err.status)?;
-            host.prepare_texture(self.resources.as_com_ref(), image.as_com_ref())
-                .map_err(|err| err.status)?;
+            let image = host.import_texture(atlas).map_err(|err| err.status)?;
+            host.prepare_texture(image.as_com_ref()).map_err(|err| err.status)?;
             self.atlas = Some(image);
             Ok(())
         })
@@ -57,7 +56,7 @@ impl ICompositor for Compositor {
     ) -> ComResult<ComBox<IRenderViewBlockAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.atlas.as_ref().ok_or(RENDER_E_STATE)?;
-            let mut view = encoder.begin_view(frame.as_com_mut(), root, self.resources.as_com_ref()).into_result()?;
+            let mut view = encoder.begin_view(frame.as_com_mut(), self.surface.as_com_ref(), root).into_result()?;
             widget.paint(encoder.as_com_mut(), view.as_com_mut()).into_result()?;
             encoder.take_block(frame).into_result()
         })
@@ -105,28 +104,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         .create_surface(RenderSurfaceDesc::Framebuffer)
         .into_result()
         .unwrap();
-    let group = window
-        .device()
-        .into_result()
-        .unwrap()
-        .create_group(
-            Default::default(),
-            target.as_com_ref(),
-            RenderGroupPermissions {
-                write_resources: true,
-                import_images: true,
-                color_slots: 1,
-                clear_color: true,
-                ..RenderGroupPermissions::none()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
-    let mut compositor = ComBox::<ICompositorAbi>::new(Compositor {
-        resources: resources.clone(),
-        atlas: None,
-    });
+    let mut compositor = ComBox::<ICompositorAbi>::new(Compositor { surface: target.clone(), atlas: None });
     let atlas = window
         .device()
         .into_result()
@@ -139,7 +117,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         .unwrap();
     drop(atlas);
     // An ABI error in a nested paint returns to the frame owner. A fresh
-    // recording must succeed with the same compositor, group and window.
+    // recording must succeed with the same compositor, surface and window.
     {
         let mut frame = window.device().into_result().unwrap().begin_frame().into_result().unwrap();
         let mut bad = ComBox::<IWidgetAbi>::new(InvalidWidget {});
@@ -161,14 +139,11 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         );
         window.device().into_result().unwrap().abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
-    let factory = TypedGpuBufferFactory::new(resources);
     let mut frame = window.device().into_result().unwrap().begin_frame().into_result().unwrap();
     let mut encoder = window.encoder().into_result().unwrap();
     let mut blocks = Vec::new();
     for (x, color) in [(0, 0xff0000ff), (size.width / 2, 0xffff0000)] {
-        let points = factory
-            .create_dynamic(encoder.as_com_mut(), TypedGpuBufferDesc::Vertex { element_count: 1 })
-            .unwrap();
+        let points = TypedGpuBuffer::create_dynamic(encoder.as_com_mut(), TypedGpuBufferDesc::Vertex { element_count: 1 }).unwrap();
         let mut widget = ComBox::<IWidgetAbi>::new(Widget { points, color });
         let target = Rect {
             x,

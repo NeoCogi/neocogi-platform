@@ -21,7 +21,10 @@ pub fn requirements(_root: &PlatformObject) -> Result<DrawableRequest, NcStatus>
 ///
 /// A ready result transfers once. After context loss the old renderer is
 /// terminal. Release it before attaching a restored generation.
-pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
+pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement, budget: RenderBudget) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
+    if let Err(status) = crate::gpu::budget::Account::validate(budget) {
+        return render_device_result(Err(status.into()));
+    }
     let services = root.selection.services()?;
     let target = match target(canvas) {
         Ok(target) => target,
@@ -30,7 +33,7 @@ pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement) -> Resul
     };
     // SAFETY: the DOM reference and target refer to the same element.
     // The target already reserves this element through renderer destruction.
-    let result = match unsafe { services.open(&target, canvas) } {
+    let result = match unsafe { services.open(&target, budget, canvas) } {
         Ok(opened) => Ok(opened.device),
         Err(error) => Err(error.report()?),
     };

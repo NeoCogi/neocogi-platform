@@ -1,6 +1,6 @@
 //! Every color blit is a private typed draw. Using the ordinary sampling and
 //! presentation path also works when WSI disallows a transfer destination.
-//! No application group or imported texture handle is exposed by the draw.
+//! The application never receives a handle to the imported source or cached resources.
 use super::*;
 use crate::gpu::{blit::Blit, resource::BlitResources};
 use crate::render::source::{Bytes, PipelineDesc};
@@ -66,8 +66,8 @@ impl IRenderStream for Transfer {
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Compile once per device and output format using the profiled writer. A failed
-    /// initialization drops the unpublished controller and all its handles.
-    pub(super) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources>, RenderError> {
+    /// initialization drops all temporary handles and their private charges.
+    pub(super) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
         let key = output.map(|format| format.0);
         if let Some(resources) = self.resources.blits.get(&key) {
             return Ok(resources.clone());
@@ -84,23 +84,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             GpuTextureClass::Uint => GpuSampleType::Uint,
             _ => return Err(NC_E_INVALID_ARG.into()),
         };
-        let group = self.resources.create_group(
-            self.identity.clone(),
-            target,
-            RenderGroupLimits::default(),
-            RenderGroupPermissions {
-                color_slots: 1,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..RenderGroupPermissions::none()
-            },
-        )?;
-        let resources = group.resources().into_result()?;
+        let account = self.blit_account.clone();
         let code = Bytes::source(program(sample));
         let mut shader = |stage, name: &[u8]| -> Result<_, RenderError> {
             let mut result = self
-                .create_shader_result(resources.as_com_ref(), stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
+                .shader_for(&account, stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
                 .into_result()?;
             check_outcome(&result, "compile color blit")?;
             Ok(result.take_shader().into_result()?)
@@ -127,11 +115,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         .source()?;
         let pipeline = self
-            .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .pipeline_for(&account, target.pipeline_target()?, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result()?;
         let mut sampler = |filter| {
-            self.create_sampler(
-                resources.as_com_ref(),
+            self.sampler_for(
+                &account,
                 GpuSamplerDesc {
                     min_filter: filter,
                     mag_filter: filter,
@@ -141,7 +129,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             .into_result()
         };
         let samplers = [sampler(GpuFilter::Nearest)?, sampler(GpuFilter::Linear)?];
-        let cache = Rc::new(BlitResources { group, pipeline, samplers });
+        let cache = Rc::new(BlitResources { target, pipeline, samplers });
         self.resources.blits.insert(key, cache.clone());
         Ok(cache)
     }
@@ -185,27 +173,24 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         Ok((GpuPassInfo::window(size, 1, 1, [0.; 4]), stream))
     }
 
-    /// The host may copy private attachments. Import only into the private
-    /// controller and charge its own quotas for the exact sampled version.
-    pub(super) fn blit_block(&mut self, blit: Blit<B::Image>, cache: &BlitResources, size: Size) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
-        let resources = cache.group.resources().into_result()?;
+    /// Charge private attachment copies to the presentation reserve.
+    pub(super) fn blit_block(&mut self, blit: Blit<B::Image>, cache: &BlitResources<B>, size: Size) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
+        let account = self.blit_account.clone();
         let d = blit.region.dst_rect;
         let data = Bytes::source(blit.uniforms());
-        let uniform = self
-            .create_buffer(
-                resources.as_com_ref(),
-                GpuBufferDesc {
-                    byte_len: 48,
-                    usage: GpuBufferUsage::UNIFORM,
-                    update: GpuBufferUpdate::Static,
-                },
-                ComOption::Some(data.as_com_ref()),
-            )
-            .into_result()?;
-        let domain = self.resources.resource_group(resources.as_com_ref())?;
+        let uniform = self.allocate_buffer(
+            &account,
+            GpuBufferDesc {
+                byte_len: 48,
+                usage: GpuBufferUsage::UNIFORM,
+                update: GpuBufferUpdate::Static,
+            },
+            Some(data.as_com_ref()),
+        )?;
         let imported = self.resources.import_texture(
             self.identity.clone(),
-            domain,
+            self.driver.core_ref(),
+            &account,
             &TextureRecord::Native {
                 image: blit.source,
                 usage: GpuTextureUsage::SAMPLED,
@@ -220,7 +205,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             height: size.height,
         };
         let mut view = self
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, resources.as_com_ref())
+            .begin_view_on(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, cache.target.clone(), &account)
             .into_result()?;
         self.push_clip(view.as_com_mut(), d).into_result()?;
         self.bind_pipeline(view.as_com_mut(), cache.pipeline.as_com_ref()).into_result()?;
@@ -268,7 +253,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         size: Size,
         render: D::Prepared,
         image: &Rc<B::Image>,
-        originals: &[Rc<Block<B>>],
         capture: Option<&mut WindowCapture<D::Fence>>,
     ) -> Result<(), RenderError> {
         let rect = Rect {
@@ -290,11 +274,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.driver.retire().map_err(failure)?;
         let cache = self.blit_resources(None)?;
         // The private import charges the full color allocation to the
-        // device's blit group, even for a tiny capture rectangle.
+        // device's private reserve even for a tiny capture rectangle.
         let block = self.blit_block(Blit { source: image.clone(), region }, &cache, size);
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let batch = ValidatedBlocks::present(&snapshots, self.driver.core_ref())?;
+        let batch = ValidatedBlocks::present(&snapshots, self.driver.core_ref(), &self.blit_account)?;
         if !D::VALIDATES_WINDOW_SIZE {
             check_window_extent(
                 size,
@@ -302,15 +286,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 "window drawable size changed before intermediate rendering",
             )?;
         }
-        batch.recheck()?;
         let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
         let presentation = self.driver.prepare(frame, batch, None, None)?;
         let current = self.driver.window_info(size)?;
         if current.window_capture != GpuSupport::Emulated || current.colors[0] != ComOption::Some(GpuTargetFormat::Texture(B::image_format(image))) {
             return Err(RENDER_E_UNSUPPORTED.into());
-        }
-        for block in originals {
-            block.admit().map_err(preparation_error)?;
         }
         // No callbacks or acquisitions occur between the original pass
         // and its readback. Only the presentation draw acquires an image.

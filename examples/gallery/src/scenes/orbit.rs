@@ -34,7 +34,7 @@ struct Shape {
 }
 impl Shape {
     /// Each face owns four corners so its lighting is discontinuous at edges.
-    fn new(d: &mut Window, g: &Group, vertices: &Buffer, wire: bool) -> Result<Self> {
+    fn new(d: &mut Window, surface: &Surface, vertices: &Buffer, wire: bool) -> Result<Self> {
         let mut desc = PipelineDesc {
             vertex_buffers: vec![
                 GpuVertexBufferLayout {
@@ -77,8 +77,8 @@ impl Shape {
         }
         let range = GpuDrawRange { first: 0, count: indices.len() as u32 };
         Ok(Self {
-            geometry: g.geometry(&mut d.encoder().into_result()?, vertices, 16, Some(&indices), primitive, range)?,
-            pipeline: g.pipeline(&mut d.encoder().into_result()?, SHADER, desc)?,
+            geometry: gpu::geometry(&mut d.encoder().into_result()?, vertices, 16, Some(&indices), primitive, range)?,
+            pipeline: gpu::pipeline(&mut d.encoder().into_result()?, surface.as_com_ref(), SHADER, desc)?,
         })
     }
 }
@@ -115,9 +115,9 @@ pub(crate) struct Orbit {
 }
 impl Orbit {
     /// Compile both variants only on scene selection.
-    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let data = corners();
-        let vertices = g.buffer(
+        let vertices = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
             GpuBufferUpdate::Static,
@@ -125,9 +125,9 @@ impl Orbit {
             Some(data),
         )?;
         Ok(Self {
-            sky: Screen::new(d, g, SKY, &[], Default::default())?,
-            shapes: [Shape::new(d, g, &vertices, false)?, Shape::new(d, g, &vertices, true)?],
-            transforms: g.buffer(
+            sky: Screen::new(d, surface, SKY, &[], Default::default())?,
+            shapes: [Shape::new(d, surface, &vertices, false)?, Shape::new(d, surface, &vertices, true)?],
+            transforms: gpu::buffer(
                 &mut d.encoder().into_result()?,
                 GpuBufferUsage::VERTEX,
                 GpuBufferUpdate::Streamed,

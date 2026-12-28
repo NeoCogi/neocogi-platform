@@ -23,9 +23,9 @@ pub(super) enum TransferBytes {
     Native(Vec<u8>),
 }
 
-/// Host result, separate from the source, driver, context and group authority.
+/// Host result, separate from the source, driver, context and application handles.
 pub(super) enum Readback {
-    /// A group transfer is charged through the lifetime of its receipt.
+    /// A transfer is charged through the lifetime of its receipt.
     Transfer {
         /// Exact requested interval with offset zero relative to the result.
         bytes: TransferBytes,
@@ -80,7 +80,7 @@ enum Inputs<B: NativeResources, F> {
     },
     /// A pass may discard its result or lose all public owners immediately.
     Render { _images: PassImages<B::Image> },
-    /// A standalone fence has no resource group.
+    /// A standalone fence retains no transfer data.
     Fence,
     /// The readback result retains its own storage and transfer charge.
     Read {
@@ -255,56 +255,39 @@ impl Operation<'_> {
 }
 
 /// Source reads need explicit export rights. A mip reduction has
-/// internal read access only. A destination must match the source group.
-enum Access<'a, B: NativeResources> {
+/// internal read access only. Both endpoints must register on the issuing device.
+enum Access {
     /// Export a version to another resource or to the host.
     Read,
     /// Filter one sampled texture without exposing its contents.
     Generate,
-    /// Preserve owner validation even if the other group denies writes.
-    Write(&'a Rc<ResourceGroup<B>>),
+    /// Preserve unrelated bytes on a device-authored destination.
+    Write,
 }
 
 impl Handle<'_> {
     /// Check the usage against this exact registration. Mip generation
     /// reads a sampled level internally and cannot export bytes.
-    fn domain<B: NativeResources>(self, resources: &ResourceManager<B>, access: Access<'_, B>) -> Result<Rc<ResourceGroup<B>>, NcStatus> {
-        let write = matches!(access, Access::Write(_));
-        let (domain, allowed) = match self {
+    fn check<B: NativeResources>(self, resources: &ResourceManager<B>, access: Access) -> Result<(), NcStatus> {
+        let allowed = match self {
             Self::Buffer(handle) => {
-                let buffer = resources.buffer(handle)?;
-                let desc = buffer.info();
-                (
-                    &buffer.domain,
-                    if write {
-                        desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuBufferUsage::COPY_DST)
-                    } else {
-                        desc.usage.contains(GpuBufferUsage::COPY_SRC)
-                    },
-                )
+                let desc = resources.buffer(handle)?.info();
+                match access {
+                    Access::Read => desc.usage.contains(GpuBufferUsage::COPY_SRC),
+                    Access::Generate => false,
+                    Access::Write => desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuBufferUsage::COPY_DST),
+                }
             }
             Self::Texture(handle) => {
-                let texture = resources.gpu_textures.get(handle)?;
-                let desc = texture.texture()?.desc;
-                (
-                    &texture.domain,
-                    if write {
-                        desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuTextureUsage::COPY_DST)
-                    } else if matches!(access, Access::Generate) {
-                        desc.usage.contains(GpuTextureUsage::SAMPLED)
-                    } else {
-                        desc.usage.contains(GpuTextureUsage::COPY_SRC)
-                    },
-                )
+                let desc = resources.gpu_textures.get(handle)?.texture()?.desc;
+                match access {
+                    Access::Read => desc.usage.contains(GpuTextureUsage::COPY_SRC),
+                    Access::Generate => desc.usage.contains(GpuTextureUsage::SAMPLED),
+                    Access::Write => desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuTextureUsage::COPY_DST),
+                }
             }
         };
-        if let Access::Write(owner) = access {
-            same_domain(owner, domain)?;
-        }
-        if !allowed || !domain.permissions.allow_transfers || (write && !domain.permissions.write_resources) {
-            return Err(RENDER_E_PERMISSION);
-        }
-        Ok(domain.clone())
+        if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) }
     }
     /// Lookup occurs after storage selection and retirement callbacks.
     fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
@@ -330,14 +313,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.render.require_idle()?;
             let data = self.work.feedback(work, index, slot)?.data.clone();
             let target = self.resources.buffer(dst)?;
-            let group = target.domain.clone();
-            data.authorize(&group)?;
             let info = target.info();
-            if !group.permissions.write_resources
-                || !group.permissions.allow_transfers
-                || info.update != GpuBufferUpdate::Device
-                || !info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK)
-            {
+            if info.update != GpuBufferUpdate::Device || !info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
                 return Err(RENDER_E_PERMISSION.into());
             }
             if !offset.is_multiple_of(4) {
@@ -347,34 +324,34 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 .checked_add(data.bytes.len() as u64)
                 .filter(|v| *v <= info.byte_len)
                 .ok_or(NC_E_OUT_OF_RANGE)?;
-            self.select_resource_storage(&group)?;
-            group.ensure_open()?;
-            Ok((group, data, offset as usize..end as usize))
+            // Even an empty store orders a fence, so reject disabled transfers first.
+            if self.account.limits.transfer_bytes == 0 {
+                return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE.into());
+            }
+            self.select_resource_storage()?;
+            Ok((data, offset as usize..end as usize))
         })();
         self.work
             .issue_result(&self.success, |_| {
-                let (group, data, range) = authorization?;
+                let (data, range) = authorization?;
                 self.resources.remove_dropped_handles();
                 self.driver.retire().map_err(failure)?;
                 Self::reclaim(&mut self.resources, &mut self.driver)?;
-                group.ensure_open()?;
                 let target = self.resources.buffer_mut(dst)?;
                 let previous = target.linear()?.clone();
                 if range.is_empty() {
                     let proof = self.driver.fence().map_err(failure)?;
-                    group.ensure_open()?;
                     return Ok((SubmissionFence::standalone(proof), None));
                 }
-                let transfer = group.account.transfer(range.len())?;
+                let transfer = self.account.transfer(range.len())?;
                 let (slot, candidate) = target.copy_candidate(range.len(), |bytes| {
                     bytes[range].copy_from_slice(&data.bytes);
                     Ok(())
                 })?;
                 self.driver.prepare_buffer(&candidate).map_err(failure)?;
-                group.ensure_open()?;
                 let fence = self.driver.fence().map_err(failure)?;
-                group.ensure_open()?;
-                target.install_copy(slot, &previous, candidate);
+                // The caller borrows dst for this whole call. Keep only the candidate across driver callbacks.
+                self.resources.buffer_mut(dst)?.install_copy(slot, &previous, candidate);
                 self.resources.invalidate_vertices(previous.key);
                 let inputs = Inputs::Feedback {
                     _data: data,
@@ -386,8 +363,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             .into()
     }
     /// A copy is installed only after the native upload and queue fence
-    /// both succeed and the resource group is still open. During either
-    /// native call an external provider can revoke the group.
+    /// both succeed. An unpublished candidate can be dropped on any failure.
     fn transfer(&mut self, op: Operation<'_>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let (from, to) = op.endpoints();
         let authorization = (|| -> Result<_, RenderError> {
@@ -397,28 +373,27 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             } else {
                 Access::Read
             };
-            let domain = from.domain(&self.resources, access)?;
+            from.check(&self.resources, access)?;
             if let Some(dest) = to {
-                dest.domain(&self.resources, Access::Write(&domain))?;
+                dest.check(&self.resources, Access::Write)?;
                 if op.aliases() {
                     return Err(NC_E_INVALID_ARG.into());
                 }
             }
-            self.select_resource_storage(&domain)?;
-            domain.ensure_open()?;
-            Ok(domain)
+            if self.account.limits.transfer_bytes == 0 {
+                return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE.into());
+            }
+            self.select_resource_storage()
         })();
         self.work
             .issue_result(&self.success, |_| {
-                let domain = authorization?;
-                domain.ensure_open()?;
+                authorization?;
                 // An older proof may have released the last pinned version.
                 // Drain native retirement before reserving a new allocation.
                 self.resources.remove_dropped_handles();
                 self.driver.retire().map_err(failure)?;
                 Self::reclaim(&mut self.resources, &mut self.driver)?;
                 Staging::collect(&mut self.staging);
-                domain.ensure_open()?;
                 let source = from.capture(&mut self.resources)?;
                 let previous = to.map(|target| target.capture(&mut self.resources)).transpose()?;
                 let mut edit = op.edit(&source, previous.as_ref())?;
@@ -432,14 +407,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 {
                     let read = op.import_read(version.desc, &mut edit)?;
                     if to.is_none() {
-                        let staging = domain.account.bytes(D::readback_bytes(read)?)?;
+                        let staging = self.account.bytes(D::readback_bytes(read)?)?;
                         let result = Readback::Transfer {
-                            _storage: domain.account.bytes(count)?,
-                            _transfer: domain.account.transfer(count)?,
+                            _storage: self.account.bytes(count)?,
+                            _transfer: self.account.transfer(count)?,
                             bytes: TransferBytes::Native(zeroed(count)?),
                         };
                         let fence = self.driver.read_pixels(image, read).map_err(failure)?;
-                        domain.ensure_open()?;
                         return Ok((
                             SubmissionFence {
                                 fence,
@@ -452,22 +426,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         return Err(RENDER_E_PERMISSION.into());
                     };
                     let binding = self.resources.gpu_textures.binding(handle)?;
-                    staged = Staging::copy(&mut self.staging, &mut self.driver, &domain, version, binding, read)?;
-                    domain.ensure_open()?;
+                    staged = Staging::copy(&mut self.staging, &mut self.driver, &self.account, version, binding, read)?;
                     (staged.bytes.as_slice(), staged.transfer)
                 } else {
-                    (source.bytes()?, domain.account.transfer(count)?)
+                    (source.bytes()?, self.account.transfer(count)?)
                 };
                 let write = |target: &mut [u8]| edit.apply(bytes, target);
-                let fence = |driver: &mut D| -> Result<D::Fence, RenderError> {
-                    domain.ensure_open()?;
-                    let fence = driver.fence().map_err(failure)?;
-                    domain.ensure_open()?;
-                    Ok(fence)
-                };
+                let fence = |driver: &mut D| driver.fence().map_err(failure);
                 let accepted = match (to, &previous) {
                     (None, None) => {
-                        let storage = domain.account.bytes(count)?;
+                        let storage = self.account.bytes(count)?;
                         let mut bytes = zeroed(count)?;
                         write(&mut bytes)?;
                         let result = Readback::Transfer {
@@ -489,7 +457,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let (slot, candidate) = target.copy_candidate(count, write)?;
                         self.driver.prepare_buffer(&candidate).map_err(failure)?;
                         let proof = fence(&mut self.driver)?;
-                        target.install_copy(slot, old, candidate);
+                        self.resources.buffer_mut(handle)?.install_copy(slot, old, candidate);
                         self.resources.invalidate_vertices(old.key);
                         proof
                     }
@@ -498,7 +466,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let (slot, candidate) = target.copy_candidate(write)?;
                         self.driver.prepare_image(candidate.clone()).map_err(failure)?;
                         let proof = fence(&mut self.driver)?;
-                        target.install_copy(slot, old, candidate);
+                        self.resources.gpu_textures.get_mut(handle)?.install_copy(slot, old, candidate);
                         proof
                     }
                     _ => unreachable!("capture uses the exact destination handle"),

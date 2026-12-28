@@ -10,7 +10,7 @@ mod tests {
     use neocogi_platform::render::{
         abi::*,
         geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData},
-        buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferFactory, TypedGpuBufferDesc},
+        buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc},
     };
 
     /// Independently generated application definitions import the driver's existing Rust ABI.
@@ -67,11 +67,7 @@ mod tests {
         let mut gpu = neocogi_platform::gpu::testing::device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
-        let domain = gpu.group(Default::default(), Default::default()).unwrap();
-        let resources = domain.resources().into_result().unwrap();
-        let buffer = TypedGpuBufferFactory::new(resources.clone())
-            .create_dynamic::<Point>(gpu.encoder(), TypedGpuBufferDesc::Vertex { element_count: 4 })
-            .unwrap();
+        let buffer = TypedGpuBuffer::<Point>::create_dynamic(gpu.encoder(), TypedGpuBufferDesc::Vertex { element_count: 4 }).unwrap();
         let original = buffer.as_gpu_buffer().as_raw().object as usize;
         let mut wrapper = neocogi_com_sdk::ComBox::<IPointsAbi>::new(Points { inner: buffer });
         assert_ne!(wrapper.as_raw().object as usize, original);
@@ -97,7 +93,6 @@ mod tests {
         // mesh alive must not freeze the wrapper's dynamic vertex slot.
         let mesh = create_geometry(
             &mut gpu.encoder(),
-            resources.as_com_ref(),
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[Some(GpuVertexStream {
@@ -133,8 +128,8 @@ mod tests {
         drop(wrapper);
         assert_eq!(output.as_slice()[0].y, 7.);
         // The original four records and private indices survive the wrapper.
-        assert!(gpu.live_bytes(resources.as_com_ref()).unwrap() >= 4 * 8 + 3 * 2);
+        assert!(gpu.live_bytes().unwrap() >= 4 * 8 + 3 * 2);
         drop(mesh);
-        assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }

@@ -15,7 +15,7 @@ pub struct Fixture {
 
 /// Compile and record a scalar-member block ending exactly at public capacity.
 /// The final member supplies red=1; a prefix before an offset binding contains sentinel bytes.
-pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, members: u32, offset: u64, update: GpuBufferUpdate) -> Fixture {
+pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, members: u32, offset: u64, update: GpuBufferUpdate) -> Fixture {
     assert!((1..=8).contains(&members));
     let fields = (0..members).map(|index| format!("(v{index} f32)")).collect::<String>();
     let source = Bytes::source(
@@ -32,20 +32,10 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
         .into_bytes(),
     );
     let vertex = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fragment = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let span = members * 4;
     let descriptor = PipelineDesc {
@@ -83,7 +73,7 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
     } else {
         neocogi_com_sdk::ComOption::None
     };
-    let mut buffer = gpu.create_buffer(resources.as_com_ref(), desc, initial).into_result().unwrap();
+    let mut buffer = gpu.create_buffer(desc, initial).into_result().unwrap();
     if update != GpuBufferUpdate::Static {
         gpu.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &bytes))
             .into_result()
@@ -95,7 +85,7 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -118,7 +108,7 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
         gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
         frame = gpu.begin_frame().into_result().unwrap();
         view = gpu
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
             .into_result()
             .unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -137,7 +127,7 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourc
 /// each. A fresh command must respond to each binding without aliasing the other.
 pub fn verify_separate_stages<B: crate::gpu::native::NativeResources>(
     gpu: &mut super::TestDevice<B>,
-    resources: &ComArc<IRenderResourcesAbi>,
+    resources: &ComArc<IRenderSurfaceAbi>,
     mut pixel: impl FnMut(&mut super::TestDevice<B>, ComBox<IRenderViewBlockAbi>) -> [u8; 4],
 ) {
     let vertex = Bytes::source(
@@ -155,20 +145,10 @@ pub fn verify_separate_stages<B: crate::gpu::native::NativeResources>(
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            vertex.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, vertex.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            fragment.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, fragment.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let stages = [GpuShaderStage::Vertex, GpuShaderStage::Fragment];
     let descriptor = PipelineDesc {
@@ -195,13 +175,13 @@ pub fn verify_separate_stages<B: crate::gpu::native::NativeResources>(
     ] {
         let mut frame = gpu.begin_frame().into_result().unwrap();
         let mut view = gpu
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
             .into_result()
             .unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         let bytes = |v: [f32; 4]| v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
-        let _shift = super::bind_uniform(gpu, resources.as_com_ref(), &mut view, stages[0], 0, &bytes([x, 0., 0., 0.])).unwrap();
-        let _tint = super::bind_uniform(gpu, resources.as_com_ref(), &mut view, stages[1], 0, &bytes(color)).unwrap();
+        let _shift = super::bind_uniform(gpu, &mut view, stages[0], 0, &bytes([x, 0., 0., 0.])).unwrap();
+        let _tint = super::bind_uniform(gpu, &mut view, stages[1], 0, &bytes(color)).unwrap();
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         gpu.end_view(view.as_com_mut()).into_result().unwrap();
         let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();

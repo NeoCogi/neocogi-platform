@@ -17,7 +17,15 @@ pub(crate) fn validate_primitive(primitive: GpuPrimitiveState) -> Result<(), NcS
 }
 
 /// One entry per physical slot. Borrowed only during construction.
-pub(crate) type VertexInputs<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; 16];
+pub(crate) type VertexBuffers<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; 16];
+
+/// Parallel arrays from the ABI, indexed by the same physical slot.
+pub(crate) struct VertexInputs<'a> {
+    /// Borrowed public registrations. Holes have no corresponding span.
+    pub(crate) buffers: VertexBuffers<'a>,
+    /// Offset, stride and capacity checked before the geometry retains storage.
+    pub(crate) spans: [GpuVertexStreamInfo; 16],
+}
 
 /// A logical vertex stream, independent of the current upload version.
 struct Stream {
@@ -29,8 +37,6 @@ struct Stream {
 
 /// A ready mesh. Only the private index contents may change after construction.
 pub(crate) struct Geometry<B: NativeResources> {
-    /// Resources and the recording view must belong to this group.
-    pub(crate) domain: Rc<ResourceGroup<B>>,
     /// Logical order independent of physical assembly.
     pub(crate) primitive: GpuPrimitiveState,
     /// Physical slots are stable across all compatible pipelines.
@@ -52,14 +58,13 @@ impl<B: NativeResources> Geometry<B> {
     /// unwind together if a range, index, allocation or registration fails.
     pub(crate) fn new(
         resources: &mut ResourceManager<B>,
-        domain: Rc<ResourceGroup<B>>,
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
         primitive: GpuPrimitiveState,
-        buffers: VertexInputs<'_>,
-        spans: [GpuVertexStreamInfo; 16],
+        inputs: VertexInputs<'_>,
         ranges: &[GpuDrawRange],
         data: Option<(GpuBufferUpdate, IndexData<'_>)>,
     ) -> Result<Self, NcStatus> {
-        domain.ensure_open()?;
         if primitive.restart && data.is_none() {
             return Err(NC_E_INVALID_ARG);
         }
@@ -73,8 +78,7 @@ impl<B: NativeResources> Geometry<B> {
         }
         let mut streams = [const { None }; 16];
         let mut capacity: Option<u32> = None;
-        for (slot, input) in buffers.into_iter().enumerate() {
-            let span = spans[slot];
+        for (slot, (input, span)) in inputs.buffers.into_iter().zip(inputs.spans).enumerate() {
             let Some(input) = input else {
                 if span.offset != 0 || span.stride != 0 || span.element_count != 0 {
                     return Err(NC_E_INVALID_ARG);
@@ -83,7 +87,6 @@ impl<B: NativeResources> Geometry<B> {
             };
             let entry = resources.buffers.get(input)?;
             let object = resources.storage(entry)?;
-            same_domain(&domain, &object.domain)?;
             let BufferEntry::Vertex(buffer) = entry else {
                 return Err(NC_E_INVALID_ARG);
             };
@@ -91,8 +94,8 @@ impl<B: NativeResources> Geometry<B> {
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
             streams[slot] = Some(Stream { buffer: buffer.clone(), span });
         }
-        let owner = domain.account.resource()?;
-        let metadata = domain.account.bytes(range_bytes + std::mem::size_of_val(&streams))?;
+        let owner = account.resource()?;
+        let metadata = account.bytes(range_bytes + std::mem::size_of_val(&streams))?;
         let limit = match &data {
             Some((_, input)) => input.capacity()?,
             None => capacity.unwrap_or(i32::MAX as u32),
@@ -105,28 +108,19 @@ impl<B: NativeResources> Geometry<B> {
         let mut saved = Vec::new();
         saved.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let direct = |resources: &mut ResourceManager<B>, data: Option<(GpuBufferUpdate, IndexData<'_>)>| {
-            data.map(|(update, input)| IndexBuffer::new(&domain.target.core, &domain.account, resources.content_key()?, update, capacity, input))
+            data.map(|(update, input)| IndexBuffer::new(core, account, resources.content_key()?, update, capacity, input))
                 .transpose()
         };
         let indices = if primitive.restart
             || primitive_list(primitive.topology) != primitive.topology
-            || (B::first_provoking(&domain.target.core) && primitive.topology == GpuPrimitiveTopology::Triangles)
+            || (B::first_provoking(core) && primitive.topology == GpuPrimitiveTopology::Triangles)
         {
-            Some(assembly::build(
-                &domain.target.core,
-                &domain.account,
-                resources.content_key()?,
-                primitive,
-                ranges,
-                capacity,
-                data,
-            )?)
+            Some(assembly::build(core, account, resources.content_key()?, primitive, ranges, capacity, data)?)
         } else {
             direct(resources, data)?
         };
         saved.extend_from_slice(ranges);
         Ok(Self {
-            domain,
             primitive,
             streams,
             capacity,
@@ -145,12 +139,11 @@ impl<B: NativeResources> Geometry<B> {
 
     /// Reject untyped or incorrectly sized writes before selecting reusable storage.
     pub(crate) fn update_indices(&mut self, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
-        self.domain.ensure_open()?;
         let indices = self.indices.as_mut().ok_or(RENDER_E_STATE)?;
         if data.format() != indices.source.ok_or(RENDER_E_STATE)? {
             return Err(NC_E_INVALID_ARG);
         }
-        if !self.domain.permissions.write_resources || indices.update == GpuBufferUpdate::Static {
+        if indices.update == GpuBufferUpdate::Static {
             return Err(RENDER_E_PERMISSION);
         }
         indices.patch(self.owner.account(), first, self.capacity, data, &self.ranges)

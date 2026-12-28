@@ -6,8 +6,9 @@ use crate::{
     gpu::{
         native::NativeResources,
         record::{Block, RenderState},
+        budget::Account,
         target::{SubmissionTarget, SurfaceTarget},
-        resource::{ResourceManager, ResourceGroup, TextureVersion, TextureRecord, SurfaceRecord, same_domain},
+        resource::{ResourceManager, TextureVersion, TextureRecord, SurfaceRecord},
     },
 };
 use neocogi_com_sdk::{com_object, ComBox, ComArc, ComInterface, ComRef, ComResult, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_NOT_FOUND};
@@ -132,8 +133,15 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
 enum ReservationTest {
     /// Simulate a recoverable allocation error before creating a GL store.
     Fail,
-    /// Revoke the originating group after allocation and before returning to the encoder.
-    CloseAfterSuccess(ComBox<IRenderResourceGroupAbi>),
+}
+
+/// An explicit window pass always has a receipt for query and feedback results.
+/// Convenience rendering has neither a pass override nor a result destination.
+struct WindowPass<'a> {
+    /// Validated load operations for the window attachments.
+    frame: FrameInfo,
+    /// Receipt storage filled by successful preparation.
+    queries: &'a mut query::Results,
 }
 
 #[com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive)]
@@ -155,6 +163,10 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     staging: Option<transfer::Staging<B, D::Fence>>,
     /// At most one in-progress multi-plane attachment export.
     export: Option<targets::Export<B, D::Fence>>,
+    /// Application limits shared across all registered surfaces.
+    account: Rc<Account>,
+    /// One private presentation reserve independent of public pressure.
+    blit_account: Rc<Account>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
     /// Stable child metadata, minted only by this device.
@@ -210,7 +222,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 
     /// Discard expired auxiliary snapshots before storage admission. Draws
-    /// must save a failed selection before observing any concurrent closure.
+    /// must preserve the first error when a callback also drops the frame.
     fn reclaim_recording(&mut self) -> Result<(), RenderError> {
         self.render.discard_dropped_frame();
         transfer::Staging::collect(&mut self.staging);
@@ -237,29 +249,21 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let _ = self.collect_storage();
     }
 
-    /// Both the controller and the physical device can disappear during
-    /// context selection. A physical failure retains its own diagnostic.
-    fn check_group_and_storage(&self, group: &ResourceGroup<B>) -> Result<(), RenderError> {
-        group.ensure_open()?;
-        if !Rc::ptr_eq(self.driver.core_ref(), &group.target.core) {
-            return Err(RENDER_E_OWNER.into());
-        }
-        B::storage_available(self.driver.core_ref()).map_err(failure)?;
-        group.ensure_open()?;
-        Ok(())
+    /// The selected driver owns every table. Preserve physical failures across callbacks.
+    fn check_storage(&self) -> Result<(), RenderError> {
+        B::storage_available(self.driver.core_ref()).map_err(failure)
     }
 
     /// A resource callback can abandon a recording even on failure. Release
     /// its commands before propagating the original selection result. Draws
     /// handle selection separately so rejection can retain the first error.
-    fn select_resource_storage(&mut self, group: &ResourceGroup<B>) -> Result<(), RenderError> {
-        let result = self.check_group_and_storage(group);
+    fn select_resource_storage(&mut self) -> Result<(), RenderError> {
+        let result = self.check_storage();
         self.render.discard_dropped_frame();
         // A stream may release the last reader of a fixed-capacity slot,
         // including during selection. Reclaim it before a write chooses a slot.
         self.resources.blocks.collect();
-        result?;
-        group.ensure_open().map_err(Into::into)
+        result
     }
 
     /// Mutable browser synchronization is a device operation, separate from observation.
@@ -292,14 +296,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 
     /// Validate the envelope before provider calls, then snapshot each block.
-    /// The final size read can revoke any group, even one seen in the first block.
+    /// Captured commands are independent of later public handle releases.
     fn submit(
         &mut self,
         target: SubmissionTarget<'_, B>,
+        account: Rc<Account>,
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
-        explicit: Option<FrameInfo>,
-        queries: Option<&mut query::Results>,
+        pass: Option<WindowPass<'_>>,
         capture: Option<&mut WindowCapture<D::Fence>>,
     ) -> Result<Option<Rc<B::Image>>, RenderError> {
         self.render.require_idle()?;
@@ -315,7 +319,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             Self::reclaim(&mut self.resources, &mut self.driver)?;
-            let batch = submission.validate(self.driver.core_ref(), target)?;
+            let batch = submission.validate(self.driver.core_ref(), target, &account)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window && !D::VALIDATES_WINDOW_SIZE {
                 check_window_extent(
@@ -324,28 +328,26 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     "window drawable size changed during frame preparation",
                 )?;
             }
-            if queries.is_some() && batch.has_queries() {
+            if pass.is_some() && batch.has_queries() {
                 // Waiting on an earlier receipt proves completion but the
                 // native commands can still hold the slot map and pool.
                 // Retire both those owners and receipts dropped by providers.
                 self.driver.retire().map_err(failure)?;
                 self.work.maintain();
-                batch.recheck()?;
-            } else if window && !D::VALIDATES_WINDOW_SIZE {
-                batch.recheck()?;
             }
             let packed = || {
                 let [r, g, b, a] = info.clear.to_le_bytes();
                 FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
             };
-            let frame = match explicit {
-                Some(frame) => frame,
-                None => packed()?,
+            let explicit = pass.is_some();
+            let (frame, queries) = match pass {
+                Some(pass) => (pass.frame, Some(pass.queries)),
+                None => (packed()?, None),
             };
             let prepared = self.driver.prepare(frame, batch, None, queries)?;
             // Vulkan may replace the swapchain during preparation. Validate
             // against that generation before acquiring or executing anything.
-            if explicit.is_some() {
+            if explicit {
                 let current = self.driver.window_info(info.size)?;
                 if capture.is_some() && current.window_capture == GpuSupport::Unsupported {
                     return Err(RENDER_E_UNSUPPORTED.into());
@@ -353,9 +355,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             #[cfg(any(feature = "vulkan", feature = "wgpu"))]
             if window && let Some(image) = D::prepared_images(&prepared).colors[0].clone() {
-                let originals = submission.retain_blocks()?;
                 drop(submission);
-                self.present_intermediate(info.size, prepared, &image, &originals, capture)?;
+                self.present_intermediate(info.size, prepared, &image, capture)?;
                 // Retain the source of the standalone read in its completion ticket.
                 return Ok(Some(image));
             }
@@ -407,7 +408,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         self.submit_window(completion::Window::Draw(pass, stream), capture).into()
     }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self.submit(SubmissionTarget::Framebuffer, info, stream, None, None, None).map(|_| ());
+        let result = self
+            .submit(SubmissionTarget::Framebuffer, self.account.clone(), info, stream, None, None)
+            .map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -417,8 +420,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
             self.check_texture_size(size)?;
             // Release dead exports before allocating another physical image.
             self.resources.textures.collect();
-            // Host images have no resource group. Use the same bounded reader as
-            // group resources without granting this path access to a group.
+            // Use the same bounded reader as device allocations.
             let bytes = match pixels {
                 InitialGpuData::None => None,
                 InitialGpuData::Some(source) => {
@@ -426,7 +428,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
                         return Err(NC_E_INVALID_ARG.into());
                     }
                     let mut bytes = crate::gpu::resource::zeroed(len)?;
-                    crate::gpu::resource::read_bytes::<B>(None, source, &mut bytes)?;
+                    crate::gpu::resource::read_bytes(source, &mut bytes)?;
                     Some(bytes)
                 }
             };
@@ -457,22 +459,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     fn feedback_info(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<GpuFeedbackInfo, NcStatus> {
         self.work.feedback(work, index, slot).map(|o| o.info).into()
     }
-    fn feedback_buffer(
-        &mut self,
-        work: ComRef<'_, IGpuSubmissionAbi>,
-        index: GpuResultIndex,
-        slot: u32,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-    ) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn feedback_buffer(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let group = self.resources.resource_group(resources)?;
             let data = self.work.feedback(work, index, slot)?.data.clone();
-            data.authorize(&group)?;
-            self.select_resource_storage(&group).map_err(|e| e.status)?;
+            self.select_resource_storage().map_err(|e| e.status)?;
             self.collect_storage()?;
-            group.ensure_open()?;
-            let buffer = crate::gpu::resource::BufferObject::feedback(&group, self.resources.content_key()?, &data)?;
+            let buffer = crate::gpu::resource::BufferObject::feedback(self.driver.core_ref(), &self.account, self.resources.content_key()?, &data)?;
             self.reserve_and_register_buffer(buffer)
         })
     }
@@ -546,7 +539,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             let target = record.target.clone();
             let image = self
-                .submit(SubmissionTarget::Exact(&target), info, stream, None, None, None)?
+                .submit(SubmissionTarget::Exact(&target), self.account.clone(), info, stream, None, None)?
                 .ok_or(RENDER_E_BACKEND)?;
             let image = self.resources.register_texture(self.identity.clone(), image)?;
             self.resources.surfaces.get_mut(surface)?.completed = Some(image);
@@ -554,61 +547,32 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         })();
         ComResult::Ok(self.complete(result, "render image"))
     }
-    fn create_group(
-        &mut self,
-        limits: RenderGroupLimits,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        permissions: RenderGroupPermissions,
-    ) -> ComResult<ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            self.collect_storage()?;
-            let target = self.resources.surfaces.get(surface)?.target.clone();
-            if !Rc::ptr_eq(self.driver.core_ref(), &target.core) {
-                return Err(RENDER_E_OWNER);
-            }
-            self.resources.create_group(self.identity.clone(), target, limits, permissions)
-        })
+    fn render_budget(&self) -> ComResult<RenderBudget, NcStatus> {
+        ComResult::Ok(self.account.limits)
     }
-    fn import_texture_result(
-        &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-        image: ComRef<'_, ITextureAbi>,
-    ) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
+    fn import_texture_result(&mut self, image: ComRef<'_, ITextureAbi>) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             self.render.discard_dropped_frame();
-            let group = self.resources.resource_group(resources)?;
-            if !group.permissions.import_images {
-                return Err(RENDER_E_PERMISSION.into());
-            }
             let record = self.resources.texture_record(image)?;
             if !record.compatible(self.driver.core_ref()) {
                 return Err(RENDER_E_OWNER.into());
             }
-            self.select_resource_storage(&group)?;
+            self.select_resource_storage()?;
             self.collect_storage()?;
-            group.ensure_open()?;
-            Ok(self.resources.import_texture(self.identity.clone(), group, &record)?)
+            Ok(self
+                .resources
+                .import_texture(self.identity.clone(), self.driver.core_ref(), &self.account, &record)?)
         })();
         ComResult::Ok(texture_import_result(result.map_err(|e| e.context("import texture"))))
     }
-    fn prepare_texture_result(
-        &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-        texture: ComRef<'_, IGpuTextureAbi>,
-    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn prepare_texture_result(&mut self, texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             self.render.discard_dropped_frame();
-            let group = self.resources.resource_group(resources)?;
-            if !group.permissions.import_images {
-                return Err(RENDER_E_PERMISSION.into());
-            }
             let buffer = self.resources.gpu_textures.get(texture)?;
-            same_domain(&group, &buffer.domain)?;
             let version = buffer.texture()?.clone();
-            self.select_resource_storage(&group)?;
+            self.select_resource_storage()?;
             let result = self.driver.prepare_image(version).map_err(failure);
             self.cleanup(result)?;
-            group.ensure_open()?;
             Ok(())
         })();
         ComResult::Ok(self.complete(result, "prepare texture"))
@@ -629,10 +593,6 @@ impl NativeDevice {
     pub(crate) fn fail_next_reservation(&mut self) {
         self.next_reservation = Some(ReservationTest::Fail);
     }
-    /// Simulate controller closure inside a successful driver call.
-    pub(crate) fn close_after_reservation(&mut self, group: ComBox<IRenderResourceGroupAbi>) {
-        self.next_reservation = Some(ReservationTest::CloseAfterSuccess(group));
-    }
     /// Reject the first table reservation after physical storage was created.
     pub(crate) fn fail_next_buffer_registration(&mut self) {
         self.resources.buffers.fail_next_reservation = true;
@@ -641,29 +601,40 @@ impl NativeDevice {
     pub(crate) fn fail_next_vertex_registration(&mut self) {
         self.resources.fail_next_vertex_registration();
     }
-    /// Retain only the account so a read neither keeps the controller open nor
-    /// collects released objects that the failed operation should have drained.
-    pub(crate) fn observe_charges(&self, resources: ComRef<'_, IRenderResourcesAbi>) -> impl Fn() -> (u32, u64) + use<> {
-        let account = self.resources.resource_group(resources).unwrap().account.clone();
+    /// Observe the account without retaining a public resource or running collection that
+    /// would hide objects the failed operation should have drained.
+    pub(crate) fn observe_charges(&self) -> impl Fn() -> (u32, u64) + use<> {
+        let account = self.account.clone();
         move || (account.live_resources(), account.live_bytes())
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl NativeDevice {
+    /// Fill the private reserve without allocating a huge native image.
+    /// Keeping the charge alive lets the caller test retry after a failed cache miss.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn fill_blit_budget(&self) -> crate::gpu::budget::ByteCharge {
+        self.blit_account.bytes(self.blit_account.remaining_bytes() as usize).unwrap()
+    }
+    /// Exhaust only public live bytes while compiling and executing a private pass.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn fill_application_budget(&self) -> crate::gpu::budget::ByteCharge {
+        self.account.bytes(self.account.remaining_bytes() as usize).unwrap()
+    }
     /// Weak observations cannot submit, select a context, or delay teardown.
     pub(crate) fn observe(&self) -> (Weak<()>, Weak<<execute::Backend as NativeResources>::Core>) {
         (Rc::downgrade(&self.alive), Rc::downgrade(self.driver.core_ref()))
     }
     /// Inspect quota after releasing objects whose public handles were dropped.
-    pub(crate) fn live_bytes(&mut self, handle: ComRef<'_, IRenderResourcesAbi>) -> Result<u64, NcStatus> {
+    pub(crate) fn live_bytes(&mut self) -> Result<u64, NcStatus> {
         self.collect();
-        Ok(self.resources.resource_group(handle)?.account.live_bytes())
+        Ok(self.account.live_bytes())
     }
     /// Check the final resource slot after a WebGL publication failure.
     #[cfg(target_arch = "wasm32")]
-    pub(crate) fn can_allocate(&self, handle: ComRef<'_, IRenderResourcesAbi>) -> bool {
-        self.resources.resource_group(handle).and_then(|g| g.account.resource()).is_ok()
+    pub(crate) fn can_allocate(&self) -> bool {
+        self.account.resource().is_ok()
     }
     /// Inspect a sealed block for a test-only native measurement.
     #[cfg(feature = "glow")]
@@ -673,9 +644,10 @@ impl NativeDevice {
     /// Observe pending commands without entering the device or triggering collection.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_pending(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> u64 {
-        self.resources.geometries.get(mesh).unwrap().domain.account.pending_bytes()
+        self.resources.geometries.get(mesh).unwrap();
+        self.account.pending_bytes()
     }
-    /// Copy the index identity, contents and dirty bit even after group revocation.
+    /// Copy the committed index identity, contents and dirty bit.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_indices(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> (usize, Vec<u8>, bool) {
         self.resources.geometries.get(mesh).unwrap().audit_indices()
@@ -685,12 +657,11 @@ impl NativeDevice {
     pub(crate) fn audit_attempts(&self) -> (u32, u64) {
         self.render.audit_attempts()
     }
-    /// Inspect an already revoked group without reopening it. Only the native
-    /// regression test may compare bytes and charges across a failed operation.
+    /// Compare bytes and charges across a failed operation.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> (u64, Vec<u8>) {
         let storage = self.resources.buffer(buffer).unwrap();
-        let account = &storage.domain.account;
+        let account = &self.account;
         (account.live_bytes(), storage.committed_bytes())
     }
     /// Inspect the completed physical image for a native pixel comparison.

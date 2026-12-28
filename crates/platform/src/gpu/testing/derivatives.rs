@@ -61,23 +61,13 @@ pub fn cases() -> Vec<Case> {
 }
 
 /// Records a real sealed block without a mesh, test renderer or native callback.
-pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, source: &str) -> ComBox<IRenderViewBlockAbi> {
+pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, source: &str) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(source.as_bytes().to_vec());
     let vs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let descriptor = PipelineDesc::default().source().unwrap();
     let pipeline = gpu
@@ -87,7 +77,7 @@ pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResources
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();

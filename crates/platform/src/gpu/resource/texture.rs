@@ -5,8 +5,6 @@ pub(crate) mod mip;
 
 /// One independently registered texture. Imports are immutable device images.
 pub(crate) struct TextureObject<B: NativeResources> {
-    /// Only the originating group can bind or modify this object.
-    pub(crate) domain: Rc<ResourceGroup<B>>,
     /// All revisions share shape, format and access policy.
     storage: VersionedStorage<TextureVersion<B>>,
     /// Non-owning lookup for simultaneously captured intervals of
@@ -43,7 +41,7 @@ pub(crate) fn physical_format(format: GpuTextureFormat) -> GpuTextureFormat {
 }
 
 /// Report expansion even when the device also supports an RGB format
-/// directly. The group pays for the selected implementation.
+/// directly. The device budget accounts for the selected implementation.
 pub(crate) fn sampled_support(_format: GpuTextureFormat) -> GpuSupport {
     if expanded(_format).is_some() {
         return GpuSupport::Emulated;
@@ -210,23 +208,23 @@ pub(crate) fn sampled_type(desc: GpuTextureDesc, view: GpuTextureView, state: Gp
 impl<B: NativeResources> TextureObject<B> {
     /// A complete provider is read only for the initial version.
     pub(crate) fn create(
-        domain: &Rc<ResourceGroup<B>>,
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
         key: ContentKey,
         desc: GpuTextureDesc,
         len: usize,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> Result<Self, NcStatus> {
-        domain.ensure_open()?;
-        let owner = domain.account.resource()?;
+        let owner = account.resource()?;
         let reservation = slot_bytes(desc, len)?;
         let storage = VersionedStorage::new(
             desc.update,
             reservation,
             || {
-                let (bytes, charge) = buffer::initial_bytes(domain, len, reservation, desc.update, source)?;
+                let (bytes, charge) = buffer::initial_bytes(account, len, reservation, desc.update, source)?;
                 depth::validate(desc.format, bytes.as_slice())?;
                 Ok(TextureVersion {
-                    core: domain.target.core.clone(),
+                    core: core.clone(),
                     key,
                     desc,
                     contents: TextureContents::Pixels(bytes),
@@ -235,28 +233,21 @@ impl<B: NativeResources> TextureObject<B> {
                     dirty: Cell::new(false),
                 })
             },
-            &domain.account,
+            account,
         )?;
-        Ok(Self {
-            domain: domain.clone(),
-            storage,
-            views: Vec::new(),
-            owner,
-        })
+        Ok(Self { storage, views: Vec::new(), owner })
     }
 
     /// No staging or writable CPU storage is created for an import.
-    pub(super) fn imported(domain: Rc<ResourceGroup<B>>, value: Rc<TextureVersion<B>>, owner: ResourceCharge) -> Self {
+    pub(super) fn imported(value: Rc<TextureVersion<B>>, owner: ResourceCharge) -> Self {
         Self {
-            domain,
             storage: VersionedStorage::immutable(value),
             views: Vec::new(),
             owner,
         }
     }
-    /// Capture a sampled or transferred revision while the group remains live.
+    /// Capture a sampled or transferred revision.
     pub(crate) fn texture(&self) -> Result<&Rc<TextureVersion<B>>, NcStatus> {
-        self.domain.ensure_open()?;
         Ok(self.storage.capture())
     }
     /// A device write builds an isolated canonical version first. Only
@@ -292,7 +283,6 @@ impl<B: NativeResources> TextureObject<B> {
 
     /// The staging owner remains charged during spare admission.
     pub(crate) fn upload(&mut self, upload: TextureUpload) -> Result<(), NcStatus> {
-        self.domain.ensure_open()?;
         self.storage.patch(self.owner.account(), |dest| {
             let slices = upload.slices;
             for z in 0..slices {
@@ -343,15 +333,15 @@ impl TextureUpload {
 
     /// Check complete rectangular extents and pitches in constant time. The
     /// last row needs only its active bytes. Trailing source bytes are legal.
-    pub(crate) fn read<B: NativeResources>(
-        domain: &ResourceGroup<B>,
+    pub(crate) fn read(
+        account: &Rc<Account>,
         desc: GpuTextureDesc,
         region: GpuTextureRegion,
         layout: GpuImageLayout,
         source: ComRef<'_, IGpuDataSourceAbi>,
         collect: impl FnOnce() -> Result<(), NcStatus>,
     ) -> Result<Self, NcStatus> {
-        if !domain.permissions.write_resources || !matches!(desc.update, GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed) {
+        if !matches!(desc.update, GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed) {
             return Err(RENDER_E_PERMISSION);
         }
         let footprint = desc.footprint(region, layout)?;
@@ -368,13 +358,12 @@ impl TextureUpload {
         let size = source.byte_count().into_result()?;
         // Reclaim allocations released by the header callback before reserving scratch.
         collect()?;
-        domain.ensure_open()?;
         if size < end || size > MAX_BUFFER_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let charge = domain.account.bytes(size as usize)?;
+        let charge = account.bytes(size as usize)?;
         let mut bytes = zeroed(size as usize)?;
-        read_bytes(Some(domain), source, &mut bytes)?;
+        read_bytes(source, &mut bytes)?;
         if matches!(desc.format.info()?.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) {
             // Pitched padding belongs to the source, not to the image.
             // Validate all active texels before storage selection.

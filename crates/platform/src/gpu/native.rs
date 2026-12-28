@@ -156,7 +156,7 @@ pub trait NativeResources: Sized + 'static {
     /// Immutable dimensions of that same admitted native allocation.
     fn image_size(image: &Self::Image) -> Size;
     /// The host must preserve the physical image's canonical byte layout
-    /// and sample type across exports and group imports.
+    /// and sample type across exports and imports.
     fn image_format(_image: &Self::Image) -> crate::gpu::abi::GpuTextureFormat {
         crate::gpu::abi::GpuTextureFormat::Rgba8Unorm
     }

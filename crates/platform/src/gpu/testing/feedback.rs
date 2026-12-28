@@ -7,7 +7,7 @@ use crate::gpu::{
 use neocogi_com_sdk::{ComArc, ComBox, ComOption, NcCopyFromBufferOffset};
 
 type Device = ComBox<IRenderDeviceAbi>;
-type Resources = ComArc<IRenderResourcesAbi>;
+type Resources = ComArc<IRenderSurfaceAbi>;
 
 /// Bounds of the two-row offscreen target.
 pub(crate) const FULL: Rect = Rect { x: 0, y: 0, width: 4, height: 2 };
@@ -24,11 +24,7 @@ const SOURCE: &[u8] = br#"(module
 /// The count is deliberately wrong. The owned producer derives the exact count.
 pub(crate) fn pipeline(device: &mut Device, resources: &Resources, mode: GpuFeedbackMode, discard: bool) -> ComBox<IGpuPipelineAbi> {
     let source = Bytes::source(SOURCE.to_vec());
-    let mut shader = |stage, entry: &[u8]| {
-        device
-            .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, b"fs");
     let mut desc = PipelineDesc::default();
@@ -47,7 +43,7 @@ pub(crate) fn record(device: &mut Device, resources: &Resources, separate: bool,
     let p = pipeline(device, resources, mode, separate);
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();

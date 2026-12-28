@@ -60,7 +60,6 @@ impl<B: NativeResources> ResourceManager<B> {
     /// either entry. Errors release the complete candidate and its receipts.
     pub(crate) fn register_buffer(&mut self, identity: DriverIdentity, value: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         self.collect_buffers();
-        value.domain.ensure_open()?;
         let lifetime = self.buffers.registration();
         let marker = Rc::downgrade(&lifetime);
         let handle: ComBox<IGpuBufferAbi> = ComBox::try_new(BufferHandle { identity, _lifetime: lifetime })?;

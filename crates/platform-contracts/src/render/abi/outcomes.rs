@@ -102,13 +102,12 @@ impl IRenderEncoderWrapper {
     /// Raw COM consumers use `create_shader_result` and own its one-shot report.
     pub fn create_shader(
         &mut self,
-        resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
         stage: GpuShaderStage,
         code: neocogi_com_sdk::ComRef<'_, IGpuDataSourceAbi>,
         entry: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>,
     ) -> Result<ComBox<IGpuShaderAbi>, RenderError> {
         let mut report = self
-            .create_shader_result(resources, stage, code, entry)
+            .create_shader_result(stage, code, entry)
             .into_result()
             .map_err(|status| RenderError::from(status).context("create shader"))?;
         check_outcome(&report, "create shader")?;
@@ -459,8 +458,18 @@ impl crate::render::platform::PlatformWrapper {
     /// # }
     /// ```
     pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
+        self.create_window_with_budget(title, size, RenderBudget::default())
+    }
+
+    /// Open a window with application limits specific to this device.
+    pub fn create_window_with_budget(
+        &self,
+        title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>,
+        size: Size,
+        budget: RenderBudget,
+    ) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
         let mut report = self
-            .create_window_result(title, size)
+            .create_window_result(title, size, budget)
             .into_result()
             .map_err(|status| RenderError::from(status).context("create window"))?;
         check_outcome(&report, "create window")?;
@@ -517,14 +526,10 @@ impl IRenderHostWrapper {
             .map_err(|status| RenderError::from(status).context("maintain renderer"))?;
         check_outcome(&report, "maintain renderer")
     }
-    /// Imports an authenticated image into this group, or returns this import's failure.
-    pub fn import_texture(
-        &mut self,
-        resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
-        image: neocogi_com_sdk::ComRef<'_, ITextureAbi>,
-    ) -> Result<ComBox<IGpuTextureAbi>, RenderError> {
+    /// Imports an authenticated image on this device, or returns this import's failure.
+    pub fn import_texture(&mut self, image: neocogi_com_sdk::ComRef<'_, ITextureAbi>) -> Result<ComBox<IGpuTextureAbi>, RenderError> {
         let mut report = self
-            .import_texture_result(resources, image)
+            .import_texture_result(image)
             .into_result()
             .map_err(|status| RenderError::from(status).context("import texture"))?;
         check_outcome(&report, "import texture")?;
@@ -534,13 +539,9 @@ impl IRenderHostWrapper {
             .map_err(|status| RenderError::from(status).context("take imported texture"))
     }
     /// Prepares one imported image before recording, with owned native failure detail.
-    pub fn prepare_texture(
-        &mut self,
-        resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
-        texture: neocogi_com_sdk::ComRef<'_, IGpuTextureAbi>,
-    ) -> Result<(), RenderError> {
+    pub fn prepare_texture(&mut self, texture: neocogi_com_sdk::ComRef<'_, IGpuTextureAbi>) -> Result<(), RenderError> {
         let report = self
-            .prepare_texture_result(resources, texture)
+            .prepare_texture_result(texture)
             .into_result()
             .map_err(|status| RenderError::from(status).context("prepare texture"))?;
         check_outcome(&report, "prepare texture")

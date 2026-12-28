@@ -200,6 +200,7 @@ fn import_binds_default_and_failed_swap_is_terminal() {
                 probe.pixel_size().into_result().unwrap(),
                 binding::profile(),
                 binding::Selection::Direct.compiler().unwrap(),
+                Default::default(),
             )
         }
         .unwrap();

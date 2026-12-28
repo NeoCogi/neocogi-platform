@@ -356,19 +356,9 @@ fn depth_selection_and_pass_require_an_exact_match() {
     let surface = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
     let resources = device.tables();
     let target = &resources.surfaces.get(surface.as_com_ref()).unwrap().target;
-    assert!(target.has_depth());
-    assert_eq!(target.color_mask(), 0);
-    let permissions = RenderGroupPermissions {
-        read_depth: true,
-        write_depth: true,
-        ..RenderGroupPermissions::none()
-    };
-    assert_eq!(target.validate(permissions), Ok(()));
-    assert_eq!(target.validate(RenderGroupPermissions { color_slots: 1, ..permissions }), Err(NC_E_INVALID_ARG));
-    assert_eq!(
-        target.validate(RenderGroupPermissions { initialize_depth: true, ..permissions }),
-        Err(NC_E_INVALID_ARG)
-    );
+    let layout = target.pipeline_target().unwrap();
+    assert!(layout.has_depth());
+    assert_eq!(layout.color_mask(), 0);
     let selection = target.selection.as_ref().unwrap();
     let mut pass = GpuPassInfo::color(SIZE, 77, 0, [0.; 4]);
     pass.colors.fill(ComOption::None);
@@ -393,7 +383,7 @@ fn depth_selection_and_pass_require_an_exact_match() {
 /// Packed images occupy both aspects. Standalone stencil is an
 /// attachment-only allocation with an inaccessible physical depth plane.
 #[test]
-fn stencil_requires_the_right_aspect_and_clear_permission() {
+fn stencil_requires_the_right_aspect_and_supports_explicit_clear() {
     use GpuAttachmentPoint as Point;
     use GpuTextureFormat as F;
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
@@ -433,37 +423,24 @@ fn stencil_requires_the_right_aspect_and_clear_permission() {
         let surface = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
         let resources = device.tables();
         let target = &resources.surfaces.get(surface.as_com_ref()).unwrap().target;
-        assert!(target.has_stencil());
-        assert_eq!(target.has_depth(), point == Point::DepthStencil);
+        assert!(target.pipeline_target().unwrap().has_stencil());
+        assert_eq!(target.pipeline_target().unwrap().has_depth(), point == Point::DepthStencil);
         let mut pass = GpuPassInfo::window(SIZE, 7, 0, [0.; 4]);
-        if !target.has_depth() {
+        if !target.pipeline_target().unwrap().has_depth() {
             pass.depth = ComOption::None;
         }
         assert_eq!(
             depth_pass(resources, target.selection.as_ref().unwrap(), &mut pass).err(),
             Some(NC_E_INVALID_ARG)
         );
-        let controller = device
-            .create_group(
-                Default::default(),
-                surface.as_com_ref(),
-                RenderGroupPermissions {
-                    write_stencil: true,
-                    read_stencil: true,
-                    ..RenderGroupPermissions::none()
-                },
-            )
-            .into_result()
-            .unwrap();
-        let group = controller.resources().into_result().unwrap();
         let mut frame = device.begin_frame().into_result().unwrap();
         let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
         let mut view = device
-            .begin_view(frame.as_com_mut(), RenderViewRoot { local: rect, target: rect }, group.as_com_ref())
+            .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
             .into_result()
             .unwrap();
-        assert_eq!(device.clear_stencil(view.as_com_mut(), 1, 255).into_result(), Err(RENDER_E_PERMISSION));
-        assert_eq!(device.expire_view(frame.as_com_mut()).into_result(), Err(RENDER_E_PERMISSION));
+        device.clear_stencil(view.as_com_mut(), 1, 255).into_result().unwrap();
+        device.end_view(view.as_com_mut()).into_result().unwrap();
         device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
 }

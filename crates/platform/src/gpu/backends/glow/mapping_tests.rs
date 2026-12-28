@@ -18,8 +18,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     let core = unsafe { Core::from_sdl(gl.clone(), window, context) }.unwrap();
     let mut executor = Executor::new(core.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(core).unwrap();
-    let domain = gpu.group(Default::default(), Default::default()).unwrap();
-    let resources = domain.resources().into_result().unwrap();
+
     let foreign = super::super::tests::ForeignState::new(gl.clone());
     // Both upload paths must detach the target from neutral state. Exercise
     // the second write only after the first backing is reusable.
@@ -27,7 +26,6 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     for indexed in [false, true] {
         let mut buffer = gpu
             .create_buffer(
-                resources.as_com_ref(),
                 GpuBufferDesc {
                     byte_len: 16,
                     usage: GpuBufferUsage::VERTEX,
@@ -39,7 +37,6 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             .unwrap();
         let mut mesh = create_geometry(
             &mut gpu.encoder(),
-            resources.as_com_ref(),
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[],
@@ -60,7 +57,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap().1.unwrap().buffer
             } else {
                 crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
-                gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap()
+                gpu.buffer_snapshot(buffer.as_com_ref()).unwrap()
             };
             if first.is_none() {
                 foreign.bind();
@@ -88,7 +85,6 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
     for usage in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
         let mut buffer = gpu
             .create_buffer(
-                resources.as_com_ref(),
                 GpuBufferDesc {
                     byte_len: 260,
                     usage: GpuBufferUsage::UNIFORM,
@@ -104,7 +100,6 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         let size = Size { width: 2 << mip, height: 2 << mip };
         let mut image = gpu
             .create_texture(
-                resources.as_com_ref(),
                 GpuTextureDesc {
                     mip_count: mip + 1,
                     ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, usage)
@@ -118,12 +113,12 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         // cannot be reused while its native owner survives.
         let pinned = (usage == GpuBufferUpdate::Dynamic).then(|| {
             (
-                gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap(),
+                gpu.buffer_snapshot(buffer.as_com_ref()).unwrap(),
                 {
                     crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[0]).unwrap();
-                    gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap()
+                    gpu.buffer_snapshot(buffer.as_com_ref()).unwrap()
                 },
-                gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap(),
+                gpu.texture_snapshot(image.as_com_ref()).unwrap(),
             )
         });
         let mut expected = Vec::new();
@@ -131,8 +126,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         for fill in 1..=8u8 {
             crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 260]).unwrap();
             crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
-            let source = gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()).unwrap();
-            let pixels = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+            let source = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+            let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
             // A valid application's PBO/strides must not change the CPU source addressed on creation or refresh.
             if expected.len() < slots {
                 foreign.bind();
@@ -174,7 +169,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             drop((source, pixels));
             if usage == GpuBufferUpdate::Dynamic {
                 crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
-                assert!(matches!(gpu.buffer_snapshot(resources.as_com_ref(), buffer.as_com_ref()), Err(RENDER_E_BUSY)));
+                assert!(matches!(gpu.buffer_snapshot(buffer.as_com_ref()), Err(RENDER_E_BUSY)));
                 assert_eq!(
                     crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
                     Err(RENDER_E_BUSY)
@@ -194,7 +189,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         drop((pinned, buffer, image));
         gpu.tables();
         executor.collect().unwrap();
-        assert_eq!(gpu.live_bytes(resources.as_com_ref()).unwrap(), 0);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }
 
@@ -215,8 +210,7 @@ fn logical_uniform_spans_use_private_native_extents() {
     let core = unsafe { Core::from_sdl(gl.clone(), window, context) }.unwrap();
     let mut renderer = super::super::GLRenderer::new(core.clone(), 8, 8).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(core).unwrap();
-    let domain = gpu.group(Default::default(), Default::default()).unwrap();
-    let resources = domain.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     use crate::gpu::testing::uniforms;
     verify_shared_uniform(&mut gpu, &mut renderer, &resources, &gl);
     uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
@@ -228,7 +222,7 @@ fn logical_uniform_spans_use_private_native_extents() {
                 let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);
                 let logical_len = offset as usize + members as usize * 4;
                 let native_len = logical_len.next_multiple_of(16);
-                let source = gpu.buffer_snapshot(resources.as_com_ref(), fixture.buffer.as_com_ref()).unwrap();
+                let source = gpu.buffer_snapshot(fixture.buffer.as_com_ref()).unwrap();
                 let backing = source.native(&mut Preparation { executor: &mut renderer.generic }).unwrap();
                 // SAFETY: inspect initialized storage only after checking the actual allocation size.
                 unsafe {
@@ -268,7 +262,7 @@ fn native_uniform_extent_checks_rounding_and_signed_gl_capacity() {
 fn verify_shared_uniform(
     gpu: &mut crate::gpu::testing::TestDevice<Backend>,
     renderer: &mut super::super::GLRenderer,
-    resources: &neocogi_com_sdk::ComArc<IRenderResourcesAbi>,
+    resources: &neocogi_com_sdk::ComArc<IRenderSurfaceAbi>,
     gl: &glow::Context,
 ) {
     use crate::render::{
@@ -278,7 +272,7 @@ fn verify_shared_uniform(
     };
     use neocogi_com_sdk::{ComOption, NcCopyFromBufferOffset};
     use crate::gpu::testing::uniforms::center_pixel;
-    let group = resources.as_com_ref();
+    let target = resources.as_com_ref();
     let code = Bytes::source(
         br#"(module
         (struct Values (a f32) (b f32) (c f32) (d f32) (red f32))
@@ -288,10 +282,10 @@ fn verify_shared_uniform(
             .to_vec(),
     );
     let vs = gpu
-        .create_shader(group, GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+        .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = gpu
-        .create_shader(group, GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+        .create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         vertex_buffers: vec![GpuVertexBufferLayout {
@@ -310,12 +304,11 @@ fn verify_shared_uniform(
     .source()
     .unwrap();
     let pipeline = gpu
-        .create_pipeline(group, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .create_pipeline(target, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
     let mut buffer = gpu
         .create_buffer(
-            group,
             GpuBufferDesc {
                 byte_len: 44,
                 usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
@@ -327,7 +320,6 @@ fn verify_shared_uniform(
         .unwrap();
     let mesh = create_geometry(
         &mut gpu.encoder(),
-        group,
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
@@ -355,7 +347,7 @@ fn verify_shared_uniform(
                 .unwrap();
             let mut frame = gpu.begin_frame().into_result().unwrap();
             let mut view = gpu
-                .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, group)
+                .begin_view(frame.as_com_mut(), target, RenderViewRoot { local: root, target: root })
                 .into_result()
                 .unwrap();
             gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -374,7 +366,7 @@ fn verify_shared_uniform(
             // Retire the invalidated copy from the previous rotation before
             // measuring this revision's independent charge.
             renderer.maintain().unwrap();
-            let before = gpu.live_bytes(group).unwrap();
+            let before = gpu.live_bytes().unwrap();
             let mut first = None;
             for _ in 0..2 {
                 let prepared = renderer.prepare_block(&block, false).unwrap();
@@ -387,7 +379,7 @@ fn verify_shared_uniform(
                 let (_, shared, base) = &draw.vertices[0];
                 assert_eq!(*base, 20);
                 assert_ne!(copy.raw, shared.raw);
-                assert_eq!(gpu.live_bytes(group).unwrap(), before + 32, "round={round} draw={i}");
+                assert_eq!(gpu.live_bytes().unwrap(), before + 32, "round={round} draw={i}");
                 // SAFETY: both buffers are live in the current GL context.
                 // Check the native capacity before mapping and unmap before drawing.
                 unsafe {

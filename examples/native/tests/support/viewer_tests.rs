@@ -81,7 +81,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
         target.render(&mut graphics, &camera, 0., &lighting, invocation).unwrap();
@@ -121,7 +121,7 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
         let mut camera = Camera::new(center, radius, size);
@@ -184,7 +184,7 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels,
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
 
@@ -269,7 +269,7 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
         let (center, radius) = scene.bounds();
@@ -359,7 +359,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
         target.render(&mut graphics, &camera, 0., &lighting, 1).unwrap();
@@ -475,7 +475,7 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .unwrap();
         let (center, radius) = scene.bounds();
@@ -624,30 +624,20 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         )
         .into_bytes(),
     );
-    let resources = target.resources.clone();
+    let surface = target.surface.clone();
     let vs = target
         .window
         .device()
         .into_result()
         .unwrap()
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = target
         .window
         .device()
         .into_result()
         .unwrap()
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let descriptor = PipelineDesc {
         feedback_varyings: Default::default(),
@@ -692,7 +682,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         .device()
         .into_result()
         .unwrap()
-        .create_pipeline(resources.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .create_pipeline(surface.as_com_ref(), descriptor.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
     let rotate = |xy, z| [[0., xy, 0.], [-xy, 0., 0.], [0., 0., z]];
@@ -735,7 +725,6 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         primitive.vertices.iter().for_each(|vertex| scene::encode_vertex(vertex, &mut vertices));
         let vertices = buffer(
             target.window.encoder().into_result().unwrap(),
-            &resources,
             GpuBufferDesc {
                 byte_len: vertices.len() as u64,
                 usage: GpuBufferUsage::VERTEX,
@@ -746,7 +735,6 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         .unwrap();
         let geometry = create_geometry(
             &mut target.window.encoder().into_result().unwrap(),
-            resources.as_com_ref(),
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[Some(GpuVertexStream {
@@ -765,7 +753,6 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         skin.resize(MAX_JOINTS * 64, 0);
         let skin = buffer(
             target.window.encoder().into_result().unwrap(),
-            &resources,
             GpuBufferDesc {
                 byte_len: skin.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
@@ -781,7 +768,6 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         );
         let frame = buffer(
             target.window.encoder().into_result().unwrap(),
-            &resources,
             GpuBufferDesc {
                 byte_len: frame.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
@@ -838,7 +824,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels.clone(),
-            &target.resources,
+            &target.surface,
         )
         .expect("validated sample pipeline");
         let (center, radius) = scene.bounds();
@@ -983,7 +969,6 @@ fn hdr_interpolation_probe() {
     };
     let image = texture(
         target.window.encoder().into_result().unwrap(),
-        &target.resources,
         Size { width: 2, height: 1 },
         data.pixels.clone(),
     )
@@ -993,7 +978,7 @@ fn hdr_interpolation_probe() {
         .device()
         .into_result()
         .unwrap()
-        .create_sampler(target.resources.as_com_ref(), GpuSamplerDesc::default())
+        .create_sampler(GpuSamplerDesc::default())
         .into_result()
         .unwrap();
     let shader = Bytes::source(shaders::lighting(
@@ -1007,24 +992,14 @@ fn hdr_interpolation_probe() {
         .device()
         .into_result()
         .unwrap()
-        .create_shader(
-            target.resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            shader.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, shader.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fs = target
         .window
         .device()
         .into_result()
         .unwrap()
-        .create_shader(
-            target.resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            shader.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, shader.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let description = PipelineDesc {
         bindings: vec![
@@ -1048,14 +1023,13 @@ fn hdr_interpolation_probe() {
         .device()
         .into_result()
         .unwrap()
-        .create_pipeline(target.resources.as_com_ref(), description.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .create_pipeline(target.surface.as_com_ref(), description.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let factory = TypedGpuBufferFactory::new(target.resources.clone());
     target
         .submit(target.window.size().into_result().unwrap(), 1, |mut encoder, mut view| {
             encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
-            let uniform = factory.create_static(
+            let uniform = TypedGpuBuffer::create_static(
                 encoder.as_com_mut(),
                 TypedGpuBufferDesc::Uniform {
                     element_count: u64::from(environment::UNIFORM_BYTES),
@@ -1130,7 +1104,7 @@ fn oversized_scene_texture_is_rejected_before_drawing_and_keeps_its_error() {
             prepare_materials(&scene).unwrap(),
             atlas_size,
             atlas_pixels,
-            &target.resources,
+            &target.surface,
         )
         .err()
         .expect("oversized atlas must fail during resource creation")
@@ -1324,7 +1298,7 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
                     prepare_materials(&scene).unwrap(),
                     atlas_size,
                     atlas_pixels.clone(),
-                    &target.resources,
+                    &target.surface,
                 )
                 .unwrap();
                 let mut startup = None;

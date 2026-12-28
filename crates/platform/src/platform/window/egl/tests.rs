@@ -220,7 +220,7 @@ fn supplied_egl_rejection_retires_the_generation() {
     check_outcome(&unused, "untaken").unwrap();
     drop(unused);
     // SAFETY: selection fails unconditionally before any native use.
-    let mut report = unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap();
+    let mut report = unsafe { attach_graphics(&root, source.as_com_ref(), Default::default()) }.unwrap();
     let failure = check_outcome(&report, "open").unwrap_err();
     assert_eq!(failure.status, RENDER_E_EXPIRED);
     assert_eq!(failure.message, "display disconnected");

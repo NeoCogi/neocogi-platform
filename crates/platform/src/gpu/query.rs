@@ -8,18 +8,15 @@ use super::{
     command::Command,
     native::NativeResources,
     record::Block,
-    resource::{Binding as PipelineBinding, ResourceGroup},
+    resource::{Binding as PipelineBinding},
     feedback,
 };
-use neocogi_com_sdk::{NcStatus, NC_E_DROPPED, NC_E_INVALID_TAG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
-use std::{
-    ops::Range,
-    rc::{Rc, Weak},
-};
+use neocogi_com_sdk::{NcStatus, NC_E_INVALID_TAG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
+use std::{ops::Range, rc::Rc};
 
 /// A render pass shares one set. This bound also fits wgpu's smallest set limit.
 const MAX_SEGMENTS: usize = 4096;
-/// Device-wide bound per submission, independent of how groups are partitioned.
+/// Device-wide bound per submission.
 const MAX_RESULTS: usize = 65_536;
 
 /// One operation in begin order. Its ordinal is its index in the block.
@@ -55,7 +52,7 @@ pub(crate) struct Scopes {
     visibility: Option<u32>,
     /// Independent of both query classes.
     capture: Option<Active>,
-    /// Only query operations count against the group's query quota.
+    /// Only query operations count against the device query quota.
     queries: u32,
     /// A single replay must fit even before admission of the full stream.
     capacity: u64,
@@ -66,12 +63,9 @@ pub(crate) struct Scopes {
 }
 impl Scopes {
     /// Admission has no native side effects, including for an empty scope.
-    pub(crate) fn begin<B: NativeResources>(&mut self, group: &ResourceGroup<B>, kind: GpuQuery, start: usize) -> Result<u32, NcStatus> {
-        if !group.permissions.allow_queries {
-            return Err(RENDER_E_PERMISSION);
-        }
+    pub(crate) fn begin<B: NativeResources>(&mut self, core: &Rc<B::Core>, account: &Rc<Account>, kind: GpuQuery, start: usize) -> Result<u32, NcStatus> {
         let slot = match kind {
-            GpuQuery::AnySamplesPassed if !B::exact_occlusion(&group.target.core) => return Err(RENDER_E_UNSUPPORTED),
+            GpuQuery::AnySamplesPassed if !B::exact_occlusion(core) => return Err(RENDER_E_UNSUPPORTED),
             GpuQuery::AnySamplesPassed | GpuQuery::AnySamplesPassedConservative => &mut self.visibility,
             GpuQuery::PrimitivesWritten => &mut self.primitives,
             _ => return Err(NC_E_INVALID_TAG),
@@ -80,10 +74,10 @@ impl Scopes {
             return Err(RENDER_E_STATE);
         }
         let ordinal = self.operations.len() as u32;
-        if self.queries >= group.account.limits.query_count || self.operations.len() >= MAX_RESULTS {
+        if self.queries >= account.limits.query_count || self.operations.len() >= MAX_RESULTS {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let charge = group.account.pending(size_of::<Operation>())?;
+        let charge = account.pending(size_of::<Operation>())?;
         self.operations.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.operations.push(Operation {
             kind: Kind::Query(kind),
@@ -185,12 +179,10 @@ impl Scopes {
     }
 }
 
-/// A result is protected by the original controller for its entire lifetime.
+/// Immutable occurrence in the issuing device’s submission queue.
 struct Occurrence {
     /// Actual stream position, including preceding blocks with no operations.
     block: u32,
-    /// The controller may close after issue without cancelling execution.
-    open: Weak<()>,
     /// Local operation number indexes this vector.
     values: Vec<Value>,
     /// Admission includes duplicate executions and previously retained results.
@@ -323,6 +315,7 @@ impl Results {
         destination: Option<&mut Self>,
         blocks: &[Rc<Block<B>>],
         size: Size,
+        account: &Rc<Account>,
         allocate: impl FnOnce(u32, Vec<ByteCharge>, feedback::Batch) -> Result<Rc<Q>, String>,
     ) -> Result<Vec<Binding<Q>>, RenderError> {
         if blocks.iter().all(|block| block.operations.is_empty()) {
@@ -338,7 +331,7 @@ impl Results {
             if total > MAX_RESULTS {
                 return Err(NC_E_OUT_OF_RANGE.into());
             }
-            let (slots, storage) = results.append(block, index as u32, size, Q::bytes_per_slot(), &mut batch)?;
+            let (slots, storage) = results.append(block, index as u32, size, account, Q::bytes_per_slot(), &mut batch)?;
             if !slots.commands.is_empty() || !slots.captures.is_empty() {
                 layout.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
                 native.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -366,18 +359,11 @@ impl Results {
         block: &Block<B>,
         index: u32,
         size: Size,
+        account: &Rc<Account>,
         native_bytes: usize,
         batch: &mut feedback::Batch,
     ) -> Result<(Slots, ByteCharge), NcStatus> {
-        let group = &block.domain;
-        group.ensure_open()?;
         let query_count = block.operations.iter().filter(|op| matches!(op.kind, Kind::Query(_))).count();
-        if query_count > 0 && !group.permissions.allow_queries {
-            return Err(RENDER_E_PERMISSION);
-        }
-        if query_count < block.operations.len() && !group.permissions.allow_feedback {
-            return Err(RENDER_E_PERMISSION);
-        }
         let mut segments = 0;
         for op in block
             .operations
@@ -401,7 +387,7 @@ impl Results {
         if captures > MAX_SEGMENTS - batch.writes.len() {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let admission = Admission::reserve(&group.account, block.operations.len(), query_count, segments, captures, native_bytes)?;
+        let admission = Admission::reserve(account, block.operations.len(), query_count, segments, captures, native_bytes)?;
         let mut values = Vec::new();
         let mut slots = Slots {
             base: self.words.len() as u32,
@@ -416,7 +402,7 @@ impl Results {
         self.words.try_reserve_exact(segments).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         for op in &block.operations {
             if let Kind::Feedback(plan) = &op.kind {
-                let range = batch.push(&group.account, plan, &mut self.outputs)?;
+                let range = batch.push(account, plan, &mut self.outputs)?;
                 let mut written = 0u32;
                 for position in op.commands.clone() {
                     if let Command::Draw(draw) = &block.commands[position]
@@ -460,7 +446,6 @@ impl Results {
         self.occurrences.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.occurrences.push(Occurrence {
             block: index,
-            open: group.export_lifetime(),
             values,
             _count: admission.count,
             _bytes: admission.logical,
@@ -477,16 +462,13 @@ impl Results {
         self.reader = None;
         Ok(true)
     }
-    /// Repeated reads require an open controller and exactly the submitted ordinal.
+    /// Repeated reads require exactly the submitted occurrence and ordinal.
     fn value(&self, index: GpuResultIndex) -> Result<&Value, NcStatus> {
         let i = self
             .occurrences
             .binary_search_by_key(&index.block_index, |o| o.block)
             .map_err(|_| NC_E_OUT_OF_RANGE)?;
         let occurrence = &self.occurrences[i];
-        if occurrence.open.strong_count() == 0 {
-            return Err(NC_E_DROPPED);
-        }
         occurrence.values.get(index.operation as usize).ok_or(NC_E_OUT_OF_RANGE)
     }
     /// Look up an exact slot, never a slot belonging to a neighboring operation.
@@ -519,8 +501,10 @@ mod tests {
         let native = 3 * 16;
         let exact = (logical + mapping + native) as u64;
         for limit in [exact - 1, exact] {
-            let account = Account::new(RenderGroupLimits {
+            let account = Account::new(RenderBudget {
                 live_bytes: limit,
+                transfer_bytes: 0,
+                feedback_bytes: 0,
                 query_count: 2,
                 ..Default::default()
             })

@@ -125,18 +125,12 @@ pub(crate) struct Glitter {
 }
 impl Glitter {
     /// Allocate all orbit data once. The per-frame CPU update is one vec4 per draw.
-    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
-        let target = Target::new(
-            d,
-            SIZE,
-            &[(GpuAttachmentPoint::Color(0), GpuTextureFormat::Rgba8Unorm)],
-            1,
-            color_permissions(1),
-        )?;
-        let planet = Screen::new(d, &target.group, PLANET, &[], Default::default())?;
-        let display = Screen::new(d, g, DISPLAY, &[GpuSampledType::FLOAT_2D], Default::default())?;
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+        let target = Target::new(d, SIZE, &[(GpuAttachmentPoint::Color(0), GpuTextureFormat::Rgba8Unorm)], 1)?;
+        let planet = Screen::new(d, &target.surface, PLANET, &[], Default::default())?;
+        let display = Screen::new(d, surface, DISPLAY, &[GpuSampledType::FLOAT_2D], Default::default())?;
         let data = seeds();
-        let orbits = g.buffer(
+        let orbits = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
             GpuBufferUpdate::Static,
@@ -144,14 +138,14 @@ impl Glitter {
             Some(data),
         )?;
         let data = gpu::floats([-1., -1., 1., -1., -1., 1., 1., 1.]);
-        let corners = g.buffer(
+        let corners = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
             GpuBufferUpdate::Static,
             data.len(),
             Some(data),
         )?;
-        let quad = g.geometry(
+        let quad = gpu::geometry(
             &mut d.encoder().into_result()?,
             &corners,
             8,
@@ -159,8 +153,8 @@ impl Glitter {
             Default::default(),
             GpuDrawRange { first: 0, count: 6 },
         )?;
-        let clock = Params::new(d, g, GpuShaderStage::Vertex)?;
-        let sampler = g.sampler(
+        let clock = Params::new(d, GpuShaderStage::Vertex)?;
+        let sampler = gpu::sampler(
             &mut d.encoder().into_result()?,
             GpuSamplerDesc {
                 min_filter: GpuFilter::Linear,
@@ -193,7 +187,7 @@ impl Glitter {
             ..Default::default()
         };
         desc.state.blend = additive();
-        let sprites = g.pipeline(&mut d.encoder().into_result()?, SPRITES, desc)?;
+        let sprites = gpu::pipeline(&mut d.encoder().into_result()?, surface.as_com_ref(), SPRITES, desc)?;
         Ok(Self {
             planet,
             display,
@@ -207,14 +201,14 @@ impl Glitter {
         })
     }
     /// Prepare the color and occlusion image before the billboard vertices execute.
-    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         let data = settings(c, stage);
         self.planet.params.set(d, data)?;
         self.clock.set(d, data)?;
         self.display.params.set(d, data)?;
         self.target
             .submit(d, GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]), |d, v| self.planet.draw(d, v, &[]))?;
-        self.map = Some(self.target.import(d, g, 0)?);
+        self.map = Some(self.target.import(d, 0)?);
         Ok(())
     }
     /// The opaque planet and the particle vertex shader bind the same snapshot.

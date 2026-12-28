@@ -167,8 +167,21 @@ impl<B: NativeResources> TestDevice<B> {
         Ok(Self::with_compiler(core, compiler))
     }
 
+    /// Separate test devices exercise pressure without changing an active budget.
+    #[cfg(test)]
+    pub(crate) fn with_budget(core: Rc<B::Core>, budget: RenderBudget) -> Result<Self, NcStatus> {
+        Account::validate(budget)?;
+        let compiler = ComArc::try_new(crate::render::compiler::CompilerObject::new(B::shader_target(&core))?)?;
+        Ok(Self::with_compiler_and_budget(core, compiler, budget))
+    }
+
     /// Fault injection is confined to test builds and this non-executing driver.
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
+        Self::with_compiler_and_budget(core, compiler, RenderBudget::default())
+    }
+
+    /// The production constructor validates these bounds before publishing a device.
+    pub(crate) fn with_compiler_and_budget(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>, budget: RenderBudget) -> Self {
         let identity = new_driver_identity();
         let source = Rc::new(execute::ExtentSource::Fixed(Size { width: 64, height: 64 }));
         let extent = source.observer(identity.clone()).unwrap();
@@ -179,6 +192,8 @@ impl<B: NativeResources> TestDevice<B> {
         let bindings = B::binding_limits(&core);
         let sampled_formats = capabilities::SampledFormats::probe::<B>(&core);
         let device = Device::<B, Cpu<B>> {
+            account: Account::new(budget).unwrap(),
+            blit_account: Account::blits(),
             limits: GpuLimits {
                 max_samples: sampled_formats.max_samples(),
                 max_color_targets: B::color_targets(&core).min(4),
@@ -338,32 +353,31 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn lifetime(&mut self) -> std::rc::Weak<()> {
         self.alive.clone()
     }
-    /// Observe device-free quota accounting after reclaiming dropped handles.
-    pub fn live_bytes(&mut self, resources: ComRef<'_, IRenderResourcesAbi>) -> Result<u64, NcStatus> {
-        Ok(self.domain(resources)?.account.live_bytes())
+    /// Observe application reservations after reclaiming dropped handles.
+    pub fn live_bytes(&mut self) -> Result<u64, NcStatus> {
+        Ok(self.account()?.live_bytes())
     }
     /// Query the CPU recording's retained bytes and independent view count.
-    pub fn recording_usage(&mut self, resources: ComRef<'_, IRenderResourcesAbi>) -> Result<(u64, u32), NcStatus> {
-        let group = self.domain(resources)?;
-        Ok((group.account.pending_bytes(), group.account.live_views()))
+    pub fn recording_usage(&mut self) -> Result<(u64, u32), NcStatus> {
+        let account = self.account()?;
+        Ok((account.pending_bytes(), account.live_views()))
     }
-    /// Reclaim unused entries before inspecting quota counters.
-    pub(crate) fn domain(&mut self, resources: ComRef<'_, IRenderResourcesAbi>) -> Result<Rc<ResourceGroup<B>>, NcStatus> {
+    /// Observe the same account after the device or resources drop.
+    pub(crate) fn account(&mut self) -> Result<Rc<Account>, NcStatus> {
         let device = self.local()?;
         device.collect();
-        device.resources.resource_group(resources)
+        Ok(device.account.clone())
     }
-    /// Construct an ordinary framebuffer group through the same host interface.
-    pub fn group(&mut self, limits: RenderGroupLimits, permissions: RenderGroupPermissions) -> Result<ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        let surface = self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        self.create_group(limits, surface.as_com_ref(), permissions).into_result()
+    /// Register a test view of this device's window.
+    pub fn framebuffer(&mut self) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()
     }
     /// Inspect the exact block the driver would prepare.
     pub fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
         // Direct native tests prepare this snapshot without passing through
         // the production stream. Do the same CPU linking before driver use.
-        snapshot.prepare_links().map_err(|error| error.status)?;
+        snapshot.prepare_links(&self.local()?.account).map_err(|error| error.status)?;
         Ok(snapshot)
     }
     /// For internal backend validation, use the physical owner of this test driver.
@@ -373,30 +387,22 @@ impl<B: NativeResources> TestDevice<B> {
     }
     /// Exercise the production image import path with a preallocated native image.
     #[cfg(test)]
-    pub(crate) fn import_native(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, image: Rc<B::Image>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
+    pub(crate) fn import_native(&mut self, image: Rc<B::Image>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         let device = self.local()?;
         if !Rc::ptr_eq(&device.driver.core, B::image_core(&image)) {
             return Err(RENDER_E_OWNER);
         }
         let image = device.resources.register_texture(device.identity.clone(), image)?;
-        self.import_texture(resources, image.as_com_ref()).map_err(|e| e.status)
+        self.import_texture(image.as_com_ref()).map_err(|e| e.status)
     }
     /// Capture the same immutable version used in command validation.
-    pub fn buffer_snapshot(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
-        let group = self.domain(resources)?;
+    pub fn buffer_snapshot(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let value = self.local()?.resources.buffer_mut(handle)?;
-        same_domain(&group, &value.domain)?;
         value.linear().cloned()
     }
     /// Capture the same immutable version used in command validation.
-    pub fn texture_snapshot(
-        &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-        handle: ComRef<'_, IGpuTextureAbi>,
-    ) -> Result<Rc<TextureVersion<B>>, NcStatus> {
-        let group = self.domain(resources)?;
+    pub fn texture_snapshot(&mut self, handle: ComRef<'_, IGpuTextureAbi>) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let value = self.local()?.resources.gpu_textures.get(handle)?;
-        same_domain(&group, &value.domain)?;
         value.texture().cloned()
     }
     /// Exercise the same selected-range admission used by a recorded draw.
@@ -407,32 +413,18 @@ impl<B: NativeResources> TestDevice<B> {
     }
 
     /// Capture the same immutable version used in command validation.
-    pub fn sampler_snapshot(
-        &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-        handle: ComRef<'_, IGpuSamplerAbi>,
-    ) -> Result<Rc<SamplerVersion<B>>, NcStatus> {
-        let group = self.domain(resources)?;
+    pub fn sampler_snapshot(&mut self, handle: ComRef<'_, IGpuSamplerAbi>) -> Result<Rc<SamplerVersion<B>>, NcStatus> {
         let value = self.local()?.resources.samplers.get(handle)?;
-        same_domain(&group, &value.domain)?;
         Ok(value.current.clone())
     }
     /// Capture the same immutable version used in command validation.
-    pub fn shader_snapshot(&mut self, resources: ComRef<'_, IRenderResourcesAbi>, handle: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
-        let group = self.domain(resources)?;
+    pub fn shader_snapshot(&mut self, handle: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
         let value = self.local()?.resources.shaders.get(handle)?;
-        same_domain(&group, &value.domain)?;
         Ok(value.current.clone())
     }
     /// Capture the same immutable version used in command validation.
-    pub fn pipeline_snapshot(
-        &mut self,
-        resources: ComRef<'_, IRenderResourcesAbi>,
-        handle: ComRef<'_, IGpuPipelineAbi>,
-    ) -> Result<Rc<PipelineVersion<B>>, NcStatus> {
-        let group = self.domain(resources)?;
+    pub fn pipeline_snapshot(&mut self, handle: ComRef<'_, IGpuPipelineAbi>) -> Result<Rc<PipelineVersion<B>>, NcStatus> {
         let value = self.local()?.resources.pipelines.get(handle)?;
-        same_domain(&group, &value.domain)?;
         Ok(value.current.clone())
     }
 }
@@ -450,12 +442,10 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
     assert_eq!(limits.max_2d, 4);
     let allowed = Size { width: 4, height: 3 };
     let image = device.create_surface(RenderSurfaceDesc::Image(allowed)).into_result().unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let resources = owner.resources().into_result().unwrap();
+
     let desc = |size| GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
     let _accepted = device
         .create_texture(
-            resources.as_com_ref(),
             GpuTextureDesc {
                 update: GpuBufferUpdate::Dynamic,
                 ..desc(allowed)
@@ -467,7 +457,6 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
     for size in [Size { width: 5, height: 1 }, Size { width: 1, height: 5 }] {
         assert!(matches!(
             device.create_texture(
-                resources.as_com_ref(),
                 GpuTextureDesc {
                     update: GpuBufferUpdate::Dynamic,
                     ..desc(size)
@@ -756,12 +745,11 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
 /// Every usage/update pair is either malformed, disabled or creatable.
 /// Compare the report with actual allocation through the same device.
 #[test]
-fn resource_capabilities_match_all_group_usage_masks() {
+fn resource_capabilities_match_all_device_usage_masks() {
     use crate::gpu::testing;
     use neocogi_com_sdk::ComOption;
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let resources = owner.resources().into_result().unwrap();
+
     let report = device.encoder().capabilities().into_result().unwrap();
     let data = crate::gpu::source::Bytes::source(vec![0; 4]);
     let compare = |reported: Result<GpuSupport, NcStatus>, actual: Result<(), NcStatus>| match reported {
@@ -789,7 +777,7 @@ fn resource_capabilities_match_all_group_usage_masks() {
             };
             compare(
                 report.buffer_support(desc).into_result(),
-                device.create_buffer(resources.as_com_ref(), desc, initial).into_result().map(drop),
+                device.create_buffer(desc, initial).into_result().map(drop),
             );
         }
         for bits in 0..=16 {
@@ -797,9 +785,9 @@ fn resource_capabilities_match_all_group_usage_masks() {
                 usage: GpuTextureUsage { bits },
                 ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, update)
             };
-            let group = device.create_texture(resources.as_com_ref(), desc, initial).into_result().map(drop);
+            let created = device.create_texture(desc, initial).into_result().map(drop);
             if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
-                assert_eq!(group, Err(NC_E_INVALID_ARG));
+                assert_eq!(created, Err(NC_E_INVALID_ARG));
                 let host = device
                     .targets()
                     .create_attachment(GpuAttachmentDesc { texture: desc, samples: 1 })
@@ -808,7 +796,7 @@ fn resource_capabilities_match_all_group_usage_masks() {
                 compare(report.texture_support(desc, 1).into_result(), host);
                 continue;
             }
-            compare(report.texture_support(desc, 1).into_result(), group);
+            compare(report.texture_support(desc, 1).into_result(), created);
         }
     }
 }
@@ -820,8 +808,7 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
     use crate::gpu::testing;
     use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let resources = owner.resources().into_result().unwrap();
+
     let report = device.encoder().capabilities().into_result().unwrap();
     let d = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
     for (desc, error) in [
@@ -844,10 +831,7 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
             Err(error)
         };
         assert_eq!(report.texture_support(desc, 1).into_result(), expected);
-        assert_eq!(
-            device.create_texture(resources.as_com_ref(), desc, ComOption::None).into_result().err(),
-            Some(error)
-        );
+        assert_eq!(device.create_texture(desc, ComOption::None).into_result().err(), Some(error));
     }
 }
 
@@ -858,8 +842,7 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
     use crate::gpu::testing;
     use neocogi_com_sdk::ComOption;
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let group = owner.resources().into_result().unwrap();
+
     for format in [GpuTextureFormat::Rgba8Unorm, GpuTextureFormat::Rgba8Srgb] {
         for (mip_count, len) in [(1, 60), (2, 68), (3, 72)] {
             let desc = GpuTextureDesc {
@@ -868,15 +851,13 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
             };
             for n in [59, 60, 67, 68, 71, 72, 73] {
                 let data = crate::gpu::source::Bytes::source(vec![5; n]);
-                let result = device
-                    .create_texture(group.as_com_ref(), desc, ComOption::Some(data.as_com_ref()))
-                    .into_result();
+                let result = device.create_texture(desc, ComOption::Some(data.as_com_ref())).into_result();
                 if n != len {
                     assert_eq!(result.err(), Some(NC_E_INVALID_ARG));
                 } else {
                     let texture = result.unwrap();
-                    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), len as u64);
-                    let image = device.texture_snapshot(group.as_com_ref(), texture.as_com_ref()).unwrap();
+                    assert_eq!(device.live_bytes().unwrap(), len as u64);
+                    let image = device.texture_snapshot(texture.as_com_ref()).unwrap();
                     assert_eq!(image.pixels().unwrap(), vec![5; n]);
                 }
             }
@@ -891,46 +872,42 @@ fn mip_captures_share_live_views_and_survive_replacement() {
     use crate::gpu::testing;
     use neocogi_com_sdk::ComOption;
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let group = owner.resources().into_result().unwrap();
+
     let desc = GpuTextureDesc {
         mip_count: 3,
         ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
     };
     let source = crate::gpu::source::Bytes::source((0..72).collect());
-    let mut texture = device
-        .create_texture(group.as_com_ref(), desc, ComOption::Some(source.as_com_ref()))
-        .into_result()
-        .unwrap();
+    let mut texture = device.create_texture(desc, ComOption::Some(source.as_com_ref())).into_result().unwrap();
     let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
     let view = GpuTextureView {
         base_mip: 1,
         mip_count: 2,
         ..Default::default()
     };
-    let original = device.texture_snapshot(group.as_com_ref(), texture.as_com_ref()).unwrap();
+    let original = device.texture_snapshot(texture.as_com_ref()).unwrap();
     let a = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
     let b = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
     assert!(Rc::ptr_eq(&a, &b));
     assert_eq!(a.desc().size(), Size { width: 2, height: 1 });
     assert_eq!(a.desc().mip_count, 2);
     assert_eq!(a.pixels().unwrap().as_ptr(), original.pixels().unwrap()[60..].as_ptr());
-    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 72 + 12);
+    assert_eq!(device.live_bytes().unwrap(), 72 + 12);
     testing::write_mip(&mut device, texture.as_com_mut(), 2, Rect { x: 0, y: 0, width: 1, height: 1 }, &[255; 4]).unwrap();
     let c = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
     assert!(!Rc::ptr_eq(&a, &c));
     assert_ne!(a.key, c.key);
     assert_eq!(&a.pixels().unwrap()[8..], &[68, 69, 70, 71]);
     assert_eq!(&c.pixels().unwrap()[8..], &[255; 4]);
-    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 2 * (72 + 12));
+    assert_eq!(device.live_bytes().unwrap(), 2 * (72 + 12));
     drop((texture, original));
     assert!(matches!(
         device.local().unwrap().resources.select_mips(&handle, view),
         Err(neocogi_com_sdk::NC_E_DROPPED)
     ));
-    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 2 * (72 + 12));
+    assert_eq!(device.live_bytes().unwrap(), 2 * (72 + 12));
     drop((a, b, c));
-    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 0);
+    assert_eq!(device.live_bytes().unwrap(), 0);
 }
 
 /// A failed selection consumes no storage. The cache cannot keep an
@@ -939,28 +916,33 @@ fn mip_captures_share_live_views_and_survive_replacement() {
 fn mip_view_admission_is_bounded_by_live_bytes() {
     use crate::gpu::testing;
     use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
-    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-    let owner = device
-        .group(RenderGroupLimits { live_bytes: 80, ..Default::default() }, Default::default())
-        .unwrap();
-    let group = owner.resources().into_result().unwrap();
+    let mut device = TestDevice::<testing::Backend>::with_budget(
+        testing::Core::new(),
+        RenderBudget {
+            live_bytes: 80,
+            transfer_bytes: 0,
+            feedback_bytes: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let desc = GpuTextureDesc {
         mip_count: 3,
         ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
     };
-    let texture = device.create_texture(group.as_com_ref(), desc, ComOption::None).into_result().unwrap();
+    let texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
     let a = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
     assert!(matches!(
         device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)),
         Err(NC_E_OUT_OF_RANGE)
     ));
-    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 76);
+    assert_eq!(device.live_bytes().unwrap(), 76);
     drop(a);
     let b = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)).unwrap();
-    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 80);
+    assert_eq!(device.live_bytes().unwrap(), 80);
     drop(b);
-    assert_eq!(device.live_bytes(group.as_com_ref()).unwrap(), 72);
+    assert_eq!(device.live_bytes().unwrap(), 72);
 }
 
 /// The detached report and the allocator apply identical per-format
@@ -977,8 +959,8 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
         _ => None,
     });
     let report = device.encoder().capabilities().into_result().unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let resources = owner.resources().into_result().unwrap();
+    let owner = device.framebuffer().unwrap();
+    let resources = owner.clone();
     let base = GpuTextureDesc {
         mip_count: 2,
         ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::R8Unorm, GpuBufferUpdate::Dynamic)
@@ -989,7 +971,7 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
         ..base
     };
     assert_eq!(report.texture_support(rgb, 1).into_result(), Ok(GpuSupport::Emulated));
-    device.create_texture(resources.as_com_ref(), rgb, ComOption::None).into_result().unwrap();
+    device.create_texture(rgb, ComOption::None).into_result().unwrap();
     for (desc, available) in [
         (base, true),
         (GpuTextureDesc { width: 9, ..rgb }, false),
@@ -1022,7 +1004,7 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
     ] {
         let support = report.texture_support(desc, 1).into_result().unwrap();
         assert_eq!(support, if available { GpuSupport::Native } else { GpuSupport::Unsupported });
-        let result = device.create_texture(resources.as_com_ref(), desc, ComOption::None).into_result();
+        let result = device.create_texture(desc, ComOption::None).into_result();
         assert_eq!(result.err(), (!available).then_some(RENDER_E_UNSUPPORTED));
     }
     drop((resources, owner, device));
@@ -1042,8 +1024,8 @@ fn texture_extent_checks_each_target_before_allocation() {
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
     let limits = &mut device.local().unwrap().limits;
     [limits.max_2d, limits.max_cube, limits.max_3d, limits.max_layers] = [5, 7, 3, 11];
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let resources = owner.resources().into_result().unwrap();
+    let owner = device.framebuffer().unwrap();
+    let resources = owner.clone();
     let caps = device.encoder().capabilities().into_result().unwrap();
     let base = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
     for (dimension, width, height, depth_or_layers, valid) in [
@@ -1071,7 +1053,7 @@ fn texture_extent_checks_each_target_before_allocation() {
             Ok(if valid { GpuSupport::Native } else { GpuSupport::Unsupported })
         );
         assert_eq!(
-            device.create_texture(resources.as_com_ref(), desc, ComOption::None).into_result().err(),
+            device.create_texture(desc, ComOption::None).into_result().err(),
             (!valid).then_some(NC_E_OUT_OF_RANGE)
         );
     }
@@ -1089,8 +1071,7 @@ fn array_mip_selection_cannot_change_an_inferred_gl_target() {
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
     device.local().unwrap().sampled_formats = capabilities::SampledFormats::new(true, true, |_, _| Some([16, 16, 12, 5]));
     let caps = device.encoder().capabilities().into_result().unwrap();
-    let owner = device.group(Default::default(), Default::default()).unwrap();
-    let resources = owner.resources().into_result().unwrap();
+
     let base = GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
     for (height, depth_or_layers, mip_count, valid) in [
         (8, 1, 1, false),
@@ -1114,7 +1095,7 @@ fn array_mip_selection_cannot_change_an_inferred_gl_target() {
             Ok(if valid { GpuSupport::Native } else { GpuSupport::Unsupported })
         );
         assert_eq!(
-            device.create_texture(resources.as_com_ref(), desc, ComOption::None).into_result().err(),
+            device.create_texture(desc, ComOption::None).into_result().err(),
             (!valid).then_some(RENDER_E_UNSUPPORTED)
         );
     }
@@ -1273,12 +1254,11 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     local.resources.textures.fail_next_reservation = true;
     assert_eq!(local.resources.register_texture(local.identity.clone(), image).err(), Some(NC_E_OUT_OF_MEMORY));
     assert!(alive.upgrade().is_none());
-    let group = device.group(Default::default(), Default::default()).unwrap();
-    let r = group.resources().into_result().unwrap();
+    let r = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: rect, target: rect }, r.as_com_ref())
+        .begin_view(frame.as_com_mut(), r.as_com_ref(), RenderViewRoot { local: rect, target: rect })
         .into_result()
         .unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -1288,10 +1268,10 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop((view, block));
-    assert_eq!(device.recording_usage(r.as_com_ref()).unwrap(), (0, 0));
+    assert_eq!(device.recording_usage().unwrap(), (0, 0));
 }
 
-/// The CPU provider follows the same revocation rule as a physical drawable.
+/// The CPU provider follows the same teardown rule as a physical drawable.
 #[test]
 fn fixed_extent_expires_with_its_device() {
     use crate::gpu::testing;

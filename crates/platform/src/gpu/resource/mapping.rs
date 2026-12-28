@@ -23,11 +23,9 @@ impl Link {
 }
 
 /// Scratch and any flushed bytes are charged for the duration of a single map.
-pub(crate) struct Mapping<B: NativeResources> {
+pub(crate) struct Mapping {
     /// Sole owner of the logical exclusion.
     link: Rc<Link>,
-    /// Rechecked on every entry, including after final storage selection.
-    domain: Rc<ResourceGroup<B>>,
     /// Absolute bounds, mode, initialization and flush policy.
     info: GpuMapInfo,
     /// The map-relative view, never lent to application code.
@@ -50,19 +48,16 @@ fn interval(offset: u64, len: usize, capacity: usize) -> Result<Range<usize>, Nc
     Ok(start..end)
 }
 
-impl<B: NativeResources> Mapping<B> {
+impl Mapping {
     /// Read and read-write mappings must have a synchronized view of the old contents.
-    fn new(link: Rc<Link>, buffer: &BufferObject<B>, info: GpuMapInfo) -> Result<Self, NcStatus> {
-        buffer.domain.ensure_open()?;
+    fn new<B: NativeResources>(link: Rc<Link>, buffer: &BufferObject<B>, info: GpuMapInfo) -> Result<Self, NcStatus> {
         buffer.ensure_unmapped()?;
         let update = buffer.info().update;
         if info.byte_len == 0 || (info.mode != GpuMapMode::Write && (info.invalidate != GpuInvalidate::Preserve || info.explicit_flush || info.unsynchronized))
         {
             return Err(NC_E_INVALID_ARG);
         }
-        if update == GpuBufferUpdate::Device
-            || (info.mode != GpuMapMode::Read && (update == GpuBufferUpdate::Static || !buffer.domain.permissions.write_resources))
-        {
+        if update == GpuBufferUpdate::Device || (info.mode != GpuMapMode::Read && update == GpuBufferUpdate::Static) {
             return Err(RENDER_E_PERMISSION);
         }
         let len = usize::try_from(info.byte_len).map_err(|_| NC_E_OUT_OF_RANGE)?;
@@ -82,7 +77,6 @@ impl<B: NativeResources> Mapping<B> {
         };
         Ok(Self {
             link,
-            domain: buffer.domain.clone(),
             info,
             scratch,
             flushed,
@@ -91,18 +85,13 @@ impl<B: NativeResources> Mapping<B> {
             _charge: charge,
         })
     }
-    /// The physical owner is reselected only when publication is requested.
-    pub(crate) fn group(&self) -> &Rc<ResourceGroup<B>> {
-        &self.domain
-    }
 
     /// Revalidate live authority even for empty accesses and commits.
     fn check(&self, writing: bool) -> Result<(), NcStatus> {
         if !self.link.active() {
             return Err(RENDER_E_EXPIRED);
         }
-        self.domain.ensure_open()?;
-        if writing && (self.info.mode == GpuMapMode::Read || !self.domain.permissions.write_resources) {
+        if writing && self.info.mode == GpuMapMode::Read {
             return Err(RENDER_E_PERMISSION);
         }
         Ok(())
@@ -154,12 +143,12 @@ impl<B: NativeResources> Mapping<B> {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Reclaim scratch on handle drop, group closure or lost buffer ownership.
+    /// Reclaim scratch on handle drop or lost buffer ownership.
     /// A live but expired mapping retains only the small table tombstone.
     pub(super) fn collect_maps(&mut self) {
         self.maps.collect();
         for (_, value) in self.maps.entries.values_mut() {
-            if value.as_ref().is_some_and(|m| !m.link.active() || m.domain.ensure_open().is_err()) {
+            if value.as_ref().is_some_and(|m| !m.link.active()) {
                 *value = None;
             }
         }
@@ -189,19 +178,19 @@ impl<B: NativeResources> ResourceManager<B> {
         Ok(handle)
     }
     /// Validate the live receipt without invoking foreign callbacks.
-    pub(crate) fn mapping(&mut self, map: ComRef<'_, IGpuMappingAbi>) -> Result<&mut Mapping<B>, NcStatus> {
+    pub(crate) fn mapping(&mut self, map: ComRef<'_, IGpuMappingAbi>) -> Result<&mut Mapping, NcStatus> {
         self.maps.get_mut(map)?.as_mut().ok_or(RENDER_E_EXPIRED)
     }
     /// End and cancellation both consume the mapping. The handle remains
     /// recognizable so a second call distinguishes expiry from a foreign owner.
-    pub(crate) fn take_mapping(&mut self, map: ComRef<'_, IGpuMappingAbi>) -> Result<Mapping<B>, NcStatus> {
+    pub(crate) fn take_mapping(&mut self, map: ComRef<'_, IGpuMappingAbi>) -> Result<Mapping, NcStatus> {
         let mapping = self.maps.get_mut(map)?.take().ok_or(RENDER_E_EXPIRED)?;
         mapping.check(false)?;
         Ok(mapping)
     }
     /// Recheck the source generation after context selection. Never hold a
     /// registration borrow or a mutable resource borrow across provider calls.
-    pub(crate) fn commit_mapping(&mut self, mapping: Mapping<B>) -> Result<(), NcStatus> {
+    pub(crate) fn commit_mapping(&mut self, mapping: Mapping) -> Result<(), NcStatus> {
         let write = mapping.info.mode != GpuMapMode::Read;
         mapping.check(write)?;
         if !write || (!mapping.edited && mapping.info.invalidate == GpuInvalidate::Preserve) {
@@ -218,7 +207,6 @@ impl<B: NativeResources> ResourceManager<B> {
             BufferEntry::Vertex(vertex) => self.vertices.storage_mut(vertex)?,
             BufferEntry::Other(buffer) => buffer,
         };
-        same_domain(&mapping.domain, &buffer.domain)?;
         let data = mapping.flushed.as_deref().unwrap_or(&mapping.scratch);
         let old = buffer.content_key();
         buffer.commit_map(mapping.info, mapping.edited, data)?;

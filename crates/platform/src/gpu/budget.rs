@@ -1,12 +1,12 @@
 //! Device-free accounting follows actual backing lifetime rather than public handles.
-use crate::gpu::abi::RenderGroupLimits;
+use crate::gpu::abi::RenderBudget;
 use neocogi_com_sdk::{NC_E_OUT_OF_RANGE, NcStatus};
 use std::{cell::Cell, rc::Rc};
 
 /// Mutable counters shared with destruction paths, without a renderer/device back-reference.
 pub(crate) struct Account {
-    /// Host-selected limits, immutable for this domain.
-    pub(crate) limits: RenderGroupLimits,
+    /// Host-selected limits, immutable for the device.
+    pub(crate) limits: RenderBudget,
     /// Public resource owners currently alive.
     resources: Cell<u32>,
     /// Admitted immutable versions, including retained old versions.
@@ -24,8 +24,8 @@ pub(crate) struct Account {
 }
 
 impl Account {
-    /// Validates finite host limits before allocating any public capability.
-    pub(crate) fn new(limits: RenderGroupLimits) -> Result<Rc<Self>, NcStatus> {
+    /// Reject configuration errors before acquiring the drawable or calling a host.
+    pub(crate) fn validate(limits: RenderBudget) -> Result<(), NcStatus> {
         if limits.resources == 0
             || limits.resources > 65_536
             || limits.live_bytes == 0
@@ -33,7 +33,7 @@ impl Account {
             || limits.pending_bytes == 0
             || limits.pending_bytes > 64 * 1024 * 1024
             || limits.frame_draws == 0
-            || limits.frame_indices == 0
+            || limits.frame_elements == 0
             || limits.live_views == 0
             || limits.stack_depth == 0
             || limits.stack_depth > 64
@@ -43,6 +43,24 @@ impl Account {
         {
             return Err(NC_E_OUT_OF_RANGE);
         }
+        Ok(())
+    }
+
+    /// A private ceiling shared across cached presentation shaders and transient blits.
+    /// No user stream can select this account or consume its headroom.
+    pub(crate) fn blits() -> Rc<Self> {
+        Self::new(RenderBudget {
+            transfer_bytes: 0,
+            feedback_bytes: 0,
+            query_count: 0,
+            ..Default::default()
+        })
+        .expect("built-in blit budget")
+    }
+
+    /// Validate even in fixtures that construct a device directly.
+    pub(crate) fn new(limits: RenderBudget) -> Result<Rc<Self>, NcStatus> {
+        Self::validate(limits)?;
         Ok(Rc::new(Self {
             limits,
             resources: Cell::new(0),
@@ -92,8 +110,11 @@ impl Account {
 
     /// Reserve a bounded interval for a queued operation or retained result.
     /// Actual allocations also need a byte charge, so this cannot increase
-    /// the group's overall storage limit.
+    /// the overall storage limit.
     pub(crate) fn transfer(self: &Rc<Self>, count: usize) -> Result<TransferCharge, NcStatus> {
+        if self.limits.transfer_bytes == 0 {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
         let count = u64::try_from(count).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let total = self
             .transfers
@@ -150,7 +171,7 @@ impl Account {
         })
     }
 
-    /// Reserve one slot in the group's live view limit until the handle drops.
+    /// Reserve one slot in the device's live view limit until the handle drops.
     pub(crate) fn view(self: &Rc<Self>) -> Result<ViewCharge, NcStatus> {
         let next = self
             .views
@@ -190,7 +211,7 @@ impl Drop for FeedbackCharge {
 
 /// Logical results survive their originating block until receipt retirement.
 pub(crate) struct QueryCharge {
-    /// Group accounting has no authority over device state.
+    /// The charge can outlive its device without retaining it.
     account: Rc<Account>,
     /// Operations in one execution of one block.
     count: u32,
@@ -248,7 +269,7 @@ impl Drop for ByteCharge {
     }
 }
 
-/// Copied command/state capacity; contains no renderer/domain owner.
+/// Copied command/state capacity; contains no renderer owner.
 #[derive(Clone)]
 pub(crate) struct PendingCharge {
     /// CPU and native commands share the same reservation until the last copy drops.

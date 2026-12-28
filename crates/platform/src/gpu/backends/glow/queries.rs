@@ -12,7 +12,7 @@ pub(crate) struct QueryPool {
     names: Vec<glow::Query>,
     /// Private capture objects and primitive counters for this same pass.
     pub(super) feedback: super::feedback::Buffers,
-    /// One native allocation charge per contributing resource group occurrence.
+    /// One native allocation charge per submitted block occurrence.
     _storage: Vec<crate::gpu::budget::ByteCharge>,
 }
 impl QueryPool {

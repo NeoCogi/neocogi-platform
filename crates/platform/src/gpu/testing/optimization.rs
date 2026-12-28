@@ -358,23 +358,13 @@ pub fn uniform_bytes() -> Vec<u8> {
 }
 
 /// Production COM compilation, binding and recording; no native test shader bypasses the compiler.
-pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResourcesAbi>, case: &Case) -> ComBox<IRenderViewBlockAbi> {
+pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, case: &Case) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(case.source.as_bytes().to_vec());
     let vertex = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Vertex,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"vs"),
-        )
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let fragment = gpu
-        .create_shader(
-            resources.as_com_ref(),
-            GpuShaderStage::Fragment,
-            source.as_com_ref(),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
     let desc = PipelineDesc {
         bindings: if case.uniform {
@@ -397,12 +387,12 @@ pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderResources
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: root, target: root }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let _uniform = if case.uniform {
-        Some(super::bind_uniform(gpu, resources.as_com_ref(), &mut view, GpuShaderStage::Fragment, 0, &uniform_bytes()).unwrap())
+        Some(super::bind_uniform(gpu, &mut view, GpuShaderStage::Fragment, 0, &uniform_bytes()).unwrap())
     } else {
         None
     };

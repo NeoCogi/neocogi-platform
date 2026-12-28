@@ -18,7 +18,7 @@ use storage::VersionedStorage;
 mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;
-pub(crate) use geometry::{Geometry, IndexData, VertexInputs, validate_primitive};
+pub(crate) use geometry::{Geometry, IndexData, VertexBuffers, VertexInputs, validate_primitive};
 pub(crate) use geometry::{primitive_list, Ramp};
 
 pub(crate) mod attachment;
@@ -50,48 +50,6 @@ pub const SOURCE_CHUNK: usize = 64 * 1024;
 use crate::gpu::{target::SurfaceTarget, record::Block};
 use crate::render::source::DriverIdentity;
 
-/// One independently limited group. Only its controller keeps admission open.
-/// Captured commands retain the account and target through completion.
-pub(crate) struct ResourceGroup<B: NativeResources> {
-    /// The target also retains the physical allocation owner.
-    pub(crate) target: Rc<SurfaceTarget<B>>,
-    /// Fixed when the host creates the group.
-    pub(crate) permissions: RenderGroupPermissions,
-    /// This weak reference must never be promoted across a provider call.
-    open: Weak<()>,
-    /// Charges can outlive both public handles and device registrations.
-    pub(crate) account: Rc<Account>,
-}
-impl<B: NativeResources> ResourceGroup<B> {
-    /// A submitted result may check closure without retaining a group or target.
-    pub(crate) fn export_lifetime(&self) -> Weak<()> {
-        self.open.clone()
-    }
-
-    /// Check before and after calls that can drop the controller.
-    pub(crate) fn ensure_open(&self) -> Result<(), NcStatus> {
-        if self.open.strong_count() == 0 { Err(NC_E_DROPPED) } else { Ok(()) }
-    }
-}
-
-#[com_object(persist=false,interfaces(IRenderResourceGroup),ownership=exclusive)]
-/// Closing and dropping release the only strong reference to the open group.
-struct GroupOwner {
-    /// Independent from the shared resource handle and its registration.
-    open: Option<Rc<()>>,
-    /// Remains valid for identity checks after closure.
-    resources: ComArc<IRenderResourcesAbi>,
-}
-impl IRenderResourceGroup for GroupOwner {
-    fn resources(&self) -> ComResult<ComArc<IRenderResourcesAbi>, NcStatus> {
-        self.open.as_ref().map(|_| self.resources.clone()).ok_or(NC_E_DROPPED).into()
-    }
-    fn close(&mut self) -> ComResult<(), NcStatus> {
-        self.open = None;
-        ComResult::Ok(())
-    }
-}
-
 /// Inert handles contain neither device access nor the mutable resource.
 /// The device supplies its own identity at registration.
 macro_rules! handle {
@@ -112,7 +70,6 @@ macro_rules! handle {
         }
     };
 }
-handle!(GroupHandle, IRenderResources, shared);
 handle!(BufferHandle, IGpuBuffer, exclusive);
 handle!(GpuTextureHandle, IGpuTexture, exclusive);
 handle!(MapHandle, IGpuMapping, exclusive);
@@ -312,7 +269,7 @@ impl<I, T> Table<I, T> {
 
 /// Mutable storage for one target. Existing returned images outlive this entry.
 pub(crate) struct SurfaceRecord<B: NativeResources> {
-    /// Construction identity remains shared with groups after surface release.
+    /// Construction identity remains shared with sealed blocks after surface release.
     pub(crate) target: Rc<SurfaceTarget<B>>,
     /// A framebuffer observes the drawable instead of storing dimensions.
     pub(crate) image_size: Option<Size>,
@@ -324,15 +281,13 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
-    /// One private group for the window and at most one per output format.
-    /// A window has a distinct coordinate convention and cannot share a group.
-    pub(crate) blits: HashMap<Option<u8>, Rc<BlitResources>>,
+    /// One private blit program for the window and at most one per output format.
+    /// A window has a distinct coordinate convention and uses a separate program.
+    pub(crate) blits: HashMap<Option<u8>, Rc<BlitResources<B>>>,
     /// Bounded converted streams identified by immutable pipeline and source revision.
     converted: Vec<fetch::Converted<B>>,
-    /// Controllers and delegated handles share the same account and permissions.
-    groups: Table<IRenderResourcesAbi, Rc<ResourceGroup<B>>>,
     /// Exclusive CPU transactions, including tombstones for ended receipts.
-    maps: Table<IGpuMappingAbi, Option<mapping::Mapping<B>>>,
+    maps: Table<IGpuMappingAbi, Option<mapping::Mapping>>,
     /// Public buffer authority expires independently of logical vertex storage.
     pub(crate) buffers: Table<IGpuBufferAbi, BufferEntry<B>>,
     /// Meshes keep their logical vertex buffers alive through collection.
@@ -365,7 +320,7 @@ pub(crate) struct ResourceManager<B: NativeResources> {
 
 /// Public texture registration has a lifetime independent of native image captures.
 pub(crate) enum TextureRecord<B: NativeResources> {
-    /// A native, single-level image. Keep permissions on this registration
+    /// A native, single-level image. Keep export usage on this registration
     /// independently of any internal use of the physical image.
     Native {
         /// Actual native allocation and physical lifetime.
@@ -411,8 +366,6 @@ macro_rules! resource_object {
     ($name:ident,$version:ident) => {
         /// A table entry never owns a public handle.
         pub(crate) struct $name<B: NativeResources> {
-            /// Only this group may use the resource.
-            pub(crate) domain: Rc<ResourceGroup<B>>,
             /// Draws retain this version independently of the handle.
             pub(crate) current: Rc<$version<B>>,
             /// Refunded when the expired registration is collected.
@@ -431,9 +384,8 @@ macro_rules! register {
         pub(crate) fn $method(&mut self, identity: DriverIdentity, value: $value<B>) -> Result<ComBox<$abi>, NcStatus> {
             // A provider may have released an old handle at an address the
             // allocator can immediately reuse. Run its native destructor
-            // before the final permission check and allocating its successor.
+            // before allocating its successor.
             self.$field.collect();
-            value.domain.ensure_open()?;
             let lifetime = self.$field.registration();
             let marker = Rc::downgrade(&lifetime);
             let handle: ComBox<$abi> = ComBox::try_new($name { identity, _lifetime: lifetime })?;
@@ -450,7 +402,6 @@ impl<B: NativeResources> ResourceManager<B> {
             last_storage: 0,
             blits: HashMap::new(),
             converted: Vec::new(),
-            groups: Table::default(),
             buffers: Table::default(),
             gpu_textures: Table::default(),
             maps: Table::default(),
@@ -503,7 +454,6 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn remove_dropped_handles(&mut self) {
         // Sealed work may be the final owner of a target or version.
         self.blocks.collect();
-        self.groups.collect();
         self.collect_maps();
         self.collect_buffers();
         self.gpu_textures.collect();
@@ -529,39 +479,10 @@ impl<B: NativeResources> ResourceManager<B> {
         self.vertices.collect_with(|value| fetch::discard(&mut self.converted, value.content_key()));
     }
 
-    /// The controller and its delegated handle have distinct lifetimes.
-    pub(crate) fn create_group(
-        &mut self,
-        identity: DriverIdentity,
-        target: Rc<SurfaceTarget<B>>,
-        limits: RenderGroupLimits,
-        permissions: RenderGroupPermissions,
-    ) -> Result<ComBox<IRenderResourceGroupAbi>, NcStatus> {
-        target.validate(permissions)?;
-        let open = Rc::new(());
-        let group = Rc::new(ResourceGroup {
-            target,
-            permissions,
-            open: Rc::downgrade(&open),
-            account: Account::new(limits)?,
-        });
-        let lifetime = self.groups.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let resources: ComArc<IRenderResourcesAbi> = ComArc::try_new(GroupHandle { identity, _lifetime: lifetime })?;
-        self.groups.insert(resources.as_com_ref(), marker, group)?;
-        ComBox::try_new(GroupOwner { open: Some(open), resources })
-    }
-    /// Authenticate without calling a method on the supplied handle.
-    pub(crate) fn resource_group(&self, resources: ComRef<'_, IRenderResourcesAbi>) -> Result<Rc<ResourceGroup<B>>, NcStatus> {
-        let group = self.groups.get(resources)?;
-        group.ensure_open()?;
-        Ok(group.clone())
-    }
-    /// Only a live shader in this exact group can enter a pipeline.
-    pub(crate) fn shader(&self, group: &Rc<ResourceGroup<B>>, shader: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
+    /// Authenticate the shader registration and the selected physical device.
+    pub(crate) fn shader(&self, core: &Rc<B::Core>, shader: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
         let value = self.shaders.get(shader)?;
-        same_domain(group, &value.domain)?;
-        if !Rc::ptr_eq(&group.target.core, &value.current.core) {
+        if !Rc::ptr_eq(core, &value.current.core) {
             return Err(RENDER_E_OWNER);
         }
         Ok(value.current.clone())
@@ -576,22 +497,12 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn import_texture(
         &mut self,
         identity: DriverIdentity,
-        domain: Rc<ResourceGroup<B>>,
+        core: &Rc<B::Core>,
+        account: &Rc<Account>,
         record: &TextureRecord<B>,
     ) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
-        domain.ensure_open()?;
-        if !domain.permissions.import_images {
-            return Err(RENDER_E_PERMISSION);
-        }
         let desc = record.desc();
         let (desc, len) = {
-            let mut desc = desc;
-            if matches!(desc.format.info()?.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) && !domain.permissions.read_depth {
-                return Err(RENDER_E_PERMISSION);
-            }
-            if !domain.permissions.allow_transfers {
-                desc.usage.bits &= GpuTextureUsage::SAMPLED.bits;
-            }
             if !desc.usage.valid() {
                 return Err(RENDER_E_PERMISSION);
             }
@@ -606,24 +517,19 @@ impl<B: NativeResources> ResourceManager<B> {
             TextureRecord::Native { image, .. } => TextureContents::Imported { image: image.clone() },
             TextureRecord::Packed(snapshot) => TextureContents::Packed(snapshot.clone()),
         };
-        let owner = domain.account.resource()?;
+        let owner = account.resource()?;
         let current = Rc::new(TextureVersion::<B> {
             key: self.content_key()?,
-            core: domain.target.core.clone(),
+            core: core.clone(),
             native: NativeSlot::default(),
             desc,
             contents,
-            charge: Rc::new(domain.account.bytes(len)?),
+            charge: Rc::new(account.bytes(len)?),
             dirty: Cell::new(false),
         });
 
-        self.register_gpu_texture(identity, TextureObject::imported(domain, current, owner))
+        self.register_gpu_texture(identity, TextureObject::imported(current, owner))
     }
-}
-/// Enforces exact device/domain admission without calling a supplied object.
-pub(crate) fn same_domain<B: crate::gpu::native::NativeResources>(expected: &Rc<ResourceGroup<B>>, actual: &Rc<ResourceGroup<B>>) -> Result<(), NcStatus> {
-    expected.ensure_open()?;
-    if Rc::ptr_eq(expected, actual) { Ok(()) } else { Err(RENDER_E_OWNER) }
 }
 /// Reserves initialized bytes without panicking on allocation failure.
 pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, NcStatus> {
@@ -635,28 +541,18 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, NcStatus> {
 
 /// Copy exact bounded input into charged storage and recheck the source length.
 /// No resource table borrow survives a callback.
-pub(crate) fn read_bytes<B: NativeResources>(
-    domain: Option<&ResourceGroup<B>>,
-    source: ComRef<'_, IGpuDataSourceAbi>,
-    dest: &mut [u8],
-) -> Result<(), NcStatus> {
+pub(crate) fn read_bytes(source: ComRef<'_, IGpuDataSourceAbi>, dest: &mut [u8]) -> Result<(), NcStatus> {
     let mut output = NcOutputBuffer::new();
     for (i, chunk) in dest.chunks_mut(SOURCE_CHUNK).enumerate() {
         let offset = i * SOURCE_CHUNK;
         let wanted = chunk.len();
         source.read(output.output(offset as u64, wanted)).into_result()?;
-        if let Some(group) = domain {
-            group.ensure_open()?;
-        }
         if output.len() != wanted {
             return Err(NC_E_INVALID_ARG);
         }
         chunk.copy_from_slice(output.as_slice());
     }
     let actual = source.byte_count().into_result()?;
-    if let Some(group) = domain {
-        group.ensure_open()?;
-    }
     if actual != dest.len() as u64 {
         return Err(NC_E_INVALID_ARG);
     }
@@ -772,7 +668,7 @@ pub struct BufferVersion<B: NativeResources> {
 pub struct TextureVersion<B: NativeResources> {
     /// Unambiguous even when a completed allocation is rewritten in place.
     pub(crate) key: ContentKey,
-    /// Driver compatibility/lifetime independent of logical domain admission.
+    /// Driver compatibility/lifetime independent of registration lifetime.
     pub(crate) core: Rc<B::Core>,
     /// Complete admitted logical sampled-image shape.
     pub(crate) desc: GpuTextureDesc,
@@ -1054,7 +950,7 @@ pub(crate) use tests::release_on_header;
 mod compiler_tests;
 
 #[cfg(test)]
-mod permissions_tests;
+mod target_tests;
 
 impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     /// Fixed creation/update policy used by native allocation hints.
@@ -1135,11 +1031,10 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
 }
 
 /// Cached drawing resources for one device's transfers into a specific target format.
-/// The private controller outlives all draws. Only immutable blocks retain
-/// transient source images and the small per-transfer uniform buffer.
-pub(crate) struct BlitResources {
-    /// Keeps the host's private resource account open.
-    pub(crate) group: ComBox<IRenderResourceGroupAbi>,
+/// Cached per-format state. Transient inputs are owned only by their commands.
+pub(crate) struct BlitResources<B: NativeResources> {
+    /// Synthetic destination shared by recording and validation, never a public surface.
+    pub(crate) target: Rc<SurfaceTarget<B>>,
     /// The one program reads a sampler and the source/destination transform.
     pub(crate) pipeline: ComBox<IGpuPipelineAbi>,
     /// Clamp-to-edge nearest and linear filtering, respectively.

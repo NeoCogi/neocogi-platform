@@ -6,7 +6,7 @@ use neocogi_com_sdk::{ComBox, ComMut, ComOption, ComRef, NcCopyFromBufferOffset,
 /// One borrowed record stream. Its ordinal in the descriptor selects the slot.
 #[derive(Clone, Copy)]
 pub struct GpuVertexStream<'a> {
-    /// Vertex storage registered in the same resource group.
+    /// Vertex storage registered on the same device.
     pub buffer: ComRef<'a, IGpuBufferAbi>,
     /// First record in bytes.
     pub offset: u64,
@@ -55,11 +55,7 @@ pub struct GpuGeometryDesc<'a> {
 }
 /// Construct one complete geometry. The NCIDL roots stay separate so each buffer is authenticated
 /// by the receiving device. Holes retain their ordinal. No per-call heap allocation.
-pub fn create_geometry(
-    encoder: &mut ComMut<'_, IRenderEncoderAbi>,
-    group: ComRef<'_, IRenderResourcesAbi>,
-    desc: GpuGeometryDesc<'_>,
-) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
+pub fn create_geometry(encoder: &mut ComMut<'_, IRenderEncoderAbi>, desc: GpuGeometryDesc<'_>) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
     if desc.streams.len() > 16 || desc.ranges.is_empty() {
         return Err(NC_E_INVALID_ARG);
     }
@@ -74,7 +70,7 @@ pub fn create_geometry(
     let ranges = NcCopyFromBufferOffset::new(0, desc.ranges);
     macro_rules! create {
         ($method:ident $(, $arg:expr)*) => {
-            encoder.$method(group,desc.primitive,
+            encoder.$method(desc.primitive,
                 roots[0],roots[1],roots[2],roots[3],roots[4],roots[5],roots[6],roots[7],
                 roots[8],roots[9],roots[10],roots[11],roots[12],roots[13],roots[14],roots[15],
                 rows,ranges $(, $arg)*).into_result()

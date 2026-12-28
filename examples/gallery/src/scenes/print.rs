@@ -110,20 +110,11 @@ impl Print {
             .all(|s| s != GpuSupport::Unsupported))
     }
     /// Queue the pitched unpack, then generate the rest of the mip pyramid.
-    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
-        let mut paper = Target::new(
-            d,
-            SIZE,
-            &[(COLOR, RGBA)],
-            4,
-            RenderGroupPermissions {
-                allow_transfers: true,
-                ..color_permissions(1)
-            },
-        )?;
-        let group = &paper.group;
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+        let mut paper = Target::new(d, SIZE, &[(COLOR, RGBA)], 4)?;
+
         let data = artwork();
-        let buffer = group.buffer(
+        let buffer = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::COPY_SRC,
             GpuBufferUpdate::Static,
@@ -135,7 +126,7 @@ impl Print {
             usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
             ..GpuTextureDesc::sampled_2d(SIZE, RGBA, GpuBufferUpdate::Device)
         };
-        let mut ink = group.texture(&mut d.encoder().into_result()?, texture, None)?;
+        let mut ink = gpu::texture(&mut d.encoder().into_result()?, texture, None)?;
         let layout = GpuImageLayout {
             offset: OFFSET as u64,
             ..GpuImageLayout::tightly_packed(PITCH as u64, SIZE.height as u32)?
@@ -157,14 +148,15 @@ impl Print {
         let levels = transfer.generate_mipmaps_result(ink.as_com_mut(), 0, 4).into_result()?;
         check_outcome(&levels, "generate poster mipmaps")?;
         paper.pending.extend([upload, levels]);
-        let params = Params::new(d, group, GpuShaderStage::Vertex)?;
+        let params = Params::new(d, GpuShaderStage::Vertex)?;
         let sampler = GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
             slot: 0,
             kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         };
-        let pipeline = group.pipeline(
+        let pipeline = gpu::pipeline(
             &mut d.encoder().into_result()?,
+            paper.surface.as_com_ref(),
             SHEET,
             PipelineDesc {
                 bindings: vec![params.binding(), sampler],
@@ -176,7 +168,7 @@ impl Print {
             mag_filter: GpuFilter::Linear,
             ..Default::default()
         };
-        let trilinear = group.sampler(
+        let trilinear = gpu::sampler(
             &mut d.encoder().into_result()?,
             GpuSamplerDesc {
                 mipmap_filter: GpuMipmapFilter::Linear,
@@ -189,15 +181,15 @@ impl Print {
             pipeline,
             ink,
             trilinear,
-            linear: g.sampler(&mut d.encoder().into_result()?, linear)?,
+            linear: gpu::sampler(&mut d.encoder().into_result()?, linear)?,
             image: None,
-            show: Screen::new(d, g, SHOW, &[GpuSampledType::FLOAT_2D], Default::default())?,
-            resolved: Target::new(d, SIZE, &[(COLOR, RGBA)], 1, color_permissions(1))?,
-            proof: Target::new(d, SIZE, &[(COLOR, RGBA)], 1, color_permissions(1))?,
+            show: Screen::new(d, surface, SHOW, &[GpuSampledType::FLOAT_2D], Default::default())?,
+            resolved: Target::new(d, SIZE, &[(COLOR, RGBA)], 1)?,
+            proof: Target::new(d, SIZE, &[(COLOR, RGBA)], 1)?,
         })
     }
     /// Resolve at identical dimensions before selecting a rectangular crop.
-    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         let mut params = settings(c, stage);
         self.show.params.set(d, params)?;
         params[3] = c.angle.sin();
@@ -221,9 +213,7 @@ impl Print {
         })?;
         let mut targets = d.targets().into_result()?;
         let mut blit = |src: &Target, dst: &Target, region| -> Result<Work> {
-            let work = targets
-                .blit_result(src.group.surface.as_com_ref(), dst.group.surface.as_com_ref(), region)
-                .into_result()?;
+            let work = targets.blit_result(src.surface.as_com_ref(), dst.surface.as_com_ref(), region).into_result()?;
             check_outcome(&work, "blit poster")?;
             Ok(work)
         };
@@ -254,7 +244,7 @@ impl Print {
             ..resolve
         };
         self.paper.pending.push_back(blit(&self.resolved, &self.proof, scale)?);
-        self.image = Some(self.proof.import(d, g, 0)?);
+        self.image = Some(self.proof.import(d, 0)?);
         Ok(())
     }
     /// Display only the last immutable blit result.

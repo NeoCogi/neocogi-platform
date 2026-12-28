@@ -96,7 +96,6 @@ pub fn write_mip(
 /// Keeps the public uniform owner explicit until the consuming fixture draw captures it.
 pub fn bind_uniform(
     gpu: &mut IRenderDeviceWrapper,
-    resources: neocogi_com_sdk::ComRef<'_, IRenderResourcesAbi>,
     view: &mut neocogi_com_sdk::ComBox<IRenderViewAbi>,
     stage: GpuShaderStage,
     slot: u32,
@@ -105,7 +104,6 @@ pub fn bind_uniform(
     let source = neocogi_platform::render::source::Bytes::source(bytes.to_vec());
     let buffer = gpu
         .create_buffer(
-            resources,
             GpuBufferDesc {
                 byte_len: bytes.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
@@ -361,6 +359,8 @@ pub mod uniforms;
 pub fn device_with_target(
     compiler: neocogi_com_sdk::ComArc<crate::render::abi::ShaderCompilerAbi>,
     target: crate::render::shader::ShaderTarget,
-) -> TestDevice<Backend> {
-    TestDevice::with_compiler(Core::with_target(target), compiler)
+    budget: RenderBudget,
+) -> Result<TestDevice<Backend>, neocogi_com_sdk::NcStatus> {
+    crate::gpu::budget::Account::validate(budget)?;
+    Ok(TestDevice::with_compiler_and_budget(Core::with_target(target), compiler, budget))
 }

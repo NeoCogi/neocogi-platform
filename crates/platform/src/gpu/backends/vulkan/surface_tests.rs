@@ -174,7 +174,7 @@ pub(super) fn fence_result(fence: vk::Fence, actual: std::result::Result<bool, v
 #[test]
 #[ignore = "requires an SDL native display and Vulkan surface"]
 fn rust_frame_reports_first_fence_observation_and_keeps_primary_failure() {
-    use neocogi_platform::render::abi::{Rect, RenderGroupPermissions};
+    use neocogi_platform::render::abi::{Rect};
 
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let _scope = WindowScope::start();
@@ -185,8 +185,7 @@ fn rust_frame_reports_first_fence_observation_and_keeps_primary_failure() {
     let size = renderer.drawable_size().unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(size.width, size.height), color(0, 0, 0, 255)).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(renderer.core()).unwrap();
-    let group = gpu.group(Default::default(), RenderGroupPermissions::default()).unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -223,7 +222,7 @@ fn rust_frame_reports_first_fence_observation_and_keeps_primary_failure() {
 #[test]
 #[ignore = "requires an SDL native display and Vulkan surface"]
 fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
-    use neocogi_platform::render::abi::{RENDER_E_BACKEND, RENDER_E_WINDOW_RETRY, Rect, RenderGroupPermissions};
+    use neocogi_platform::render::abi::{RENDER_E_BACKEND, RENDER_E_WINDOW_RETRY, Rect};
 
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let _scope = WindowScope::start();
@@ -239,8 +238,7 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
     assert!(stale.to_string().contains("size changed during Vulkan frame preparation"));
 
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(renderer.core()).unwrap();
-    let group = gpu.group(Default::default(), RenderGroupPermissions::default()).unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let bounds = Rect {
         x: 0,
         y: 0,
@@ -252,7 +250,7 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
     let first = renderer.prepare_block(&snapshot, false).unwrap();
     let second = renderer.prepare_block(&snapshot, false).unwrap();
     let uncertain = renderer.prepare_block(&snapshot, false).unwrap();
-    drop((snapshot, block, resources, group, gpu));
+    drop((snapshot, block, resources, gpu));
 
     WINDOW_PROBE.with_borrow_mut(|slot| slot.as_mut().unwrap().defer_retirement = true);
     let submit = |renderer: &mut VulkanRenderer, commands: &PreparedBlock| {
@@ -374,7 +372,7 @@ fn surface_extent_uses_fixed_or_clamped_physical_size() {
 #[test]
 #[ignore = "requires an SDL native display and Vulkan surface with two advertised color formats"]
 fn rust_window_rejects_stale_prepared_blocks_before_acquiring() {
-    use neocogi_platform::render::abi::{RENDER_E_WINDOW_RETRY, Rect, RenderGroupPermissions};
+    use neocogi_platform::render::abi::{RENDER_E_WINDOW_RETRY, Rect};
     let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let _scope = WindowScope::start();
     let sdl = sdl2::init().unwrap();
@@ -382,8 +380,7 @@ fn rust_window_rejects_stale_prepared_blocks_before_acquiring() {
     let mut window = video.window("Vulkan direct frame generation", 64, 64).vulkan().hidden().build().unwrap();
     let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(renderer.core()).unwrap();
-    let group = gpu.group(Default::default(), RenderGroupPermissions::default()).unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let root = Rect { x: 0, y: 0, width: 64, height: 64 };
     let owner = sampled::block(&mut gpu, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
     let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
@@ -586,20 +583,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     }
     let source = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(renderer.core()).unwrap();
-    let domain = gpu
-        .group(
-            Default::default(),
-            neocogi_platform::render::abi::RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..neocogi_platform::render::abi::RenderGroupPermissions::none()
-            },
-        )
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let size = crate::gpu::abi::Size { width: 2, height: 2 };
     let owner = sampled::block(&mut gpu, &resources, crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 }, size, &source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
@@ -816,32 +800,18 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
         for entry in 0..3 {
             let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
             let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(renderer.core()).unwrap();
-            let domain = gpu
-                .group(
-                    Default::default(),
-                    neocogi_platform::render::abi::RenderGroupPermissions {
-                        color_slots: 1,
-                        clear_color: true,
-                        write_color: true,
-                        write_resources: true,
-                        import_images: true,
-                        ..neocogi_platform::render::abi::RenderGroupPermissions::none()
-                    },
-                )
-                .unwrap();
-            let resources = domain.resources().into_result().unwrap();
+            let resources = gpu.framebuffer().unwrap();
             let root = Rect { x: 0, y: 0, width: 64, height: 64 };
             let owner = sampled::block(&mut gpu, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             let image = gpu
                 .create_texture(
-                    resources.as_com_ref(),
                     GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
                     neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
                 )
                 .into_result()
                 .unwrap();
-            let snapshot = gpu.texture_snapshot(resources.as_com_ref(), image.as_com_ref()).unwrap();
+            let snapshot = gpu.texture_snapshot(image.as_com_ref()).unwrap();
             assert!(renderer.context.swapchain_images.len() >= 2);
             let output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
             renderer.context.rebuild_failure = Some(point);
@@ -875,7 +845,7 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
             assert_eq!(renderer.context.core.live_allocations(), before);
             let core = renderer.context.core.clone();
             // Normal Drop waits idle and releases the real partial generation.
-            drop((renderer, gpu, domain, resources, owner, block, image, snapshot));
+            drop((renderer, gpu, resources, owner, block, image, snapshot));
             assert_eq!(core.live_allocations(), 0, "partial generation leaked at {point:?}, entry={entry}");
         }
     }

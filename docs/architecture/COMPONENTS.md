@@ -94,10 +94,33 @@ retain snapshots through retirement. A handle alone can never extend native
 execution beyond device teardown. Texture size and identity remain readable.
 This also applies to graphics-only attachments.
 
-Target attachments determine which local operations are possible.
-[Group permissions](../contracts/RENDER_SURFACES.md#choose-permissions-independently)
-can allow sampling a stored depth image on a color-only target. Local depth
-tests, writes, clears and initialization still require a depth attachment.
+### Device resources and drawing targets
+
+There is one application budget per device. Select it when creating a
+window, attaching a supplied window or drawable, or opening a canvas.
+`IRenderHost::render_budget` reports that immutable value. The platform
+checks it before registering input, acquiring a drawable or creating a
+context. Private presentation and color blits use a separate bounded account.
+Application handles cannot select that account.
+
+Resources belong to the device. Geometry keeps its vertex storage alive.
+Pipelines store the output layout by value. Views and sealed blocks keep the
+actual target and captured versions. Two passes may share geometry, textures
+and compatible pipelines. They cannot submit each other's image blocks, even
+if they select exactly the same attachment. Views of one window framebuffer
+share its logical target.
+
+The application controls scene lifetime by dropping handles. A callback can
+do this during submission. A captured draw stays valid through linking,
+selection, execution and retirement. Only a pending recording depends on
+its frame and the bindings still needed to record new commands. A host lending
+the encoder trusts the recipient to use the shared device limits responsibly.
+Isolate less trusted drawing code in application-owned interfaces.
+
+[Drawing targets and device budgets](../contracts/RENDER_SURFACES.md)
+defines the exact rules for explicit clears, reuse, ownership and failure.
+Local tests and writes require matching attachments. A sampled depth image
+is a separate input and works on a color-only output.
 
 ### SDL input ownership
 

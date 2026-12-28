@@ -30,6 +30,16 @@ Acquire a typed root through the registered plugin using the exact interface
 identity and signature.
 See the [release history](HISTORY.md) for previous COM baselines.
 
+## Renderer ABI transition
+
+Rebuild the provider, contracts, generated consumers and all examples together.
+The device-wide budget and direct resource constructors changed signatures
+without changing the COM runtime ABI. Verify the digest pins in
+`crates/platform-contracts/tests/application_identity.rs`, require rejection
+of the pre-budget provider (see [acceptance checks](../contracts/RENDER_SURFACES.md#acceptance-checks))
+and run the independently generated and mixed canonical archive consumers.
+A matching nominal interface ID alone is insufficient.
+
 ## Package inputs and verification
 
 The contracts archive owns all authored NCIDL files, its generation build.rs,

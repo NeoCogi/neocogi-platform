@@ -16,8 +16,8 @@ pub(super) enum Action {
     Reject,
     /// Return a successful report whose payload is invalid UTF-8.
     Malformed,
-    /// A writer closes a controller during its first invocation.
-    Close,
+    /// Release the first surface while linking a later block.
+    ReleaseSurface,
 }
 
 /// Short-lived response testing payload import and operation diagnostics.
@@ -63,8 +63,8 @@ pub(super) fn respond(
     let variant = report.inner.specialize_result(request, assignments, captures, max_code_bytes).into_result()?;
     match action {
         Action::Identical | Action::CheckLimit => return Ok(variant),
-        Action::Close => {
-            report.probe.controller.borrow_mut().as_mut().unwrap().close().into_result()?;
+        Action::ReleaseSurface => {
+            drop(report.probe.released_surface.borrow_mut().take());
             return Ok(variant);
         }
         Action::Retry if calls == 2 => return Err(RENDER_E_BUSY),
@@ -98,7 +98,7 @@ impl IRenderStream for Stream {
 }
 
 /// Record one draw with exactly one smooth varying.
-fn block(device: &mut Fixture, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn block(device: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
     crate::gpu::testing::sampled::block(
         device,
         resources,
@@ -138,7 +138,7 @@ fn link_failure_rolls_back_both_stages_and_success_reuses_them() {
         .unwrap();
     let pipeline = &draw.pipeline;
     let stream = ComArc::<IRenderStreamAbi>::new(Stream { release: None, blocks: vec![owner] });
-    let account = device.domain(resources.as_com_ref()).unwrap().account.clone();
+    let account = device.account().unwrap();
     let initial = account.live_bytes();
     assert_eq!(probe.links.get(), 0);
     assert!(pipeline.needs_link());
@@ -174,14 +174,13 @@ fn invalid_linked_exports_never_reach_native_preparation() {
         (Action::Reject, NC_E_INVALID_ARG, 1),
         (Action::Malformed, NC_E_INVALID_ARG, 1),
         (Action::Identical, RENDER_E_BACKEND, 2),
-        (Action::Close, NC_E_DROPPED, 1),
     ] {
         let (mut device, resources, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(action), 8 * 1024 * 1024);
         let stream = ComArc::<IRenderStreamAbi>::new(Stream {
             release: None,
             blocks: vec![block(&mut device, &resources)],
         });
-        let account = device.domain(resources.as_com_ref()).unwrap().account.clone();
+        let account = device.account().unwrap();
         let initial = account.live_bytes();
         assert_eq!(submit(&mut device, &stream, 1), status);
         assert_eq!(probe.links.get(), calls);
@@ -192,17 +191,15 @@ fn invalid_linked_exports_never_reach_native_preparation() {
     }
 }
 
-/// A callback from the second group can revoke the first group after its
-/// own admission. Earlier work must never reach the driver in this case.
+/// The first block is already sealed when a later writer drops its last surface reference.
 #[test]
-fn last_writer_can_revoke_an_earlier_block() {
-    let (mut device, first, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::Close), 8 * 1024 * 1024);
-    let controller = device.group(RenderGroupLimits::default(), RenderGroupPermissions::default()).unwrap();
-    let second = controller.resources().into_result().unwrap();
+fn last_writer_cannot_invalidate_a_sealed_block() {
+    let (mut device, first, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::ReleaseSurface), 8 * 1024 * 1024);
+    let second = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let target = Rect { x: 0, y: 0, width: 4, height: 4 };
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: target, target }, first.as_com_ref())
+        .begin_view(frame.as_com_mut(), first.as_com_ref(), RenderViewRoot { local: target, target })
         .into_result()
         .unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -212,10 +209,11 @@ fn last_writer_can_revoke_an_earlier_block() {
         release: None,
         blocks: vec![first_block, block(&mut device, &second)],
     });
-    assert_eq!(submit(&mut device, &stream, 2), NC_E_DROPPED);
+    drop(first);
+    // BACKEND confirms both blocks reached the CPU driver.
+    assert_eq!(submit(&mut device, &stream, 2), RENDER_E_BACKEND);
     assert_eq!(probe.links.get(), 2);
-    assert!(device.domain(second.as_com_ref()).is_ok());
-    assert_eq!(device.domain(first.as_com_ref()).err(), Some(NC_E_DROPPED));
+    assert!(probe.released_surface.borrow().is_none());
 }
 
 /// Each stage has an incoming export and a receiving copy. An identity
@@ -238,7 +236,7 @@ fn linked_copy_needs_exact_temporary_headroom() {
         release: Some(release.clone()),
         blocks: vec![owner],
     });
-    let account = device.domain(resources.as_com_ref()).unwrap().account.clone();
+    let account = device.account().unwrap();
     let required = 2 * pipeline.vertex.artifact.code.byte_len().max(pipeline.fragment.artifact.code.byte_len());
     let remaining = account.remaining_bytes() as usize;
     let mut reservation = account.bytes(remaining - 1).unwrap();
@@ -254,7 +252,6 @@ fn linked_copy_needs_exact_temporary_headroom() {
     let source = crate::gpu::source::Bytes::source(vec![0; 4]);
     let buffer = device
         .create_buffer(
-            resources.as_com_ref(),
             GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,

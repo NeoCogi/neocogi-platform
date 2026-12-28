@@ -202,11 +202,11 @@ pub(super) struct Overlay {
 }
 impl Overlay {
     /// Compile the UI once per window.
-    pub(super) fn new(device: &mut Encoder<'_>, group: &Group) -> Result<Self> {
+    pub(super) fn new(device: &mut Encoder<'_>, surface: &Surface) -> Result<Self> {
         let data = gpu::floats([0., 0., 1., 0., 1., 1., 1., 1., 0., 1., 0., 0.]);
-        let vertices = group.buffer(device, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
-        let quad = group.geometry(device, &vertices, 8, None, Default::default(), GpuDrawRange { first: 0, count: 6 })?;
-        let instances = group.buffer(device, GpuBufferUsage::VERTEX, GpuBufferUpdate::Streamed, 20 * MAX_RECTS, None)?;
+        let vertices = gpu::buffer(device, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
+        let quad = gpu::geometry(device, &vertices, 8, None, Default::default(), GpuDrawRange { first: 0, count: 6 })?;
+        let instances = gpu::buffer(device, GpuBufferUsage::VERTEX, GpuBufferUpdate::Streamed, 20 * MAX_RECTS, None)?;
         let desc = PipelineDesc {
             bindings: vec![GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
@@ -231,8 +231,8 @@ impl Overlay {
         const PIXELS: &[u8; 216 * 216 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/neocogi.rgba"));
         let desc_logo = GpuTextureDesc::sampled_2d(Size { width: 216, height: 216 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
         Ok(Self {
-            logo: group.texture(device, desc_logo, Some(PIXELS.to_vec()))?,
-            linear: group.sampler(
+            logo: gpu::texture(device, desc_logo, Some(PIXELS.to_vec()))?,
+            linear: gpu::sampler(
                 device,
                 GpuSamplerDesc {
                     min_filter: GpuFilter::Linear,
@@ -241,7 +241,7 @@ impl Overlay {
                 },
             )?,
             quad,
-            pipeline: group.pipeline(device, PAINT, desc)?,
+            pipeline: gpu::pipeline(device, surface.as_com_ref(), PAINT, desc)?,
             instances,
             count: 0,
         })

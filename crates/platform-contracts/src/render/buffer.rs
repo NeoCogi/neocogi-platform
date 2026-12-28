@@ -1,11 +1,9 @@
 //! Typed authoring above an untyped driver resource capability.
 //!
-//! The factory owns only `IRenderResources`. Drivers allocate ordinary buffers;
-//! application element types and shader packing never become backend parameters.
+//! The encoder allocates ordinary buffers.
+//! Application element types and shader packing never become backend parameters.
 use crate::render::{abi::*, source::Bytes};
-use neocogi_com_sdk::{
-    ComBox, ComOption, ComArc, ComRef, ComMut, NcCopyFromBufferOffset, NcOutput, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE,
-};
+use neocogi_com_sdk::{ComBox, ComOption, ComRef, ComMut, NcCopyFromBufferOffset, NcOutput, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{marker::PhantomData, mem, slice};
 
 /// Plain initialized native values whose exact bytes are their declared GPU layout.
@@ -59,25 +57,9 @@ impl TypedGpuBufferDesc {
     }
 }
 
-/// Resource creation capability plus checked typed byte/element conversion.
-/// There is no native backend type parameter or application-specific COM factory.
-pub struct TypedGpuBufferFactory {
-    /// Group membership only. The caller supplies the device for each operation.
-    resources: ComArc<IRenderResourcesAbi>,
-}
-impl TypedGpuBufferFactory {
-    /// Retains the selected resource group without acquiring a backend or renderer.
-    pub fn new(resources: ComArc<IRenderResourcesAbi>) -> Self {
-        Self { resources }
-    }
-
+impl<T: GpuElement> TypedGpuBuffer<T> {
     /// Initializes immutable storage once from the exact supplied typed elements.
-    pub fn create_static<T: GpuElement>(
-        &self,
-        mut encoder: ComMut<'_, IRenderEncoderAbi>,
-        desc: TypedGpuBufferDesc,
-        values: &[T],
-    ) -> Result<TypedGpuBuffer<T>, NcStatus> {
+    pub fn create_static(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc, values: &[T]) -> Result<Self, NcStatus> {
         let desc = desc.resolve::<T>(GpuBufferUpdate::Static)?;
         let len = values.len().checked_mul(mem::size_of::<T>()).ok_or(NC_E_OUT_OF_RANGE)?;
         if desc.checked_len()? != len {
@@ -90,24 +72,22 @@ impl TypedGpuBufferFactory {
         encoded.try_reserve_exact(bytes.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         encoded.extend_from_slice(bytes);
         let source = Bytes::source(encoded);
-        let inner = encoder
-            .create_buffer(self.resources.as_com_ref(), desc, ComOption::Some(source.as_com_ref()))
-            .into_result()?;
+        let inner = encoder.create_buffer(desc, ComOption::Some(source.as_com_ref())).into_result()?;
         TypedGpuBuffer::wrap(encoder, inner)
     }
 
     /// Reserves preserving fixed-capacity storage; no initial data source is created.
-    pub fn create_dynamic<T: GpuElement>(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc) -> Result<TypedGpuBuffer<T>, NcStatus> {
+    pub fn create_dynamic(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc) -> Result<Self, NcStatus> {
         let inner = encoder
-            .create_buffer(self.resources.as_com_ref(), desc.resolve::<T>(GpuBufferUpdate::Dynamic)?, ComOption::None)
+            .create_buffer(desc.resolve::<T>(GpuBufferUpdate::Dynamic)?, ComOption::None)
             .into_result()?;
         TypedGpuBuffer::wrap(encoder, inner)
     }
 
     /// Reserves bounded replacement slots once; exhausted writes never grow storage.
-    pub fn create_streamed<T: GpuElement>(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc) -> Result<TypedGpuBuffer<T>, NcStatus> {
+    pub fn create_streamed(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc) -> Result<Self, NcStatus> {
         let inner = encoder
-            .create_buffer(self.resources.as_com_ref(), desc.resolve::<T>(GpuBufferUpdate::Streamed)?, ComOption::None)
+            .create_buffer(desc.resolve::<T>(GpuBufferUpdate::Streamed)?, ComOption::None)
             .into_result()?;
         TypedGpuBuffer::wrap(encoder, inner)
     }

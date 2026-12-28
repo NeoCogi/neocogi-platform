@@ -1,5 +1,5 @@
 //! Orthographic shadow mapping of a low-poly grove. Both passes receive
-//! the same geometry and light direction through separate surface groups.
+//! the same geometry and light direction through separate passes.
 use super::*;
 use std::f32::consts::TAU;
 
@@ -122,16 +122,16 @@ struct Mesh {
 }
 impl Mesh {
     /// Assemble the depth-only or shaded pass with its exact inputs.
-    fn new(d: &mut Window, g: &Group, data: Vec<u8>, lit: bool) -> Result<Self> {
+    fn new(d: &mut Window, surface: &Surface, data: Vec<u8>, lit: bool) -> Result<Self> {
         let count = (data.len() / STRIDE as usize) as u32;
-        let vertices = g.buffer(
+        let vertices = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
             GpuBufferUpdate::Static,
             data.len(),
             Some(data),
         )?;
-        let geometry = g.geometry(
+        let geometry = gpu::geometry(
             &mut d.encoder().into_result()?,
             &vertices,
             STRIDE,
@@ -139,7 +139,7 @@ impl Mesh {
             Default::default(),
             GpuDrawRange { first: 0, count },
         )?;
-        let params = Params::new(d, g, GpuShaderStage::Vertex)?;
+        let params = Params::new(d, GpuShaderStage::Vertex)?;
         let mut desc = PipelineDesc {
             bindings: vec![params.binding()],
             attributes: vec![gpu::attr(0, 0, 0, 3)],
@@ -171,7 +171,12 @@ impl Mesh {
             desc.state.depth.bias = ComOption::Some(GpuDepthBias { factor: 2.25, units: 2. });
             DEPTH
         };
-        let pipeline = g.pipeline(&mut d.encoder().into_result()?, &format!("(module {COMMON} {code})"), desc)?;
+        let pipeline = gpu::pipeline(
+            &mut d.encoder().into_result()?,
+            surface.as_com_ref(),
+            &format!("(module {COMMON} {code})"),
+            desc,
+        )?;
         Ok(Self { pipeline, geometry, params })
     }
     /// The light pass has no sampler. The camera pass consumes stored depth.
@@ -206,7 +211,7 @@ pub(crate) struct Garden {
     compare: Sampler,
     /// Nearest raw reads.
     nearest: Sampler,
-    /// Snapshot imported into the window's group.
+    /// Snapshot of the shadow map for the lighting pass.
     image: Option<Texture>,
     /// Light-space depth storage.
     target: Target,
@@ -218,26 +223,14 @@ impl Garden {
         Ok([row.comparison, row.sampled, row.attachment].into_iter().all(|v| v != GpuSupport::Unsupported))
     }
     /// Compile programs once per visit.
-    pub(super) fn new(d: &mut Window, g: &Group) -> Result<Self> {
-        let target = Target::new(
-            d,
-            SIZE,
-            &[(GpuAttachmentPoint::Depth, GpuTextureFormat::Depth16Unorm)],
-            1,
-            RenderGroupPermissions {
-                clear_depth: true,
-                write_depth: true,
-                read_depth: true,
-                write_resources: true,
-                ..RenderGroupPermissions::none()
-            },
-        )?;
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+        let target = Target::new(d, SIZE, &[(GpuAttachmentPoint::Depth, GpuTextureFormat::Depth16Unorm)], 1)?;
         let data = grove();
-        let prepass = Mesh::new(d, &target.group, data.clone(), false)?;
-        let lit = Mesh::new(d, g, data, true)?;
+        let prepass = Mesh::new(d, &target.surface, data.clone(), false)?;
+        let lit = Mesh::new(d, surface, data, true)?;
         let raw = Screen::new(
             d,
-            g,
+            surface,
             RAW,
             &[GpuSampledType {
                 dimension: GpuTextureDimension::D2,
@@ -245,7 +238,7 @@ impl Garden {
             }],
             Default::default(),
         )?;
-        let compare = g.sampler(
+        let compare = gpu::sampler(
             &mut d.encoder().into_result()?,
             GpuSamplerDesc {
                 min_filter: GpuFilter::Linear,
@@ -259,13 +252,13 @@ impl Garden {
             lit,
             raw,
             compare,
-            nearest: g.sampler(&mut d.encoder().into_result()?, Default::default())?,
+            nearest: gpu::sampler(&mut d.encoder().into_result()?, Default::default())?,
             image: None,
             target,
         })
     }
     /// Store the nearest surface to the sun before recording the window draw.
-    pub(super) fn prepare(&mut self, d: &mut Window, g: &Group, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
         let params = settings(c, stage);
         let (s, k) = (c.angle + c.time * 0.32 + c.value * TAU).sin_cos();
         let light = [k * 0.93, s * 0.93, 1.06 / params[3], 0.];
@@ -280,7 +273,7 @@ impl Garden {
             clear: 1.,
         });
         self.target.submit(d, pass, |d, v| self.prepass.draw(d, v, None))?;
-        self.image = Some(self.target.import(d, g, 0)?);
+        self.image = Some(self.target.import(d, 0)?);
         Ok(())
     }
     /// Switch between the depth image and the resulting shadows.

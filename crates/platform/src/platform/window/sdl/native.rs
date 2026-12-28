@@ -352,7 +352,7 @@ mod delayed {
         });
         let services = binding::Selection::Direct.services().unwrap();
         // SAFETY: this target forwards the SDL pair and retains its owner.
-        let result = unsafe { services.open(&probe) };
+        let result = unsafe { services.open(&probe, Default::default()) };
         assert!(matches!(result, Err(OpenError::Call(NC_E_DROPPED))));
         assert_eq!(reads.get(), 2);
         drop(probe);

@@ -161,20 +161,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     gpu.set_stream_limit(renderer.core_ref().max_streams());
     compressed_limits(&mut gpu, renderer.core_ref().device.features());
     depth_limits(&mut gpu, renderer._adapter.get_downlevel_capabilities().flags);
-    let domain = gpu
-        .group(
-            Default::default(),
-            neocogi_platform::render::abi::RenderGroupPermissions {
-                color_slots: 1,
-                clear_color: true,
-                write_color: true,
-                write_resources: true,
-                import_images: true,
-                ..neocogi_platform::render::abi::RenderGroupPermissions::none()
-            },
-        )
-        .unwrap();
-    let resources = domain.resources().into_result().unwrap();
+    let resources = gpu.framebuffer().unwrap();
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 };
     let block = sampled::block(&mut gpu, &resources, root, crate::gpu::abi::Size { width: 2, height: 2 }, &source);
     let prepared = renderer.prepare_block(&gpu.block_snapshot(block.as_com_ref()).unwrap(), true).unwrap();
@@ -372,18 +359,22 @@ pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backen
     // Root levels have 6, 2, 1 and 1 blocks. Selecting level two
     // requires a second image with the first three levels (nine blocks).
     for limit in [151, 152] {
-        let controller = gpu
-            .group(RenderGroupLimits { live_bytes: limit, ..Default::default() }, Default::default())
-            .unwrap();
-        let group = controller.resources().into_result().unwrap();
+        let mut gpu = crate::gpu::testing::TestDevice::<Backend>::with_budget(
+            gpu.core(),
+            RenderBudget {
+                live_bytes: limit,
+                feedback_bytes: 0,
+                transfer_bytes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
         for invalid in [GpuTextureDesc { height: 9, ..desc }, GpuTextureDesc { width: 11, ..desc }] {
             assert_eq!(caps.texture_support(invalid, 1).into_result(), Ok(GpuSupport::Unsupported));
-            assert_eq!(
-                gpu.create_texture(group.as_com_ref(), invalid, ComOption::None).into_result().err(),
-                Some(RENDER_E_UNSUPPORTED)
-            );
+            assert_eq!(gpu.create_texture(invalid, ComOption::None).into_result().err(), Some(RENDER_E_UNSUPPORTED));
         }
-        let image = gpu.create_texture(group.as_com_ref(), desc, ComOption::None).into_result().unwrap();
+        let image = gpu.create_texture(desc, ComOption::None).into_result().unwrap();
         let selected = gpu.selected_texture_snapshot(image.as_com_ref(), GpuTextureView::level(2));
         if limit == 151 {
             assert!(matches!(selected, Err(NC_E_OUT_OF_RANGE)));
@@ -393,9 +384,9 @@ pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backen
             assert_eq!(view.pixels().unwrap().len(), 8);
             let (physical, base, bytes) = view.prefixed_upload().unwrap();
             assert_eq!((physical.mip_count, base, bytes.len()), (3, 2, 72));
-            assert_eq!(gpu.live_bytes(group.as_com_ref()).unwrap(), 152);
+            assert_eq!(gpu.live_bytes().unwrap(), 152);
         }
-        assert_eq!(gpu.live_bytes(group.as_com_ref()).unwrap(), 80);
+        assert_eq!(gpu.live_bytes().unwrap(), 80);
     }
 }
 

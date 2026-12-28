@@ -168,7 +168,7 @@ impl<B: NativeResources> Write<'_, B> {
     }
 }
 
-/// Validated target identity. A surface and all its groups share this
+/// Validated target identity. A surface and all its sealed blocks share this
 /// immutable selection without keeping the source provider alive.
 pub(crate) struct Target {
     /// Selected extent, occupied slots and physical attachment formats.
@@ -186,7 +186,7 @@ impl Target {
         };
         self.colors.get(slot as usize).and_then(Option::as_ref).ok_or(NC_E_INVALID_ARG)
     }
-    /// Holes do not authorize drawing or creating groups for other slots.
+    /// Only occupied slots can receive fragment outputs.
     pub(crate) fn mask(&self) -> u8 {
         crate::gpu::blit::color_mask(&self.colors)
     }

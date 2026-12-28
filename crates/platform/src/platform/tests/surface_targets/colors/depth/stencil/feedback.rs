@@ -20,13 +20,9 @@ fn source() -> Vec<u8> {
 }
 
 /// Only a visible invocation may increment the stencil plane and add color.
-fn record(device: &mut Device, resources: &ComArc<IRenderResourcesAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(source());
-    let mut shader = |stage, entry: &[u8]| {
-        device
-            .create_shader(resources.as_com_ref(), stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry))
-            .unwrap()
-    };
+    let mut shader = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, b"fs");
     let add = GpuBlendEquation::Add {
@@ -55,7 +51,7 @@ fn record(device: &mut Device, resources: &ComArc<IRenderResourcesAbi>) -> ComBo
         .unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let mut view = device
-        .begin_view(frame.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }, resources.as_com_ref())
+        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -99,27 +95,7 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         .into_result()
         .unwrap();
     let target = select(device, &stencil, Some(&color), false);
-    let group = device
-        .create_group(
-            RenderGroupLimits {
-                query_count: 2,
-                feedback_bytes: 48,
-                transfer_bytes: 48,
-                ..Default::default()
-            },
-            target.as_com_ref(),
-            RenderGroupPermissions {
-                read_stencil: true,
-                write_stencil: true,
-                allow_queries: true,
-                allow_feedback: true,
-                allow_transfers: true,
-                ..color_permissions()
-            },
-        )
-        .into_result()
-        .unwrap();
-    let resources = group.resources().into_result().unwrap();
+    let resources = target.clone();
     let stream = stream(vec![record(device, &resources)]);
     let mut pass = GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]);
     pass.stencil = ComOption::Some(GpuStencilOps {
@@ -142,7 +118,7 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         );
     }
     let buffer = c
-        .feedback_buffer(work.as_com_ref(), GpuResultIndex { block_index: 0, operation: 0 }, 0, resources.as_com_ref())
+        .feedback_buffer(work.as_com_ref(), GpuResultIndex { block_index: 0, operation: 0 }, 0)
         .into_result()
         .unwrap();
     let z = 2.0f32.powi(-28);
