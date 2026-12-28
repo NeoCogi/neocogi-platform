@@ -102,10 +102,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - *windows-sdl
-      - name: Enable Windows package diagnostics
+      - name: Configure the Windows package runtime and diagnostics
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          # The COM host resolves imports beside the plugin or in System32, outside PATH.
+          "NEOCOGI_PACKAGE_SDL2_DLL=$(Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows/bin/SDL2.dll')" >> $env:GITHUB_ENV
           # Preserve the SDL search path and pass verbosity to rustc for failed links.
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS --verbose" >> $env:GITHUB_ENV
           # Show the failing phase and test or error code even without a full log download.

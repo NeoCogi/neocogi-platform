@@ -367,6 +367,39 @@ fn qualified_library(output: &[u8], target: &Path, shim_id: &str, shim_manifest:
     owned_artifact(&artifact.context("Cargo did not produce the normal platform cdylib")?, &target.canonicalize()?)
 }
 
+/// Read the explicitly selected Windows runtime once, before building either toolchain.
+/// The caller supplies a trusted DLL matching the import library used for linking.
+#[cfg(any(windows, test))]
+fn read_sdl2_dll(path: &Path) -> Result<Vec<u8>> {
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        "NEOCOGI_PACKAGE_SDL2_DLL must name an absolute file: {}",
+        path.display()
+    );
+    let bytes = fs::read(path).with_context(|| format!("read SDL2 runtime {}", path.display()))?;
+    ensure!(!bytes.is_empty(), "empty SDL2 runtime {}", path.display());
+    Ok(bytes)
+}
+
+/// Supply the COM host's DLL-directory import search with the selected SDL runtime.
+/// The provider path must come from a verified receipt inside this run's private target.
+/// Both toolchains can reuse that directory. Never overwrite an unrelated file.
+#[cfg(any(windows, test))]
+fn stage_sdl2_dll(provider: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::{ErrorKind, Write};
+
+    let target = provider.with_file_name("SDL2.dll");
+    match fs::File::create_new(&target) {
+        Ok(mut output) => output.write_all(bytes).with_context(|| format!("write {}", target.display()))?,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let existing = crate::deployment::input(&target)?;
+            ensure!(fs::read(existing)? == bytes, "conflicting SDL2 runtime at {}", target.display());
+        }
+        Err(error) => return Err(error).with_context(|| format!("create {}", target.display())),
+    }
+    Ok(())
+}
+
 /// Name the environment setting Rust uses when it selects the OS temporary directory.
 #[cfg(windows)]
 const TEMP_DIRECTORY_SETTING: &str = "TMP or TEMP";
@@ -422,6 +455,10 @@ fn external_workspace(checkout: &Path, parent: &Path) -> Result<(tempfile::TempD
 /// Construct, inspect and exercise actual Cargo archives from an isolated temporary workspace.
 pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stable: Option<&str>) -> Result<()> {
     use crate::process::{capture, run};
+    #[cfg(windows)]
+    let sdl2 = std::env::var_os("NEOCOGI_PACKAGE_SDL2_DLL")
+        .map(|path| read_sdl2_dll(Path::new(&path)))
+        .transpose()?;
     let root = source.root();
     let (_outside, workspace) = external_workspace(root, &std::env::temp_dir())?;
     let flags = if offline { vec!["--offline"] } else { vec![] };
@@ -582,7 +619,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     // Build the shim as an ordinary library from extracted registry-style inputs.
     // Read the final path from Cargo rather than accepting a library-example artifact.
     let library = |toolchain: &str, shim_id: &str| -> Result<PathBuf> {
-        qualified_library(
+        let provider = qualified_library(
             &capture(
                 extracted_cargo(toolchain, &workspace, &artifacts.consumer)
                     .args(["build", "--locked", "--lib", "-p", SHIM, "--message-format=json"])
@@ -591,7 +628,12 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
             &artifacts.consumer.target,
             shim_id,
             &expected[SHIM],
-        )
+        )?;
+        #[cfg(windows)]
+        if let Some(bytes) = &sdl2 {
+            stage_sdl2_dll(&provider, bytes)?;
+        }
+        Ok(provider)
     };
     let platform = library(toolchain, &shim)?;
     let consumer = |toolchain, platform: &Path| -> Result<()> {

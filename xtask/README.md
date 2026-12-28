@@ -121,8 +121,11 @@ The shim is resolved as a nonmember registry dependency, built as a normal
 library, then loaded through its real COM export by both consumers. The stable
 option checks the default SDK test targets and builds and runs the library
 and both callers on stable. On Windows it also checks each SDK backend,
-the default shim and the SDK tests with only wgpu enabled. See the
-[release guide](../docs/project/RELEASING.md) for the host requirements.
+the default shim and the SDK tests with only wgpu enabled. For Windows
+qualification with dynamic SDL2, set `NEOCOGI_PACKAGE_SDL2_DLL` to the
+absolute path of the matching DLL. The tool places it beside each verified
+provider in the private target for the duration of the run. See the
+[release guide](../docs/project/RELEASING.md) for the loader rules.
 
 After Cargo succeeds, the runner reads every JSON message. It checks the unique
 browser cdylib receipt against the selected workspace package and manifest,

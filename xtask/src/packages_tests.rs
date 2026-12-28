@@ -2,6 +2,40 @@
 use super::*;
 use flate2::{Compression, write::GzEncoder};
 
+/// Fail early on a bad explicit runtime selection without searching the current directory or PATH.
+#[test]
+fn windows_sdl2_requires_an_explicit_nonempty_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dll = root.path().join("SDL2.dll");
+    assert!(read_sdl2_dll(Path::new("SDL2.dll")).is_err());
+    assert!(read_sdl2_dll(root.path()).is_err());
+    assert!(read_sdl2_dll(&dll).is_err());
+    fs::write(&dll, []).unwrap();
+    assert!(read_sdl2_dll(&dll).is_err());
+    fs::write(&dll, b"selected").unwrap();
+    assert_eq!(read_sdl2_dll(&dll).unwrap(), b"selected");
+}
+
+/// Stable and nightly can share an output directory or produce separate library paths.
+/// Supply each provider without changing its contents or replacing a conflicting runtime.
+#[test]
+fn windows_sdl2_follows_the_qualified_library() {
+    let root = tempfile::tempdir().unwrap();
+    for output in ["debug", "stable/debug"] {
+        let directory = root.path().join(output);
+        fs::create_dir_all(&directory).unwrap();
+        let provider = directory.join("nc_platform.dll");
+        let dll = directory.join("SDL2.dll");
+        fs::write(&provider, b"provider").unwrap();
+        stage_sdl2_dll(&provider, b"selected").unwrap();
+        stage_sdl2_dll(&provider, b"selected").unwrap();
+        assert!(stage_sdl2_dll(&provider, b"other").is_err());
+        assert_eq!(fs::read(&dll).unwrap(), b"selected");
+        assert_eq!(fs::read(&provider).unwrap(), b"provider");
+    }
+    assert!(!root.path().join("SDL2.dll").exists());
+}
+
 /// The checkout itself and its descendants fail before creating a workspace. A sibling can share its name prefix.
 #[test]
 fn qualification_requires_an_external_temporary_parent() {

@@ -132,7 +132,24 @@ primary toolchain.
 Package CI requests that stable run on Linux and x86-64 Windows MSVC.
 Windows also checks each SDK backend separately, the default shim and the
 wgpu SDK test targets with default features disabled. Use the MSVC SDL2
-library directory for linking and put the DLL directory on `PATH`.
+library directory for linking and put the DLL directory on `PATH` for
+executables that import SDL2 directly. For dynamic SDL2, set
+`NEOCOGI_PACKAGE_SDL2_DLL` to the absolute path of the matching trusted DLL
+before invoking `cargo xtask check-packages`. For example, CI uses
+
+```powershell
+$env:NEOCOGI_PACKAGE_SDL2_DLL = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows/bin/SDL2.dll'
+```
+
+The local projection consumer links only the COM runtime. When it opens
+`nc_platform.dll` in a fresh process, the COM host searches the plugin's
+directory and System32 for imports. Adding a directory to `PATH` alone
+cannot supply SDL2 for that load. Qualification stages the selected file
+beside each verified provider in the temporary consumer target. Omitting the
+variable leaves dependency resolution to the existing loader rules.
+No SDL2 binary enters the published archives. Applications remain responsible
+for deploying their native dependencies.
+
 Keep the private qualification directory names short. Cargo can repeat
 long crate names in the directory and filename of a single MSVC object.
 Each run owns a random `q-*` directory under the configured Cargo target
