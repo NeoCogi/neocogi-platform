@@ -941,7 +941,8 @@ Statements include assignment, typed locals, augmented assignment,
 `if`/`elif`/`else`, `while`, `break`, `continue`, `pass` and `return`. Suites require
 newlines and consistent space indentation; tabs and semicolon statements reject.
 Parentheses/brackets permit multiline expressions. `#` comments may contain
-Unicode; CRLF and an omitted final newline are supported.
+Unicode. LF and CRLF produce identical shader code with or without a final
+newline. A carriage return used as a line break must be followed by LF.
 
 Augmented assignments capture index expressions and the old value using
 fresh locals. The parser reserves the canonical decimal suffixes of all

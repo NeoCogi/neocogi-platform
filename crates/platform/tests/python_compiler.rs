@@ -57,6 +57,12 @@ fn rejection(source: &str, line: usize, column: usize, message: &str) {
 #[test]
 fn errors_identify_the_original_python_source_location() {
     rejection(
+        "@fragment\r\r\ndef fs() -> location[vec4, 0]:\r\n    return vec4(1.0)\r\n",
+        1,
+        11,
+        "expected LF after CR",
+    );
+    rejection(
         "@fragment\ndef fs() -> location[vec4, 0]:\n    return missing\n",
         3,
         12,
@@ -178,17 +184,20 @@ fn complexity_limits_cover_written_and_generated_python_trees() {
     }
 }
 
-/// Physical line endings, trailing whitespace and comments do not change the logical program.
+/// LF and CRLF, with or without a final newline, must produce the same shader.
 #[test]
 fn crlf_and_missing_final_newline_preserve_the_program() {
-    let source = TRIANGLE.trim_end().replace('\n', "\r\n");
+    // The packaged fixture may already use CRLF. Split it into logical lines before joining.
+    let lines = TRIANGLE.lines().collect::<Vec<_>>();
+    let lf = lines.join("\n");
+    let crlf = lines.join("\r\n");
+    let reference = format!("{lf}\n");
+    let variants = [format!("{crlf}\r\n"), lf, crlf];
     for target in targets() {
-        let a = compile(target, GpuShaderStage::Fragment, TRIANGLE, "fs");
-        let b = compile(target, GpuShaderStage::Fragment, &source, "fs");
-        match (&a.code, &b.code) {
-            (ShaderCode::Wgsl(a), ShaderCode::Wgsl(b)) | (ShaderCode::GlslEs300(a), ShaderCode::GlslEs300(b)) => assert_eq!(a, b),
-            (ShaderCode::SpirV(a), ShaderCode::SpirV(b)) => assert_eq!(a, b),
-            _ => unreachable!(),
+        let expected = compile(target, GpuShaderStage::Fragment, &reference, "fs");
+        for source in &variants {
+            let actual = compile(target, GpuShaderStage::Fragment, source, "fs");
+            assert_eq!(actual.code, expected.code, "{source:?}");
         }
     }
 }
