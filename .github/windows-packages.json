@@ -1,0 +1,31 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "windows-package-command",
+      "pattern": [
+        {
+          "regexp": "^Error: (\"cargo\"(?: \"\\+(?:stable|nightly)\")? \"(?:build|check|metadata|package|run|rustdoc|test)\"(?: \"[a-zA-Z0-9=,+_-]+\")*).* failed: exit code:",
+          "message": 1
+        }
+      ]
+    },
+    {
+      "owner": "windows-package-diagnostic",
+      "pattern": [
+        {
+          "regexp": "\\b((?:fatal )?error LNK[0-9]{4}|error\\[E[0-9]{4}\\]|STATUS_[A-Z_0-9]+|fatal runtime error: stack overflow|doctest failed)",
+          "message": 1
+        }
+      ]
+    },
+    {
+      "owner": "windows-package-test",
+      "pattern": [
+        {
+          "regexp": "^(test [a-zA-Z0-9_:]+ \\.\\.\\. FAILED|error: test failed, to rerun pass (?:-p [a-zA-Z0-9_-]+ )?--[a-z]+(?: [a-zA-Z0-9_-]+)?)$",
+          "message": 1
+        }
+      ]
+    }
+  ]
+}

@@ -102,12 +102,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - *windows-sdl
-      - name: Include MSVC object paths in package link failures
+      - name: Enable Windows package diagnostics
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           # Preserve the SDL search path and pass verbosity to rustc for failed links.
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS --verbose" >> $env:GITHUB_ENV
+          # Show the failing phase and test or error code even without a full log download.
+          Write-Output '::add-matcher::.github/windows-packages.json'
       - name: Native package build prerequisites
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y libsdl2-dev
