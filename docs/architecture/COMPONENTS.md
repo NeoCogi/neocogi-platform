@@ -33,9 +33,10 @@ See [release qualification](../project/RELEASING.md).
 | `backend` | `render::backend::abi` | Backend profile, drawable, native targets and exclusive render device |
 | `assembly` | `render::platform::assembly` | Trusted binding of host, input and backend |
 
-The assembly namespace isolates changes to bootstrap interfaces. Window
-creation now transfers a device, so callers and providers must use the
-same Platform signature. Backend code can import its own contracts
+The assembly namespace isolates changes to bootstrap interfaces. Callers
+and providers must agree on the Platform signature. Full window creation
+transfers [one window owner](#window-and-rendering-lifetime) with its
+device and context. Backend code can import its own contracts
 without importing window events or audio. The Rust
 `render::shader::ast` reader validates the frozen tables before emission.
 

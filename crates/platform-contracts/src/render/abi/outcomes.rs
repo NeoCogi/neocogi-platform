@@ -386,6 +386,25 @@ pub fn drawable_result(result: Result<ComArc<IDrawableAbi>, RenderError>) -> Res
 impl crate::render::platform::PlatformWrapper {
     /// Constructs one window or returns the failure and text belonging to that construction.
     ///
+    /// Full windows and graphics-only attachments return distinct owners.
+    /// ```
+    /// # use neocogi_com_sdk::ComBox;
+    /// # use neocogi_platform_contracts::render::{platform::IWindowCreationResultAbi, backend::abi::IRenderDeviceResultAbi};
+    /// # fn example(mut full: ComBox<IWindowCreationResultAbi>, mut graphics: ComBox<IRenderDeviceResultAbi>) {
+    /// let window = full.take_window().into_result().unwrap();
+    /// let device = graphics.take_device().into_result().unwrap();
+    /// # }
+    /// ```
+    ///
+    /// A window report cannot transfer its device separately.
+    /// ```compile_fail,E0599
+    /// # use neocogi_com_sdk::ComBox;
+    /// # use neocogi_platform_contracts::render::platform::IWindowCreationResultAbi;
+    /// # fn example(mut report: ComBox<IWindowCreationResultAbi>) {
+    /// let _ = report.take_device();
+    /// # }
+    /// ```
+    ///
     /// Two rendering projections cannot overlap.
     /// ```compile_fail,E0499
     /// # use neocogi_com_sdk::ComBox;

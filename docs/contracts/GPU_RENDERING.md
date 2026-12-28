@@ -2741,9 +2741,14 @@ allocate first. Audio uses the same private text-storage policy while retaining
 its own status normalization and lifecycle.
 
 Creation reports own each successful result until the corresponding mutable
-`take_*` call transfers it. A second take of the same result fails. Window and
-device transfers are independent. Dropping the report releases untaken owners. Failed reports retain readable owned error
-data and expose no partial resource.
+`take_*` call transfers it. A second take fails with `RENDER_E_STATE`.
+[Full window creation](RENDER_SURFACES.md#window-and-device-identity) and
+`attach_window` transfer the window once through `take_window`. Its device
+is borrowed through the window for the lifetime of each projection.
+[Graphics-only attachment](RENDER_SURFACES.md#linked-host-attachment) via
+`attach_graphics` or `attach_canvas` instead produces a device report with
+`take_device`. Dropping a report releases its untaken owner. Failed reports
+retain readable owned error data and expose no partial resource.
 
 Window construction, ordinary image uploads, shader creation, window/image frame
 submission, host image import/preparation and maintenance use this contract.
