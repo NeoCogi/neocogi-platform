@@ -795,6 +795,36 @@ fn modf_result_requires_the_exact_private_type() {
     ProgramView::new(header, &t).unwrap();
 }
 
+/// The V2 reader must protect writers independently of source validation.
+/// Keep the two unbound float fields intact and change only the nominal type.
+#[test]
+fn imported_arrays_cannot_contain_private_results() {
+    use neocogi_platform_contracts::render::shader::ast::MODF_BASE;
+    let source = "(module
+        (struct Pair (fraction f32) (whole f32))
+        (fragment fs ((x f32 (location 0))) (returns vec4 (location 0))
+            (let xs ((array Pair 1) (Pair x x)))
+            (return (vec4 (. (index xs 0) whole)))))";
+    let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+    let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    ProgramView::new(header, &t).unwrap();
+    let element = t
+        .types
+        .iter()
+        .find_map(|ty| match ty.kind {
+            ProgramType::Array { element_type, .. } => Some(element_type),
+            _ => None,
+        })
+        .unwrap();
+    let ProgramType::Struct { symbol_ordinal, .. } = &mut t.types[element.index as usize].kind else {
+        panic!("expected an array of Pair");
+    };
+    assert_eq!(*symbol_ordinal, 0);
+    *symbol_ordinal = MODF_BASE;
+    assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+}
+
 /// An imported scalar depth is only legal on a fragment result. Reject
 /// wrong directions before writer dispatch.
 #[test]

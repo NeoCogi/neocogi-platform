@@ -103,6 +103,14 @@ pub(crate) fn type_name(value: &str) -> Option<Ty> {
     })
 }
 impl Module {
+    /// Result records are private even when their fields match a source struct.
+    /// Writable helpers own individual indices. The four modf records are
+    /// appended last, after every source declaration and writable helper.
+    fn is_private_result(&self, ty: &Ty) -> bool {
+        let Ty::Struct(index) = ty else { return false };
+        self.modf_base.is_some_and(|first| *index >= first) || self.functions.iter().any(|f| f.outputs.structure == Some(*index))
+    }
+
     /// A value read as an atom must be distinguishable from a literal
     /// and from the type in a three-element zero-initialized declaration.
     fn check_value_name(&self, node: &Node<'_>) -> Result<(), Diagnostic> {
@@ -1446,6 +1454,11 @@ impl<'a, 'b> Checker<'a, 'b> {
             let Some(first) = args.first() else {
                 return Err(node.error("array literal must contain at least one element").into());
             };
+            // Reject at the list while we still have its location, before
+            // entry selection can discard an unused helper or entry.
+            if self.module.is_private_result(&first.ty) {
+                return Err(node.error("array elements cannot be private result records").into());
+            }
             let ty = Ty::Array(Box::new(first.ty.clone()), args.len() as u32);
             if args.len() > 4096 || matches!(first.ty, Ty::Array(..) | Ty::Void | Ty::Texture(..)) || self.module.layout(&ty).1 > 65536 {
                 return Err(node.error("array literal exceeds the portable element or value-size limits").into());

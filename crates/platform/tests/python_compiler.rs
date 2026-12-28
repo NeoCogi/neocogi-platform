@@ -541,6 +541,96 @@ def fs() -> location[vec4, 0]:
     }
 }
 
+/// Every body is checked at the opening bracket, even when selecting fs will
+/// remove that body. The COM report must carry exactly the source diagnostic.
+#[test]
+fn private_results_cannot_be_array_elements_before_entry_selection() {
+    use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset, NC_E_INVALID_ARG};
+    use neocogi_platform::render::compiler::CompilerObject;
+    use neocogi_platform_contracts::render::abi::{ShaderCompileRequest, ShaderCompilerAbi};
+
+    let called = "def read(x: f32) -> f32:
+    xs = [modf(x)]
+    return xs[0].whole
+@fragment
+def fs(uv: location[vec2, 0]) -> location[vec4, 0]:
+    return vec4(read(uv.x))
+";
+    let unused = called.replace("read(uv.x)", "1.0");
+    let inactive = "@fragment
+def other() -> location[vec4, 0]:
+    xs = [modf(1.0)]
+    return vec4(xs[0].whole)
+@fragment
+def fs() -> location[vec4, 0]:
+    return vec4(1.0)
+";
+    for (source, line) in [
+        (called.to_owned(), 2),
+        (unused, 2),
+        (inactive.to_owned(), 3),
+        (called.replace("modf(x)", "modf(vec2(x))").replace("].whole", "].whole.x"), 2),
+        (called.replace("xs = [modf(x)]", "p = modf(x)\n    xs = [p]"), 3),
+        (format!("# café\n{called}"), 3),
+    ] {
+        let excerpt = source.lines().nth(line - 1).unwrap();
+        let expected = format!("{line}:10: array elements cannot be private result records\n{excerpt}\n         ^");
+        for target in targets() {
+            let error = Compiler::new(target)
+                .unwrap()
+                .compile(GpuShaderStage::Fragment, &source, "fs", MAX_SHADER_ARTIFACT_BYTES)
+                .unwrap_err();
+            let CompileError::Invalid(message) = error else {
+                panic!("wrong rejection: {error}")
+            };
+            assert_eq!(message, expected, "{source}");
+
+            let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(target).unwrap());
+            let report = compiler
+                .compile_result(
+                    ShaderCompileRequest {
+                        stage: GpuShaderStage::Fragment,
+                        max_output_bytes: MAX_SHADER_ARTIFACT_BYTES as u64,
+                    },
+                    NcCopyFromBufferOffset::new(0, source.as_bytes()),
+                    NcCopyFromBufferOffset::new(0, b"fs"),
+                )
+                .into_result()
+                .unwrap();
+            assert_eq!(report.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+            assert!(report.header().into_result().is_err());
+            assert!(report.code().into_result().is_err());
+            assert_eq!(report.diagnostic().into_result().unwrap().to_string().unwrap(), message);
+        }
+    }
+}
+
+/// Ordinary records with the same fields as modf remain valid array elements.
+/// A field projection also works directly or through writable helper output.
+#[test]
+fn array_elements_can_be_user_records_or_projected_fields() {
+    let source = "class Pair:
+    fraction: f32
+    whole: f32
+
+def split(x: f32, y: out[f32]):
+    parts = modf(x)
+    y = parts.fraction
+
+@fragment
+def fs(uv: location[vec2, 0]) -> location[vec4, 0]:
+    x = uv.x
+    xs = [modf(x).whole]
+    y = 0.0
+    split(x, y)
+    pairs = [Pair(y, xs[0])]
+    return vec4(pairs[0].fraction, pairs[0].whole, 0.0, 1.0)
+";
+    for target in targets() {
+        validate(&compile(target, GpuShaderStage::Fragment, source, "fs"));
+    }
+}
+
 /// Python attribute lookup projects the shared private result type.
 #[test]
 fn modf_result_fields_are_available_in_both_frontends() {

@@ -418,6 +418,8 @@ overlap. A single destination swizzle must have distinct lanes.
    The writer receives immutable inputs, captures and typed stores.
    Writable caller storage never crosses the boundary as a borrowed path.
 
+<a id="private-result-records"></a>
+
 In V2, let `base = 256 - original_function_count`. Source
 structures occupy the low ordinals. The return structure of a writable
 helper uses `base + original_function_ordinal`. This charges each
@@ -913,7 +915,11 @@ signatures. Record layout, resource bounds and stage restrictions are unchanged.
 
 Value types use the same portable names and `array[T, COUNT]`. Fixed array
 constructors are `array[T, COUNT](...)`; `[a, b, c]` infers a fixed array from
-identically typed elements. Arrays are values, rather than dynamic Python lists.
+identically typed elements. Arrays have value semantics. A
+[private result record](#private-result-records) cannot be an array element.
+For example, use `[modf(x).whole]`. Both `[modf(x)]` and `[p]` after
+`p = modf(x)` fail at the opening bracket, even in unused functions.
+A user-defined record with the same fields is an ordinary value.
 `True` and `False` are boolean literals. Decimal/exponent literals retain shader
 f32/i32 semantics; `u32(1)` and `u32(4294967295)` provide unsigned values. Lowercase
 `true`/`false`, structural Python keywords and `array` are reserved spellings.
