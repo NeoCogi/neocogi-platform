@@ -86,16 +86,19 @@ fn qualification_directories_are_explicit_private_overrides() {
     let parent = tempfile::tempdir().unwrap();
     let configured_target = checkout.path().join("developer-target");
     let mut roots = HashSet::new();
-    for _ in 0..2 {
+    let first = private_cargo_artifacts(&configured_target).unwrap();
+    let second = private_cargo_artifacts(&configured_target).unwrap();
+    for artifacts in [&first, &second] {
         let (_run, workspace) = external_workspace(checkout.path(), parent.path()).unwrap();
-        let artifacts = private_cargo_artifacts(&configured_target).unwrap();
-        assert_eq!(artifacts.path().parent(), Some(configured_target.as_path()));
-        for (toolchain, cwd, name) in [
-            (None, checkout.path(), "package-target"),
-            (Some("stable"), workspace.as_path(), "consumer-target"),
+        let root = artifacts._owner.path();
+        assert_eq!(root.parent(), Some(configured_target.as_path()));
+        for (toolchain, cwd, outputs) in [
+            (None, checkout.path(), &artifacts.package),
+            (Some("stable"), workspace.as_path(), &artifacts.consumer),
         ] {
-            let outputs = CargoDirectories::create(artifacts.path(), name).unwrap();
             let (target, build) = (&outputs.target, &outputs.build);
+            assert_eq!(target.parent(), Some(root));
+            assert_eq!(build.parent(), Some(target.as_path()));
             assert!(roots.insert(target.clone()));
             assert!(roots.insert(build.clone()));
             assert!(target.is_dir());
@@ -106,7 +109,7 @@ fn qualification_directories_are_explicit_private_overrides() {
             assert_eq!(env[std::ffi::OsStr::new("CARGO_TARGET_DIR")], Some(target.as_os_str()));
             assert_eq!(env[std::ffi::OsStr::new("CARGO_BUILD_BUILD_DIR")], Some(build.as_os_str()));
             if let Some(toolchain) = toolchain {
-                let command = extracted_cargo(toolchain, cwd, &outputs);
+                let command = extracted_cargo(toolchain, cwd, outputs);
                 let env: BTreeMap<_, _> = command.get_envs().collect();
                 for key in TEMP_DIRECTORY_KEYS {
                     assert_eq!(env[std::ffi::OsStr::new(key)], workspace.parent().map(Path::as_os_str));
@@ -114,6 +117,27 @@ fn qualification_directories_are_explicit_private_overrides() {
             }
         }
     }
+    let first_root = first._owner.path().to_owned();
+    drop(first);
+    assert!(!first_root.exists());
+    assert!(second.package.target.is_dir() && second.consumer.build.is_dir());
+    drop(second);
+    assert_eq!(fs::read_dir(configured_target).unwrap().count(), 0);
+}
+
+/// Model the Windows runner checkout and a non-incremental contracts test object.
+/// The old private directories gave 261 UTF-16 units including the extended path prefix.
+#[test]
+fn windows_qualification_leaves_room_for_contracts_objects() {
+    let target = tempfile::tempdir().unwrap();
+    let artifacts = private_cargo_artifacts(target.path()).unwrap();
+    let relative = artifacts.consumer.build.strip_prefix(target.path()).unwrap();
+    let object = Path::new(r"\\?\D:\a\neocogi-platform\neocogi-platform\target")
+        .join(relative)
+        .join("debug/build/neocogi-platform-contracts/859defe15f0300fb/out")
+        .join("neocogi_platform_contracts-ebf79321ec65cb8e.neocogi_platform_contracts.dd2117b8ef91551a-cgu.0.rcgu.o");
+    let length = object.to_str().unwrap().encode_utf16().count();
+    assert!(length < 260, "projected Windows object path is {length} UTF-16 units: {}", object.display());
 }
 
 /// The shim receipt binds the private output to the exact package source selected by this Cargo.

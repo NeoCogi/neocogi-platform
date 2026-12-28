@@ -285,13 +285,28 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Own this run's artifacts on Cargo's configured build volume, separate from the extracted sources.
-fn private_cargo_artifacts(configured_target: &Path) -> Result<tempfile::TempDir> {
+/// One qualification run on Cargo's configured build volume, separate from the extracted sources.
+struct QualificationArtifacts {
+    /// Final archives and intermediate files for the single packaging invocation.
+    package: CargoDirectories,
+    /// Outputs shared by the extracted workspace and its two external consumers.
+    consumer: CargoDirectories,
+    /// Remove both phases together on return, including early failures.
+    _owner: tempfile::TempDir,
+}
+
+/// Keep the private path components short. Cargo repeats the crate name in MSVC object paths.
+fn private_cargo_artifacts(configured_target: &Path) -> Result<QualificationArtifacts> {
     fs::create_dir_all(configured_target).with_context(|| format!("prepare configured Cargo target {}", configured_target.display()))?;
-    tempfile::Builder::new()
-        .prefix("neocogi-qualification-")
+    let owner = tempfile::Builder::new()
+        .prefix("q-")
         .tempdir_in(configured_target)
-        .with_context(|| format!("create private qualification artifacts in {}", configured_target.display()))
+        .with_context(|| format!("create private qualification artifacts in {}", configured_target.display()))?;
+    Ok(QualificationArtifacts {
+        package: CargoDirectories::create(owner.path(), "p")?,
+        consumer: CargoDirectories::create(owner.path(), "c")?,
+        _owner: owner,
+    })
 }
 
 /// Build and test the extracted workspace with a canonical temporary parent and no audio device.
@@ -415,12 +430,10 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     )?)?;
     let selected = published_packages(&metadata)?;
     let artifacts = private_cargo_artifacts(&metadata.target_directory)?;
-    let package_outputs = CargoDirectories::create(artifacts.path(), "package-target")?;
-    let outputs = CargoDirectories::create(artifacts.path(), "consumer-target")?;
     let toolchain: toml::Value = toml::from_str(&fs::read_to_string(root.join("rust-toolchain.toml"))?)?;
     let toolchain = toolchain["toolchain"]["channel"].as_str().context("missing workspace toolchain channel")?;
     // Package together so Cargo resolves the unpublished release chain in this run's package index.
-    let mut package = package_outputs.command(source.cargo_workspace("package"));
+    let mut package = artifacts.package.command(source.cargo_workspace("package"));
     package.args(["--locked", "--no-verify"]).args(&flags);
     if allow_dirty {
         package.arg("--allow-dirty");
@@ -437,7 +450,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     let mut patches = toml::map::Map::new();
     let mut expected = BTreeMap::new();
     for (name, package) in &selected {
-        let archive = package_outputs.target.join("package").join(format!("{name}-{}.crate", package.version));
+        let archive = artifacts.package.target.join("package").join(format!("{name}-{}.crate", package.version));
         let bytes = fs::read(&archive).with_context(|| format!("read Cargo archive {}", archive.display()))?;
         let prefix = inspect_and_unpack_archive(&bytes, package, &packages).with_context(|| format!("qualify Cargo archive {}", archive.display()))?;
         expected.insert(*name, packages.join(&prefix).join("Cargo.toml").canonicalize()?);
@@ -483,7 +496,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     fs::copy(root.join("Cargo.lock"), workspace.join("Cargo.lock"))?;
     let resolve = |toolchain: &str, lock: &[&str]| -> Result<String> {
         let metadata: Metadata = serde_json::from_slice(&capture(
-            extracted_cargo(toolchain, &workspace, &outputs)
+            extracted_cargo(toolchain, &workspace, &artifacts.consumer)
                 .args(["metadata", "--format-version=1"])
                 .args(&flags)
                 .args(lock),
@@ -497,7 +510,7 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     let execute = |toolchain: &str, arguments: &[&str]| -> Result<()> {
         // Cargo options must precede the executable's argument separator.
         let (cargo_arguments, executable_arguments) = arguments.split_at(arguments.iter().position(|argument| *argument == "--").unwrap_or(arguments.len()));
-        run(extracted_cargo(toolchain, &workspace, &outputs)
+        run(extracted_cargo(toolchain, &workspace, &artifacts.consumer)
             .args(cargo_arguments)
             .args(&flags)
             .arg("--locked")
@@ -571,11 +584,11 @@ pub(crate) fn qualify(source: &Workspace, allow_dirty: bool, offline: bool, stab
     let library = |toolchain: &str, shim_id: &str| -> Result<PathBuf> {
         qualified_library(
             &capture(
-                extracted_cargo(toolchain, &workspace, &outputs)
+                extracted_cargo(toolchain, &workspace, &artifacts.consumer)
                     .args(["build", "--locked", "--lib", "-p", SHIM, "--message-format=json"])
                     .args(&flags),
             )?,
-            &outputs.target,
+            &artifacts.consumer.target,
             shim_id,
             &expected[SHIM],
         )

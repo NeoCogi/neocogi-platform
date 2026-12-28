@@ -132,8 +132,16 @@ primary toolchain.
 Package CI requests that stable run on Linux and x86-64 Windows MSVC.
 Windows also checks each SDK backend separately, the default shim and the
 wgpu SDK test targets with default features disabled. Use the MSVC SDL2
-library directory for linking and put the DLL directory on `PATH`. The
-independent Win32 clipboard tests still need an interactive desktop.
+library directory for linking and put the DLL directory on `PATH`.
+Keep the private qualification directory names short. Cargo can repeat
+long crate names in the directory and filename of a single MSVC object.
+Each run owns a random `q-*` directory under the configured Cargo target
+with separate `p` (package) and `c` (consumer) outputs. Windows package
+CI passes `--verbose` to rustc so a failed link lists the object paths.
+For unusually deep checkouts, set `CARGO_TARGET_DIR` to a short writable
+path before qualification.
+
+The independent Win32 clipboard tests still need an interactive desktop.
 Local runs can omit the stable option for primary-only qualification.
 
 Pushes to `0.5-wip` run the Rust workflow. Its Windows scene job runs
