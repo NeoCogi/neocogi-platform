@@ -538,8 +538,12 @@ recording/reads available. Host maintenance releases completed native owners bef
 a retry. These direct transfers complete synchronously.
 
 Native GLES3 maps idle linear ranges. WebGL2 uses `bufferSubData`.
-Both use `TexSubImage` for texture refreshes. WGPU uses queue writes into the same native
-storage. Vulkan refreshes persistent mapped buffers or copies reusable staging
+Both use `TexSubImage` for texture refreshes. WGPU initializes read-only
+buffers through their creation mapping. Each reusable slot reserves a
+separate mapped staging buffer. The executor unmaps it, encodes the copy
+before its consumers and requests a write remap on submission. A slot stays
+busy through both queue completion and successful remapping. A remap error
+makes the device unavailable. Vulkan refreshes persistent mapped buffers or copies reusable staging
 into the same image. Native transfers remain fallible preparation work. CPU upload
 success publishes the CPU contents; native preparation may subsequently fail.
 No caller pointer, reference or output destination survives a transfer call.

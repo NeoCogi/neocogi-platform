@@ -16,7 +16,7 @@ use std::{
     sync::{
         mpsc::{self, Sender, Receiver, SendError},
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 use super::{Core, Image, ImageAllocation};
@@ -351,18 +351,12 @@ impl NativeResources for Backend {
         let core = preparation.executor.core.clone();
         core.scoped(|| preparation.executor.buffer(source))
     }
-    /// Queue writes transfer upload bytes into the same persistent target buffer.
+    /// Fill an idle upload page once. Queue submission encodes the copy
+    /// before any consumer, then remaps staging independently of the primary.
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         let executor = &mut preparation.executor;
-        executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
-        executor.uploads.push(Upload::Buffer { _resource: native.clone() });
-        let bytes = source.bytes().as_slice();
-        executor.core.scoped(|| {
-            write_aligned(bytes, source.dirty_range(), |offset, chunk| {
-                executor.core.queue.write_buffer(&native.raw, offset, chunk)
-            });
-            Ok(())
-        })
+        let core = executor.core.clone();
+        core.scoped(|| executor.fill_buffer(native, source.bytes().as_slice(), source.dirty_range()))
     }
     /// Retains the original texture and receipt through the executor's next submission.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -467,13 +461,17 @@ impl Retirement {
     }
 }
 macro_rules! allocation {
-    ($name:ident,$allocation:ident,$native:ty) => {
+    ($name:ident,$allocation:ident,$native:ty $(, $field:ident: $ty:ty)*) => {
         /// Owned sender-free native allocation with no logical version or facade back-reference.
         pub struct $allocation {
             /// Physical device lifetime only, with no driver or channel endpoint.
             _core: Rc<Core>,
             /// Exact native handle is destroyed before its reservation refunds.
             raw: $native,
+            $(
+                /// Per-allocation CPU mapping, only for reusable linear storage.
+                $field: $ty,
+            )*
             /// Shared original reservation, with no source-version or domain reference.
             _charge: BackingCharge,
         }
@@ -501,8 +499,21 @@ macro_rules! allocation {
         }
     };
 }
-allocation!(Buffer, BufferAllocation, wgpu::Buffer);
+allocation!(Buffer, BufferAllocation, wgpu::Buffer, staging: Option<wgpu::Buffer>);
 allocation!(Sampler, SamplerAllocation, wgpu::Sampler);
+
+#[cfg(test)]
+impl Buffer {
+    /// Let native tests read the actual destination after its staging copy
+    /// in the same queue submission, without granting mutable map access.
+    pub(super) fn read_into(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) {
+        let staging = self.staging.as_ref().unwrap();
+        assert_eq!(staging.size(), self.raw.size());
+        assert_eq!(staging.usage(), wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC);
+        assert!(!self.raw.usage().contains(wgpu::BufferUsages::MAP_WRITE));
+        encoder.copy_buffer_to_buffer(&self.raw, 0, target, 0, self.raw.size());
+    }
+}
 /// Sender-free native executable/layout owner; only opaque definition/shader receipts are retained.
 pub struct PipelineAllocation {
     /// Physical device lifetime only, with no driver or channel endpoint.
@@ -656,8 +667,8 @@ struct PreparedDraw {
 }
 /// Native success permits signal-based collection; uncertain submission requires final idle/loss.
 enum Completion {
-    /// Queue callback owns only this atomic flag; UI-thread native owners stay in Submitted.
-    Pending(Arc<AtomicBool>),
+    /// One queue signal and one signal per outstanding remap. Native owners stay on the UI thread.
+    Pending(Arc<AtomicUsize>),
     /// An error after submit does not establish which native work ran; callbacks cannot refund it.
     Uncertain,
 }
@@ -679,6 +690,14 @@ struct Submitted {
 enum Upload {
     /// Vertex/index logical bytes remain charged while the native upload is in flight.
     Buffer { _resource: Rc<Buffer> },
+    /// A staging map has been closed. Hold both allocations until the
+    /// destination copy completes and the write mapping has returned.
+    Copy {
+        /// Owns both the unmapped source and the primary buffer.
+        buffer: Rc<Buffer>,
+        /// Complete initialized word interval, including the final zero tail.
+        span: std::ops::Range<u64>,
+    },
     /// Image bytes remain charged independently from later frame acquisition.
     Image { _resource: Rc<Image>, _receipt: Option<BackingCharge> },
     /// Private clear values use the containing command's retained capacity receipt.
@@ -710,7 +729,7 @@ impl Executor {
     pub(in crate::gpu::backends::wgpu) fn collect(&mut self) -> Result<(), String> {
         let result = self.core.device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string());
         self.submitted.retain(|entry| match &entry.completion {
-            Completion::Pending(done) => !done.load(Ordering::Acquire),
+            Completion::Pending(done) => done.load(Ordering::Acquire) != 0,
             Completion::Uncertain => true,
         });
         self.drain();
@@ -778,7 +797,7 @@ impl Executor {
     ) -> Result<wgpu::SubmissionIndex, String> {
         self.core.check()?;
         self.reserve_submission()?;
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicUsize::new(1));
         let callback = done.clone();
         let index = self.submitted.len();
         self.submitted.push(Submitted {
@@ -792,7 +811,30 @@ impl Executor {
         #[cfg(test)]
         let failure = std::mem::take(&mut self.submit_failure);
         let result = core.scoped(|| {
-            let submission = core.queue.submit(command);
+            // One queue submission for any number of linear copies and
+            // the optional render command buffer, in that order.
+            let mut copies = None;
+            for upload in &self.submitted[index]._uploads {
+                let Upload::Copy { buffer, span } = upload else { continue };
+                let staging = buffer.staging.as_ref().expect("copy requires staging");
+                let encoder = copies.get_or_insert_with(|| {
+                    core.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.page.uploads") })
+                });
+                encoder.copy_buffer_to_buffer(staging, span.start, &buffer.raw, span.start, span.end - span.start);
+                let remaining = callback.clone();
+                let lost = core.unavailable.clone();
+                remaining.fetch_add(1, Ordering::Relaxed);
+                // Mapping a subrange still excludes *all* GPU uses of this
+                // buffer. Defer the request until the copy is enqueued.
+                encoder.map_buffer_on_submit(staging, wgpu::MapMode::Write, .., move |result| {
+                    if result.is_err() {
+                        lost.store(true, Ordering::Release);
+                    }
+                    remaining.fetch_sub(1, Ordering::Release);
+                });
+            }
+            let submission = core.queue.submit(copies.map(wgpu::CommandEncoder::finish).into_iter().chain(command));
             #[cfg(test)]
             if failure {
                 // This reaches WGPU's actual queue-submit validation, after valid native work.
@@ -813,7 +855,9 @@ impl Executor {
                 encoder.copy_buffer_to_buffer(&source, 0, &target, 0, 4);
                 core.queue.submit(Some(encoder.finish()));
             }
-            core.queue.on_submitted_work_done(move || callback.store(true, Ordering::Release));
+            core.queue.on_submitted_work_done(move || {
+                callback.fetch_sub(1, Ordering::Release);
+            });
             Ok(submission)
         });
         if result.is_err() {
@@ -916,32 +960,69 @@ impl Executor {
                 flags
             }
         };
-        self.storage(source.bytes().len(), bytes, usage, source.receipt())
-    }
-    /// New WGPU storage has defined zero contents; write only the supplied prefix and at most 3 pad bytes.
-    fn storage(&mut self, len: usize, bytes: Option<&[u8]>, usage: wgpu::BufferUsages, charge: BackingCharge) -> Result<Rc<Buffer>, String> {
-        if bytes.is_some() {
-            self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
-        }
-        let raw = self.core.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("neocogi.storage"),
-            size: len.div_ceil(4) as u64 * 4,
-            usage: usage | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let size = source.bytes().len().next_multiple_of(4) as u64;
+        let reusable = source.update() != GpuBufferUpdate::Static;
+        // Resolve validation/OOM scopes before touching mapped memory.
+        // A failed create_buffer may return a placeholder handle.
+        let (raw, staging) = self.core.scoped(|| {
+            let staging = reusable.then(|| {
+                self.core.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("neocogi.staging"),
+                    size,
+                    usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                })
+            });
+            let raw = self.core.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("neocogi.storage"),
+                size,
+                usage: if reusable { usage | wgpu::BufferUsages::COPY_DST } else { usage },
+                mapped_at_creation: !reusable,
+            });
+            Ok((raw, staging))
+        })?;
         let value = Rc::new(Buffer {
             allocation: Some(BufferAllocation {
                 _core: self.core.clone(),
                 raw,
-                _charge: charge,
+                staging,
+                _charge: source.receipt(),
             }),
             retired: self.retired_tx.clone(),
         });
         if let Some(bytes) = bytes {
-            self.uploads.push(Upload::Buffer { _resource: value.clone() });
-            write_aligned(bytes, 0..bytes.len(), |offset, chunk| self.core.queue.write_buffer(&value.raw, offset, chunk));
+            self.fill_buffer(&value, bytes, 0..bytes.len())?;
         }
         Ok(value)
+    }
+
+    /// Map from zero for wgpu's eight-byte mapping alignment. Only the
+    /// initialized, word-aligned interval is copied. Each reserved immutable
+    /// primary is filled once through its creation mapping.
+    fn fill_buffer(&mut self, buffer: &Rc<Buffer>, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
+        self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
+        let target = buffer.staging.as_ref().unwrap_or(&buffer.raw);
+        let end = dirty.end.next_multiple_of(4) as u64;
+        if dirty.is_empty() || dirty.end > bytes.len() || end > target.size() {
+            return Err("invalid mapped upload interval".into());
+        }
+        let span = (dirty.start & !3) as u64..end;
+        {
+            let mut mapped = target.get_mapped_range_mut(0..end).map_err(|e| e.to_string())?;
+            write_aligned(bytes, dirty, |offset, chunk| {
+                let start = offset as usize;
+                mapped.slice(start..start + chunk.len()).copy_from_slice(chunk);
+            });
+        }
+        // The only remaining steps after dropping the mapped view are
+        // unmapping and installing the pre-reserved retention entry.
+        target.unmap();
+        self.uploads.push(if buffer.staging.is_some() {
+            Upload::Copy { buffer: buffer.clone(), span }
+        } else {
+            Upload::Buffer { _resource: buffer.clone() }
+        });
+        Ok(())
     }
     /// Scope validation before a sampler can become the version's native Ready value.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
@@ -1576,9 +1657,11 @@ impl Executor {
     /// Both clear-only attachments and draw resources follow the actual ordered completion signal.
     #[cfg(test)]
     pub(in crate::gpu::backends::wgpu) fn submitted(&mut self, blocks: Vec<PreparedBlock>, attachments: Vec<Rc<Image>>) {
-        let done = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicUsize::new(1));
         let callback = done.clone();
-        self.core.queue.on_submitted_work_done(move || callback.store(true, Ordering::Release));
+        self.core.queue.on_submitted_work_done(move || {
+            callback.fetch_sub(1, Ordering::Release);
+        });
         self.submitted.push(Submitted {
             completion: Completion::Pending(done),
             _blocks: blocks,
@@ -1765,7 +1848,7 @@ impl PreparedBlock {
     }
 }
 
-/// Queue writes require four-byte offsets and lengths. Recover neighboring
+/// Buffer copies require four-byte offsets and lengths. Recover neighboring
 /// bytes from this exact snapshot and zero only the final allocation padding.
 /// All input lengths are bounded by the renderer's linear resource limit.
 fn write_aligned(bytes: &[u8], dirty: std::ops::Range<usize>, mut write: impl FnMut(u64, &[u8])) {

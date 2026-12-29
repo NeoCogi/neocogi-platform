@@ -820,10 +820,10 @@ fn initialization_submission_is_scoped_and_invalidates_all_compatible_facades_on
     assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
-/// Queue writes refresh the same native destinations after completed upload owners release them.
+/// Pending remaps pin their native destination. Once signalled, the same pair can be reused.
 #[test]
 #[ignore = "requires a native WGPU adapter, including a software adapter"]
-fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
+fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
     let (native, queue) = device();
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
@@ -833,7 +833,7 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
         .create_buffer(
             GpuBufferDesc {
                 byte_len: 17,
-                usage: GpuBufferUsage::UNIFORM,
+                usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
                 update: GpuBufferUpdate::Dynamic,
             },
             neocogi_com_sdk::ComOption::None,
@@ -869,6 +869,12 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
         executor.reserve_buffer(slot).unwrap();
         assert!(slot.native.idle());
     }
+    let readback = native.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("check mapped upload"),
+        size: 20,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let mut expected = None;
     for fill in 1..=8u8 {
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 17]).unwrap();
@@ -891,10 +897,19 @@ fn uploaded_resource_slots_keep_native_storage_across_queue_updates() {
             crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
             Err(RENDER_E_BUSY)
         );
+        let mut encoder = native.create_command_encoder(&Default::default());
+        backing.read_into(&mut encoder, &readback);
         drop((backing, texture));
-        executor.submit(None, Vec::new(), Vec::new(), Vec::new()).unwrap();
+        executor.submit(Some(encoder.finish()), Vec::new(), Vec::new(), Vec::new()).unwrap();
+        readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
         native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         executor.collect().unwrap();
+        {
+            let bytes = readback.get_mapped_range(..).unwrap();
+            assert_eq!(&bytes[..17], &[fill; 17]);
+            assert_eq!(&bytes[17..], &[0; 3]);
+        }
+        readback.unmap();
         crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
