@@ -115,6 +115,13 @@ no corresponding native queue count.
 
 ## Unified Vulkan provider
 
+The [29 December comparison](../benchmarks/frame-uploads-and-batches-2026-12-29.md)
+records fixed-capacity upload and render batch results against `fd1a703`.
+It includes both frontend sizes, deployed library checks, padding costs,
+queue counts, and paired application timings with clock observations.
+
+### Earlier baseline
+
 On 26 December 2026, Linux x86-64 GNU, nightly `0d885462f`, the complete
 `min-size` provider passed the exclusive 768 KiB (786,432 byte) limit.
 The loaded plugin probe checked the optional Python syntax in both builds.
