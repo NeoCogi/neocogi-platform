@@ -67,16 +67,8 @@ fn state(face: GpuStencilFace) -> GpuPipelineInfo {
     }
 }
 
-/// Sampled images for one candidate presentation.
-struct PickFrame {
-    /// Flower colors used only to draw this candidate.
-    color: Texture,
-    /// Integer IDs retained for the next click if the candidate is accepted.
-    ids: Texture,
-}
-
 /// Only one pixel copy is active. A later click stays in Controls until
-/// it can be submitted. Switching scenes drops both the request and result.
+/// it can be submitted. The application drains reads across scene switches.
 pub(crate) struct Picking {
     /// First MRT draw.
     petals: Screen,
@@ -88,10 +80,8 @@ pub(crate) struct Picking {
     nearest: Sampler,
     /// Last accepted version, independent of the target's latest stored head.
     accepted_ids: Option<Texture>,
-    /// Imports live from offscreen submission to window acceptance or rejection.
-    candidate: Option<PickFrame>,
-    /// Latest pending click.
-    read: Option<Work>,
+    /// Produces the two planes for this presentation.
+    producer: u32,
     /// Last completed nonnegative ID, zero means background.
     selected: u32,
     /// Status line identifies which integer was read.
@@ -153,8 +143,7 @@ impl Picking {
             show,
             nearest: gpu::sampler(&mut d.encoder().into_result()?, Default::default())?,
             accepted_ids: None,
-            candidate: None,
-            read: None,
+            producer: 0,
             selected: 10,
             label: String::new(),
             target,
@@ -186,45 +175,32 @@ impl Picking {
             .into_result()?
             .read_texture_result(source.as_com_ref(), region, GpuImageLayout::tightly_packed(4, 1)?)
             .into_result()?;
-        check_outcome(&work, "pick accepted image")?;
         Ok(work)
     }
 
-    /// Poll the previous store and read before allowing the next image to
-    /// replace the accepted version. A click before first presentation waits.
-    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls) -> Result<bool> {
-        if !self.target.retire_pending(d)? {
-            return Ok(false);
-        }
-        if let Some(read) = &self.read {
-            if !gpu::ready(d, read)? {
-                return Ok(false);
-            }
-            self.selected = u32::from_le_bytes(gpu::readback(d, read, 4)?.try_into().map_err(|_| NC_E_INVALID_ARG)?);
-            self.read = None;
-        }
+    /// Only the owning generation receives a successful one-pixel read.
+    pub(crate) fn picked(&mut self, d: &mut Window, read: &Work) -> Result<()> {
+        self.selected = u32::from_le_bytes(gpu::readback(d, read, 4)?.try_into().map_err(|_| NC_E_INVALID_ARG)?);
+        Ok(())
+    }
+    /// Application admission waits for the previous window and any click.
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls, attempt: &mut Attempt) -> Result<bool> {
         if let (Some(ids), Some(uv)) = (&self.accepted_ids, c.pick) {
-            self.read = Some(Self::read_id(d, ids, uv)?);
+            attempt.submit(Purpose::PickRead, || Self::read_id(d, ids, uv))?;
             c.pick = None;
             return Ok(false);
         }
         Ok(true)
     }
 
-    /// Recorded commands retain their inputs. Only the ID import is needed
-    /// by a later click, even if another pass subsequently stores new IDs.
-    pub(super) fn window_accepted(&mut self) {
-        let PickFrame { ids, .. } = self.candidate.take().expect("prepared picking frame");
-        self.accepted_ids = Some(ids);
+    /// Export only after the presentation was accepted and registered.
+    /// A rejected frame leaves the prior selection unchanged.
+    pub(super) fn window_accepted(&mut self, d: &mut Window) -> Result<()> {
+        self.accepted_ids = Some(self.target.import(d, 1)?);
+        Ok(())
     }
-
-    /// A failed window attempt never changes the selectable version.
-    pub(super) fn discard_candidate(&mut self) {
-        self.candidate = None;
-    }
-
-    /// Store both planes and import them together for the window pass.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    /// Store color and ID planes together and discard stencil.
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         self.label = format!("CLICK A FLOWER / R32UINT + STENCIL / ID {:02}", self.selected);
         let mut data = settings(c, stage);
         self.petals.params.set(d, data)?;
@@ -242,20 +218,21 @@ impl Picking {
             store: GpuStore::Discard,
             clear: 0,
         });
-        self.target.submit(d, pass, |d, v| {
+        self.producer = self.target.add(d, batch, pass, |d, v| {
             self.petals.draw(d, v, &[])?;
             self.hatch.draw(d, v, &[])
         })?;
-        self.candidate = Some(PickFrame {
-            color: self.target.import(d, 0)?,
-            ids: self.target.import(d, 1)?,
-        });
         Ok(())
     }
     /// Switching attachment views never needs a CPU copy of the image.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View) -> Result<()> {
-        let PickFrame { color, ids: id } = self.candidate.as_ref().ok_or(RENDER_E_STATE)?;
-        self.show
-            .draw(d, v, &[(color, Default::default(), &self.nearest), (id, Default::default(), &self.nearest)])
+        self.show.draw_pass(
+            d,
+            v,
+            &[
+                (self.target.output(self.producer, 0), &self.nearest),
+                (self.target.output(self.producer, 1), &self.nearest),
+            ],
+        )
     }
 }

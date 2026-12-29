@@ -103,12 +103,16 @@ impl Trails {
     }
     /// Reuse captured output directly, without copying it through the client.
     /// A partial primitive count or incorrect stride is a real failure.
-    pub(super) fn completed(&mut self, d: &mut Window, work: &Work) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32) -> Result<()> {
         let Some(capture) = &mut self.capture else {
             return Ok(());
         };
         let mut completion = d.completion().into_result()?;
-        let index = |operation| GpuResultIndex { pass_index: 0, block_index: 0, operation };
+        let index = |operation| GpuResultIndex {
+            pass_index: pass,
+            block_index: 0,
+            operation,
+        };
         let primitives = completion.query_result(work.as_com_ref(), index(1)).into_result()?;
         let info = completion.feedback_info(work.as_com_ref(), index(0), 0).into_result()?;
         if primitives != u64::from(RECORDS / 3) || info.stride != 32 || info.element_count != RECORDS {

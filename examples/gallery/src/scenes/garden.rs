@@ -163,19 +163,18 @@ fn grove_pipeline(d: &mut Window, surface: &Surface, params: &Params, lit: bool)
 
 /// Both invocations use the same light parameters. Only the camera pass
 /// consumes the depth image, after the light pass has stored it.
-fn draw_grove(d: &mut Device, v: &mut View, geometry: &Geometry, light: &Params, pipeline: &Pipeline, shadow: Option<(&Texture, &Sampler)>) -> Result<()> {
+fn draw_grove(
+    d: &mut Device,
+    v: &mut View,
+    geometry: &Geometry,
+    light: &Params,
+    pipeline: &Pipeline,
+    shadow: Option<(PassTexture<'_>, &Sampler)>,
+) -> Result<()> {
     d.bind_pipeline(v.as_com_mut(), pipeline.as_com_ref()).into_result()?;
     light.bind(d, v)?;
     if let Some((map, compare)) = shadow {
-        d.bind_texture(
-            v.as_com_mut(),
-            GpuShaderStage::Fragment,
-            0,
-            map.as_com_ref(),
-            Default::default(),
-            compare.as_com_ref(),
-        )
-        .into_result()?;
+        map.bind(d, v, GpuShaderStage::Fragment, 0, compare)?;
     }
     d.draw_geometry(v.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result()?;
     Ok(())
@@ -197,8 +196,8 @@ pub(crate) struct Garden {
     compare: Sampler,
     /// Nearest raw reads.
     nearest: Sampler,
-    /// Snapshot of the shadow map for the lighting pass.
-    image: Option<Texture>,
+    /// Depth producer for this window pass.
+    producer: u32,
     /// Light-space depth storage.
     target: Target,
 }
@@ -242,12 +241,12 @@ impl Garden {
             raw,
             compare,
             nearest: gpu::sampler(&mut d.encoder().into_result()?, Default::default())?,
-            image: None,
+            producer: 0,
             target,
         })
     }
     /// Store the nearest surface to the sun before recording the window draw.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let params = settings(c, stage);
         let (s, k) = (c.angle + c.time * 0.32 + c.value * TAU).sin_cos();
         let light = [k * 0.93, s * 0.93, 1.06 / params[3], 0.];
@@ -263,15 +262,14 @@ impl Garden {
         let geometry = &self.geometry;
         let light = &self.light;
         let prepass = &self.prepass;
-        self.target.submit(d, pass, |d, v| draw_grove(d, v, geometry, light, prepass, None))?;
-        self.image = Some(self.target.import(d, 0)?);
+        self.producer = self.target.add(d, batch, pass, |d, v| draw_grove(d, v, geometry, light, prepass, None))?;
         Ok(())
     }
     /// Switch between the depth image and the resulting shadows.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View, raw: bool) -> Result<()> {
-        let image = self.image.as_ref().ok_or(RENDER_E_STATE)?;
+        let image = self.target.output(self.producer, 0);
         if raw {
-            self.raw.draw(d, v, &[(image, Default::default(), &self.nearest)])
+            self.raw.draw_pass(d, v, &[(image, &self.nearest)])
         } else {
             draw_grove(d, v, &self.geometry, &self.light, &self.lit, Some((image, &self.compare)))
         }

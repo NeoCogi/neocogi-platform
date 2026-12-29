@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Interactive renderer demonstrations using only public graphics contracts"
 
 [features]
-# Exercise a real stale window submission after the offscreen pass.
+# Exercise stale batches and deterministic failures observing real submissions.
 test-support = []
 
 [dependencies]

@@ -1,6 +1,6 @@
 //! Each scene owns its resources and only the active scene stays resident.
 //! Window operations are recorded together with the controls. Preparation
-//! can submit offscreen work and poll earlier asynchronous results.
+//! adds offscreen operations to the same one-shot batch.
 use super::*;
 use neocogi_platform_contracts::render::source::{PipelineDesc, TargetDesc};
 
@@ -118,6 +118,17 @@ impl Screen {
         d.draw(v.as_com_mut(), 3, 1, 0).into_result()?;
         Ok(())
     }
+    /// Resolve producers within this batch. None of these images needs
+    /// an intermediate public export or submission.
+    fn draw_pass(&self, d: &mut Device, v: &mut View, inputs: &[(PassTexture<'_>, &Sampler)]) -> Result<()> {
+        d.bind_pipeline(v.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
+        self.params.bind(d, v)?;
+        for (slot, (input, sampler)) in inputs.iter().enumerate() {
+            input.bind(d, v, GpuShaderStage::Fragment, slot as u32, sampler)?;
+        }
+        d.draw(v.as_com_mut(), 3, 1, 0).into_result()?;
+        Ok(())
+    }
 }
 
 /// Clock, slider, toggle and display aspect for procedural fragment effects.
@@ -153,7 +164,7 @@ pub(super) enum Exhibit {
 }
 impl Exhibit {
     /// Select a live technique using the particular device's reported support.
-    pub(super) fn new(d: &mut Window, surface: &Surface, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, surface: &Surface, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene, attempt: &mut Attempt) -> Result<Self> {
         let supports = |feature| caps.feature(feature).into_result().map(|v| v != GpuSupport::Unsupported);
         Ok(match scene {
             Scene::Orbit if supports(GpuFeature::PrimitiveRestart)? => Self::Orbit(orbit::Orbit::new(d, surface)?),
@@ -166,7 +177,7 @@ impl Exhibit {
             Scene::Garden => Self::Unavailable("DEPTH COMPARISON OR BIAS UNAVAILABLE"),
             Scene::Picking if picking::Picking::supported(caps)? => Self::Picking(picking::Picking::new(d, surface)?),
             Scene::Picking => Self::Unavailable("INTEGER MRT OR STENCIL UNAVAILABLE"),
-            Scene::Print if print::Print::supported(caps)? => Self::Print(print::Print::new(d, surface)?),
+            Scene::Print if print::Print::supported(caps)? => Self::Print(print::Print::new(d, surface, attempt)?),
             Scene::Print => Self::Unavailable("RGBA8 MIPMAPS OR 4X RESOLVE UNAVAILABLE"),
             Scene::Glitter if supports(GpuFeature::Divisor)? => Self::Glitter(glitter::Glitter::new(d, surface)?),
             Scene::Glitter => Self::Unavailable("INSTANCE DIVISORS UNAVAILABLE"),
@@ -188,36 +199,30 @@ impl Exhibit {
         }
     }
     /// Wait without advancing the animation while a pick still needs its source.
-    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls) -> Result<bool> {
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls, attempt: &mut Attempt) -> Result<bool> {
         match self {
-            Self::Picking(scene) => scene.ready_to_prepare(d, c),
+            Self::Picking(scene) => scene.ready_to_prepare(d, c, attempt),
             _ => Ok(true),
         }
     }
 
     /// A stored offscreen image becomes selectable only when presentation succeeds.
-    pub(super) fn window_accepted(&mut self) {
+    pub(super) fn window_accepted(&mut self, d: &mut Window) -> Result<()> {
         if let Self::Picking(scene) = self {
-            scene.window_accepted();
+            scene.window_accepted(d)?;
         }
-    }
-
-    /// Release temporary imports on rejection, including failures during recording.
-    pub(super) fn discard_candidate(&mut self) {
-        if let Self::Picking(scene) = self {
-            scene.discard_candidate();
-        }
+        Ok(())
     }
 
     /// Frame updates happen before the window view is opened.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &mut Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &mut Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         match self {
             Self::Orbit(s) => s.prepare(d, c, stage),
             Self::Trails(s) => s.prepare(d, c, stage),
-            Self::Glitter(s) => s.prepare(d, c, stage, invocation),
-            Self::Print(s) => s.prepare(d, c, stage, invocation),
-            Self::Picking(s) => s.prepare(d, c, stage, invocation),
-            Self::Garden(s) => s.prepare(d, c, stage, invocation),
+            Self::Glitter(s) => s.prepare(d, c, stage, invocation, batch),
+            Self::Print(s) => s.prepare(d, c, stage, invocation, batch),
+            Self::Picking(s) => s.prepare(d, c, stage, invocation, batch),
+            Self::Garden(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Materials(s) => s.prepare(d, c, stage),
             Self::Coast(s) => s.prepare(d, c, stage),
             Self::Unavailable(_) => Ok(()),
@@ -238,10 +243,38 @@ impl Exhibit {
         }
     }
     /// Results belong to the scene generation that submitted them.
-    pub(super) fn completed(&mut self, d: &mut Window, work: &Work) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32) -> Result<()> {
         if let Self::Trails(s) = self {
-            s.completed(d, work)?;
+            s.completed(d, work, pass)?;
         }
+        Ok(())
+    }
+}
+
+/// A specific stored plane of an operation in the current batch.
+#[derive(Clone, Copy)]
+struct PassTexture<'a> {
+    /// Index returned when the pass or blit was added.
+    producer: u32,
+    /// The role of this image in that operation.
+    point: GpuAttachmentPoint,
+    /// The producer must actually write this attachment.
+    attachment: &'a ComArc<IRenderAttachmentAbi>,
+}
+impl PassTexture<'_> {
+    /// Commands retain the selected attachment independently of this borrow.
+    fn bind(self, d: &mut Device, v: &mut View, stage: GpuShaderStage, slot: u32, sampler: &Sampler) -> Result<()> {
+        d.bind_pass_texture(
+            v.as_com_mut(),
+            stage,
+            slot,
+            self.producer,
+            self.point,
+            self.attachment.as_com_ref(),
+            Default::default(),
+            sampler.as_com_ref(),
+        )
+        .into_result()?;
         Ok(())
     }
 }
@@ -252,11 +285,9 @@ struct Target {
     /// Holds the complete attachment selection.
     surface: Surface,
     /// Producer handles needed to export immutable images.
-    attachments: Vec<ComArc<IRenderAttachmentAbi>>,
+    attachments: Vec<(GpuAttachmentPoint, ComArc<IRenderAttachmentAbi>)>,
     /// All planes share these pixel dimensions.
     size: Size,
-    /// Observe errors on the corresponding offscreen submissions.
-    pending: VecDeque<Work>,
 }
 impl Target {
     /// Attach full level-zero images in the supplied order.
@@ -292,42 +323,32 @@ impl Target {
                 desc.texture.usage = desc.texture.usage | GpuTextureUsage::COPY_SRC;
             }
             let image = targets.create_attachment(desc).into_result()?;
-            attachments.push(image.clone());
+            attachments.push((point, image.clone()));
             selection.push((GpuAttachmentInfo { point, mip: 0, layer: 0 }, image));
         }
         let source = TargetDesc { attachments: selection }.source()?;
         let surface = targets.create_target(source.as_com_ref()).into_result()?;
-        Ok(Self {
-            surface,
-            attachments,
-            size,
-            pending: VecDeque::new(),
-        })
+        Ok(Self { surface, attachments, size })
     }
-    /// Resolve any earlier receipts without blocking a host animation callback.
-    fn retire_pending(&mut self, d: &mut Window) -> Result<bool> {
-        while let Some(work) = self.pending.front() {
-            if !gpu::ready(d, work)? {
-                break;
-            }
-            self.pending.pop_front();
-        }
-        Ok(self.pending.is_empty())
-    }
-
-    /// Keep receipts for delayed failures even when the following window draw is rejected.
-    fn submit(&mut self, d: &mut Window, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<()> {
-        self.retire_pending(d)?;
+    /// Record the pass without issuing any native commands.
+    fn add(&self, d: &mut Window, batch: &mut Batch, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<u32> {
         let stream = gpu::record(&mut d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
-        self.pending.push_back(gpu::submit(d, self.surface.as_com_ref(), pass, stream)?);
-        Ok(())
+        Ok(d.device()
+            .into_result()?
+            .add_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, stream.as_com_ref())
+            .into_result()?)
+    }
+    /// Slot in the scene's fixed attachment selection.
+    fn output(&self, producer: u32, index: usize) -> PassTexture<'_> {
+        let (point, attachment) = &self.attachments[index];
+        PassTexture { producer, point: *point, attachment }
     }
     /// Export this version only. A subsequent store cannot change an earlier draw.
     fn import(&self, d: &mut Window, index: usize) -> Result<Texture> {
         let image = d
             .targets()
             .into_result()?
-            .completed_attachment(self.attachments[index].as_com_ref())
+            .completed_attachment(self.attachments[index].1.as_com_ref())
             .into_result()?;
         d.device().into_result()?.import_texture(image.as_com_ref())
     }

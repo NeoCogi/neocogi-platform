@@ -109,17 +109,6 @@ pub(crate) fn record(
     }
     result
 }
-/// Offscreen work uses the same explicit result path as presentation.
-pub(crate) fn submit(device: &mut Window, surface: ComRef<'_, IRenderSurfaceAbi>, pass: GpuPassInfo, stream: ComArc<IRenderStreamAbi>) -> Result<Work> {
-    let work = device
-        .targets()
-        .into_result()?
-        .submit_result(surface, pass, stream.as_com_ref())
-        .into_result()?;
-    check_outcome(&work, "submit gallery pass")?;
-    Ok(work)
-}
-
 /// Rectangle in renderer top-left pixel coordinates.
 pub(crate) fn rect(size: Size) -> Rect {
     Rect {
@@ -135,16 +124,6 @@ pub(crate) fn upload(device: &mut Encoder<'_>, buffer: &mut Buffer, data: &[u8])
     let mut page = device.acquire_upload_page(buffer.as_com_mut()).into_result()?;
     device.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, data)).into_result()?;
     Ok(page)
-}
-/// Preserve a delayed completion error as a readable application diagnostic.
-pub(crate) fn ready(device: &mut Window, work: &Work) -> Result<bool> {
-    let mut completion = device.completion().into_result()?;
-    if completion.poll(work.as_com_ref()).into_result()? == GpuCompletion::Pending {
-        return Ok(false);
-    }
-    let outcome = completion.completion_result(work.as_com_ref()).into_result()?;
-    check_outcome(&outcome, "complete gallery pass")?;
-    Ok(true)
 }
 /// Convert canonical rows to their exact little-endian representation.
 pub(crate) fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u8> {

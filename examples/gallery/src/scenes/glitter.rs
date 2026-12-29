@@ -118,8 +118,8 @@ pub(crate) struct Glitter {
     clock: Params,
     /// Filtering softens transitions at the limb.
     sampler: Sampler,
-    /// Imported version for both shader stages.
-    map: Option<Texture>,
+    /// The same output feeds both shader stages.
+    producer: u32,
     /// Producer of the scene and normalized depth.
     target: Target,
 }
@@ -197,36 +197,28 @@ impl Glitter {
             quad,
             clock,
             sampler,
-            map: None,
+            producer: 0,
             target,
         })
     }
     /// Prepare the color and occlusion image before the billboard vertices execute.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let data = settings(c, stage);
         self.planet.params.set(d, data)?;
         self.clock.set(d, data)?;
         self.display.params.set(d, data)?;
-        self.target
-            .submit(d, GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]), |d, v| self.planet.draw(d, v, &[]))?;
-        self.map = Some(self.target.import(d, 0)?);
+        self.producer = self
+            .target
+            .add(d, batch, GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]), |d, v| self.planet.draw(d, v, &[]))?;
         Ok(())
     }
     /// The opaque planet and the particle vertex shader bind the same snapshot.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View) -> Result<()> {
-        let map = self.map.as_ref().ok_or(RENDER_E_STATE)?;
-        self.display.draw(d, v, &[(map, Default::default(), &self.sampler)])?;
+        let map = self.target.output(self.producer, 0);
+        self.display.draw_pass(d, v, &[(map, &self.sampler)])?;
         d.bind_pipeline(v.as_com_mut(), self.sprites.as_com_ref()).into_result()?;
         self.clock.bind(d, v)?;
-        d.bind_texture(
-            v.as_com_mut(),
-            GpuShaderStage::Vertex,
-            0,
-            map.as_com_ref(),
-            Default::default(),
-            self.sampler.as_com_ref(),
-        )
-        .into_result()?;
+        map.bind(d, v, GpuShaderStage::Vertex, 0, &self.sampler)?;
         d.bind_instance_buffer(
             v.as_com_mut(),
             1,

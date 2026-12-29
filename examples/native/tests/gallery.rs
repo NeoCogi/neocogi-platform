@@ -32,6 +32,92 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         }
     };
     let present = |app: &mut Gallery, capture| advance(app, 1. / 60., capture);
+    #[cfg(feature = "test-support")]
+    {
+        use neocogi_render_gallery::Probe;
+        // A rejected window never issues the offscreen prefix. The first
+        // Print attempt alone has two independent, accepted setup reports.
+        for scene in [Scene::Garden, Scene::Glitter, Scene::Print, Scene::Picking] {
+            let mut app = open();
+            app.select(scene);
+            for attempt in 0..6 {
+                assert!(app.tick_stale_window(0.1).unwrap());
+                assert!(!app.detail().contains("UNAVAILABLE"), "{}", app.detail());
+                let setup = scene == Scene::Print && attempt == 0;
+                assert_eq!(app.outstanding_attempts(), usize::from(setup));
+                assert_eq!(app.outstanding_reports(), 2 * usize::from(setup));
+                assert!(app.finish().unwrap().is_none());
+            }
+            advance(&mut app, 0.1, false);
+            assert_eq!(app.outstanding_reports(), 1);
+            app.finish().unwrap();
+            app.set_alternate(true);
+            advance(&mut app, 0.1, false);
+            app.finish().unwrap();
+        }
+        // Changing scenes retires the consumer immediately, even if the
+        // next call only drains a screenshot and a feedback query.
+        let mut previous = open();
+        previous.select(Scene::Trails);
+        advance(&mut previous, 0., true);
+        previous.select(Scene::Orbit);
+        assert!(previous.detail().is_empty());
+        assert!(previous.finish().unwrap().is_some());
+        assert!(previous.detail().is_empty());
+        drop(previous);
+        // Force two attempts to remain outstanding through a scene change.
+        let mut stalled = open();
+        stalled.set_probe(Probe::Pending);
+        advance(&mut stalled, 0., false);
+        stalled.select(Scene::Garden);
+        advance(&mut stalled, 0., false);
+        assert_eq!(stalled.outstanding_attempts(), 2);
+        assert_eq!(stalled.tick(0.1, false).unwrap(), Step::Idle);
+        assert_eq!(stalled.outstanding_reports(), 2);
+        stalled.set_probe(Probe::Normal);
+        advance(&mut stalled, 0., false);
+        stalled.finish().unwrap();
+        drop(stalled);
+
+        // BUSY is only retryable before issue. Simulate immediate failure,
+        // unknown acceptance and an abandoned constructor after a real copy.
+        for (probe, diagnostic) in [
+            (Probe::FailAccepted, "accepted"),
+            (Probe::FailClassification, "classification"),
+            (Probe::AbortPoster, "constructor"),
+        ] {
+            let mut app = open();
+            app.select(Scene::Print);
+            app.set_probe(probe);
+            let e = app.tick(0., false).unwrap_err();
+            assert_eq!(e.message, diagnostic);
+            assert_eq!(app.outstanding_reports(), 0);
+            assert_eq!(app.finish().unwrap_err(), e);
+            assert_eq!(app.tick(0., false).unwrap_err(), e);
+        }
+        // An old-generation upload failure wins even if a later capture
+        // succeeds. A timeout must retain its report until a subsequent wait.
+        let mut app = open();
+        app.select(Scene::Print);
+        assert!(app.tick_stale_window(0.).unwrap());
+        app.select(Scene::Garden);
+        app.set_probe(Probe::Pending);
+        advance(&mut app, 0., true);
+        assert_eq!(app.outstanding_reports(), 3);
+        app.set_probe(Probe::FailUpload);
+        assert_eq!(app.finish().unwrap_err().message, "delayed upload");
+        assert_eq!(app.outstanding_reports(), 0);
+        drop(app);
+        let mut app = open();
+        advance(&mut app, 0., true);
+        app.set_probe(Probe::Pending);
+        let timeout = app.finish().unwrap_err();
+        assert!(timeout.message.contains("timed out"));
+        assert_eq!(app.outstanding_reports(), 1);
+        app.set_probe(Probe::Normal);
+        assert_eq!(app.finish().unwrap_err(), timeout);
+        assert_eq!(app.outstanding_reports(), 0);
+    }
     let mut app = open();
     assert!(app.tick(f32::NAN, false).is_err());
     assert!(app.tick(-1., false).is_err());
@@ -156,7 +242,7 @@ fn check_garden_stream(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bo
 }
 
 /// At this texel flower 1 moves off the pixel between t=0 and t=0.1.
-/// A successfully stored but rejected offscreen pass must not change the pick.
+/// Rejecting the entire presentation must leave the previous pick intact.
 #[cfg(feature = "test-support")]
 fn check_picking_versions(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bool)) {
     use neocogi_render_gallery::{Scene, Step};

@@ -92,7 +92,7 @@ pub(crate) struct Print {
     /// Smooth the scaled result.
     linear: Sampler,
     /// Latest output for the display pass.
-    image: Option<Texture>,
+    producer: u32,
     /// Original multisampled draw.
     paper: Target,
     /// Unscaled, unflipped resolve.
@@ -110,8 +110,8 @@ impl Print {
             .all(|s| s != GpuSupport::Unsupported))
     }
     /// Queue the pitched unpack, then generate the rest of the mip pyramid.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
-        let mut paper = Target::new(d, SIZE, &[(COLOR, RGBA)], 4)?;
+    pub(super) fn new(d: &mut Window, surface: &Surface, attempt: &mut Attempt) -> Result<Self> {
+        let paper = Target::new(d, SIZE, &[(COLOR, RGBA)], 4)?;
 
         let data = artwork();
         let buffer = gpu::buffer(
@@ -142,13 +142,16 @@ impl Print {
             depth: 1,
         };
         let mut transfer = d.transfer().into_result()?;
-        let upload = transfer
-            .copy_buffer_to_texture_result(buffer.as_com_ref(), layout, ink.as_com_mut(), region)
-            .into_result()?;
-        check_outcome(&upload, "unpack poster")?;
-        let levels = transfer.generate_mipmaps_result(ink.as_com_mut(), 0, 4).into_result()?;
-        check_outcome(&levels, "generate poster mipmaps")?;
-        paper.pending.extend([upload, levels]);
+        // The queue orders the two writes. Register each receipt before
+        // the next call, even if a later step fails to construct this scene.
+        attempt.submit(Purpose::PosterUpload, || {
+            Ok(transfer
+                .copy_buffer_to_texture_result(buffer.as_com_ref(), layout, ink.as_com_mut(), region)
+                .into_result()?)
+        })?;
+        attempt.submit(Purpose::PosterMips, || {
+            Ok(transfer.generate_mipmaps_result(ink.as_com_mut(), 0, 4).into_result()?)
+        })?;
         let params = Params::new(d, GpuShaderStage::Vertex)?;
         let sampler = GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
@@ -183,20 +186,20 @@ impl Print {
             ink,
             trilinear,
             linear: gpu::sampler(&mut d.encoder().into_result()?, linear)?,
-            image: None,
+            producer: 0,
             show: Screen::new(d, surface, SHOW, &[GpuSampledType::FLOAT_2D], Default::default())?,
             resolved: Target::new(d, SIZE, &[(COLOR, RGBA)], 1)?,
             proof: Target::new(d, SIZE, &[(COLOR, RGBA)], 1)?,
         })
     }
     /// Resolve at identical dimensions before selecting a rectangular crop.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let mut params = settings(c, stage);
         self.show.params.set(d, params)?;
         params[3] = c.angle.sin();
         self.params.set(d, params)?;
         let pass = GpuPassInfo::color(SIZE, invocation, 1, [0.08, 0.14, 0.19, 1.]);
-        self.paper.submit(d, pass, |d, v| {
+        self.paper.add(d, batch, pass, |d, v| {
             d.bind_pipeline(v.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
             self.params.bind(d, v)?;
             let view = GpuTextureView { mip_count: 5, ..Default::default() };
@@ -212,11 +215,11 @@ impl Print {
             d.draw(v.as_com_mut(), 6, 1, 0).into_result()?;
             Ok(())
         })?;
-        let mut targets = d.targets().into_result()?;
-        let mut blit = |src: &Target, dst: &Target, region| -> Result<Work> {
-            let work = targets.blit_result(src.surface.as_com_ref(), dst.surface.as_com_ref(), region).into_result()?;
-            check_outcome(&work, "blit poster")?;
-            Ok(work)
+        let mut blit = |src: &Target, dst: &Target, region| -> Result<u32> {
+            Ok(d.device()
+                .into_result()?
+                .add_blit(batch.as_com_mut(), src.surface.as_com_ref(), dst.surface.as_com_ref(), region)
+                .into_result()?)
         };
         let full = gpu::rect(SIZE);
         let resolve = GpuBlit {
@@ -228,8 +231,7 @@ impl Print {
             flip_y: false,
             filter: GpuFilter::Nearest,
         };
-        let work = blit(&self.paper, &self.resolved, resolve)?;
-        self.paper.pending.push_back(work);
+        blit(&self.paper, &self.resolved, resolve)?;
         let x = (c.value * c.value * 136.) as i32;
         let y = x * 5 / 8;
         let src_rect = Rect {
@@ -244,13 +246,11 @@ impl Print {
             filter: GpuFilter::Linear,
             ..resolve
         };
-        self.paper.pending.push_back(blit(&self.resolved, &self.proof, scale)?);
-        self.image = Some(self.proof.import(d, 0)?);
+        self.producer = blit(&self.resolved, &self.proof, scale)?;
         Ok(())
     }
     /// Display only the last immutable blit result.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View) -> Result<()> {
-        self.show
-            .draw(d, v, &[(self.image.as_ref().ok_or(RENDER_E_STATE)?, Default::default(), &self.linear)])
+        self.show.draw_pass(d, v, &[(self.proof.output(self.producer, 0), &self.linear)])
     }
 }
