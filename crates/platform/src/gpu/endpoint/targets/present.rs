@@ -183,10 +183,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             Some(data.as_com_ref()),
         )?;
+        let uniform = self.resources.register_page(self.identity.clone(), &account, uniform.as_com_ref(), false)?;
         let imported = self.resources.import_texture(
             self.identity.clone(),
             self.driver.core_ref(),
@@ -209,8 +210,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             .into_result()?;
         self.push_clip(view.as_com_mut(), d).into_result()?;
         self.bind_pipeline(view.as_com_mut(), cache.pipeline.as_com_ref()).into_result()?;
-        self.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, uniform.as_com_ref(), 0, 48)
-            .into_result()?;
+        self.bind_uniform_buffer(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            uniform.as_com_ref(),
+            GpuBufferRange { offset: 0, byte_len: 48 },
+        )
+        .into_result()?;
         self.bind_texture(
             view.as_com_mut(),
             GpuShaderStage::Fragment,

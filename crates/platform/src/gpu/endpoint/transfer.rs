@@ -175,9 +175,9 @@ fn interval(offset: u64, len: u64, capacity: u64) -> Result<Range<usize>, NcStat
 /// supplies it once and reads the immutable previous revision.
 enum Operation<'a> {
     /// Stage one contiguous buffer interval.
-    Read(ComRef<'a, IGpuBufferAbi>, u64, u64),
+    Read(ComRef<'a, IGpuBufferPageAbi>, u64, u64),
     /// A distinct buffer or the same destination's old contents.
-    Copy(Option<ComRef<'a, IGpuBufferAbi>>, ComMut<'a, IGpuBufferAbi>, GpuBufferCopy),
+    Copy(Option<ComRef<'a, IGpuBufferPageAbi>>, ComMut<'a, IGpuBufferAbi>, GpuBufferCopy),
     /// A canonical region with explicit output pitches.
     ReadTexture(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, GpuImageLayout),
     /// Equal boxes in the same format, with independent origins and mips.
@@ -185,7 +185,7 @@ enum Operation<'a> {
     /// Write only active block rows of a destination buffer.
     Pack(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, ComMut<'a, IGpuBufferAbi>, GpuImageLayout),
     /// Consume only active bytes in a source buffer.
-    Unpack(ComRef<'a, IGpuBufferAbi>, GpuImageLayout, ComMut<'a, IGpuTextureAbi>, GpuTextureRegion),
+    Unpack(ComRef<'a, IGpuBufferPageAbi>, GpuImageLayout, ComMut<'a, IGpuTextureAbi>, GpuTextureRegion),
     /// Read the base mip internally without authorizing export.
     Generate(ComMut<'a, IGpuTextureAbi>, u32, u32),
 }
@@ -196,6 +196,8 @@ enum Operation<'a> {
 enum Handle<'a> {
     /// Direct buffer access also rejects mapped vertex streams.
     Buffer(ComRef<'a, IGpuBufferAbi>),
+    /// One pinned source epoch.
+    Page(ComRef<'a, IGpuBufferPageAbi>),
     /// A texture registration, never a public image handle.
     Texture(ComRef<'a, IGpuTextureAbi>),
 }
@@ -227,30 +229,30 @@ impl<B: NativeResources> Capture<B> {
 impl Operation<'_> {
     /// Read and write roots for authorization and late capture.
     fn endpoints(&self) -> (Handle<'_>, Option<Handle<'_>>) {
-        use Handle::{Buffer, Texture};
+        use Handle::{Buffer, Texture, Page};
         match self {
-            Self::Read(b, ..) => (Buffer(*b), None),
+            Self::Read(b, ..) => (Page(*b), None),
             Self::ReadTexture(t, ..) => (Texture(*t), None),
             Self::Copy(source, dst, _) => {
                 let to = dst.as_com_ref();
-                (Buffer(source.unwrap_or(to)), Some(Buffer(to)))
+                (source.map_or(Buffer(to), Page), Some(Buffer(to)))
             }
             Self::Texture(source, dst, _) => {
                 let to = dst.as_com_ref();
                 (Texture(source.unwrap_or(to)), Some(Texture(to)))
             }
             Self::Pack(t, _, b, _) => (Texture(*t), Some(Buffer(b.as_com_ref()))),
-            Self::Unpack(b, _, t, _) => (Buffer(*b), Some(Texture(t.as_com_ref()))),
+            Self::Unpack(b, _, t, _) => (Page(*b), Some(Texture(t.as_com_ref()))),
             Self::Generate(t, ..) => (Texture(t.as_com_ref()), Some(Texture(t.as_com_ref()))),
         }
     }
     /// Distinct-root entry points must never stand in for self-copy.
-    fn aliases(&self) -> bool {
-        match self {
-            Self::Copy(Some(src), dst, _) => src.as_raw().object == dst.as_com_ref().as_raw().object,
+    fn aliases<B: NativeResources>(&self, resources: &ResourceManager<B>) -> Result<bool, NcStatus> {
+        Ok(match self {
+            Self::Copy(Some(src), dst, _) => resources.pages.get(*src)?.version.key.storage == resources.buffer(dst.as_com_ref())?.content_key().storage,
             Self::Texture(Some(src), dst, _) => src.as_raw().object == dst.as_com_ref().as_raw().object,
             _ => false,
-        }
+        })
     }
 }
 
@@ -270,12 +272,13 @@ impl Handle<'_> {
     /// reads a sampled level internally and cannot export bytes.
     fn check<B: NativeResources>(self, resources: &ResourceManager<B>, access: Access) -> Result<(), NcStatus> {
         let allowed = match self {
+            Self::Page(handle) => resources.pages.get(handle)?.desc.usage.contains(GpuBufferUsage::COPY_SRC),
             Self::Buffer(handle) => {
                 let desc = resources.buffer(handle)?.info();
                 match access {
                     Access::Read => desc.usage.contains(GpuBufferUsage::COPY_SRC),
                     Access::Generate => false,
-                    Access::Write => desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuBufferUsage::COPY_DST),
+                    Access::Write => desc.usage.contains(GpuBufferUsage::COPY_DST),
                 }
             }
             Self::Texture(handle) => {
@@ -283,7 +286,7 @@ impl Handle<'_> {
                 match access {
                     Access::Read => desc.usage.contains(GpuTextureUsage::COPY_SRC),
                     Access::Generate => desc.usage.contains(GpuTextureUsage::SAMPLED),
-                    Access::Write => desc.update == GpuBufferUpdate::Device && desc.usage.contains(GpuTextureUsage::COPY_DST),
+                    Access::Write => desc.update == GpuTextureUpdate::Device && desc.usage.contains(GpuTextureUsage::COPY_DST),
                 }
             }
         };
@@ -292,6 +295,11 @@ impl Handle<'_> {
     /// Lookup occurs after storage selection and retirement callbacks.
     fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
         Ok(match self {
+            Self::Page(handle) => {
+                let version = resources.pages.get(handle)?.version.clone();
+                resources.writers.seal(version.key);
+                Capture::Buffer(version)
+            }
             Self::Buffer(b) => Capture::Buffer(resources.buffer_mut(b)?.linear()?.clone()),
             Self::Texture(t) => Capture::Texture(resources.gpu_textures.get(t)?.texture()?.clone()),
         })
@@ -314,7 +322,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let data = self.work.feedback(work, index, slot)?.data.clone();
             let target = self.resources.buffer(dst)?;
             let info = target.info();
-            if info.update != GpuBufferUpdate::Device || !info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
+            if info.memory != GpuMemory::Device || !info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
                 return Err(RENDER_E_PERMISSION.into());
             }
             if !offset.is_multiple_of(4) {
@@ -373,10 +381,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             } else {
                 Access::Read
             };
-            from.check(&self.resources, access)?;
+            if !matches!(&op, Operation::Read(page,..) if self.resources.pages.get(*page)?.desc.memory==GpuMemory::Readback) {
+                from.check(&self.resources, access)?;
+            }
             if let Some(dest) = to {
                 dest.check(&self.resources, Access::Write)?;
-                if op.aliases() {
+                if op.aliases(&self.resources)? {
                     return Err(NC_E_INVALID_ARG.into());
                 }
             }
@@ -505,7 +515,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTransfer for Device<B, D> {
     }
     fn copy_buffer_to_texture_result(
         &mut self,
-        src: ComRef<'_, IGpuBufferAbi>,
+        src: ComRef<'_, IGpuBufferPageAbi>,
         layout: GpuImageLayout,
         dst: ComMut<'_, IGpuTextureAbi>,
         region: GpuTextureRegion,
@@ -525,7 +535,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTransfer for Device<B, D> {
     }
     fn copy_buffer_result(
         &mut self,
-        src: ComRef<'_, IGpuBufferAbi>,
+        src: ComRef<'_, IGpuBufferPageAbi>,
         dst: ComMut<'_, IGpuBufferAbi>,
         region: GpuBufferCopy,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
@@ -534,8 +544,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderTransfer for Device<B, D> {
     fn copy_within_buffer_result(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.transfer(Operation::Copy(None, buffer, region))
     }
-    fn read_buffer_result(&mut self, src: ComRef<'_, IGpuBufferAbi>, offset: u64, byte_len: u64) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.transfer(Operation::Read(src, offset, byte_len))
+    fn read_buffer_result(&mut self, src: ComRef<'_, IGpuBufferPageAbi>, range: GpuBufferRange) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Read(src, range.offset, range.byte_len))
     }
 }
 

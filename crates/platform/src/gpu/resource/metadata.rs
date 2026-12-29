@@ -106,14 +106,14 @@ impl StageMetadata {
         let buffer = if let Some(buffer) = last.upgrade().filter(|old| old.bytes().as_slice() == bytes) {
             buffer
         } else {
-            let charge = Rc::new(account.bytes(BYTES)?);
+            let charge = account.linear(BYTES, true, false)?;
             let mut owned = zeroed(BYTES)?;
             owned.copy_from_slice(&bytes);
             let buffer = Rc::new(BufferVersion::linear(
                 core,
                 resources.content_key()?,
                 LinearRole::Buffer(GpuBufferUsage::UNIFORM),
-                GpuBufferUpdate::Static,
+                false,
                 VersionBytes::Owned(owned),
                 charge,
             ));

@@ -23,7 +23,7 @@ fn attachment_usage_is_host_only_and_cannot_be_forged() {
     for (texture, samples, error) in [
         (d, 0, NC_E_INVALID_ARG),
         (d, 2, RENDER_E_UNSUPPORTED),
-        (GpuTextureDesc { update: GpuBufferUpdate::Streamed, ..d }, 1, NC_E_INVALID_ARG),
+        (GpuTextureDesc { update: GpuTextureUpdate::Streamed, ..d }, 1, NC_E_INVALID_ARG),
         (GpuTextureDesc { usage: GpuTextureUsage::SAMPLED, ..d }, 1, NC_E_INVALID_ARG),
         (GpuTextureDesc { width: 0, ..d }, 1, NC_E_INVALID_ARG),
         (

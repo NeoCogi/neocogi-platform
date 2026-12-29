@@ -25,10 +25,12 @@ const SCREEN: &str = r#"
     (return (Screen (vec4 p 0.9 1.0) (+ (vec2 0.5) (* p (vec2 0.5 -0.5))))))
 "#;
 
-/// A reflected block with a single vec4, updated by mapping one streamed slot.
+/// A reflected block with a single vec4, appended once per frame.
 struct Params {
     /// Same layout for both shader stages.
     buffer: Buffer,
+    /// May be bound more than once, including across passes.
+    page: Option<Page>,
     /// Shader that consumes slot zero.
     stage: GpuShaderStage,
 }
@@ -36,13 +38,8 @@ impl Params {
     /// Create a new independently updated table.
     fn new(device: &mut Window, stage: GpuShaderStage) -> Result<Self> {
         Ok(Self {
-            buffer: gpu::buffer(
-                &mut device.encoder().into_result()?,
-                GpuBufferUsage::UNIFORM,
-                GpuBufferUpdate::Streamed,
-                16,
-                None,
-            )?,
+            page: None,
+            buffer: gpu::buffer(&mut device.encoder().into_result()?, GpuBufferUsage::UNIFORM, GpuMemory::Upload, 16, None)?,
             stage,
         })
     }
@@ -56,12 +53,19 @@ impl Params {
     }
     /// Update without invalidating a previously submitted frame.
     fn set(&mut self, device: &mut Window, data: [f32; 4]) -> Result<()> {
-        gpu::update(&mut device.encoder().into_result()?, &mut self.buffer, &gpu::floats(data))
+        self.page = Some(gpu::upload(&mut device.encoder().into_result()?, &mut self.buffer, &gpu::floats(data))?);
+        Ok(())
     }
     /// Bind within the lifetime of the current pipeline.
     fn bind(&self, device: &mut Device, view: &mut View) -> Result<()> {
         device
-            .bind_uniform_buffer(view.as_com_mut(), self.stage, 0, self.buffer.as_com_ref(), 0, 16)
+            .bind_uniform_buffer(
+                view.as_com_mut(),
+                self.stage,
+                0,
+                self.page.as_ref().ok_or(RENDER_E_STATE)?.as_com_ref(),
+                GpuBufferRange { offset: 0, byte_len: 16 },
+            )
             .into_result()?;
         Ok(())
     }

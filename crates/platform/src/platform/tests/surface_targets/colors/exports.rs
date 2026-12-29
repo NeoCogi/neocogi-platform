@@ -45,7 +45,7 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuText
             GpuBufferDesc {
                 byte_len: 23,
                 usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC,
-                update: GpuBufferUpdate::Device,
+                memory: GpuMemory::Device,
             },
             ComOption::None,
         )
@@ -58,10 +58,11 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuText
         .into_result()
         .unwrap();
     wait(device, &copy, NC_OK);
+    let page = device.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
     let packed = device
         .query_mut::<IRenderTransferAbi>()
         .unwrap()
-        .read_buffer_result(buffer.as_com_ref(), 0, 23)
+        .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 23 })
         .into_result()
         .unwrap();
     drop(buffer);
@@ -70,7 +71,7 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuText
         depth_or_layers: 2,
         mip_count: 2,
         usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
-        ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, format, GpuBufferUpdate::Device)
+        ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, format, GpuTextureUpdate::Device)
     };
     let mut texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let region = GpuTextureCopy {

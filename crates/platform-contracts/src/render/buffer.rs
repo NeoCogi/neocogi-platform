@@ -43,80 +43,154 @@ pub enum TypedGpuBufferDesc {
     },
 }
 impl TypedGpuBufferDesc {
-    /// Calculate the complete capacity without embedding a record layout in the allocation.
-    pub fn resolve<T: GpuElement>(self, update: GpuBufferUpdate) -> Result<GpuBufferDesc, NcStatus> {
+    /// Allocate space for independent appends. The final record needs no
+    /// extra gap. A packed array supplied at initialization is always dense.
+    pub fn resolve<T: GpuElement>(self, memory: GpuMemory, limits: &GpuLimits) -> Result<GpuBufferDesc, NcStatus> {
         element_layout::<T>()?;
-        let (count, usage) = match self {
-            Self::Vertex { element_count } => (element_count, GpuBufferUsage::VERTEX),
-            Self::Uniform { element_count } => (element_count, GpuBufferUsage::UNIFORM),
+        let (count, usage, alignment) = match self {
+            Self::Vertex { element_count } => (element_count, GpuBufferUsage::VERTEX, 4),
+            Self::Uniform { element_count } => (element_count, GpuBufferUsage::UNIFORM, u64::from(limits.uniform_alignment)),
         };
-        let byte_len = count.checked_mul(mem::size_of::<T>() as u64).ok_or(NC_E_OUT_OF_RANGE)?;
-        let desc = GpuBufferDesc { byte_len, usage, update };
+        if count == 0 || alignment == 0 || !matches!(memory, GpuMemory::Device | GpuMemory::Upload) {
+            return Err(NC_E_INVALID_ARG);
+        }
+        let stride = mem::size_of::<T>() as u64;
+        let spacing = if memory == GpuMemory::Upload {
+            stride.checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?
+        } else {
+            stride
+        };
+        let byte_len = (count - 1)
+            .checked_mul(spacing)
+            .and_then(|n| n.checked_add(stride))
+            .filter(|n| *n <= limits.max_buffer_bytes)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        let desc = GpuBufferDesc { byte_len, usage, memory };
         desc.checked_len()?;
         Ok(desc)
     }
+
+    /// Configured count, independent of native or inter-record padding.
+    fn count(self) -> u64 {
+        match self {
+            Self::Vertex { element_count } | Self::Uniform { element_count } => element_count,
+        }
+    }
 }
 
-impl<T: GpuElement> TypedGpuBuffer<T> {
-    /// Initializes immutable storage once from the exact supplied typed elements.
-    pub fn create_static(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc, values: &[T]) -> Result<Self, NcStatus> {
-        let desc = desc.resolve::<T>(GpuBufferUpdate::Static)?;
-        let len = values.len().checked_mul(mem::size_of::<T>()).ok_or(NC_E_OUT_OF_RANGE)?;
-        if desc.checked_len()? != len {
+/// Borrow one page together with a logical byte interval on that page.
+#[derive(Clone, Copy)]
+pub struct GpuBufferView<'a> {
+    /// Live registration, verified by the device on use.
+    pub page: ComRef<'a, IGpuBufferPageAbi>,
+    /// Byte offset and payload length, excluding hidden padding.
+    pub range: GpuBufferRange,
+}
+
+impl<'a> GpuBufferView<'a> {
+    /// Restrict vertex records to this append even if later appends have
+    /// extended the page. Coordinates on the wire are page-relative.
+    pub fn vertex_stream(&self, relative_offset: u64, stride: u32, element_count: u32) -> Result<super::geometry::GpuVertexStream<'a>, NcStatus> {
+        if stride == 0 || element_count == 0 {
             return Err(NC_E_INVALID_ARG);
         }
-        // SAFETY: GpuElement proves initialized exact GPU bytes, and multiplication
-        // above proves the native input range length without integer overflow.
-        let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), len) };
-        let mut encoded = Vec::new();
-        encoded.try_reserve_exact(bytes.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        encoded.extend_from_slice(bytes);
-        let source = Bytes::source(encoded);
-        let inner = encoder.create_buffer(desc, ComOption::Some(source.as_com_ref())).into_result()?;
-        TypedGpuBuffer::wrap(encoder, inner)
-    }
-
-    /// Reserves preserving fixed-capacity storage; no initial data source is created.
-    pub fn create_dynamic(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc) -> Result<Self, NcStatus> {
-        let inner = encoder
-            .create_buffer(desc.resolve::<T>(GpuBufferUpdate::Dynamic)?, ComOption::None)
-            .into_result()?;
-        TypedGpuBuffer::wrap(encoder, inner)
-    }
-
-    /// Reserves bounded replacement slots once; exhausted writes never grow storage.
-    pub fn create_streamed(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: TypedGpuBufferDesc) -> Result<Self, NcStatus> {
-        let inner = encoder
-            .create_buffer(desc.resolve::<T>(GpuBufferUpdate::Streamed)?, ComOption::None)
-            .into_result()?;
-        TypedGpuBuffer::wrap(encoder, inner)
+        let size = u64::from(stride) * u64::from(element_count);
+        self.range.offset.checked_add(self.range.byte_len).ok_or(NC_E_OUT_OF_RANGE)?;
+        relative_offset
+            .checked_add(size)
+            .filter(|end| *end <= self.range.byte_len)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        Ok(super::geometry::GpuVertexStream {
+            page: self.page,
+            offset: self.range.offset + relative_offset,
+            stride,
+            element_count,
+        })
     }
 }
 
-/// Sole ownership of one original driver-created buffer with local typed metadata.
-/// This Rust wrapper introduces no new resource identity and allocates no GPU storage.
+/// Sole owner of a registered linear allocation and its typed authoring layout.
 pub struct TypedGpuBuffer<T: GpuElement> {
-    /// The exact registered object is passed back to recording and import/preparation.
+    /// Device resource, lent exclusively during page selection.
     inner: ComBox<IGpuBufferAbi>,
-    /// Immutable metadata acquired once, before exposing the typed wrapper.
+    /// Descriptor authenticated during construction.
     info: GpuBufferDesc,
-    /// Exact logical element capacity, excluding any native allocation padding.
+    /// Exact initialized count or largest single typed append.
     count: u64,
-    /// Type ownership affects authoring only; no T value is stored in this wrapper.
+    /// No application elements are owned by this wrapper.
     element: PhantomData<T>,
 }
+
+/// One independent upload page. Dropping it relinquishes the writer,
+/// while captured draws continue to own their initialized spans.
+pub struct TypedUpload<T: GpuElement> {
+    /// Exclusive writer, borrowed as a reader by binding operations.
+    page: ComBox<IGpuBufferPageAbi>,
+    /// Limit for each typed input slice. Cumulative capacity is in bytes.
+    count: u64,
+    /// Preserves the allocation's element representation.
+    element: PhantomData<T>,
+}
+
+/// Reinterpret only initialized, GPU-packed, non-owning values.
+fn packed<T: GpuElement>(values: &[T]) -> &[u8] {
+    // SAFETY: GpuElement forbids uninitialized bytes including padding.
+    // The output borrows the same live contiguous storage at alignment one.
+    unsafe { slice::from_raw_parts(values.as_ptr().cast(), mem::size_of_val(values)) }
+}
+
 impl<T: GpuElement> TypedGpuBuffer<T> {
-    /// Wraps an existing driver result after checking that its bytes hold complete elements.
-    pub fn wrap(mut encoder: ComMut<'_, IRenderEncoderAbi>, inner: ComBox<IGpuBufferAbi>) -> Result<Self, NcStatus> {
-        element_layout::<T>()?;
-        let info = encoder.buffer_info(inner.as_com_ref()).into_result()?;
-        let bytes = info.checked_len()?;
-        if !bytes.is_multiple_of(mem::size_of::<T>()) {
+    /// Supply exactly the specified number of packed elements once.
+    pub fn create_initialized(mut encoder: ComMut<'_, IRenderEncoderAbi>, layout: TypedGpuBufferDesc, values: &[T]) -> Result<Self, NcStatus> {
+        let info = layout.resolve::<T>(GpuMemory::Device, &encoder.capabilities().into_result()?.limits().into_result()?)?;
+        if values.len() as u64 != layout.count() {
             return Err(NC_E_INVALID_ARG);
         }
-        let count = (bytes / mem::size_of::<T>()) as u64;
-        Ok(Self { inner, info, count, element: PhantomData })
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(mem::size_of_val(values)).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        bytes.extend_from_slice(packed(values));
+        let source = Bytes::source(bytes);
+        let inner = encoder.create_buffer(info, ComOption::Some(source.as_com_ref())).into_result()?;
+        Self::wrap(encoder, inner, layout)
     }
+
+    /// Reserve the fixed upload pages without initializing any ranges.
+    pub fn create_upload(mut encoder: ComMut<'_, IRenderEncoderAbi>, layout: TypedGpuBufferDesc) -> Result<Self, NcStatus> {
+        let info = layout.resolve::<T>(GpuMemory::Upload, &encoder.capabilities().into_result()?.limits().into_result()?)?;
+        let inner = encoder.create_buffer(info, ComOption::None).into_result()?;
+        Self::wrap(encoder, inner, layout)
+    }
+
+    /// Check the supplied logical count and layout against the exact registered shape.
+    pub fn wrap(mut encoder: ComMut<'_, IRenderEncoderAbi>, inner: ComBox<IGpuBufferAbi>, layout: TypedGpuBufferDesc) -> Result<Self, NcStatus> {
+        let info = encoder.buffer_info(inner.as_com_ref()).into_result()?;
+        let expected = layout.resolve::<T>(info.memory, &encoder.capabilities().into_result()?.limits().into_result()?)?;
+        if expected.byte_len != info.byte_len || expected.usage.bits != info.usage.bits {
+            return Err(NC_E_INVALID_ARG);
+        }
+        Ok(Self {
+            inner,
+            info,
+            count: layout.count(),
+            element: PhantomData,
+        })
+    }
+
+    /// Select an independent writer. The returned page can outlive this buffer.
+    pub fn acquire(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>) -> Result<TypedUpload<T>, NcStatus> {
+        let page = encoder.acquire_upload_page(self.inner.as_com_mut()).into_result()?;
+        Ok(TypedUpload {
+            page,
+            count: self.count,
+            element: PhantomData,
+        })
+    }
+
+    /// Pin initialized data from a Device allocation.
+    pub fn current(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>) -> Result<ComBox<IGpuBufferPageAbi>, NcStatus> {
+        encoder.current_buffer_page(self.as_gpu_buffer()).into_result()
+    }
+
     /// Borrows the original registered resource; this is not a wrapper COM projection.
     pub fn as_gpu_buffer(&self) -> ComRef<'_, IGpuBufferAbi> {
         self.inner.as_com_ref()
@@ -143,30 +217,34 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
         mem::size_of::<T>()
     }
 
-    /// Copies initialized elements synchronously; first is an element offset for
-    /// the linear allocation. No data is retained by COM.
-    pub fn upload(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, first: u64, values: &[T]) -> Result<(), NcStatus> {
-        let (offset, len) = element_range::<T>(first, values.len(), self.count)?;
-        // SAFETY: GpuElement proves initialized bytes and the checked multiplication
-        // covers the complete input slice. The upload borrows these bytes only for this call.
-        let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), len) };
-        encoder
-            .upload_buffer(self.inner.as_com_mut(), NcCopyFromBufferOffset::new(offset, bytes))
-            .into_result()
+    /// Serve a typed COM append through a checked projection of the same allocation.
+    pub fn append_elements(
+        &mut self,
+        mut encoder: ComMut<'_, IRenderEncoderAbi>,
+        page: ComMut<'_, IGpuBufferPageAbi>,
+        values: &[T],
+    ) -> Result<GpuBufferRange, NcStatus> {
+        encoder.check_buffer_page(self.as_gpu_buffer(), page.as_com_ref()).into_result()?;
+        append(encoder, page, self.count, values)
     }
 
-    /// Copies published CPU contents into caller-owned elements. This is not GPU
-    /// readback. The destination remains a valid T slice even if a provider fails;
-    /// callers should use its contents only after success.
-    pub fn read(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, first: u64, values: &mut [T]) -> Result<(), NcStatus> {
-        let (offset, len) = element_range::<T>(first, values.len(), self.count)?;
-        // SAFETY: GpuElement permits every resulting bit pattern, including a
-        // partially written result on failure. MaybeUninit<u8> has byte alignment;
-        // the exclusive caller borrow covers the whole checked output region.
+    /// Copy a whole number of initialized elements into the exact output.
+    pub fn read(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: GpuBufferView<'_>, values: &mut [T]) -> Result<(), NcStatus> {
+        let len = mem::size_of_val(values);
+        if !view.range.offset.is_multiple_of(mem::align_of::<T>() as u64)
+            || view.range.byte_len != len as u64
+            || values.is_empty()
+            || values.len() as u64 > self.count
+        {
+            return Err(NC_E_INVALID_ARG);
+        }
+        encoder.check_buffer_page(self.as_gpu_buffer(), view.page).into_result()?;
+        // SAFETY: all bit patterns are valid T, including after partial
+        // failure. The exclusive slice spans exactly len initialized bytes.
         let slots = unsafe { slice::from_raw_parts_mut(values.as_mut_ptr().cast::<mem::MaybeUninit<u8>>(), len) };
         let mut written = 0;
         encoder
-            .read_buffer(self.inner.as_com_ref(), NcOutput::from_slots(offset, slots, &mut written)?)
+            .read_page(view.page, view.range, NcOutput::from_slots(0, slots, &mut written)?)
             .into_result()?;
         if written != len {
             return Err(NC_E_INVALID_ARG);
@@ -175,18 +253,60 @@ impl<T: GpuElement> TypedGpuBuffer<T> {
     }
 }
 
-/// Checks element offsets and capacities before any foreign call or byte view.
-fn element_range<T: GpuElement>(first: u64, count: usize, capacity: u64) -> Result<(u64, usize), NcStatus> {
-    if first.checked_add(count as u64).filter(|end| *end <= capacity).is_none() {
+/// The device enforces the shared byte cursor across typed and raw appends.
+fn append<T: GpuElement>(
+    mut encoder: ComMut<'_, IRenderEncoderAbi>,
+    page: ComMut<'_, IGpuBufferPageAbi>,
+    count: u64,
+    values: &[T],
+) -> Result<GpuBufferRange, NcStatus> {
+    if values.len() as u64 > count {
         return Err(NC_E_OUT_OF_RANGE);
     }
-    let stride = mem::size_of::<T>();
-    let offset = first.checked_mul(stride as u64).ok_or(NC_E_OUT_OF_RANGE)?;
-    let len = count.checked_mul(stride).ok_or(NC_E_OUT_OF_RANGE)?;
-    Ok((offset, len))
+    // Raw appends share the same cursor. Never issue an append whose
+    // returned byte interval could not be read back as this element type.
+    let alignment = mem::align_of::<T>() as u64;
+    if alignment > 4 {
+        let info = encoder.page_info(page.as_com_ref()).into_result()?;
+        let quantum = if info.usage.contains(GpuBufferUsage::UNIFORM) {
+            u64::from(encoder.capabilities().into_result()?.limits().into_result()?.uniform_alignment)
+        } else {
+            4
+        };
+        if !info.sealed
+            && (quantum == 0
+                || !info
+                    .initialized
+                    .checked_next_multiple_of(quantum)
+                    .ok_or(NC_E_OUT_OF_RANGE)?
+                    .is_multiple_of(alignment))
+        {
+            return Err(NC_E_INVALID_ARG);
+        }
+    }
+    encoder.append_buffer(page, NcCopyFromBufferOffset::new(0, packed(values))).into_result()
 }
 
-/// Native GPU packing is deliberately narrower than arbitrary Rust/COM values.
+impl<T: GpuElement> TypedUpload<T> {
+    /// Append a packed slice and return its byte coordinates.
+    pub fn append(&mut self, encoder: ComMut<'_, IRenderEncoderAbi>, values: &[T]) -> Result<GpuBufferRange, NcStatus> {
+        append(encoder, self.page.as_com_mut(), self.count, values)
+    }
+    /// Pair an interval with this page. Binding validates its bounds.
+    pub fn view(&self, range: GpuBufferRange) -> GpuBufferView<'_> {
+        GpuBufferView { page: self.page.as_com_ref(), range }
+    }
+    /// Prevent further writes before the first consuming submission.
+    pub fn seal(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>) -> Result<(), NcStatus> {
+        encoder.seal_upload_page(self.page.as_com_mut()).into_result()
+    }
+    /// Transfer this page to a typed COM caller.
+    pub fn into_page(self) -> ComBox<IGpuBufferPageAbi> {
+        self.page
+    }
+}
+
+/// Validate the scalar representation before creating byte views.
 fn element_layout<T: GpuElement>() -> Result<(), NcStatus> {
     if !cfg!(target_endian = "little") || mem::size_of::<T>() == 0 {
         return Err(NC_E_INVALID_ARG);

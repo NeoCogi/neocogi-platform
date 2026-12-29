@@ -115,7 +115,7 @@ fn grove() -> Vec<u8> {
 fn grove_geometry(encoder: &mut Encoder<'_>) -> Result<Geometry> {
     let data = grove();
     let count = (data.len() / STRIDE as usize) as u32;
-    let vertices = gpu::buffer(encoder, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
+    let vertices = gpu::buffer(encoder, GpuBufferUsage::VERTEX, GpuMemory::Device, data.len(), Some(data))?;
     gpu::geometry(encoder, &vertices, STRIDE, None, Default::default(), GpuDrawRange { first: 0, count })
 }
 

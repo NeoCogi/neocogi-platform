@@ -113,7 +113,7 @@ pub(crate) struct Glitter {
     /// Four indexed corners repeated per particle.
     quad: Geometry,
     /// Random initial angle, radius, brightness and phase.
-    orbits: Buffer,
+    orbits: Page,
     /// Time, brightness, occlusion mode and viewport aspect ratio.
     clock: Params,
     /// Filtering softens transitions at the limb.
@@ -133,15 +133,16 @@ impl Glitter {
         let orbits = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
-            GpuBufferUpdate::Static,
+            GpuMemory::Device,
             data.len(),
             Some(data),
         )?;
+        let orbits = d.encoder().into_result()?.current_buffer_page(orbits.as_com_ref()).into_result()?;
         let data = gpu::floats([-1., -1., 1., -1., -1., 1., 1., 1.]);
         let corners = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
-            GpuBufferUpdate::Static,
+            GpuMemory::Device,
             data.len(),
             Some(data),
         )?;

@@ -544,7 +544,7 @@ fn buffer_publication_requires_live_storage() {
     let desc = GpuBufferDesc {
         byte_len: 4,
         usage: GpuBufferUsage::VERTEX,
-        update: GpuBufferUpdate::Static,
+        memory: GpuMemory::Device,
     };
     assert!(matches!(
         device.create_buffer(desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
@@ -557,17 +557,11 @@ fn buffer_publication_requires_live_storage() {
     ));
     assert_eq!(headers.get(), 2, "known loss stops before calling the source");
     assert!(matches!(
-        device.create_buffer(GpuBufferDesc { update: GpuBufferUpdate::Dynamic, ..desc }, neocogi_com_sdk::ComOption::None),
+        device.create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
-        device.create_buffer(
-            GpuBufferDesc {
-                update: GpuBufferUpdate::Streamed,
-                ..desc
-            },
-            neocogi_com_sdk::ComOption::None
-        ),
+        device.create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
@@ -575,7 +569,7 @@ fn buffer_publication_requires_live_storage() {
             GpuBufferDesc {
                 byte_len: 0,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Dynamic
+                memory: GpuMemory::Upload
             },
             neocogi_com_sdk::ComOption::None
         ),
@@ -604,10 +598,10 @@ async fn browser_texture_refresh(
     use web_sys::WebGl2RenderingContext as WebGl;
     // SAFETY: this private test buffer belongs to the live context and is deleted after all cases.
     let unpack = unsafe { gl.create_buffer().unwrap() };
-    for update in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
+    for update in [GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed] {
         let desc = GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, update);
         let mut buffer = gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
-        let slots = if update == GpuBufferUpdate::Dynamic { 2 } else { 3 };
+        let slots = if update == GpuTextureUpdate::Dynamic { 2 } else { 3 };
         let mut names = Vec::new();
         let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
@@ -744,7 +738,7 @@ async fn canonical_browser_derivatives() {
     });
     // Strict WebGL validates the complete native std140 block, unlike lenient native drivers.
     // Exercise the real compiler, COM buffer/pipeline/recording and actual renderer path.
-    for update in [GpuBufferUpdate::Static, GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
+    for update in [GpuMemory::Device, GpuMemory::Upload] {
         for members in 1..=8 {
             for offset in [0, 256] {
                 let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, update);
@@ -888,7 +882,7 @@ async fn canonical_browser_derivatives() {
     }
     let mut image = gpu
         .create_texture(
-            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic),
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()

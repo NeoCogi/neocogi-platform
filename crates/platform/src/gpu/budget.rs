@@ -11,6 +11,8 @@ pub(crate) struct Account {
     resources: Cell<u32>,
     /// Admitted immutable versions, including retained old versions.
     bytes: Cell<u64>,
+    /// CPU, native and staging linear backing, independent of logical capacity.
+    linear: Cell<u64>,
     /// Logical results, including each replay of the same block.
     queries: Cell<u32>,
     /// Reserved capture capacities, including all occurrences still in flight.
@@ -28,6 +30,7 @@ impl Account {
     pub(crate) fn validate(limits: RenderBudget) -> Result<(), NcStatus> {
         if limits.resources == 0
             || limits.resources > 65_536
+            || limits.linear_backing_bytes == 0
             || limits.live_bytes == 0
             || limits.live_bytes > 1024 * 1024 * 1024
             || limits.pending_bytes == 0
@@ -65,6 +68,7 @@ impl Account {
             limits,
             resources: Cell::new(0),
             bytes: Cell::new(0),
+            linear: Cell::new(0),
             transfers: Cell::new(0),
             queries: Cell::new(0),
             feedback: Cell::new(0),
@@ -136,7 +140,45 @@ impl Account {
             .filter(|n| *n <= self.limits.live_bytes)
             .ok_or(NC_E_OUT_OF_RANGE)?;
         self.bytes.set(next);
-        Ok(ByteCharge { account: self.clone(), count })
+        Ok(ByteCharge { account: self.clone(), count, linear: 0 })
+    }
+
+    /// Both caps must admit an allocation before any physical storage exists.
+    pub(crate) fn backing(self: &Rc<Self>, logical: usize, physical: usize) -> Result<ByteCharge, NcStatus> {
+        let linear = u64::try_from(physical).map_err(|_| NC_E_OUT_OF_RANGE)?;
+        let total = self
+            .linear
+            .get()
+            .checked_add(linear)
+            .filter(|n| *n <= self.limits.linear_backing_bytes)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        let mut charge = self.bytes(logical)?;
+        self.linear.set(total);
+        charge.linear = linear;
+        Ok(charge)
+    }
+
+    /// Reserve canonical CPU data, native storage and wgpu upload staging.
+    /// wgpu-core may stage an immutable mapped-at-creation buffer internally.
+    /// Reserve that padded capacity conservatively through native retirement.
+    pub(crate) fn linear(self: &Rc<Self>, len: usize, uniform: bool, _reusable: bool) -> Result<Rc<ByteCharge>, NcStatus> {
+        let align = if cfg!(feature = "vulkan") || (cfg!(any(feature = "glow", feature = "webgl")) && uniform) {
+            16
+        } else if cfg!(feature = "wgpu") {
+            4
+        } else {
+            1
+        };
+        let native = len.checked_next_multiple_of(align).ok_or(NC_E_OUT_OF_RANGE)?;
+        let copies = if cfg!(feature = "wgpu") { 2 } else { 1 };
+        let physical = native.checked_mul(copies).and_then(|n| n.checked_add(len)).ok_or(NC_E_OUT_OF_RANGE)?;
+        Ok(Rc::new(self.backing(len, physical)?))
+    }
+
+    /// Physical charges remain live through native retirement.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn linear_bytes(&self) -> u64 {
+        self.linear.get()
     }
 
     /// Count public resource charges without acquiring another registration.
@@ -242,6 +284,8 @@ impl Drop for ResourceCharge {
 pub(crate) struct ByteCharge {
     /// The counters keep neither the device nor the UI tree alive.
     account: Rc<Account>,
+    /// Physical bytes when this is a linear allocation.
+    linear: u64,
     /// Exact logical version charge.
     count: u64,
 }
@@ -249,7 +293,7 @@ impl ByteCharge {
     /// Charge an independent derived allocation to the original account.
     #[cfg(any(feature = "glow", feature = "webgl"))]
     pub(crate) fn additional(&self, size: usize) -> Result<Self, NcStatus> {
-        self.account.bytes(size)
+        self.account.backing(size, size)
     }
     /// Release unused capacity without transferring ownership or allocating.
     pub(crate) fn shrink(&mut self, count: usize) -> Result<(), NcStatus> {
@@ -266,6 +310,7 @@ impl Drop for ByteCharge {
     /// Release these bytes when the last owner drops the version.
     fn drop(&mut self) {
         self.account.bytes.set(self.account.bytes.get() - self.count);
+        self.account.linear.set(self.account.linear.get() - self.linear);
     }
 }
 

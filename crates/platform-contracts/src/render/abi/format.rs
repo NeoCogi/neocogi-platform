@@ -339,7 +339,7 @@ impl GpuTextureDesc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::abi::{GpuBufferUpdate, GpuTextureUsage};
+    use crate::render::abi::{GpuTextureUpdate, GpuTextureUsage};
     use GpuTextureDimension as D;
     use GpuTextureFormat as F;
 
@@ -354,7 +354,7 @@ mod tests {
             mip_count: levels,
             format,
             usage: GpuTextureUsage::SAMPLED,
-            update: GpuBufferUpdate::Static,
+            update: GpuTextureUpdate::Static,
         }
     }
 

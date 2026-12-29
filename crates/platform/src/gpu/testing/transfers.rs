@@ -1,6 +1,6 @@
 //! Retain three different pitched readbacks while rotating the same texture.
 use crate::gpu::abi::*;
-use neocogi_com_sdk::{ComBox, ComOption, NcCopyFromBufferOffset, NcOutputBuffer, NC_OK};
+use neocogi_com_sdk::{ComBox, ComOption, NcOutputBuffer, NC_OK};
 
 /// Queue positions for one revision. The handles outlive their resources.
 pub(crate) struct Revision {
@@ -34,13 +34,13 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
         dimension: GpuTextureDimension::D2Array,
         depth_or_layers: 2,
         usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
-        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::R8Unorm, GpuBufferUpdate::Device)
+        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Device)
     };
     let mut image = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let buffer = GpuBufferDesc {
         usage: GpuBufferUsage::COPY_SRC,
         byte_len: 8,
-        update: GpuBufferUpdate::Streamed,
+        memory: GpuMemory::Upload,
     };
     let mut src = device.create_buffer(buffer, ComOption::None).into_result().unwrap();
     let region = GpuTextureRegion {
@@ -60,10 +60,7 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
         let copy = first.map(|x| {
             let input = [71, x, 72, x + 1, 73, x + 2, 74, x + 3];
             expected = [0, x, 0, x + 1, 0, x + 2, 0, x + 3];
-            device
-                .upload_buffer(src.as_com_mut(), NcCopyFromBufferOffset::new(0, &input))
-                .into_result()
-                .unwrap();
+            let src = super::upload_page(device, src.as_com_mut(), &input).unwrap();
             let copy = device
                 .query_mut::<IRenderTransferAbi>()
                 .unwrap()

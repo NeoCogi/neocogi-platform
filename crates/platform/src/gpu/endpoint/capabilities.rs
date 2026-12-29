@@ -22,7 +22,7 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         uniform_blocks_per_stage: bindings.uniforms,
         total_bindings: 2 * bindings.total(),
         uniform_bytes: 16 * 1024,
-        uniform_alignment: 256,
+        uniform_alignment: crate::gpu::UNIFORM_ALIGNMENT,
         // A 1-pixel high RGBA8 image must still fit the allocation policy.
         max_2d: max_2d.min((MAX_IMAGE_BYTES / 4) as u32),
         max_cube: 0,
@@ -269,7 +269,21 @@ impl IGpuCapabilities for Capabilities {
         ComResult::Ok(self.limits)
     }
 
+    fn upload_path(&self) -> ComResult<GpuUploadPath, NcStatus> {
+        ComResult::Ok(if cfg!(feature = "vulkan") {
+            GpuUploadPath::VulkanMapped
+        } else if cfg!(feature = "wgpu") {
+            GpuUploadPath::WgpuStaging
+        } else if cfg!(feature = "webgl") {
+            GpuUploadPath::WebGlSubData
+        } else {
+            GpuUploadPath::GlesMapRange
+        })
+    }
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
+        if feature == GpuFeature::BufferAppend && cfg!(any(feature = "glow", feature = "vulkan")) {
+            return ComResult::Ok(GpuSupport::Native);
+        }
         // Vulkan samples through the view's native component mapping.
         // Text backends apply the same selection in the shader.
         if feature == GpuFeature::TextureSwizzle {
@@ -277,7 +291,7 @@ impl IGpuCapabilities for Capabilities {
         }
         if matches!(
             feature,
-            GpuFeature::BufferMapping | GpuFeature::BufferCopy | GpuFeature::TextureCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray
+            GpuFeature::BufferAppend | GpuFeature::BufferCopy | GpuFeature::TextureCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray
         ) {
             return ComResult::Ok(GpuSupport::Emulated);
         }
@@ -352,7 +366,7 @@ impl IGpuCapabilities for Capabilities {
             return ComResult::Ok(GpuSupport::Native);
         }
         // Keep malformed integer tags distinct from recognized but unavailable requests.
-        if feature.0 > GpuFeature::BufferMapping.0 {
+        if feature.0 > GpuFeature::BufferAppend.0 {
             return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG);
         }
         ComResult::Ok(GpuSupport::Unsupported)
@@ -382,7 +396,10 @@ impl IGpuCapabilities for Capabilities {
             // Copies use the charged staging path in both directions.
             // The least direct requested use determines the result.
 
-            if desc.update == GpuBufferUpdate::Device || desc.usage.contains(GpuBufferUsage::COPY_SRC) {
+            if (desc.memory == GpuMemory::Upload && cfg!(any(feature = "wgpu", feature = "webgl")))
+                || desc.usage.contains(GpuBufferUsage::COPY_DST)
+                || desc.usage.contains(GpuBufferUsage::COPY_SRC)
+            {
                 return Ok(GpuSupport::Emulated);
             }
             Ok(GpuSupport::Native)
@@ -403,7 +420,7 @@ impl IGpuCapabilities for Capabilities {
                 Err(err) => ComResult::Err(err),
             };
         }
-        let supplied = desc.update == GpuBufferUpdate::Static;
+        let supplied = desc.update == GpuTextureUpdate::Static;
         match crate::gpu::resource::texture_bytes(desc, supplied) {
             Ok(bytes)
                 if self.sampled_formats.supports(desc)

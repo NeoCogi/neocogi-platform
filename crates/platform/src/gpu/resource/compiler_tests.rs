@@ -39,7 +39,7 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
             GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()),
         )

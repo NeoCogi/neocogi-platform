@@ -117,14 +117,15 @@ impl Print {
         let buffer = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::COPY_SRC,
-            GpuBufferUpdate::Static,
+            GpuMemory::Device,
             data.len(),
             Some(data),
         )?;
+        let buffer = d.encoder().into_result()?.current_buffer_page(buffer.as_com_ref()).into_result()?;
         let texture = GpuTextureDesc {
             mip_count: 5,
             usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
-            ..GpuTextureDesc::sampled_2d(SIZE, RGBA, GpuBufferUpdate::Device)
+            ..GpuTextureDesc::sampled_2d(SIZE, RGBA, GpuTextureUpdate::Device)
         };
         let mut ink = gpu::texture(&mut d.encoder().into_result()?, texture, None)?;
         let layout = GpuImageLayout {

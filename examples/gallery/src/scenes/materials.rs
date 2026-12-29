@@ -98,7 +98,7 @@ impl Materials {
                 depth_or_layers,
                 mip_count,
                 format: GpuTextureFormat::Rgba8Unorm,
-                update: GpuBufferUpdate::Static,
+                update: GpuTextureUpdate::Static,
                 usage: GpuTextureUsage::SAMPLED,
             };
             let mut view = desc.view();

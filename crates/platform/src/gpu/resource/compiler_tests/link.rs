@@ -255,7 +255,7 @@ fn linked_copy_needs_exact_temporary_headroom() {
             GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
         )

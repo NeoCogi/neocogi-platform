@@ -34,7 +34,7 @@ native driver, the sole public identity, the extent observer and the
 [submission queue](../../crates/platform/src/gpu/endpoint/completion.rs). [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
 [ResourceManager](../../crates/platform/src/gpu/resource.rs) holds typed tables
-for buffers, mappings, shared vertex storage, geometry, shaders,
+for buffers, pages, open page writers, geometry, shaders,
 samplers, pipelines, surfaces and recording handles. Device methods have
 exclusive access to the renderer and its resources.
 
@@ -70,8 +70,8 @@ artifacts independently of public shader owners. Weak expiry is not a callback
 or proof of GPU completion. Retirement releases only storage whose actual owners
 and completion requirements are satisfied.
 
-Static buffer creation requires an exact `&IGpuDataSource`. Dynamic and
-streamed creation accept an optional source of the same exact length. Ordinary
+Read-only Device buffers require an exact `&IGpuDataSource`.
+All other linear allocations reject initial data. Ordinary
 immutable image creation through `IRenderDevice::create_image` accepts `InitialGpuData<'_>`.
 Pass `InitialGpuData::None` to initialize zero pixels or
 `InitialGpuData::Some(source.as_com_ref())` to supply exactly the image bytes.
@@ -105,25 +105,26 @@ returns `IGpuBuffer` for a linear byte range. `create_texture` returns
 `texture_info` methods return the creation descriptors. Use `create_image`
 on the device for an ordinary immutable `ITexture`.
 
-`GpuBufferDesc { byte_len, usage, update }` permits several simultaneous
-uses, such as `GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM`. The driver
-allocates one storage version with both native binding flags. Empty and
-unknown masks are invalid. A copy destination or transform feedback
-destination requires `Device` updates. Providers support both buffer
-and texture copy destinations. Check [transform feedback](#transform-feedback)
-before requesting a `TRANSFORM_FEEDBACK` destination. Index data belongs to geometry.
+`GpuBufferDesc { byte_len, usage, memory }` fixes the capacity (1 byte to
+64 MiB), legal operations and data flow for the lifetime of the buffer.
+Combine `GpuBufferUsage` bits to describe simultaneous roles. Empty and
+unknown masks are invalid. The application never allocates a standalone
+index buffer. Check [transform feedback](#transform-feedback) before
+requesting `TRANSFORM_FEEDBACK`.
 
-The linear capacity must be positive and at most 64 MiB. At geometry
-creation and instance binding, `GpuVertexStreamInfo` supplies a byte offset,
-byte stride and record count. Require a positive stride no larger than
-`limits.max_stride`, a positive record count and a checked
-`offset + stride * element_count <= byte_len`. Include the final record's
-padding. Each binding can describe a different region and record size.
-The pipeline supplies attribute layout and must agree with that stream's
-stride. Unbound slots use `GpuVertexStreamInfo::EMPTY`.
+| `GpuMemory` | Allowed usage | At creation | Reserved versions |
+|---|---|---|---|
+| Device | Any nonempty combination of VERTEX, UNIFORM, COPY_SRC | Exactly `byte_len` bytes | One immutable |
+| Device | COPY_DST or TRANSFORM_FEEDBACK plus any of the above | Zeroes | Three writable by ordered operations |
+| Upload | Any nonempty combination of VERTEX, UNIFORM, COPY_SRC | Empty | Three append pages |
+| Readback | COPY_DST alone | Zeroes | Three ordered destinations |
 
-Static resources require exact initial contents. Dynamic and streamed
-resources accept an optional exact source and otherwise start at zero.
+`GpuVertexStreamInfo` supplies the byte offset, byte stride and record
+count for a geometry or instance binding. Stride must be positive and at
+most `limits.max_stride`. Count must be positive. Check
+`offset + stride * element_count <= initialized` with checked arithmetic,
+including padding of the final record. Pipelines define attribute layout
+and must agree with stream stride. Unbound slots use `GpuVertexStreamInfo::EMPTY`.
 
 Resource handles select typed registrations on one device. Physical ownership,
 usage and update mode determine which operations are available. Lending the
@@ -144,55 +145,38 @@ for every linear slot, including geometry-owned index slots. A native failure
 returns `RENDER_E_BACKEND`. No partial handle escapes. Creation drains released
 allocations to refund their charges without waiting for outstanding draws.
 
-`GpuBufferUpdate` controls who writes a resource and how updates preserve data.
-Buffer capacity is immutable. Creating a CPU-writable linear buffer reserves its
-entire fixed capacity against the device's live byte limit before reading any
-provider input. A limit violation returns `NC_E_OUT_OF_RANGE`.
+### Linear pages and storage costs
 
-| Linear buffer policy | Logical bytes charged at creation for length N | Update behavior |
-| --- | --- | --- |
-| Static | N | One read-only version |
-| Dynamic | 4N | One editable CPU shadow and three fixed capture slots |
-| Streamed | 3N | Three replacement slots, with omitted bytes initialized to zero |
+An `IGpuBuffer` describes the allocation. Its registered `IGpuBufferPage`
+selects one particular generation. Keep the page alive for repeated binds.
+A page can outlive its buffer. Geometry and recorded draws keep their
+own references. A driver may reuse a slot only after the last capture,
+prepared block, submission and native access have retired. When every
+slot is pinned, acquisition returns `RENDER_E_BUSY`. Release unused owners
+and run host maintenance before retrying. Neither draws nor appends poll
+for completion or allocate another slot.
 
-Dynamic uploads and map commits patch the shadow. CPU reads and subsequent
-maps see that revision immediately. Each capture slot tracks the union of
-changes since its last use. A draw or ordered source transfer freezes the
-latest bytes into one idle slot. Repeated consumers of that revision share
-it. Multiple edits before capture use no extra slots. If all three older
-versions remain in use, a new capture returns `RENDER_E_BUSY`. The latest
-CPU edits remain available for retry. A draw failure follows the usual view
-rejection rules. Complete or release older work and record a fresh view.
+Use `acquire_upload_page` to open an idle Upload generation. It begins
+empty even if the previous generation was full. For Device and Readback
+use `current_buffer_page` to capture the selected generation. Every handle
+counts against `resources`. `page_info` distinguishes initialized bytes
+from capacity. `check_buffer_page` verifies the parent and device.
 
-The slot count allows two queued frames and one writer. It imposes no
-per-frame write limit. Each retained slot keeps its own byte charge after
-the public owner expires. Device-authored copies follow the separate
-transaction rules below. Dynamic textures retain the existing lazy spare
-policy. Geometry owns its own validated index storage.
+The `live_bytes` budget includes each slot's capacity. The separate
+`linear_backing_bytes` budget limits the sum of requested CPU and native
+storage including padding and staging. This is a reservation model.
+Driver-private allocation overhead and actual residency can differ.
+Vulkan reserves a 16-byte rounded native allocation. GL rounds uniform
+buffers to 16 bytes. wgpu rounds to four and budgets an additional
+padded staging allocation even for immutable creation mappings.
+Conversions that depend on the pipeline or draw, such as expanded vertex
+formats, have independent bounded charges. They never increase page capacity.
 
-Every version has a device-local storage ID and a revision. Successful
-nonempty writes advance the revision exactly once, even if the native
-allocation is reused. An exhausted counter rejects the write before mutation.
-Captured versions keep their exact bytes and charges. A slot's charge covers
-its CPU data and native counterpart together. These are device charges.
-Resident RAM and GPU memory can differ.
-
-Vulkan initializes its mapped allocations at creation. GLES, WebGL and wgpu
-reserve storage immediately and upload all bytes before the first native
-read. This leaves every reserved slot writable until it is actually used.
-After initialization, each backend refreshes an idle slot in place. A Dynamic
-linear slot accumulates one enclosing byte range until native preparation
-succeeds, even if earlier recordings were abandoned. wgpu extends the range to
-four-byte boundaries using adjacent bytes from the same snapshot and zeros
-only past the logical end. Streamed replacements and validated index updates
-refresh the complete slot. No upload or map commit scans the device's resource
-tables to find space. Backend transfer scratch and temporary converted inputs
-have separate lifetimes.
-
-`encoder.upload_buffer(buffer, data)` copies linear bytes synchronously at
-the slice argument's byte offset. `encoder.read_buffer(buffer, output)` fills
-exactly the requested capacity at the output's byte offset. It reads the
-current CPU-authored contents. Imported images expose no linear interface.
+`GpuTextureUpdate` still controls image updates. Static textures require
+exact initial data. Dynamic and Streamed textures permit optional exact
+data and otherwise start at zero. Dynamic preserves untouched texels,
+Streamed replaces contents, and Device receives ordered writes. These
+policies apply only to textures.
 
 ### Texture sizes and transfer layout
 
@@ -431,7 +415,7 @@ let desc = GpuTextureDesc {
     ..GpuTextureDesc::sampled_2d(
         Size { width: 5, height: 3 },
         GpuTextureFormat::Rgba8Unorm,
-        GpuBufferUpdate::Dynamic,
+        GpuTextureUpdate::Dynamic,
     )
 };
 let mut pixels = vec![0; desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize];
@@ -518,83 +502,52 @@ still select minification and always round to level zero. For mipmapped
 sampling they clamp to [0, 32], covering every representable mip.
 An explicit shader LOD selects the filter even on a single-level texture.
 
-Rust byte-oriented calls use
-`encoder.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(byte_offset, &data))` and
-`encoder.read_buffer(buffer.as_com_ref(), output.output(byte_offset, byte_count))` with a reusable
-`NcOutputBuffer<u8>`. The offset selects resource bytes; it is independent of
-indices in the supplied source/destination slice. The authoritative interface is
-[gpu.ncidl](../../crates/platform-contracts/schemas/neocogi/renderer/gpu.ncidl).
+## Appending and reading linear bytes
 
-All offset/length arithmetic is checked before mutation or output. Empty transfers
-at capacity are valid; empty uploads are no-ops and do not need an idle slot.
-Static buffers reject uploads, including empty
-ones. A nonempty streamed write or a new dynamic capture requires an
-eligible slot without recorded, prepared or submitted owners. A write
-to the dynamic shadow can proceed while all slots are in use.
-Rust weak snapshot observers also exclude reuse
-because they can upgrade to readers. Weak driver bindings alone allow slot
-reuse. Busy returns immediately, leaves every published byte unchanged and keeps
-recording/reads available. Host maintenance releases completed native owners before
-a retry. These direct transfers complete synchronously.
-
-Native GLES3 maps idle linear ranges. WebGL2 uses `bufferSubData`.
-Both use `TexSubImage` for texture refreshes. WGPU initializes read-only
-buffers through their creation mapping. Each reusable slot reserves a
-separate mapped staging buffer. The executor unmaps it, encodes the copy
-before its consumers and requests a write remap on submission. A slot stays
-busy through both queue completion and successful remapping. A remap error
-makes the device unavailable. Vulkan refreshes persistent mapped buffers or copies reusable staging
-into the same image. Native transfers remain fallible preparation work. CPU upload
-success publishes the CPU contents; native preparation may subsequently fail.
-No caller pointer, reference or output destination survives a transfer call.
-
-## Transactional CPU mappings
-
-A borrowed `IRenderEncoder` can map local buffers directly. Mapping never
-requires access to a host queue or the device owner.
-`GpuFeature::BufferMapping` reports `Emulated`.
+Append the data needed by several draws to the same page. Pass the
+returned range unchanged when binding. For example, two 64-byte matrices
+on one UNIFORM page need at least 320 bytes.
 
 ```rust
-let mut encoder = device.query_mut::<IRenderEncoderAbi>()?;
-let info = GpuMapInfo {
-    offset: 16,
-    byte_len: 8,
-    mode: GpuMapMode::Write,
-    invalidate: GpuInvalidate::Preserve,
-    explicit_flush: true,
-    unsynchronized: true,
-};
-let mut map = encoder.begin_map(buffer.as_com_mut(), info).into_result()?;
-encoder.write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(2, &[4, 5, 6])).into_result()?;
-encoder.flush_map(map.as_com_mut(), 2, 2).into_result()?;
-encoder.end_map(map.as_com_mut()).into_result()?;
+let mut page = encoder.acquire_upload_page(buffer.as_com_mut()).into_result()?;
+for matrix in [&first_matrix_bytes, &second_matrix_bytes] {
+    let range = encoder.append_buffer(
+        page.as_com_mut(), NcCopyFromBufferOffset::new(0, matrix),
+    ).into_result()?;
+    encoder.bind_uniform_buffer(
+        view.as_com_mut(), GpuShaderStage::Vertex, 0, page.as_com_ref(), range,
+    ).into_result()?;
+    encoder.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result()?;
+}
+encoder.seal_upload_page(page.as_com_mut()).into_result()?;
 ```
 
-The example commits `4` and `5` at absolute offsets 18 and 19. Offset 20
-keeps its old value for a dynamic buffer. Each flush snapshots its interval
-at that instant. Later overlapping flushes win. All map calls use byte
-offsets relative to the initial interval, whose length must be positive.
+An append takes a nonempty slice at input offset zero. The device aligns
+the start to 256 bytes for any UNIFORM use, otherwise four bytes. Gaps
+are zero and part of the readable prefix. Failure leaves the cursor and
+old draws unchanged. The page and its range identify the data together.
+A range by itself cannot identify which page supplied it.
 
-| Mode | Permitted access |
-|---|---|
-| `Read` | Read CPU-authored linear bytes, including static data |
-| `Write` | Stage edits in isolated memory. May invalidate, explicitly flush or request unsynchronized staging |
-| `ReadWrite` | Read the original bytes and observe staged edits. Requires synchronized preserving access and implicit commit |
+Recording a draw freezes the selected interval, leaving the tail available.
+Sealing closes the whole page. Preparation seals referenced pages before
+native reads, even when conversion produced separate physical vertices.
+Append after seal returns `RENDER_E_STATE`. Aborting a recording does
+not undo successful resource edits. A live page or a replayable block
+can pin a slot indefinitely.
 
-Writable modes require a mappable update mode. Invalidation initializes
-the selected range or the whole candidate to zero. A streamed write clears
-omitted bytes on the first nonempty implicit edit or explicit flush. Scratch
-is charged against live bytes for the interval, twice for explicit flush.
-The device keeps up to 1,024 mapping registrations including expired handles
-retained by the caller.
+`read_page(page, range, output)` reads exactly one nonempty initialized
+interval of an Upload or immutable Device page. Give the output offset
+zero and the exact range length. GPU destinations require ordered reads.
+See [gpu.ncidl](../../crates/platform-contracts/schemas/neocogi/renderer/gpu.ncidl).
 
-While mapped, direct access, new bindings and draws through existing bindings
-or geometry return `RENDER_E_BUSY`. Previous captures remain immutable.
-`end_map` publishes at most one revision and expires the map even if
-admission fails. `cancel_map`, or dropping either owner
-abandons pending edits. Maintenance and subsequent resource allocation
-reclaim abandoned scratch. A second end or cancel returns `RENDER_E_EXPIRED`.
-Foreign handles return `RENDER_E_OWNER`.
+`GpuFeature::BufferAppend` and the upload path describe backend support.
+Native GLES3 maps idle linear ranges and checks unmap success. WebGL2
+uses `bufferSubData`. Vulkan writes persistently mapped storage and flushes
+noncoherent intervals. wgpu uses mapped creation for immutable buffers
+and separate MAP_WRITE staging for reusable slots. A reusable slot stays
+busy until the copy retires and staging remaps successfully. CPU append
+success does not guarantee native preparation will succeed. No pointer
+to mapped memory crosses the ABI.
 
 ## Ordered buffer transfers
 
@@ -602,24 +555,19 @@ The host queries `IRenderTransfer` and `IRenderCompletion` on the same
 exclusive device. Check `GpuFeature::BufferCopy` first. The provider
 reports `Emulated` for linear transfers. Its exact
 staging data covers every supported writer, including earlier copies.
-Destination preparation uses a new native allocation and upload before
-issuing an ordered queue fence. This path can copy unaligned bytes on
-all three native drivers. It does a full destination upload even for
-a small patch. It makes no claim of native GPU-to-GPU copy speed.
-
-Choose a positive `transfer_bytes` limit when opening the device.
-Transfers require an idle recorder. A foreign handle or active mapping
-rejects the operation. Copy sources need `COPY_SRC`.
-Use `COPY_DST` and `GpuBufferUpdate::Device` for destinations. Device
-buffers start at zero, take no initial source and deny all direct CPU
-reads, uploads and mappings. They can also supply vertex and uniform
-data when their usage includes those bits.
+Destination preparation writes a preallocated idle version before issuing
+an ordered fence. Byte ranges may be unaligned. A small patch can require
+a full destination upload. Choose a positive `transfer_bytes` limit.
+Transfers require an idle recorder and same-device operands. Copies take
+a COPY_SRC page and a COPY_DST allocation. Readback pages additionally
+allow `read_buffer_result` without COPY_SRC. No writable destination
+permits direct CPU reads.
 
 | Host method | Required byte ranges |
 |---|---|
 | `copy_buffer_result(src, dst, region)` | Distinct objects, positive length and both checked ends in bounds |
 | `copy_within_buffer_result(buffer, region)` | One exclusive root and disjoint ranges, including adjacent ranges |
-| `read_buffer_result(src, offset, byte_len)` | A positive bounded interval in the submitted revision |
+| `read_buffer_result(src, range)` | A positive bounded interval in the submitted page |
 | `IRenderCompletion::readback(work, output)` | A completed read, with output offset relative to the result |
 
 For example, issue a copy from bytes 4 through 6 into bytes 1 through 3,
@@ -628,7 +576,7 @@ then keep the submission until its final status is known.
 ```rust
 let region = GpuBufferCopy { src_offset: 4, dst_offset: 1, byte_len: 3 };
 let work = device.query_mut::<IRenderTransferAbi>()?
-    .copy_buffer_result(src.as_com_ref(), dst.as_com_mut(), region)
+    .copy_buffer_result(src_page.as_com_ref(), dst.as_com_mut(), region)
     .into_result()?;
 check_outcome(&work, "copy buffer")?;
 let state = device.query_mut::<IRenderCompletionAbi>()?
@@ -638,9 +586,9 @@ let state = device.query_mut::<IRenderCompletionAbi>()?
 The device pays for every retained version and readback under `live_bytes`.
 It also pays for the requested interval under `transfer_bytes` until copy
 completion or release of a retired readback. A device buffer reserves
-three slots. Two weak references to byte receipts track older allocations
-without keeping them alive. The driver drains retired storage before
-admission and resolves the destination again for installation. Each copy
+three slots. Captured versions and native owners prevent reuse.
+The driver drains retired storage before admission and checks the
+destination again for installation. Each copy
 retains the old revision and prepares a complete replacement with untouched
 bytes preserved. Pinned slots return `RENDER_E_BUSY` when the ring is
 full. A quota failure returns `NC_E_OUT_OF_RANGE`. A rejected issue
@@ -727,7 +675,7 @@ an abandoned read's charges once the device observes completion.
 
 ### Generating mipmaps
 
-Set `SAMPLED | COPY_DST` and `GpuBufferUpdate::Device`. Copy the desired
+Set `SAMPLED | COPY_DST` and `GpuTextureUpdate::Device`. Copy the desired
 base level from a `COPY_SRC` resource and then generate at least one
 lower-resolution level. Generation needs no export permission on this
 texture. It reads the base internally and changes only the requested
@@ -756,14 +704,14 @@ Both profiles expose the format and allocation queries directly on
 ```rust
 let caps = encoder.capabilities().into_result()?;
 let desc = GpuTextureDesc::sampled_2d(
-    Size {width:64,height:32}, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic,
+    Size {width:64,height:32}, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic,
 );
 let format = caps.format(desc.format, desc.dimension, 1).into_result()?;
 let texture = caps.texture_support(desc, 1).into_result()?;
 let buffer = caps.buffer_support(GpuBufferDesc {
     byte_len: 4096,
     usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC,
-    update: GpuBufferUpdate::Static,
+    memory: GpuMemory::Device,
 }).into_result()?;
 ```
 
@@ -1598,8 +1546,11 @@ if info.element_count != 0 {
     let vertices = completion.feedback_buffer(
         work.as_com_ref(), index, 0,
     ).into_result()?;
+    drop(completion);
+    let page = device.query_mut::<IRenderEncoderAbi>()?
+        .current_buffer_page(vertices.as_com_ref()).into_result()?;
     let stream = GpuVertexStream {
-        buffer: vertices.as_com_ref(), offset: 0,
+        page: page.as_com_ref(), offset: 0,
         stride: info.stride, element_count: info.element_count,
     };
     // Use the stream in a new geometry on this device.
@@ -1682,7 +1633,7 @@ same vertex streams. Pass a `GpuGeometryDesc` to
 [create_geometry](../../crates/platform-contracts/src/render/geometry.rs).
 Its `streams` slice uses the slot number as the subscript. Leave a hole
 with `None`. The helper expands up to sixteen entries into separate
-authenticated buffer borrows in a single call. Use slots below `GpuLimits.streams`. Native wgpu requests up to sixteen
+authenticated page borrows in a single call. Use slots below `GpuLimits.streams`. Native wgpu requests up to sixteen
 and reports the number granted by its device.
 Omit `indices` for direct ranges or supply a `GpuIndexDesc` with
 `GpuIndexData::U8`, `U16` or `U32` and an independent write policy.
@@ -1696,13 +1647,13 @@ Rebuild clients and native plugins together for this ABI.
 The [Vulkan measurements](../benchmarks/geometry-2026-12-25.md) cover the
 dynamic viewer deployment and the cost of recording both glTF examples.
 
-Each stream starts at a **byte offset** in a vertex buffer. Geometry
-shares the logical storage, so several meshes can use the same buffer.
-Keep the public buffer handle for further uploads. Dropping it invalidates
-weak bindings immediately while geometry still owns the storage. A mesh
-holds no pipeline, attribute layout or captured vertex version. This lets
-the next draw see a new upload and allows a different pipeline to interpret
-the same complete records.
+Each stream starts at a **byte offset** in a page. Geometry retains that
+page strongly. Several meshes may share it. Acquiring another page or
+dropping the public owners leaves the mesh unchanged. Retarget an
+occupied slot with `set_geometry_stream` using a new page and offset
+with the original stride and count. This preserves the validated index
+bounds. A change of stream shape requires new geometry. Layout belongs
+to the pipeline.
 
 Each geometry requires a nonempty range table that stays fixed for its lifetime.
 `GpuDrawRange { first, count }` selects vertex records for direct geometry
@@ -1782,11 +1733,9 @@ and revision, byte offset and declared record count. The immutable pipeline
 fixes stride, fields and divisor. An expanded prefix can serve shorter
 draws, and growth copies previous records before converting the suffix.
 Each allocation is limited to 64 MiB and charged against live device bytes.
-Only a draw that passes every conversion installs cache entries. An upload,
-mapped write or device copy evicts the previous revision at commit, even
-when the physical upload slot stays the same. Dropping the last registration
-also removes cache entries. Recorded commands retain their own references
-until execution and retirement release them.
+Only a draw that passes every conversion installs cache entries.
+Recycling a slot invalidates its previous generation. Recorded commands
+retain both the original page and any converted data until retirement.
 
 ### Depth state
 
@@ -1864,12 +1813,9 @@ Each compiled range reserves space for its longest possible list, including
 future edits that remove markers. Overlapping ranges count separately.
 For a source length N, a triangle strip or fan needs at most 3 × max(N−2, 0)
 elements. The total physical list is capped at 64 MiB per storage version.
-Editable expansions also charge the device for a 32-bit copy of each source
-element and the physical range table, together capped at 64 MiB. Static
-expansions retain no editable copy. Dynamic edits rebuild intersected
-ranges. Streamed replacement resets the other indices and rebuilds all
-ranges. Earlier commands keep the exact range count and immutable buffer
-version selected before the edit.
+The device reserves the worst-case list and the compiled range table.
+Each complete replacement recompiles all affected ranges. Earlier draws
+keep their physical base, range count and captured generation.
 
 Lowered direct draws use an implicit index sequence beginning
 at the requested first vertex. Nonempty lowered draws must fit the device
@@ -1881,9 +1827,9 @@ it once at creation. Instance numbers remain unchanged.
 
 | Operation | Units and effect |
 |---|---|
-| `bind_instance_buffer(view, slot, buffer, stream)` | Observe a vertex buffer weakly with an explicit offset, stride and count. The next consuming draw checks the public handle again. |
+| `bind_instance_buffer(view, slot, page, stream)` | Keep the public page alive through the draw. Check the initialized interval and instance count. |
 | `draw_geometry(view, geometry, range_index, instances)` | Select one range by zero-based ordinal and capture the current versions. |
-| `update_indices_u8(geometry, data)`, `update_indices_u16(geometry, data)` or `update_indices_u32(geometry, data)` | Use the original width. The offset counts index elements. Validate only the supplied values. |
+| `append_indices_u8`, `append_indices_u16`, `append_indices_u32` | Supply a complete same-width set at input offset zero. |
 | `draw(view, vertices, instances, first_vertex)` | Record a procedural draw with no declared streams. |
 
 At draw time, the pipeline determines the step mode of each slot. Its
@@ -1904,7 +1850,7 @@ again before capture. Each command holds just the selected versions and
 range. Replay never follows a public geometry handle or reads indices to
 validate the draw.
 
-One logical vertex buffer and each geometry count once toward `resources`.
+One logical vertex buffer, each public page and each geometry count once toward `resources`.
 Private indices require no extra resource. The sixteen stream entries, range
 table and every private index slot count toward `live_bytes`. Captured
 versions retain their charges through completion. The range table can be
@@ -1912,144 +1858,59 @@ released as soon as the device collects the geometry.
 
 ### Updating indices
 
-Creation initializes the full slice. The index update mode is independent
-of the vertex buffer mode. A static mesh rejects all index
-writes. `GpuBufferUpdate::Device` is invalid for geometry indices because
-all index values must pass CPU validation. Dynamic and streamed indices
-reserve three fixed physical slots at creation. Dynamic patches preserve
-untouched values. Streamed writes zero all values outside the replacement. Empty
-writes still check authority, width and offset and leave the version alone.
-A nonempty write requires an idle slot. Busy or invalid writes preserve
-the current slot, its bytes and its native upload state. Changing capacity,
-width, ranges or stream membership requires a new geometry.
+`GpuIndexDesc { data, sets_per_page }` takes the full initial set.
+Zero makes the set immutable. Positive K reserves three private pages
+of K complete sets each. The initial set occupies the first position.
+Append the entire edited set, including gaps, with its original width
+and count. Invalid indices, an incorrect offset or a failed reservation
+leave the previous selection intact. If the active page is full or sealed,
+append can rotate to a free page. With no free page it returns `RENDER_E_BUSY`.
+Only a successful replacement releases geometry's previous selection.
+Each draw adds its physical set base exactly once and performs no index scan.
 
-| Failure | Status |
-|---|---|
-| Foreign or unregistered object | `RENDER_E_OWNER` |
-| Expired required binding or dropped frame | `NC_E_DROPPED` |
-| Missing stream or pipeline, procedural draw with streams, index update on direct geometry | `RENDER_E_STATE` |
-| Extra stream, missing vertex usage, wrong stride or width, incompatible primitive state, restart on direct geometry, empty initial indices or range list, nonzero creation slice offset | `NC_E_INVALID_ARG` |
-| Unknown update tag rejected by the generated decoder before dispatch | `NC_E_INVALID_TAG` |
-| Invalid element, base, ordinal, extent, arithmetic or quota | `NC_E_OUT_OF_RANGE` |
-| Static indices | `RENDER_E_PERMISSION` |
-| All eligible versions still in use | `RENDER_E_BUSY` |
+```rust
+encoder.append_indices_u16(
+    mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 2, 1]),
+).into_result()?;
+```
 
 ## Typed Rust buffers
 
-Use `TypedGpuBuffer::<T>::create_static`, `create_dynamic` or
-`create_streamed` with a borrowed encoder. The returned buffer has a checked
-element capacity. Application
-vertex definitions and vertex factories belong above this layer. The unsafe
-`GpuElement` proof requires initialized unrestricted exact shader bytes, without
-padding or ownership. Typed Rust `upload(encoder, first, values)` and `read(encoder, first, output)`
-interpret first in elements, with checked conversion to driver byte offsets.
-An application exporting COM can specialize the NCIDL
-`ITypedGpuBuffer<T>: IRenderDriverBound` template using `upload_elements` and `read_elements`;
-COM layout alone does not prove shader packing. The `underlying_buffer()` method
-returns the original registered resource borrowed from the wrapper. The wrapper
-has its own identity and cannot be queried for the underlying buffer. Rust binding uses `as_gpu_buffer()`.
-An upload through `as_gpu_buffer_mut()` requires earlier shared borrows to have ended.
+Use `TypedGpuBuffer::<T>::create_initialized` for exact immutable records,
+or `create_upload` for repeated appends. A `GpuElement` must satisfy the
+[byte representation contract](../../crates/platform-contracts/src/render/buffer.rs).
+The application owns any required shader padding. A single append of
+several elements packs them densely. Separate appends can have alignment
+gaps. Use the returned byte range even when stride does not divide 256.
 
-Create a bounded buffer once, retain its owner across frames and upload into it
-when the selected slots are available. This example defines a 16-byte vertex
-with three `Float32` position lanes and four normalized `Uint8` color lanes. The application's pipeline must
-declare those attributes at offsets 0 and 12 with stride 16.
-
-```rust,no_run
-use neocogi_com_sdk::{ComArc, ComBox, ComMut, NcCopyFromBufferOffset, NcStatus};
-use neocogi_platform_contracts::render::{
-    abi::{GpuBufferUpdate, GpuDrawRange, IGpuGeometryAbi, IRenderEncoderAbi, IRenderViewAbi},
-    geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData},
-    buffer::{GpuElement, TypedGpuBuffer, TypedGpuBufferDesc},
-};
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Vertex {
-    /// Three native little-endian f32 position components.
-    position: [f32; 3],
-    /// Four initialized bytes matching the pipeline's normalized RGBA attribute.
-    color: [u8; 4],
-}
-// SAFETY: The C field layout is exactly 16 initialized bytes with no padding,
-// ownership or restricted bit patterns, matching the declared shader layout.
-unsafe impl GpuElement for Vertex {}
-
-/// Creates the persistent owner and initializes its first selected range.
-fn create_vertices(
-    mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    frame_vertices: &[Vertex],
-) -> Result<TypedGpuBuffer<Vertex>, NcStatus> {
-    let mut vertices = TypedGpuBuffer::<Vertex>::create_streamed(
-        encoder.as_com_mut(),
-        TypedGpuBufferDesc::Vertex { element_count: 1024 },
-    )?;
-    vertices.upload(encoder, 0, frame_vertices)?;
-    Ok(vertices)
-}
-
-/// Build two submeshes over the first four complete records of a shared buffer.
-fn create_quad(
-    mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    vertices: &TypedGpuBuffer<Vertex>,
-) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
-    let streams = [Some(GpuVertexStream {
-        buffer: vertices.as_gpu_buffer(),
-        offset: 0,
-        stride: 16,
-        element_count: 4,
-    })];
-    create_geometry(
-        &mut encoder,
-        GpuGeometryDesc {
-            primitive: Default::default(),
-            streams: &streams,
-            indices: Some(GpuIndexDesc {
-                data: GpuIndexData::U16(&[0, 1, 2, 2, 3, 0]),
-                update: GpuBufferUpdate::Dynamic,
-            }),
-            ranges: &[GpuDrawRange { first: 0, count: 3 }, GpuDrawRange { first: 3, count: 3 }],
-        },
-    )
-}
-
-/// Replace the second triangle when a dynamic slot is available.
-fn change_triangle(
-    mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    mesh: &mut ComBox<IGpuGeometryAbi>,
-) -> Result<(), NcStatus> {
-    encoder.update_indices_u16(
-        mesh.as_com_mut(),
-        NcCopyFromBufferOffset::new(3, &[2, 3, 1]),
-    ).into_result()
-}
-
-/// The caller has already bound a compatible pipeline on this view.
-fn draw_quad(
-    mut encoder: ComMut<'_, IRenderEncoderAbi>,
-    mut view: ComMut<'_, IRenderViewAbi>,
-    mesh: &ComBox<IGpuGeometryAbi>,
-) -> Result<(), NcStatus> {
-    for range in 0..2 {
-        encoder.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), range, 1).into_result()?;
-    }
-    Ok(())
-}
+```rust
+let mut vertices = TypedGpuBuffer::<Vertex>::create_upload(
+    encoder.as_com_mut(), TypedGpuBufferDesc::Vertex { element_count: 6 },
+)?;
+let mut upload = vertices.acquire(encoder.as_com_mut())?;
+let range = upload.append(encoder.as_com_mut(), &triangle)?;
+let stream = upload.view(range).vertex_stream(0, size_of::<Vertex>() as u32, 3)?;
+let mesh = create_geometry(&mut encoder.as_com_mut(), GpuGeometryDesc {
+    primitive: Default::default(),
+    streams: &[Some(stream)],
+    indices: None,
+    ranges: &[GpuDrawRange { first: 0, count: 3 }],
+})?;
+upload.seal(encoder.as_com_mut())?;
 ```
 
-Later `vertices.upload(encoder.as_com_mut(), first_element, &values)` and
-`vertices.read(encoder.as_com_mut(), first_element, &mut output)` count elements. Typed native authoring rejects big-endian hosts and zero-sized
-elements. Use `as_gpu_buffer()` to attach a vertex stream or bind an instance
-stream. A geometry keeps the shared vertex storage alive even if the typed
-wrapper is dropped. The unpublished
-`neocogi-typed-buffer-tests` fixture exercises an application-defined
-`ITypedGpuBuffer<Point>` through actual generated COM calls, including inherited
-methods, byte/element offsets and the original registered identity.
+`GpuBufferView::vertex_stream` checks the view-relative interval before
+converting to page coordinates. `TypedGpuBuffer::read` verifies the parent
+and the exact output length. Typed and raw appends share one cursor.
+If a raw prefix leaves the next aligned page offset unsuitable for T,
+a typed append rejects it without advancing that cursor.
+The SDK passes sixteen separate optional page arguments to the current
+NCIDL interface, preserving holes in the Rust stream slice.
 
 ## Uniform ranges and native preparation
 
 Uniforms use persistent buffers with `UNIFORM` usage. A draw binds a checked nonempty
-range through `encoder.bind_uniform_buffer(view, stage, slot, buffer, offset, byte_len)`.
+range through `encoder.bind_uniform_buffer(view, stage, slot, page, range)`.
 Portable offsets are multiples of 256 bytes; the reflected block size must
 match the selected range, which is at most 16 KiB. Draws retain the selected slot,
 including its charge and native allocation, without copying fresh uniform bytes.
@@ -2058,8 +1919,7 @@ shares the captured buffer version across draws until a new version is written.
 Pending command bytes cover the draw and one record per vertex stream, sampled
 pair and uniform range. Each collection reserves only the slots it needs.
 Native padding remains private to the backend.
-GFX retains streamed geometry chunks and one frame-size uniform across frames;
-callers retain one uniform buffer for each independently rewritten draw value.
+Callers can keep one upload allocation for many distinct draw values.
 
 Creation and update publish complete CPU logical resources/versions. Native
 allocation, driver compilation and upload remain fallible preparation work.
@@ -2588,7 +2448,7 @@ Preparation uploads have their own completion lifetime, including after native
 preparation failure or abandoned target acquisition. WGPU flushes initialization
 on the existing queue and retains typed buffer/image/uniform owners and command
 receipts until upload completion is observed. Explicit scoped buffer creation and
-aligned queue writes return native allocation errors without mapped-helper panics.
+checked mapped writes return native allocation errors without mapped-helper panics.
 Every WGPU error scope is popped, including failures after capturing imported
 ordinary-image initialization. Each candidate's scopes finish before its native
 slot becomes Ready. A failed candidate leaves its own slot retryable and preserves

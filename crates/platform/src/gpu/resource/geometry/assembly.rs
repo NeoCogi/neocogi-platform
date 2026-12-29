@@ -95,8 +95,6 @@ fn assemble(topology: T, marker: Option<u32>, values: impl Iterator<Item = u32>,
 enum Input<'a> {
     /// Initial typed slice, already validated including any gaps.
     Initial(&'a IndexData<'a>),
-    /// Active mutable indices in original units, unpacked once per write.
-    Stored(&'a [u32]),
     /// No explicit indices. Generate a bounded identity sequence.
     Direct,
 }
@@ -108,7 +106,6 @@ impl Input<'_> {
             Self::Initial(IndexData::U8(s)) => s[i].into(),
             Self::Initial(IndexData::U16(s)) => s[i].into(),
             Self::Initial(IndexData::U32(s)) => s[i],
-            Self::Stored(s) => s[i],
             Self::Direct => i as u32,
         }
     }
@@ -140,9 +137,6 @@ pub(super) struct Expansion {
     rotate: bool,
     /// Only the selected original width can break a segment.
     pub(super) marker: Option<u32>,
-    /// Dynamic and streamed indices need the rest of an intersected range.
-    /// Static and implicit ramps retain no extra source copy.
-    source: Vec<u32>,
     /// Physical draw ordinals. First is fixed, count changes after a patch.
     pub(super) ranges: Vec<GpuDrawRange>,
     /// Original input copy and the private range table live with this mesh.
@@ -158,16 +152,13 @@ pub(super) fn build<B: NativeResources>(
     primitive: GpuPrimitiveState,
     ranges: &[GpuDrawRange],
     vertices: Option<u32>,
-    data: Option<(GpuBufferUpdate, IndexData<'_>)>,
+    data: Option<(u32, IndexData<'_>)>,
 ) -> Result<IndexBuffer<B>, NcStatus> {
     let topology = primitive.topology;
-    let (input, source, capacity, format, update, marker) = if let Some((update, ref values)) = data {
-        if update == GpuBufferUpdate::Device {
-            return Err(NC_E_INVALID_ARG);
-        }
+    let (input, source, capacity, format, sets_per_page, marker) = if let Some((sets_per_page, ref values)) = data {
         let marker = primitive.restart.then(|| values.maximum());
         let format = values.physical(cfg!(target_arch = "wasm32") && !primitive.restart, vertices);
-        (Input::Initial(values), Some(values.format()), values.capacity()?, format, update, marker)
+        (Input::Initial(values), Some(values.format()), values.capacity()?, format, sets_per_page, marker)
     } else {
         // A lowered direct range must still meet the physical index limit.
         // Empty/incomplete input produces no index, even at the last vertex.
@@ -176,7 +167,7 @@ pub(super) fn build<B: NativeResources>(
                 return Err(NC_E_OUT_OF_RANGE);
             }
         }
-        (Input::Direct, None, 0, IndexFormat::U32, GpuBufferUpdate::Static, None)
+        (Input::Direct, None, 0, IndexFormat::U32, 0, None)
     };
     let total = ranges
         .iter()
@@ -187,80 +178,54 @@ pub(super) fn build<B: NativeResources>(
         .checked_mul(format.width() as u64)
         .filter(|&n| n <= MAX_BUFFER_BYTES as u64)
         .ok_or(NC_E_OUT_OF_RANGE)? as usize;
-    let retained = if update == GpuBufferUpdate::Static { 0 } else { capacity as usize };
-    let extra = retained
-        .checked_mul(size_of::<u32>())
-        .and_then(|n| n.checked_add(std::mem::size_of_val(ranges)))
-        .filter(|&n| n <= MAX_BUFFER_BYTES)
-        .ok_or(NC_E_OUT_OF_RANGE)?;
-    let charge = account.bytes(extra)?;
+    let metadata = std::mem::size_of_val(ranges);
+    let charge = account.backing(metadata, metadata)?;
     let rotate = B::first_provoking(core) && list(topology) == T::Triangles;
     let mut expansion = Expansion {
         topology,
         rotate,
         marker,
-        source: Vec::new(),
         ranges: Vec::new(),
         _charge: charge,
     };
-    expansion.source.try_reserve_exact(retained).map_err(|_| NC_E_OUT_OF_MEMORY)?;
     expansion.ranges.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-    let storage = VersionedStorage::new(
-        update,
-        len,
-        || {
-            let charge = Rc::new(account.bytes(len)?);
-            if let Input::Initial(values) = input {
-                values.validate_with_marker(vertices, marker)?;
-            }
-            expansion.source.extend((0..retained).map(|i| input.at(i)));
-            let mut bytes = UploadBytes::new(len)?;
-            let mut first = 0u32;
-            for &range in ranges {
-                let offset = first as usize * format.width();
-                let count = compile(topology, rotate, marker, input, range, format, &mut bytes.bytes_mut()[offset..]);
-                expansion.ranges.push(GpuDrawRange { first, count });
-                first += maximum(topology, range.count) as u32;
-            }
-            Ok(BufferVersion::linear(core, key, LinearRole::Index, update, VersionBytes::Upload(bytes), charge))
-        },
-        account,
-    )?;
+    let (mut storage, stride) = IndexBuffer::allocate(core, account, key, sets_per_page, len)?;
+    if let Input::Initial(values) = input {
+        values.validate_with_marker(vertices, marker)?;
+    }
+    let mut first = 0;
+    for &range in ranges {
+        let offset = first as usize * format.width();
+        let count = compile(topology, rotate, marker, input, range, format, &mut storage.initial()[offset..]);
+        expansion.ranges.push(GpuDrawRange { first, count });
+        first += maximum(topology, range.count) as u32;
+    }
     Ok(IndexBuffer {
         source,
+        expanded: Some(expansion),
         format,
         capacity,
-        update,
+        sets_per_page,
         storage,
-        expanded: Some(expansion),
+        stride,
+        base: 0,
     })
 }
 
 impl Expansion {
-    /// Called only inside the infallible commit step of a selected idle slot.
-    /// A preserving edit can change every subsequent primitive within each
-    /// intersected range. A streamed edit also resets every untouched element.
-    pub(super) fn patch(&mut self, ranges: &[GpuDrawRange], first: usize, data: IndexData<'_>, streamed: bool, format: IndexFormat, dest: &mut [u8]) {
-        if streamed {
-            self.source.fill(0);
-        }
-        let end = first + data.len();
-        for (i, item) in self.source[first..end].iter_mut().enumerate() {
-            *item = Input::Initial(&data).at(i);
-        }
-        for (&range, physical) in ranges.iter().zip(&mut self.ranges) {
-            if streamed || (range.first as usize) < end && first < ((range.first + range.count) as usize) {
-                let offset = physical.first as usize * format.width();
-                physical.count = compile(
-                    self.topology,
-                    self.rotate,
-                    self.marker,
-                    Input::Stored(&self.source),
-                    range,
-                    format,
-                    &mut dest[offset..],
-                );
-            }
+    /// Recompile solely from the full validated input. No editable source shadow.
+    pub(super) fn compile_set(&mut self, ranges: &[GpuDrawRange], data: &IndexData<'_>, format: IndexFormat, dest: &mut [u8]) {
+        for (out, &range) in self.ranges.iter_mut().zip(ranges) {
+            let offset = out.first as usize * format.width();
+            out.count = compile(
+                self.topology,
+                self.rotate,
+                self.marker,
+                Input::Initial(data),
+                range,
+                format,
+                &mut dest[offset..],
+            );
         }
     }
 }

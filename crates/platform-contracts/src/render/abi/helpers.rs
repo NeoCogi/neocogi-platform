@@ -73,7 +73,13 @@ impl GpuBufferDesc {
     /// Check logical capacity and GPU write permissions before reading caller data.
     pub fn checked_len(self) -> Result<usize, NcStatus> {
         let destination = self.usage.contains(GpuBufferUsage::COPY_DST) || self.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
-        if !self.usage.valid() || destination != (self.update == GpuBufferUpdate::Device) {
+        let allowed = match self.memory {
+            GpuMemory::Device => true,
+            GpuMemory::Upload => !destination,
+            GpuMemory::Readback => self.usage.bits == GpuBufferUsage::COPY_DST.bits,
+            _ => return Err(neocogi_com_sdk::NC_E_INVALID_TAG),
+        };
+        if !self.usage.valid() || !allowed {
             return Err(NC_E_INVALID_ARG);
         }
         if self.byte_len == 0 || self.byte_len > MAX_IMAGE_BYTES as u64 {
@@ -124,8 +130,11 @@ impl GpuVertexStreamInfo {
 
     /// Validate a complete final record, independently of which attributes the shader consumes.
     pub fn checked_end(self, buffer: GpuBufferDesc, max_stride: u32) -> Result<u64, NcStatus> {
-        if !buffer.usage.valid() || !buffer.usage.contains(GpuBufferUsage::VERTEX) || self.stride == 0 || self.element_count == 0 {
+        if !buffer.usage.valid() || self.stride == 0 || self.element_count == 0 {
             return Err(NC_E_INVALID_ARG);
+        }
+        if !buffer.usage.contains(GpuBufferUsage::VERTEX) {
+            return Err(RENDER_E_PERMISSION);
         }
         if self.stride > max_stride {
             return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
@@ -232,7 +241,7 @@ impl GpuTextureDesc {
     }
 
     /// One level of 2D sampled pixels. The driver validates dimensions and format at creation.
-    pub fn sampled_2d(size: Size, format: GpuTextureFormat, update: GpuBufferUpdate) -> Self {
+    pub fn sampled_2d(size: Size, format: GpuTextureFormat, update: GpuTextureUpdate) -> Self {
         Self {
             dimension: GpuTextureDimension::D2,
             width: size.width.max(0) as u32,
@@ -268,6 +277,7 @@ impl Default for RenderBudget {
         Self {
             resources: 1024,
             live_bytes: 256 * 1024 * 1024,
+            linear_backing_bytes: 1024 * 1024 * 1024,
             pending_bytes: 8 * 1024 * 1024,
             frame_draws: 16_384,
             frame_elements: 64 * 1024 * 1024,
@@ -477,7 +487,7 @@ impl GpuAttachmentDesc {
         Self {
             texture: GpuTextureDesc {
                 usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::SAMPLED,
-                ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Device)
+                ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
             },
             samples: 1,
         }

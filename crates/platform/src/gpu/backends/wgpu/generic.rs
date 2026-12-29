@@ -961,7 +961,7 @@ impl Executor {
             }
         };
         let size = source.bytes().len().next_multiple_of(4) as u64;
-        let reusable = source.update() != GpuBufferUpdate::Static;
+        let reusable = source.reusable();
         // Resolve validation/OOM scopes before touching mapped memory.
         // A failed create_buffer may return a placeholder handle.
         let (raw, staging) = self.core.scoped(|| {
@@ -1058,7 +1058,7 @@ impl Executor {
     }
     /// Use the same validated format for the native view and later exports.
     pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat, samples: u32) -> Result<Rc<Image>, String> {
-        let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
+        let desc = GpuTextureDesc::sampled_2d(size, format, GpuTextureUpdate::Device);
         let native = attachment_format(format).ok_or("unsupported wgpu attachment format")?;
         self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, native, None, None, Some(samples)))
     }
@@ -1072,7 +1072,7 @@ impl Executor {
         charge: Option<BackingCharge>,
         target: bool,
     ) -> Result<Rc<Image>, String> {
-        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
         self.preflight(Vec::new(), |executor| {
             executor.create_image(desc, 0, format, pixels, charge, target.then_some(1))
         })

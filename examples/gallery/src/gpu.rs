@@ -33,11 +33,11 @@ pub(crate) fn pipeline(device: &mut Encoder<'_>, surface: ComRef<'_, IRenderSurf
         .into_result()?)
 }
 /// Allocate an initialized static stream or bounded mutable storage.
-pub(crate) fn buffer(device: &mut Encoder<'_>, usage: GpuBufferUsage, update: GpuBufferUpdate, len: usize, bytes: Option<Vec<u8>>) -> Result<Buffer> {
+pub(crate) fn buffer(device: &mut Encoder<'_>, usage: GpuBufferUsage, memory: GpuMemory, len: usize, bytes: Option<Vec<u8>>) -> Result<Buffer> {
     let source = bytes.map(Bytes::source);
     Ok(device
         .create_buffer(
-            GpuBufferDesc { usage, update, byte_len: len as u64 },
+            GpuBufferDesc { usage, memory, byte_len: len as u64 },
             source.as_ref().map(|s| s.as_com_ref()).into(),
         )
         .into_result()?)
@@ -63,15 +63,16 @@ pub(crate) fn geometry(
 ) -> Result<Geometry> {
     let desc = device.buffer_info(vertices.as_com_ref()).into_result()?;
     let records = (desc.byte_len / u64::from(stride)) as u32;
+    let vertices = device.current_buffer_page(vertices.as_com_ref()).into_result()?;
     let streams = [Some(GpuVertexStream {
-        buffer: vertices.as_com_ref(),
+        page: vertices.as_com_ref(),
         offset: 0,
         stride,
         element_count: records,
     })];
     let indices = indices.map(|i| GpuIndexDesc {
         data: GpuIndexData::U16(i),
-        update: GpuBufferUpdate::Static,
+        sets_per_page: 0,
     });
     Ok(create_geometry(
         device,
@@ -129,22 +130,11 @@ pub(crate) fn rect(size: Size) -> Rect {
     }
 }
 
-/// The same mapped update is used for all per-frame instance tables.
-/// Dropping the mapping cancels it if any intermediate call fails.
-pub(crate) fn update(device: &mut Encoder<'_>, buffer: &mut Buffer, data: &[u8]) -> Result<()> {
-    let info = GpuMapInfo {
-        offset: 0,
-        byte_len: data.len() as u64,
-        mode: GpuMapMode::Write,
-        invalidate: GpuInvalidate::Buffer,
-        explicit_flush: true,
-        unsynchronized: true,
-    };
-    let mut mapping = device.begin_map(buffer.as_com_mut(), info).into_result()?;
-    device.write_map(mapping.as_com_mut(), NcCopyFromBufferOffset::new(0, data)).into_result()?;
-    device.flush_map(mapping.as_com_mut(), 0, info.byte_len).into_result()?;
-    device.end_map(mapping.as_com_mut()).into_result()?;
-    Ok(())
+/// One whole table per frame, always starting at byte zero.
+pub(crate) fn upload(device: &mut Encoder<'_>, buffer: &mut Buffer, data: &[u8]) -> Result<Page> {
+    let mut page = device.acquire_upload_page(buffer.as_com_mut()).into_result()?;
+    device.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, data)).into_result()?;
+    Ok(page)
 }
 /// Preserve a delayed completion error as a readable application diagnostic.
 pub(crate) fn ready(device: &mut Window, work: &Work) -> Result<bool> {

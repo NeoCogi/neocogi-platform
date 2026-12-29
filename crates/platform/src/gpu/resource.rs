@@ -4,8 +4,8 @@
 mod buffer;
 mod fetch;
 mod link;
-mod mapping;
 pub(crate) mod metadata;
+mod page;
 mod texture;
 #[cfg(feature = "vulkan")]
 pub(crate) use texture::depth::planes;
@@ -22,8 +22,7 @@ pub(crate) use geometry::{Geometry, IndexData, VertexBuffers, VertexInputs, vali
 pub(crate) use geometry::{primitive_list, Ramp};
 
 pub(crate) mod attachment;
-mod vertex;
-pub(crate) use vertex::{BufferEntry, VertexBuffer};
+pub(crate) use page::Page;
 pub(crate) use buffer::BufferObject;
 
 use crate::gpu::{
@@ -72,7 +71,7 @@ macro_rules! handle {
 }
 handle!(BufferHandle, IGpuBuffer, exclusive);
 handle!(GpuTextureHandle, IGpuTexture, exclusive);
-handle!(MapHandle, IGpuMapping, exclusive);
+handle!(PageHandle, IGpuBufferPage, exclusive);
 handle!(GeometryHandle, IGpuGeometry, exclusive);
 handle!(ShaderHandle, IGpuShader, exclusive);
 handle!(SamplerHandle, IGpuSampler, exclusive);
@@ -286,14 +285,14 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) blits: HashMap<Option<u8>, Rc<BlitResources<B>>>,
     /// Bounded converted streams identified by immutable pipeline and source revision.
     converted: Vec<fetch::Converted<B>>,
-    /// Exclusive CPU transactions, including tombstones for ended receipts.
-    maps: Table<IGpuMappingAbi, Option<mapping::Mapping>>,
-    /// Public buffer authority expires independently of logical vertex storage.
-    pub(crate) buffers: Table<IGpuBufferAbi, BufferEntry<B>>,
-    /// Meshes keep their logical vertex buffers alive through collection.
+    /// Public registrations may expire while captures still hold a page.
+    pub(crate) buffers: Table<IGpuBufferAbi, BufferObject<B>>,
+    /// Registered generation snapshots, including independent upload writers.
+    pub(crate) pages: Table<IGpuBufferPageAbi, Page<B>>,
+    /// Mutable bytes live only here until first consumption.
+    pub(crate) writers: page::Writers<B>,
+    /// Meshes pin the precise vertex versions selected at creation or retarget.
     pub(crate) geometries: Table<IGpuGeometryAbi, Geometry<B>>,
-    /// Private identities survive while any mesh still references them.
-    pub(crate) vertices: Table<VertexBuffer, BufferObject<B>>,
     /// Formatted image storage is never a linear buffer registration.
     pub(crate) gpu_textures: Table<IGpuTextureAbi, TextureObject<B>>,
     /// Public registrations name completed images owned by this device.
@@ -338,7 +337,7 @@ impl<B: NativeResources> TextureRecord<B> {
         match self {
             Self::Native { image, usage } => GpuTextureDesc {
                 usage: *usage,
-                ..GpuTextureDesc::sampled_2d(B::image_size(image), B::image_format(image), GpuBufferUpdate::Device)
+                ..GpuTextureDesc::sampled_2d(B::image_size(image), B::image_format(image), GpuTextureUpdate::Device)
             },
             Self::Packed(snapshot) => snapshot.desc,
         }
@@ -404,8 +403,8 @@ impl<B: NativeResources> ResourceManager<B> {
             converted: Vec::new(),
             buffers: Table::default(),
             gpu_textures: Table::default(),
-            maps: Table::default(),
-            vertices: Table::default(),
+            pages: Table::default(),
+            writers: page::Writers::new(),
             geometries: Table::default(),
             textures: Table::default(),
             samplers: Table::default(),
@@ -424,12 +423,6 @@ impl<B: NativeResources> ResourceManager<B> {
         self.last_storage = self.last_storage.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
         Ok(ContentKey { storage: self.last_storage, revision: 0 })
     }
-    /// Inject a failure before installing either half of a vertex registration.
-    #[cfg(test)]
-    pub(crate) fn fail_next_vertex_registration(&mut self) {
-        self.vertices.fail_next_reservation = true;
-    }
-
     /// Draws can allocate selected mip images and converted
     /// streams. Check the tables that can release live byte charges
     /// before walking mappings or converted streams on the draw path.
@@ -437,10 +430,9 @@ impl<B: NativeResources> ResourceManager<B> {
         self.blocks.has_dropped()
             || self.textures.has_dropped()
             || self.buffers.has_dropped()
-            || self.vertices.has_dropped()
             || self.geometries.has_dropped()
             || self.gpu_textures.has_dropped()
-            || self.maps.has_dropped()
+            || self.pages.has_dropped()
             || self.samplers.has_dropped()
             || self.pipelines.has_dropped()
             || self.shaders.has_dropped()
@@ -454,7 +446,6 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn remove_dropped_handles(&mut self) {
         // Sealed work may be the final owner of a target or version.
         self.blocks.collect();
-        self.collect_maps();
         self.collect_buffers();
         self.gpu_textures.collect();
         self.samplers.collect();
@@ -474,9 +465,17 @@ impl<B: NativeResources> ResourceManager<B> {
     }
     /// Release both kinds of logical owner before looking for orphaned storage.
     fn collect_buffers(&mut self) {
-        self.geometries.collect();
-        self.buffers.collect();
-        self.vertices.collect_with(|value| fetch::discard(&mut self.converted, value.content_key()));
+        self.geometries.collect_with(|mesh| {
+            if let Some(key) = mesh.index_key() {
+                self.writers.seal(key);
+            }
+        });
+        self.pages.collect_with(|page| self.writers.seal(page.version.key));
+        self.buffers.collect_with(|buffer| {
+            for slot in buffer.slots() {
+                fetch::discard(&mut self.converted, slot.key);
+            }
+        });
     }
 
     /// Authenticate the shader registration and the selected physical device.
@@ -489,7 +488,7 @@ impl<B: NativeResources> ResourceManager<B> {
     }
 
     register!(register_gpu_texture, GpuTextureHandle, IGpuTextureAbi, gpu_textures, TextureObject);
-    register!(register_geometry, GeometryHandle, IGpuGeometryAbi, geometries, Geometry);
+    register!(register_buffer, BufferHandle, IGpuBufferAbi, buffers, BufferObject);
     register!(register_sampler, SamplerHandle, IGpuSamplerAbi, samplers, SamplerObject);
     register!(register_shader, ShaderHandle, IGpuShaderAbi, shaders, ShaderObject);
     register!(register_pipeline, PipelineHandle, IGpuPipelineAbi, pipelines, PipelineObject);
@@ -585,6 +584,9 @@ pub enum VersionBytes {
     Owned(Vec<u8>),
     /// Fixed initialized authoring/upload capacity reused after all captures end.
     Upload(buffer::UploadBytes),
+    /// The manager exclusively owns a page's writer until sealing moves
+    /// the allocation here. One publication per generation, no bytes copied.
+    Page(std::cell::OnceCell<buffer::UploadBytes>),
 }
 impl VersionBytes {
     /// Admitted logical size, excluding allocation padding.
@@ -600,6 +602,7 @@ impl VersionBytes {
         match self {
             Self::Owned(bytes) => bytes,
             Self::Upload(bytes) => bytes.bytes(),
+            Self::Page(bytes) => bytes.get().expect("page must be sealed before native use").bytes(),
         }
     }
     /// Copies the complete defined contents into an already admitted output allocation.
@@ -649,7 +652,7 @@ pub struct BufferVersion<B: NativeResources> {
     /// Fixed native target. Logical length is the initialized byte length.
     role: LinearRole,
     /// Native allocation policy is fixed independently of the role.
-    pub(crate) update: GpuBufferUpdate,
+    pub(crate) reusable: bool,
     /// Pending native byte interval. Only preparation clears it through
     /// a shared immutable draw snapshot, after the backend accepted the write.
     dirty: Cell<Option<(usize, usize)>>,
@@ -819,6 +822,7 @@ macro_rules! native_resource {
 }
 impl<B: NativeResources> BufferVersion<B> {
     /// Merge edits to the same slot until native preparation succeeds.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
     pub(super) fn mark_dirty(&self, range: std::ops::Range<usize>) {
         let span = match self.dirty.get() {
             Some((start, end)) => (start.min(range.start), end.max(range.end)),
@@ -954,8 +958,8 @@ mod target_tests;
 
 impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     /// Fixed creation/update policy used by native allocation hints.
-    pub fn update(&self) -> GpuBufferUpdate {
-        self.update
+    pub fn reusable(&self) -> bool {
+        self.reusable
     }
     /// Selects a native upload target independently of the public descriptor.
     pub fn role(&self) -> LinearRole {
@@ -974,7 +978,7 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
 
 impl<B: crate::gpu::native::NativeResources> TextureVersion<B> {
     /// Fixed image upload policy determines retained reusable staging capacity.
-    pub fn update(&self) -> GpuBufferUpdate {
+    pub fn update(&self) -> GpuTextureUpdate {
         self.desc.update
     }
     /// Reads the admitted desc without granting mutation authority.

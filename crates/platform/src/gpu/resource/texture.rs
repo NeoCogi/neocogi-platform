@@ -102,7 +102,7 @@ impl<B: NativeResources> TextureVersion<B> {
 pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usize, NcStatus> {
     if !desc.usage.valid()
         || desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
-        || desc.usage.contains(GpuTextureUsage::COPY_DST) != (desc.update == GpuBufferUpdate::Device)
+        || desc.usage.contains(GpuTextureUsage::COPY_DST) != (desc.update == GpuTextureUpdate::Device)
     {
         return Err(NC_E_INVALID_ARG);
     }
@@ -113,7 +113,7 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
         return Err(RENDER_E_UNSUPPORTED);
     }
     slot_bytes(desc, bytes as usize)?;
-    if desc.update == GpuBufferUpdate::Device {
+    if desc.update == GpuTextureUpdate::Device {
         if supplied {
             return Err(NC_E_INVALID_ARG);
         }
@@ -341,7 +341,7 @@ impl TextureUpload {
         source: ComRef<'_, IGpuDataSourceAbi>,
         collect: impl FnOnce() -> Result<(), NcStatus>,
     ) -> Result<Self, NcStatus> {
-        if !matches!(desc.update, GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed) {
+        if !matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed) {
             return Err(RENDER_E_PERMISSION);
         }
         let footprint = desc.footprint(region, layout)?;
@@ -425,7 +425,7 @@ impl<B: NativeResources> ResourceManager<B> {
             height,
             depth_or_layers,
             mip_count: selection.mip_count,
-            update: GpuBufferUpdate::Static,
+            update: GpuTextureUpdate::Static,
             usage: GpuTextureUsage::SAMPLED,
             ..desc
         };

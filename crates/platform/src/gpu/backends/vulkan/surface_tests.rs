@@ -806,7 +806,7 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             let image = gpu
                 .create_texture(
-                    GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                    GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static),
                     neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
                 )
                 .into_result()

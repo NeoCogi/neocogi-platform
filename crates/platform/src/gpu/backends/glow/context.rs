@@ -144,6 +144,16 @@ fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::
 }
 
 impl Core {
+    /// Reject contexts whose UBO binding requirement the public stride cannot satisfy.
+    fn check_alignment(gl: &glow::Context) -> Result<(), &'static str> {
+        // SAFETY: the owning ES3 or WebGL2 context is current, the limit is scalar.
+        let alignment = unsafe { gl.get_parameter_i32(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT) };
+        if alignment <= 0 || !crate::gpu::UNIFORM_ALIGNMENT.is_multiple_of(alignment as u32) {
+            return Err("incompatible uniform buffer offset alignment");
+        }
+        Ok(())
+    }
+
     /// GLSL private values use ordinary uniforms. Public uniform blocks
     /// and texture units therefore each have their own full stage range.
     fn binding_limits(gl: &glow::Context) -> crate::render::shader::BindingLimits {
@@ -244,6 +254,7 @@ impl Core {
             // dispatch. GLenum is u32 and GLboolean is an unsigned byte.
             unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32) -> u8>(ptr) }
         };
+        Self::check_alignment(&gl)?;
         Ok(Rc::new(Self {
             unmap_buffer,
             interstage: Self::interstage_limits(&gl),
@@ -478,6 +489,7 @@ impl Core {
         }
         let loss = CanvasLoss::register(canvas)?;
         let gl = Rc::new(glow::Context::from_webgl2_context(context.clone()));
+        Self::check_alignment(&gl)?;
         let core = Rc::new(Self {
             interstage: Self::interstage_limits(&gl),
             // SAFETY: these are scalar limits in the selected ES3 or WebGL2 context.

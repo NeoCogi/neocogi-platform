@@ -99,14 +99,14 @@ impl<B: NativeResources> ResourceManager<B> {
                 // in flight and keep their own independent native receipts.
                 let previous = found.map(|j| &self.converted[j].buffer);
                 additions.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-                let charge = Rc::new(account.bytes(len)?);
+                let charge = account.linear(len, false, false)?;
                 let mut bytes = zeroed(len)?;
                 let mut skip = 0;
                 if let Some(old) = previous {
                     skip = old.bytes.len();
                     bytes[..skip].copy_from_slice(old.bytes.as_slice());
                 }
-                let src = bound.map_or(&[][..], |v| &v.buffer.bytes.as_slice()[v.offset as usize..]);
+                let src = bound.map_or(&[][..], |v| &self.writers.bytes(&v.buffer)[v.offset as usize..]);
                 let first = skip / layout.stride as usize;
                 if packed {
                     input.convert(layout, src, stride, divisor as usize, first, &mut bytes[skip..]);
@@ -121,7 +121,7 @@ impl<B: NativeResources> ResourceManager<B> {
                     core,
                     self.content_key()?,
                     LinearRole::Buffer(GpuBufferUsage::VERTEX),
-                    GpuBufferUpdate::Static,
+                    false,
                     VersionBytes::Owned(bytes),
                     charge,
                 ));
@@ -134,6 +134,7 @@ impl<B: NativeResources> ResourceManager<B> {
                 buffer
             };
             let vertex = VertexBinding {
+                source: bound.map(|v| v.buffer.clone()),
                 slot: layout.slot,
                 buffer,
                 offset: 0,

@@ -27,7 +27,7 @@ impl<'a, B: NativeResources> Submission<'a, B> {
     }
     /// Consume each interface while its stream borrow is live. Only immutable
     /// snapshots survive the next provider call.
-    pub(super) fn read(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &ResourceManager<B>) -> Result<(), RenderError> {
+    pub(super) fn read(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &mut ResourceManager<B>) -> Result<(), RenderError> {
         self.0.try_reserve(info.block_count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let bounds = Rect {
             x: 0,
@@ -41,6 +41,7 @@ impl<'a, B: NativeResources> Submission<'a, B> {
             if !crate::gpu::scope::contains(bounds, block.root().target) {
                 return Err(preparation_error(NC_E_INVALID_ARG));
             }
+            resources.seal_block(&block);
             self.0.push(block);
         }
         Ok(())

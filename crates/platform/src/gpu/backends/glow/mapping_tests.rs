@@ -72,7 +72,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 GpuBufferDesc {
                     byte_len: 16,
                     usage: GpuBufferUsage::VERTEX,
-                    update: GpuBufferUpdate::Dynamic,
+                    memory: GpuMemory::Upload,
                 },
                 neocogi_com_sdk::ComOption::None,
             )
@@ -85,24 +85,28 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 streams: &[],
                 indices: Some(GpuIndexDesc {
                     data: GpuIndexData::U32(&[0; 4]),
-                    update: GpuBufferUpdate::Dynamic,
+                    sets_per_page: 1,
                 }),
                 ranges: &[GpuDrawRange { first: 0, count: 4 }],
             },
         )
         .unwrap();
         let mut first = None;
-        for fill in [1u8, 2] {
+        for fill in [1u8, 2, 3] {
             let source = if indexed {
-                gpu.update_indices_u32(mesh.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[u32::from(fill); 4]))
+                gpu.append_indices_u32(mesh.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[u32::from(fill); 4]))
                     .into_result()
                     .unwrap();
-                gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap().1.unwrap().buffer
+                let v = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap().1.unwrap().buffer;
+                gpu.tables().writers.seal(v.key);
+                v
             } else {
-                crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
-                gpu.buffer_snapshot(buffer.as_com_ref()).unwrap()
+                let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 16]).unwrap();
+                gpu.page_snapshot(page.as_com_ref()).unwrap()
             };
-            if first.is_none() {
+            // The CPU fixture bypasses driver creation. Reserve each slot once,
+            // as production does before checking in-place updates.
+            if first.is_none() || (indexed && fill == 2) {
                 foreign.bind();
                 executor.reserve_buffer(&source).unwrap();
                 assert!(source.native.idle());
@@ -116,7 +120,10 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 (gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING), copy)
             };
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();
-            assert_eq!(*first.get_or_insert(backing.raw), backing.raw);
+            let initial = *first.get_or_insert(backing.raw);
+            if !indexed || fill == 3 {
+                assert_eq!(initial, backing.raw);
+            }
             // SAFETY: same current context, both the caller binding and
             // vertex array must survive mapped writes to either buffer kind.
             unsafe {
@@ -133,13 +140,13 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
         }
     }
     executor.collect().unwrap();
-    for usage in [GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
+    for usage in [GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed] {
         let mut buffer = gpu
             .create_buffer(
                 GpuBufferDesc {
                     byte_len: 260,
                     usage: GpuBufferUsage::UNIFORM,
-                    update: usage,
+                    memory: GpuMemory::Upload,
                 },
                 neocogi_com_sdk::ComOption::None,
             )
@@ -159,25 +166,23 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             )
             .into_result()
             .unwrap();
-        let slots = if usage == GpuBufferUpdate::Dynamic { 1 } else { 3 };
+        let slots = if usage == GpuTextureUpdate::Dynamic { 1 } else { 3 };
         // Pin two linear captures and the first texture. The last slot
         // cannot be reused while its native owner survives.
-        let pinned = (usage == GpuBufferUpdate::Dynamic).then(|| {
+        let pinned = (usage == GpuTextureUpdate::Dynamic).then(|| {
             (
-                gpu.buffer_snapshot(buffer.as_com_ref()).unwrap(),
-                {
-                    crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[0]).unwrap();
-                    gpu.buffer_snapshot(buffer.as_com_ref()).unwrap()
-                },
+                crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[0]).unwrap(),
+                crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[0]).unwrap(),
                 gpu.texture_snapshot(image.as_com_ref()).unwrap(),
             )
         });
         let mut expected = Vec::new();
         let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
-            crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 260]).unwrap();
+            let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 260]).unwrap();
             crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
-            let source = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+            let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+            drop(page);
             let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
             // A valid application's PBO/strides must not change the CPU source addressed on creation or refresh.
             if expected.len() < slots {
@@ -191,25 +196,20 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             let texture = pixels.native(&mut Preparation { executor: &mut executor }).unwrap();
             let identity = (backing.raw, texture.raw);
             if expected.len() < slots {
-                assert!(!expected.contains(&identity));
+                assert!(expected.iter().all(|&(buffer, image)| buffer != backing.raw && image != texture.raw));
                 expected.push(identity);
                 // Force every reserved streamed slot to be realized before releasing captures.
                 retained_versions.push((source.clone(), pixels.clone()));
             } else {
-                assert!(expected.contains(&identity), "completed uploads must reuse the existing native slots");
+                // Rotation is independent. A texture can pair with any idle upload page.
+                assert!(expected.iter().any(|&(buffer, _)| buffer == backing.raw));
+                assert!(expected.iter().any(|&(_, image)| image == texture.raw));
             }
             // Inspect the real GL uniform allocation, including its creation usage hint.
             // SAFETY: This context owns the live buffer and all reads stay within its capacity.
             unsafe {
                 gl.bind_buffer(glow::UNIFORM_BUFFER, Some(backing.raw));
-                assert_eq!(
-                    gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_USAGE) as u32,
-                    if usage == GpuBufferUpdate::Dynamic {
-                        glow::DYNAMIC_DRAW
-                    } else {
-                        glow::STREAM_DRAW
-                    }
-                );
+                assert_eq!(gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_USAGE) as u32, glow::STREAM_DRAW);
                 let pointer = gl.map_buffer_range(glow::UNIFORM_BUFFER, 0, 272, glow::MAP_READ_BIT);
                 assert!(!pointer.is_null());
                 assert_eq!(&std::slice::from_raw_parts(pointer, 272)[..260], &[fill; 260]);
@@ -218,9 +218,8 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             }
             assert_eq!(super::super::tests::read_mip(&gl, &texture, mip, 2, 2), [fill; 16]);
             drop((source, pixels));
-            if usage == GpuBufferUpdate::Dynamic {
-                crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
-                assert!(matches!(gpu.buffer_snapshot(buffer.as_com_ref()), Err(RENDER_E_BUSY)));
+            if usage == GpuTextureUpdate::Dynamic {
+                assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
                 assert_eq!(
                     crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
                     Err(RENDER_E_BUSY)
@@ -234,7 +233,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             if retained_versions.len() == slots {
                 retained_versions.clear();
             }
-            crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
+            crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 4]).unwrap();
             crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
         }
         drop((pinned, buffer, image));
@@ -267,13 +266,13 @@ fn logical_uniform_spans_use_private_native_extents() {
     uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
         uniforms::center_pixel(gpu, &mut renderer, owner.as_com_ref())
     });
-    for usage in [GpuBufferUpdate::Static, GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed] {
+    for usage in [GpuMemory::Device, GpuMemory::Upload] {
         for members in 1..=8 {
             for offset in [0, 256] {
                 let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);
                 let logical_len = offset as usize + members as usize * 4;
                 let native_len = logical_len.next_multiple_of(16);
-                let source = gpu.buffer_snapshot(fixture.buffer.as_com_ref()).unwrap();
+                let source = gpu.page_snapshot(fixture.buffer.as_com_ref()).unwrap();
                 let backing = source.native(&mut Preparation { executor: &mut renderer.generic }).unwrap();
                 // SAFETY: inspect initialized storage only after checking the actual allocation size.
                 unsafe {
@@ -363,27 +362,12 @@ fn verify_shared_uniform(
             GpuBufferDesc {
                 byte_len: 44,
                 usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
-                update: GpuBufferUpdate::Streamed,
+                memory: GpuMemory::Upload,
             },
             ComOption::None,
         )
         .into_result()
         .unwrap();
-    let mesh = create_geometry(
-        &mut gpu.encoder(),
-        GpuGeometryDesc {
-            primitive: Default::default(),
-            streams: &[Some(GpuVertexStream {
-                buffer: buffer.as_com_ref(),
-                offset: 20,
-                stride: 8,
-                element_count: 3,
-            })],
-            indices: None,
-            ranges: &[GpuDrawRange { first: 0, count: 3 }],
-        },
-    )
-    .unwrap();
     let mut replay = Vec::new();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     for round in 0..3 {
@@ -393,18 +377,38 @@ fn verify_shared_uniform(
                 .into_iter()
                 .flat_map(f32::to_le_bytes)
                 .collect();
-            gpu.upload_buffer(buffer.as_com_mut(), NcCopyFromBufferOffset::new(0, &data))
-                .into_result()
-                .unwrap();
+            let page = crate::gpu::testing::upload_page(gpu, buffer.as_com_mut(), &data).unwrap();
+            let mesh = create_geometry(
+                &mut gpu.encoder(),
+                GpuGeometryDesc {
+                    primitive: Default::default(),
+                    streams: &[Some(GpuVertexStream {
+                        page: page.as_com_ref(),
+                        offset: 20,
+                        stride: 8,
+                        element_count: 3,
+                    })],
+                    indices: None,
+                    ranges: &[GpuDrawRange { first: 0, count: 3 }],
+                },
+            )
+            .unwrap();
+
             let mut frame = gpu.begin_frame().into_result().unwrap();
             let mut view = gpu
                 .begin_view(frame.as_com_mut(), target, RenderViewRoot { local: root, target: root })
                 .into_result()
                 .unwrap();
             gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-            gpu.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, buffer.as_com_ref(), 0, 20)
-                .into_result()
-                .unwrap();
+            gpu.bind_uniform_buffer(
+                view.as_com_mut(),
+                GpuShaderStage::Fragment,
+                0,
+                page.as_com_ref(),
+                GpuBufferRange { offset: 0, byte_len: 20 },
+            )
+            .into_result()
+            .unwrap();
             gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
             gpu.end_view(view.as_com_mut()).into_result().unwrap();
             let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();

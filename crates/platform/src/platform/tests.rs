@@ -248,7 +248,7 @@ fn native_order_ownership_reentry_and_final_release() {
     }
     assert_ne!(identity(&driver), identity(&other.driver_identity().into_result().unwrap()));
     // Leave the second window with pending capture work, an untaken texture
-    // and a partially written map. The original window remains usable.
+    // and a partially filled upload page. The original window remains usable.
     use neocogi_com_sdk::ComOption;
     let mut untaken = other.create_image_result(Size { width: 1, height: 1 }, ComOption::None).into_result().unwrap();
     check_outcome(&untaken, "image").unwrap();
@@ -258,7 +258,7 @@ fn native_order_ownership_reentry_and_final_release() {
             GpuBufferDesc {
                 byte_len: 16,
                 usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Dynamic,
+                memory: GpuMemory::Upload,
             },
             ComOption::None,
         )
@@ -273,22 +273,9 @@ fn native_order_ownership_reentry_and_final_release() {
         .unwrap()
         .window_capture;
     let mut other = foreign.device().into_result().unwrap();
-    let mut map = other
-        .begin_map(
-            buffer.as_com_mut(),
-            GpuMapInfo {
-                offset: 0,
-                byte_len: 16,
-                mode: GpuMapMode::Write,
-                invalidate: GpuInvalidate::Preserve,
-                explicit_flush: false,
-                unsynchronized: true,
-            },
-        )
-        .into_result()
-        .unwrap();
+    let mut map = other.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
     other
-        .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[42; 4]))
+        .append_buffer(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[42; 4]))
         .into_result()
         .unwrap();
     let capture = if supported == GpuSupport::Unsupported {
@@ -309,7 +296,7 @@ fn native_order_ownership_reentry_and_final_release() {
         Err(RENDER_E_OWNER)
     );
     let mut device = window.device().into_result().unwrap();
-    assert_eq!(device.cancel_map(map.as_com_mut()).into_result(), Err(RENDER_E_OWNER));
+    assert_eq!(device.seal_upload_page(map.as_com_mut()).into_result(), Err(RENDER_E_OWNER));
     let stale = untaken.take_texture().into_result().unwrap();
     assert_eq!(stale.size().into_result().unwrap(), Size { width: 1, height: 1 });
     drop((map, buffer, target, submission, stale));

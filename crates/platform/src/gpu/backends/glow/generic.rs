@@ -205,13 +205,7 @@ fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
         LinearRole::Buffer(mask) if mask.contains(GpuBufferUsage::UNIFORM) => glow::UNIFORM_BUFFER,
         LinearRole::Buffer(_) => glow::ARRAY_BUFFER,
     };
-    let hint = match source.update() {
-        GpuBufferUpdate::Static => glow::STATIC_DRAW,
-        GpuBufferUpdate::Dynamic => glow::DYNAMIC_DRAW,
-        GpuBufferUpdate::Streamed => glow::STREAM_DRAW,
-        GpuBufferUpdate::Device => glow::STATIC_DRAW,
-        _ => return Err("invalid buffer usage".into()),
-    };
+    let hint = if source.reusable() { glow::STREAM_DRAW } else { glow::STATIC_DRAW };
     let len = source.bytes().as_slice().len();
     let native_len = if target == glow::UNIFORM_BUFFER {
         uniform_extent(len as u64)?
@@ -901,7 +895,11 @@ impl Executor {
         let len = uniform_extent(data.byte_len())?;
         let end = data.offset + data.len;
         let source = &data.buffer;
-        if len as usize == data.len || end == source.bytes().as_slice().len() {
+        // A zero alignment gap can share the original allocation. A native
+        // tail after the initialized prefix is also guaranteed to be zero.
+        let bytes = source.bytes().as_slice();
+        let tail = (data.offset + len as usize).min(bytes.len());
+        if bytes[end..tail].iter().all(|&v| v == 0) {
             return Ok((native, data.offset(), len));
         }
         let private = source.native.uniform_copy(source.key, data.offset..end, || {
@@ -1021,7 +1019,7 @@ impl Executor {
         } else {
             format
         };
-        let desc = GpuTextureDesc::sampled_2d(size, physical, GpuBufferUpdate::Device);
+        let desc = GpuTextureDesc::sampled_2d(size, physical, GpuTextureUpdate::Device);
         self.create_texture(desc, sampled_format(physical).ok_or("unsupported GL attachment format")?, None, None, false)
     }
 
@@ -1045,7 +1043,7 @@ impl Executor {
             .validate()
             .map_err(|error| error.to_string())?;
         }
-        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
         self.create_texture(desc, Encoding::Texels(format, glow::RGBA, glow::UNSIGNED_BYTE), pixels, charge, initialize)
     }
 

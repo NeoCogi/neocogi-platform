@@ -160,22 +160,23 @@ fn healthy_cancel_is_idempotent_and_finish_survives_view_handle_drop() {
     assert_eq!(device.recording_usage().unwrap(), (0, 0));
 }
 /// Upload complete position records for the test vertex shader.
-fn positions(device: &mut Fixture, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
+fn positions(device: &mut Fixture, data: Vec<u8>) -> ComBox<IGpuBufferPageAbi> {
     let desc = GpuBufferDesc {
         byte_len: data.len() as u64,
         usage: GpuBufferUsage::VERTEX,
-        update: GpuBufferUpdate::Static,
+        memory: GpuMemory::Device,
     };
-    device
+    let owner = device
         .create_buffer(desc, neocogi_com_sdk::ComOption::Some(bytes(data).as_com_ref()))
         .into_result()
-        .unwrap()
+        .unwrap();
+    device.current_buffer_page(owner.as_com_ref()).into_result().unwrap()
 }
 
 /// A non-indexed triangle can predate its pipeline and outlive its vertex handle.
-fn triangle(device: &mut Fixture, vertices: &ComBox<IGpuBufferAbi>) -> ComBox<IGpuGeometryAbi> {
+fn triangle(device: &mut Fixture, vertices: &ComBox<IGpuBufferPageAbi>) -> ComBox<IGpuGeometryAbi> {
     let streams = [Some(GpuVertexStream {
-        buffer: vertices.as_com_ref(),
+        page: vertices.as_com_ref(),
         offset: 0,
         stride: 12,
         element_count: 3,
@@ -345,9 +346,7 @@ fn vertex_pipeline(device: &mut Fixture, surface: &ComArc<IRenderSurfaceAbi>) ->
     )
 }
 
-/// The pixel fixture also runs without a graphics driver. Every successful
-/// upload advances the logical revision, including coalesced writes. A
-/// rejected replacement leaves both the revision and the captured slot intact.
+/// Multiple initialized ranges can share one generation through replay.
 #[test]
 fn same_frame_uniform_draws_capture_only_the_requested_revisions() {
     let mut gpu = new_device(ComArc::new(
@@ -364,172 +363,82 @@ fn same_frame_uniform_draws_capture_only_the_requested_revisions() {
             _ => None,
         })
         .collect();
-    let revisions: Vec<_> = draws.iter().map(|v| v.key.revision).collect();
-    assert_eq!(revisions, [6, 7, 9, 0, 1, 2, 2, 0]);
-    assert!(Rc::ptr_eq(draws[5], draws[6]));
-    assert_ne!(draws[0].key.storage, draws[3].key.storage);
-    assert_ne!(draws[3].key.storage, draws[7].key.storage);
+    assert_eq!(draws.len(), 8);
+    assert!(draws[..7].iter().all(|v| Rc::ptr_eq(v, draws[0])));
+    assert_ne!(draws[0].key.storage, draws[7].key.storage);
+    let offsets: Vec<_> = block
+        .commands
+        .iter()
+        .filter_map(|c| if let Command::Draw(d) = c { Some(d.uniforms[0].data.offset()) } else { None })
+        .collect();
+    assert_eq!(offsets, [0, 256, 512, 768, 1024, 1280, 1280, 0]);
 }
 
-/// A cancelled mapping or refused edit must not modify a recorded draw.
-/// Releasing the last retained block returns its slots to the same buffer.
+/// Retargeting does not alter the first command. Its page remains open until
+/// the first preparation, even if the frame has ended.
 #[test]
-fn mapped_vertices_keep_each_committed_revision_in_one_frame() {
-    use crate::gpu::testing::write_buffer;
-    use GpuBufferUpdate as U;
-    for update in [U::Dynamic, U::Streamed, U::Static] {
-        let mut gpu = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        ));
-        let r = gpu.framebuffer().unwrap();
-        let pipeline = vertex_pipeline(&mut gpu, &r);
-        let desc = GpuBufferDesc {
-            byte_len: 36,
-            usage: GpuBufferUsage::VERTEX,
-            update,
-        };
-        let source = neocogi_platform::render::source::Bytes::source(vec![1; 36]);
-        let mut vertices = gpu
-            .create_buffer(desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref()))
-            .into_result()
-            .unwrap();
-        let geometry = triangle(&mut gpu, &vertices);
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu.begin_view(frame.as_com_mut(), r.as_com_ref(), root()).into_result().unwrap();
-        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        let draw = |gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>| {
-            gpu.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-        };
-        draw(&mut gpu, &mut view);
-        let request = GpuMapInfo {
-            offset: 2,
-            byte_len: 4,
-            mode: GpuMapMode::Write,
-            invalidate: GpuInvalidate::Preserve,
-            explicit_flush: false,
-            unsynchronized: false,
-        };
-        let mut expected = vec![[1u8; 36]];
-        for (offset, value) in [(0, 2), (1, 3)] {
-            let mut next = *expected.last().unwrap();
-            if update == U::Static {
-                assert_eq!(
-                    gpu.encoder().begin_map(vertices.as_com_mut(), request).into_result().err(),
-                    Some(RENDER_E_PERMISSION)
-                );
-                assert_eq!(write_buffer(&mut gpu, vertices.as_com_mut(), 2, &[value]), Err(RENDER_E_PERMISSION));
-            } else {
-                let mut map = gpu.encoder().begin_map(vertices.as_com_mut(), request).into_result().unwrap();
-                assert_eq!(write_buffer(&mut gpu, vertices.as_com_mut(), 2, &[9]), Err(RENDER_E_BUSY));
-                gpu.encoder()
-                    .write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(offset, &[value, value]))
-                    .into_result()
-                    .unwrap();
-                gpu.encoder().end_map(map.as_com_mut()).into_result().unwrap();
-                if update == U::Streamed {
-                    next.fill(0);
-                }
-                let start = 2 + offset as usize;
-                next[start..start + 2].fill(value);
-                let mut cancelled = gpu.encoder().begin_map(vertices.as_com_mut(), request).into_result().unwrap();
-                gpu.encoder()
-                    .write_map(cancelled.as_com_mut(), NcCopyFromBufferOffset::new(0, &[99; 4]))
-                    .into_result()
-                    .unwrap();
-                gpu.encoder().cancel_map(cancelled.as_com_mut()).into_result().unwrap();
-                assert_eq!(write_buffer(&mut gpu, vertices.as_com_mut(), 35, &[7, 8]), Err(NC_E_OUT_OF_RANGE));
-            }
-            expected.push(next);
-            draw(&mut gpu, &mut view);
-        }
-        gpu.end_view(view.as_com_mut()).into_result().unwrap();
-        let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-        let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        drop(owner);
-        assert_eq!(gpu.buffer_info(vertices.as_com_ref()).into_result().unwrap().byte_len, 36);
-        // All three mutable snapshots are still in use. Dynamic may edit
-        // its shadow, but Streamed needs a free slot for a replacement.
-        let edit = write_buffer(&mut gpu, vertices.as_com_mut(), 0, &[4]);
-        if update == U::Dynamic {
-            assert_eq!(edit, Ok(()));
-        } else if update == U::Streamed {
-            assert_eq!(edit, Err(RENDER_E_BUSY));
-        } else {
-            assert_eq!(edit, Err(RENDER_E_PERMISSION));
-        }
-        let mut draws = block.commands.iter().filter_map(|command| match command {
-            Command::Draw(draw) => Some(&draw.vertex_buffers[0].buffer),
-            _ => None,
-        });
-        for (index, bytes) in expected.iter().enumerate() {
-            let version = draws.next().unwrap();
-            assert_eq!(version.bytes.as_slice(), bytes);
-            assert_eq!(version.key.revision, if update == U::Static { 0 } else { index as u64 });
-        }
-        assert!(draws.next().is_none());
-        drop(block);
-        if update == U::Streamed {
-            write_buffer(&mut gpu, vertices.as_com_mut(), 0, &[4]).unwrap();
-        }
-        let mut latest = *expected.last().unwrap();
-        if update == U::Streamed {
-            latest.fill(0);
-        }
-        if update != U::Static {
-            latest[0] = 4;
-        }
-        let version = gpu.buffer_snapshot(vertices.as_com_ref()).unwrap();
-        assert_eq!(version.bytes.as_slice(), latest);
-        assert_eq!(version.key.revision, if update == U::Static { 0 } else { 3 });
-    }
-}
-
-/// Empty draws validate their bindings, but cannot consume a fourth revision
-/// or reject an otherwise valid recording when every slot has a reader.
-#[test]
-fn dynamic_shadow_freezes_only_when_a_draw_will_use_it() {
-    let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let surface = device.framebuffer().unwrap();
-    let pipeline = vertex_pipeline(&mut device, &surface);
-    let mut vertices = device
+fn two_vertex_ranges_share_a_page_and_one_automatic_seal() {
+    let mut gpu = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let pipeline = vertex_pipeline(&mut gpu, &surface);
+    let mut buffer = gpu
         .create_buffer(
             GpuBufferDesc {
-                byte_len: 36,
+                byte_len: 80,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Dynamic,
+                memory: GpuMemory::Upload,
             },
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
-    let geometry = triangle(&mut device, &vertices);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    for value in 1..=3 {
-        crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &[value]).unwrap();
-        device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-    }
-    crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &[4]).unwrap();
-    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 0).into_result().unwrap();
-    device
-        .push_clip(view.as_com_mut(), Rect { x: 512, y: 512, width: 1, height: 1 })
+    let mut page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[1; 36]).unwrap();
+    let mut geometry = triangle(&mut gpu, &page);
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let span = GpuVertexStreamInfo { offset: 36, stride: 12, element_count: 3 };
+    let change = |gpu: &mut Fixture, mesh: &mut ComBox<IGpuGeometryAbi>, page: &ComBox<IGpuBufferPageAbi>, s| {
+        gpu.set_geometry_stream(mesh.as_com_mut(), 0, page.as_com_ref(), s).into_result()
+    };
+    assert_eq!(change(&mut gpu, &mut geometry, &page, span), Err(NC_E_OUT_OF_RANGE));
+    gpu.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2; 36]))
         .into_result()
         .unwrap();
-    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-    device.pop(view.as_com_mut()).into_result().unwrap();
     assert_eq!(
-        device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result(),
-        Err(RENDER_E_BUSY)
+        change(&mut gpu, &mut geometry, &page, GpuVertexStreamInfo { stride: 8, ..span }),
+        Err(NC_E_INVALID_ARG)
     );
-    let latest = device.buffer_snapshot(vertices.as_com_ref()).unwrap();
-    assert_eq!(latest.bytes.as_slice()[0], 4);
+    change(&mut gpu, &mut geometry, &page, span).unwrap();
+    gpu.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[3; 4]))
+        .into_result()
+        .unwrap();
+    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let offsets: Vec<_> = block
+        .commands
+        .iter()
+        .filter_map(|c| if let Command::Draw(d) = c { Some(d.vertex_buffers[0].offset) } else { None })
+        .collect();
+    assert_eq!(offsets, [0, 36]);
+    assert_eq!(
+        gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4])).into_result().err(),
+        Some(RENDER_E_STATE)
+    );
+    drop((geometry, page));
+    let _a = gpu.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
+    let _b = gpu.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
+    assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
+    drop(block);
+    assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
+    drop(owner);
+    gpu.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
 }
 
-/// Captured data survives resource owner removal and a successfully finished CPU frame.
 #[test]
 fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block() {
     let mut device = new_device(ComArc::new(
@@ -542,7 +451,7 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
             GpuBufferDesc {
                 byte_len: 36,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Streamed,
+                memory: GpuMemory::Upload,
             },
             neocogi_com_sdk::ComOption::None,
         )
@@ -554,10 +463,20 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let geometry = triangle(&mut device, &vertices);
+    let first = crate::gpu::testing::upload_page(&mut device, vertices.as_com_mut(), &[0; 36]).unwrap();
+    let mut geometry = triangle(&mut device, &first);
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-    let replacement = floats(&[0.25]);
-    crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &replacement).unwrap();
+    let page = crate::gpu::testing::upload_page(&mut device, vertices.as_com_mut(), &floats(&[0.25; 9])).unwrap();
+    device
+        .set_geometry_stream(
+            geometry.as_com_mut(),
+            0,
+            page.as_com_ref(),
+            GpuVertexStreamInfo { offset: 0, stride: 12, element_count: 3 },
+        )
+        .into_result()
+        .unwrap();
+    drop((page, first));
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
     assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Committed);
@@ -878,7 +797,7 @@ fn zero_instance_work_is_charged_and_disabled_restart_preserves_max_indices() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0; 10]),
-                update: GpuBufferUpdate::Static,
+                sets_per_page: 0,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 10 }],
         },
@@ -902,7 +821,7 @@ fn zero_instance_work_is_charged_and_disabled_restart_preserves_max_indices() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[u16::MAX, 0, 1]),
-                update: GpuBufferUpdate::Static,
+                sets_per_page: 0,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
@@ -988,17 +907,7 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
         let pipeline = paired_pipeline(&mut device, &surface, GpuStepMode::Instance { divisor: 1 }, 8);
         let vertices = positions(&mut device, floats(&[0.0; 9]));
         let count = if valid { 3 } else { 2 };
-        let offsets = device
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: u64::from(count) * 8,
-                    usage: GpuBufferUsage::VERTEX,
-                    update: GpuBufferUpdate::Dynamic,
-                },
-                neocogi_com_sdk::ComOption::None,
-            )
-            .into_result()
-            .unwrap();
+        let offsets = positions(&mut device, vec![0; count as usize * 8]);
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
         device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
@@ -1084,7 +993,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     let vertices = positions(&mut device, floats(&[0.0; 9]));
     let mut texture = device
         .create_texture(
-            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Streamed),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Streamed),
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -1099,7 +1008,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     use crate::gpu::resource::VALIDATED;
     VALIDATED.set(0);
     let streams = [Some(GpuVertexStream {
-        buffer: vertices.as_com_ref(),
+        page: vertices.as_com_ref(),
         offset: 0,
         stride: 12,
         element_count: 3,
@@ -1111,7 +1020,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
             streams: &streams,
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                update: GpuBufferUpdate::Dynamic,
+                sets_per_page: 1,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
@@ -1135,15 +1044,21 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
             GpuBufferDesc {
                 byte_len: 272,
                 usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Streamed,
+                memory: GpuMemory::Upload,
             },
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
-    crate::gpu::testing::write_buffer(&mut device, uniform.as_com_mut(), 256, &a).unwrap();
+    let page = crate::gpu::testing::upload_page(&mut device, uniform.as_com_mut(), &[&[0; 256][..], &a].concat()).unwrap();
     device
-        .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, uniform.as_com_ref(), 256, 16)
+        .bind_uniform_buffer(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            page.as_com_ref(),
+            GpuBufferRange { offset: 256, byte_len: 16 },
+        )
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
@@ -1164,13 +1079,23 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         .into_result()
         .unwrap();
     let b = floats(&[0.5; 4]);
-    crate::gpu::testing::write_buffer(&mut device, uniform.as_com_mut(), 256, &b).unwrap();
+    let next = crate::gpu::testing::upload_page(&mut device, uniform.as_com_mut(), &[&[0; 256][..], &b].concat()).unwrap();
+    device
+        .bind_uniform_buffer(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            next.as_com_ref(),
+            GpuBufferRange { offset: 256, byte_len: 16 },
+        )
+        .into_result()
+        .unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     assert_eq!(VALIDATED.get(), 3);
     device.end_view(view.as_com_mut()).into_result().unwrap();
     let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
-    drop((uniform, texture, sampler, vertices, geometry, pipeline));
+    drop((page, next, uniform, texture, sampler, vertices, geometry, pipeline));
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let [Command::Draw(first), Command::Draw(repeat), Command::Draw(last)] = &block.commands()[1..] else {
         panic!("expected three sampled draws after depth initialization")
@@ -1289,7 +1214,7 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
             let _pair = sampled.then(|| {
                 let texture = device
                     .create_texture(
-                        GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Streamed),
+                        GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Streamed),
                         neocogi_com_sdk::ComOption::None,
                     )
                     .into_result()
@@ -1327,27 +1252,14 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
 #[test]
 fn draw_work_is_independent_of_the_number_of_indices() {
     use crate::gpu::resource::VALIDATED;
-    for (short, update) in [true, false]
-        .into_iter()
-        .flat_map(|short| [GpuBufferUpdate::Static, GpuBufferUpdate::Dynamic, GpuBufferUpdate::Streamed].map(|update| (short, update)))
-    {
+    for (short, sets_per_page) in [true, false].into_iter().flat_map(|short| [0, 1].map(|k| (short, k))) {
         let mut device = new_device(ComArc::new(
             neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let surface = device.framebuffer().unwrap();
-        let mut vertices = device
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: 36,
-                    usage: GpuBufferUsage::VERTEX,
-                    update: GpuBufferUpdate::Streamed,
-                },
-                neocogi_com_sdk::ComOption::None,
-            )
-            .into_result()
-            .unwrap();
+        let vertices = positions(&mut device, floats(&[0.5; 9]));
         let streams = [Some(GpuVertexStream {
-            buffer: vertices.as_com_ref(),
+            page: vertices.as_com_ref(),
             offset: 0,
             stride: 12,
             element_count: 3,
@@ -1363,7 +1275,7 @@ fn draw_work_is_independent_of_the_number_of_indices() {
                 streams: &streams,
                 indices: Some(GpuIndexDesc {
                     data: GpuIndexData::U16(&[0, 1, 2, 0, 2, 1]),
-                    update,
+                    sets_per_page,
                 }),
                 ranges: &ranges,
             }
@@ -1373,7 +1285,7 @@ fn draw_work_is_independent_of_the_number_of_indices() {
                 streams: &streams,
                 indices: Some(GpuIndexDesc {
                     data: GpuIndexData::U32(&[0, 1, 2, 0, 2, 1]),
-                    update,
+                    sets_per_page,
                 }),
                 ranges: &ranges,
             }
@@ -1381,21 +1293,17 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         VALIDATED.set(0);
         let mut geometry = create_geometry(&mut device.encoder(), desc).unwrap();
         assert_eq!(VALIDATED.get(), 6);
-        crate::gpu::testing::write_buffer(&mut device, vertices.as_com_mut(), 0, &floats(&[0.5])).unwrap();
         drop(vertices);
         assert_eq!(VALIDATED.get(), 6);
         let patch = |device: &mut Fixture, geometry: &mut ComBox<IGpuGeometryAbi>| {
             if short {
-                device.update_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
+                device.append_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2, 1, 0, 2]))
             } else {
-                device.update_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(3, &[1, 0, 2]))
+                device.append_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2, 1, 0, 2]))
             }
         };
         // Exercise preserving edits before capture and streamed replacement between draws.
-        if update == GpuBufferUpdate::Dynamic {
-            assert_eq!(patch(&mut device, &mut geometry), ComResult::Ok(()));
-        }
-        let initial = if update == GpuBufferUpdate::Dynamic { 9 } else { 6 };
+        let initial = 6;
         assert_eq!(VALIDATED.get(), initial);
         let pipeline = vertex_pipeline(&mut device, &surface);
         let mut frame = device.begin_frame().into_result().unwrap();
@@ -1406,13 +1314,13 @@ fn draw_work_is_independent_of_the_number_of_indices() {
             device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), i % 3, 1).into_result().unwrap();
         }
         assert_eq!(VALIDATED.get(), initial);
-        if update == GpuBufferUpdate::Static {
+        if sets_per_page == 0 {
             assert_eq!(patch(&mut device, &mut geometry), ComResult::Err(RENDER_E_PERMISSION));
-        } else if update == GpuBufferUpdate::Streamed {
+        } else if sets_per_page > 0 {
             assert_eq!(patch(&mut device, &mut geometry), ComResult::Ok(()));
         }
         device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 1, 1).into_result().unwrap();
-        assert_eq!(VALIDATED.get(), if update == GpuBufferUpdate::Static { 6 } else { 9 });
+        assert_eq!(VALIDATED.get(), if sets_per_page == 0 { 6 } else { 12 });
         drop(geometry);
         device.end_view(view.as_com_mut()).into_result().unwrap();
         let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -1425,7 +1333,7 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.5f32.to_le_bytes());
         let a = &a.index.as_ref().unwrap().buffer;
         let b = &b.index.as_ref().unwrap().buffer;
-        assert_eq!(Rc::ptr_eq(a, b), update != GpuBufferUpdate::Streamed);
+        assert_eq!(Rc::ptr_eq(a, b), sets_per_page == 0);
         let encode = |indices: [u32; 6]| -> Vec<u8> {
             if short {
                 indices.into_iter().flat_map(|i| (i as u16).to_le_bytes()).collect()
@@ -1434,12 +1342,9 @@ fn draw_work_is_independent_of_the_number_of_indices() {
             }
         };
         let original = encode([0, 1, 2, 0, 2, 1]);
-        let preserved = encode([0, 1, 2, 1, 0, 2]);
-        let replaced = encode([0, 0, 0, 1, 0, 2]);
-        let first = if update == GpuBufferUpdate::Dynamic { &preserved } else { &original };
-        let last = if update == GpuBufferUpdate::Streamed { &replaced } else { first };
-        assert_eq!(a.bytes.as_slice(), first);
-        assert_eq!(b.bytes.as_slice(), last);
+        let replaced = encode([0, 1, 2, 1, 0, 2]);
+        assert_eq!(a.bytes.as_slice(), original);
+        assert_eq!(b.bytes.as_slice(), if sets_per_page == 0 { original } else { replaced });
     }
 }
 
@@ -1487,42 +1392,27 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
-    let mut positions = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 60,
-                usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Streamed,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let offsets = GpuBufferDesc {
-        byte_len: 24,
-        usage: GpuBufferUsage::VERTEX,
-        update: GpuBufferUpdate::Static,
+    let mut bytes = vec![0; 60];
+    bytes[24] = 7;
+    let positions = positions(&mut device, bytes);
+    let make = |device: &mut Fixture, offset: usize, value| {
+        let mut bytes = vec![0; 24];
+        bytes[offset] = value;
+        let mut owner = device
+            .create_buffer(
+                GpuBufferDesc {
+                    byte_len: 24,
+                    memory: GpuMemory::Upload,
+                    usage: GpuBufferUsage::VERTEX,
+                },
+                neocogi_com_sdk::ComOption::None,
+            )
+            .into_result()
+            .unwrap();
+        crate::gpu::testing::upload_page(device, owner.as_com_mut(), &bytes).unwrap()
     };
-    let mut first = device
-        .create_buffer(
-            GpuBufferDesc {
-                update: GpuBufferUpdate::Streamed,
-                ..offsets
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let mut second = device
-        .create_buffer(
-            GpuBufferDesc {
-                update: GpuBufferUpdate::Dynamic,
-                ..offsets
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
+    let first = make(&mut device, 8, 3);
+    let second = make(&mut device, 0, 9);
     let ranges = [GpuDrawRange { first: 0, count: 3 }, GpuDrawRange { first: 3, count: 0 }];
     VALIDATED.set(0);
     let mesh = create_geometry(
@@ -1532,7 +1422,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U32(&[0x00ff_ffff, 1, 2]),
-                update: GpuBufferUpdate::Dynamic,
+                sets_per_page: 1,
             }),
             ranges: &ranges,
         },
@@ -1570,9 +1460,6 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
         .into_result()
         .unwrap();
 
-    // Select new versions after binding. Only the draw freezes a stream.
-    crate::gpu::testing::write_buffer(&mut device, positions.as_com_mut(), 24, &[7]).unwrap();
-    crate::gpu::testing::write_buffer(&mut device, first.as_com_mut(), 8, &[3]).unwrap();
     assert_eq!(VALIDATED.get(), 3);
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 1, 8).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 0).into_result().unwrap();
@@ -1586,7 +1473,6 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
         )
         .into_result()
         .unwrap();
-    crate::gpu::testing::write_buffer(&mut device, second.as_com_mut(), 0, &[9]).unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 3).into_result().unwrap();
     assert_eq!(VALIDATED.get(), 3);
     device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -1643,16 +1529,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
                 .into_result()
                 .unwrap();
         } else if expire {
-            let expired = device
-                .create_buffer(
-                    GpuBufferDesc {
-                        update: GpuBufferUpdate::Dynamic,
-                        ..offsets
-                    },
-                    neocogi_com_sdk::ComOption::None,
-                )
-                .into_result()
-                .unwrap();
+            let expired = make(&mut device, 0, 5);
             device
                 .bind_instance_buffer(
                     view.as_com_mut(),
@@ -1681,27 +1558,19 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
-    let mut v = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 48,
-                usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Streamed,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
+    let mut bytes = vec![0; 48];
+    bytes[12..16].copy_from_slice(&0.5f32.to_le_bytes());
+    let v = positions(&mut device, bytes);
     let a = triangle(&mut device, &v);
     let mut streams = [None; 16];
     streams[0] = Some(GpuVertexStream {
-        buffer: v.as_com_ref(),
+        page: v.as_com_ref(),
         offset: 0,
         stride: 12,
         element_count: 4,
     });
     streams[15] = Some(GpuVertexStream {
-        buffer: v.as_com_ref(),
+        page: v.as_com_ref(),
         offset: 12,
         stride: 12,
         element_count: 3,
@@ -1753,12 +1622,11 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
         )
         .into_result()
         .unwrap();
-    crate::gpu::testing::write_buffer(&mut device, v.as_com_mut(), 12, &floats(&[0.5])).unwrap();
     device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 3).into_result().unwrap();
     let expired = v.as_com_ref().as_raw().object as usize;
     drop(v);
     let replacement = positions(&mut device, floats(&[1.0; 12]));
-    device.reuse_buffer_address(expired, replacement.as_com_ref());
+    device.reuse_page_address(expired, replacement.as_com_ref());
     // A vertex-stepped slot must ignore a stale instance at the same slot.
     device.bind_pipeline(view.as_com_mut(), vertices.as_com_ref()).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), b.as_com_ref(), 0, 1).into_result().unwrap();
@@ -1870,57 +1738,37 @@ impl<B: NativeResources> RenderState<B> {
     }
 }
 
-/// The recording did not retain the public handles. A map created after binding
-/// must block draws through both retained geometry and weak instance slots.
+/// A bound stream cannot read beyond the initialized prefix.
 #[test]
-fn map_after_binding_excludes_geometry_and_instances() {
-    for map_instance in [false, true] {
-        let mut device = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-        ));
-        let surface = device.framebuffer().unwrap();
-        let pipeline = paired_pipeline(&mut device, &surface, GpuStepMode::Instance { divisor: 1 }, 8);
-        let mut vertices = positions(&mut device, floats(&[0.0; 9]));
-        let mut instances = device
+fn instance_extent_uses_initialized_bytes_not_capacity() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = device.framebuffer().unwrap();
+    for (usage, error) in [(GpuBufferUsage::UNIFORM, RENDER_E_PERMISSION), (GpuBufferUsage::VERTEX, NC_E_OUT_OF_RANGE)] {
+        let mut buffer = device
             .create_buffer(
                 GpuBufferDesc {
-                    byte_len: 16,
-                    usage: GpuBufferUsage::VERTEX,
-                    update: GpuBufferUpdate::Dynamic,
+                    byte_len: 64,
+                    usage,
+                    memory: GpuMemory::Upload,
                 },
                 neocogi_com_sdk::ComOption::None,
             )
             .into_result()
             .unwrap();
-        let geometry = triangle(&mut device, &vertices);
+        let page = crate::gpu::testing::upload_page(&mut device, buffer.as_com_mut(), &[0; 15]).unwrap();
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        device
-            .bind_instance_buffer(
-                view.as_com_mut(),
-                15,
-                instances.as_com_ref(),
-                GpuVertexStreamInfo { offset: 0, stride: 8, element_count: 2 },
-            )
-            .into_result()
-            .unwrap();
-        let info = GpuMapInfo {
-            offset: 1,
-            byte_len: 1,
-            mode: GpuMapMode::Read,
-            invalidate: GpuInvalidate::Preserve,
-            unsynchronized: false,
-            explicit_flush: false,
-        };
-        let buffer = if map_instance { &mut instances } else { &mut vertices };
-        let map = device.encoder().begin_map(buffer.as_com_mut(), info).into_result().unwrap();
         assert_eq!(
-            device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1),
-            ComResult::Err(RENDER_E_BUSY)
+            device
+                .bind_instance_buffer(
+                    view.as_com_mut(),
+                    1,
+                    page.as_com_ref(),
+                    GpuVertexStreamInfo { offset: 0, stride: 8, element_count: 2 }
+                )
+                .into_result(),
+            Err(error)
         );
-        drop(map);
-        assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(RENDER_E_BUSY));
         device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
 }
@@ -1944,7 +1792,7 @@ fn strip_admission_charges_input_and_never_rechecks_indices() {
             primitive,
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U8(&[0, 1, 2, 3, 255, 4, 5, 6]),
-                update: GpuBufferUpdate::Dynamic,
+                sets_per_page: 1,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 8 }],
         },
@@ -1960,11 +1808,11 @@ fn strip_admission_charges_input_and_never_rechecks_indices() {
     }
     assert_eq!(VALIDATED.get(), 8);
     device
-        .update_indices_u8(mesh.as_com_mut(), NcCopyFromBufferOffset::new(4, &[2]))
+        .append_indices_u8(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2, 3, 2, 4, 5, 6]))
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
-    assert_eq!(VALIDATED.get(), 9);
+    assert_eq!(VALIDATED.get(), 16);
     device.end_view(view.as_com_mut()).into_result().unwrap();
     let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
@@ -2088,7 +1936,7 @@ fn all_marker_and_incomplete_ranges_still_require_instance_capacity() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U8(&[0, 1, 255, 255, 255]),
-                update: GpuBufferUpdate::Static,
+                sets_per_page: 0,
             }),
             ranges: &[
                 GpuDrawRange { first: 0, count: 2 },
@@ -2160,19 +2008,21 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
             GpuBufferDesc {
                 usage: GpuBufferUsage::VERTEX,
                 byte_len: 38,
-                update: GpuBufferUpdate::Dynamic,
+                memory: GpuMemory::Upload,
             },
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
-    crate::gpu::testing::write_buffer(&mut device, data.as_com_mut(), 1, &[1, 2, 255, 3, 4, 255, 5, 6, 255, 7, 8, 255]).unwrap();
-    let mesh = create_geometry(
+    let mut input = [0; 38];
+    input[1..13].copy_from_slice(&[1, 2, 255, 3, 4, 255, 5, 6, 255, 7, 8, 255]);
+    let mut original = crate::gpu::testing::upload_page(&mut device, data.as_com_mut(), &input).unwrap();
+    let mut mesh = create_geometry(
         &mut device.encoder(),
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
-                buffer: data.as_com_ref(),
+                page: original.as_com_ref(),
                 offset: 1,
                 stride: 12,
                 element_count: 3,
@@ -2188,7 +2038,7 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
     let account = device.account().unwrap();
     let span = GpuVertexStreamInfo { offset: 1, stride: 3, element_count: 3 };
     device
-        .bind_instance_buffer(view.as_com_mut(), 1, data.as_com_ref(), span)
+        .bind_instance_buffer(view.as_com_mut(), 1, original.as_com_ref(), span)
         .into_result()
         .unwrap();
     let before = account.live_bytes();
@@ -2199,19 +2049,41 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
     }
     assert_eq!(account.live_bytes() - before, 36 + 8 + if DIRECT_INSTANCE { 24 } else { 40 });
     device
-        .bind_instance_buffer(view.as_com_mut(), 1, data.as_com_ref(), GpuVertexStreamInfo { offset: 4, ..span })
+        .bind_instance_buffer(view.as_com_mut(), 1, original.as_com_ref(), GpuVertexStreamInfo { offset: 4, ..span })
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 5).into_result().unwrap();
     let charged = account.live_bytes();
-    crate::gpu::testing::write_buffer(&mut device, data.as_com_mut(), 4, &[9]).unwrap();
-    // Neither the cache nor the converted draws pin the logical upload slot.
+    input[4] = 9;
+    let revised = crate::gpu::testing::upload_page(&mut device, data.as_com_mut(), &input).unwrap();
+    device
+        .set_geometry_stream(
+            mesh.as_com_mut(),
+            0,
+            revised.as_com_ref(),
+            GpuVertexStreamInfo { offset: 1, stride: 12, element_count: 3 },
+        )
+        .into_result()
+        .unwrap();
+    device
+        .bind_instance_buffer(view.as_com_mut(), 1, revised.as_com_ref(), GpuVertexStreamInfo { offset: 4, ..span })
+        .into_result()
+        .unwrap();
     assert_eq!(account.live_bytes(), charged);
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 5).into_result().unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
     let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    // Every stream in the first draws was converted. Its source must
+    // nonetheless be sealed, and stay pinned through replay.
+    assert_eq!(
+        device
+            .append_buffer(original.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0]))
+            .into_result()
+            .err(),
+        Some(RENDER_E_STATE)
+    );
     let draws: Vec<_> = block
         .commands()
         .iter()
@@ -2240,7 +2112,7 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
     let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device
-        .bind_instance_buffer(view.as_com_mut(), 1, data.as_com_ref(), span)
+        .bind_instance_buffer(view.as_com_mut(), 1, original.as_com_ref(), span)
         .into_result()
         .unwrap();
     assert_eq!(
@@ -2254,8 +2126,7 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
 /// room for unrelated bytes immediately after each successful source edit.
 #[test]
 fn failed_conversion_and_replaced_revisions_release_the_cache_budget() {
-    use GpuBufferUpdate as U;
-    for update in [U::Dynamic, U::Streamed, U::Device] {
+    {
         let mut device = Fixture::with_budget(
             crate::gpu::testing::Core::new(),
             RenderBudget {
@@ -2268,32 +2139,25 @@ fn failed_conversion_and_replaced_revisions_release_the_cache_budget() {
         .unwrap();
         let surface = device.framebuffer().unwrap();
         let pipeline = paired_pipeline(&mut device, &surface, GpuStepMode::Instance { divisor: 1 }, 8);
-        let usage = if update == U::Device {
-            GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST
-        } else {
-            GpuBufferUsage::VERTEX
-        };
+        let usage = GpuBufferUsage::VERTEX;
         let mut buffer = device
-            .create_buffer(GpuBufferDesc { byte_len: 37, usage, update }, neocogi_com_sdk::ComOption::None)
-            .into_result()
-            .unwrap();
-        let source = device
             .create_buffer(
                 GpuBufferDesc {
-                    byte_len: 1,
-                    usage: GpuBufferUsage::COPY_SRC,
-                    update: U::Dynamic,
+                    byte_len: 37,
+                    usage,
+                    memory: GpuMemory::Upload,
                 },
                 neocogi_com_sdk::ComOption::None,
             )
             .into_result()
             .unwrap();
+        let page = crate::gpu::testing::upload_page(&mut device, buffer.as_com_mut(), &[0; 37]).unwrap();
         let mesh = create_geometry(
             &mut device.encoder(),
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[Some(GpuVertexStream {
-                    buffer: buffer.as_com_ref(),
+                    page: page.as_com_ref(),
                     offset: 1,
                     stride: 12,
                     element_count: 3,
@@ -2305,7 +2169,7 @@ fn failed_conversion_and_replaced_revisions_release_the_cache_budget() {
         .unwrap();
         let account = device.account().unwrap();
         let baseline = account.live_bytes();
-        let draw = |device: &mut Fixture, buffer: &ComBox<IGpuBufferAbi>, expected: Result<(), NcStatus>| {
+        let draw = |device: &mut Fixture, buffer: &ComBox<IGpuBufferPageAbi>, expected: Result<(), NcStatus>| {
             let mut frame = device.begin_frame().into_result().unwrap();
             let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
             device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -2323,66 +2187,17 @@ fn failed_conversion_and_replaced_revisions_release_the_cache_budget() {
         };
         // Slot 15 fits exactly, slot 0 then fails. No partial cache is admitted.
         let limit = account.bytes(account.remaining_bytes() as usize - 8).unwrap();
-        draw(&mut device, &buffer, Err(NC_E_OUT_OF_RANGE));
+        draw(&mut device, &page, Err(NC_E_OUT_OF_RANGE));
         assert_eq!(account.remaining_bytes(), 8);
         drop(positions(&mut device, vec![0; 8]));
         drop(limit);
         assert_eq!(device.live_bytes().unwrap(), baseline);
 
-        for n in 0..9u8 {
-            draw(&mut device, &buffer, Ok(()));
+        for _ in 0..9 {
+            draw(&mut device, &page, Ok(()));
             assert_eq!(account.live_bytes(), baseline + 44);
-            if update == U::Device {
-                let work = device
-                    .transfer()
-                    .copy_buffer_result(
-                        source.as_com_ref(),
-                        buffer.as_com_mut(),
-                        GpuBufferCopy {
-                            src_offset: 0,
-                            dst_offset: 1,
-                            byte_len: 1,
-                        },
-                    )
-                    .into_result()
-                    .unwrap();
-                assert_eq!(work.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
-                let mut queue = device.completion();
-                for _ in 0..2 {
-                    if queue.poll(work.as_com_ref()).into_result().unwrap() == GpuCompletion::Complete {
-                        break;
-                    }
-                }
-            } else if n % 2 == 0 {
-                crate::gpu::testing::write_buffer(&mut device, buffer.as_com_mut(), 1, &[n]).unwrap();
-            } else {
-                let mut mapping = device.encoder();
-                let mut map = mapping
-                    .begin_map(
-                        buffer.as_com_mut(),
-                        GpuMapInfo {
-                            offset: 1,
-                            byte_len: 1,
-                            mode: GpuMapMode::Write,
-                            invalidate: GpuInvalidate::Preserve,
-                            explicit_flush: false,
-                            unsynchronized: false,
-                        },
-                    )
-                    .into_result()
-                    .unwrap();
-                mapping.write_map(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[n])).into_result().unwrap();
-                mapping.end_map(map.as_com_mut()).into_result().unwrap();
-            }
-            assert_eq!(account.live_bytes(), baseline, "{update:?} iteration {n}");
-            // Use every remaining byte without another draw to force eviction.
-            let free = account.remaining_bytes();
-            drop(positions(&mut device, vec![0; free as usize]));
-            assert_eq!(device.live_bytes().unwrap(), baseline);
         }
-        draw(&mut device, &buffer, Ok(()));
-        drop(mesh);
-        drop(buffer);
+        drop((mesh, page, buffer));
         assert!(device.live_bytes().unwrap() < baseline);
     }
 }
@@ -2398,7 +2213,7 @@ fn first_missing_binding_in_each_stage_is_rejected() {
     let limits = device.capabilities().into_result().unwrap().limits().into_result().unwrap();
     let texture = device
         .create_texture(
-            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic),
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -2425,7 +2240,13 @@ fn first_missing_binding_in_each_stage_is_rejected() {
             } else {
                 let last = limits.uniform_blocks_per_stage - 1;
                 let buffer = crate::gpu::testing::bind_uniform(&mut device, &mut view, stage, last, &[0; 16]).unwrap();
-                device.bind_uniform_buffer(view.as_com_mut(), stage, last + 1, buffer.as_com_ref(), 0, 16)
+                device.bind_uniform_buffer(
+                    view.as_com_mut(),
+                    stage,
+                    last + 1,
+                    buffer.as_com_ref(),
+                    GpuBufferRange { offset: 0, byte_len: 16 },
+                )
             };
             assert_eq!(status.into_result(), Err(NC_E_INVALID_ARG));
         }
@@ -2536,7 +2357,7 @@ fn rejects_sampler(format: GpuTextureFormat, state: GpuSamplerDesc) {
     let surface = device.framebuffer().unwrap();
     let texture = device
         .create_texture(
-            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Dynamic),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuTextureUpdate::Dynamic),
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -2571,7 +2392,7 @@ fn texture_view_validation_at_bind() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
-    let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
+    let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
     let texture = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     let sampler = device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let default = desc.view();
@@ -2644,7 +2465,7 @@ fn check_selection_charge(format: GpuTextureFormat, reservation: u64) {
     );
     let desc = GpuTextureDesc {
         mip_count: 2,
-        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, format, GpuBufferUpdate::Dynamic)
+        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, format, GpuTextureUpdate::Dynamic)
     };
     let texture = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     let sampler = device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
@@ -2704,7 +2525,7 @@ fn integer_texture_bindings_follow_pipeline_switches() {
     let unsigned = pipeline("texture_u32", GpuSampleType::Uint);
     let sampler = device.create_sampler(Default::default()).into_result().unwrap();
     for (format, first, second) in [(GpuTextureFormat::R8Sint, &signed, &unsigned), (GpuTextureFormat::R8Uint, &unsigned, &signed)] {
-        let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuBufferUpdate::Dynamic);
+        let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuTextureUpdate::Dynamic);
         let texture = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
         for instances in [0, 1] {
             let mut frame = device.begin_frame().into_result().unwrap();

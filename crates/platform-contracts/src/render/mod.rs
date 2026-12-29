@@ -32,7 +32,7 @@ pub mod prelude {
     reason = "generated geometry constructors pass the sixteen optional vertex stream handles separately"
 )]
 pub mod abi;
-/// Typed factories and mapped element access above the untyped resource driver.
+/// Typed factories and page-based element access above the untyped resource driver.
 pub mod buffer;
 /// Construction of vertex streams and privately indexed geometry.
 pub mod geometry;

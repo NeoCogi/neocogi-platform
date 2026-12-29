@@ -23,6 +23,8 @@ type Window = IPlatformWindowWrapper;
 type View = ComBox<IRenderViewAbi>;
 type Pipeline = ComBox<IGpuPipelineAbi>;
 type Buffer = ComBox<IGpuBufferAbi>;
+/// A single initialized generation held through record time.
+type Page = ComBox<IGpuBufferPageAbi>;
 type Texture = ComBox<IGpuTextureAbi>;
 type Sampler = ComBox<IGpuSamplerAbi>;
 type Geometry = ComBox<IGpuGeometryAbi>;

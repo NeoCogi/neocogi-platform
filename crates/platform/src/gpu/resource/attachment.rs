@@ -195,7 +195,7 @@ impl Target {
 /// Only known writers can create an allocation with transfer destinations.
 pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Option<crate::gpu::native::AttachmentLimits>) -> Result<(), NcStatus> {
     let d = desc.texture;
-    if desc.samples == 0 || !d.usage.valid() || d.update != GpuBufferUpdate::Device || !d.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+    if desc.samples == 0 || !d.usage.valid() || d.update != GpuTextureUpdate::Device || !d.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
         return Err(NC_E_INVALID_ARG);
     }
     let bytes = layout(d).texture_bytes(limits.max_texture_bytes)?;

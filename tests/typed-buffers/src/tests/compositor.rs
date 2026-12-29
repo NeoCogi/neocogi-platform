@@ -15,9 +15,9 @@ impl IWidget for Widget {
     fn paint(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             let root = encoder.view_info(view.as_com_mut()).into_result()?.root;
-            self.points.upload(
+            let mut page = self.points.acquire(encoder.as_com_mut())?;
+            page.append(
                 encoder.as_com_mut(),
-                0,
                 &[Point {
                     x: root.width as f32,
                     y: root.height as f32,
@@ -143,7 +143,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
     let mut encoder = window.encoder().into_result().unwrap();
     let mut blocks = Vec::new();
     for (x, color) in [(0, 0xff0000ff), (size.width / 2, 0xffff0000)] {
-        let points = TypedGpuBuffer::create_dynamic(encoder.as_com_mut(), TypedGpuBufferDesc::Vertex { element_count: 1 }).unwrap();
+        let points = TypedGpuBuffer::create_upload(encoder.as_com_mut(), TypedGpuBufferDesc::Vertex { element_count: 1 }).unwrap();
         let mut widget = ComBox::<IWidgetAbi>::new(Widget { points, color });
         let target = Rect {
             x,

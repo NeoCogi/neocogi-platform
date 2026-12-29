@@ -408,7 +408,7 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     target.window = observer::observe(
         target.window,
         FailedUpload {
-            address: graphics.materials[1].parameters.as_gpu_buffer().as_raw().object as usize,
+            address: graphics.materials[1].parameters.buffer.as_com_ref().as_raw().object as usize,
             calls: calls.clone(),
         },
     );

@@ -7,7 +7,7 @@ use neocogi_com_sdk::{ComResult, ComMut, ComBox, ComArc, NcCopyFromBufferOffset,
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
 use neocogi_platform_contracts::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
-use neocogi_platform_contracts::render::buffer::{TypedGpuBuffer, TypedGpuBufferDesc};
+
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
 use std::{
     cell::Cell,
@@ -73,7 +73,7 @@ struct Mesh {
     /// Zero denotes a rigid instance with one world matrix.
     joints: usize,
     /// This instance's sampled palette is captured by its own draw.
-    skin: TypedGpuBuffer<u8>,
+    skin: Uniform,
     /// Shares the vertex stream and owns the immutable U32 triangle list.
     geometry: ComBox<IGpuGeometryAbi>,
 }
@@ -121,7 +121,7 @@ struct GpuMaterial {
     /// Explicit pixel rectangles, copied into this material's parameter record.
     tiles: [Tile; 4],
     /// One parameter version per selected material and frame, shared by its draws.
-    parameters: TypedGpuBuffer<u8>,
+    parameters: Uniform,
 }
 
 /// Rendering state separate from imported scene semantics and camera interaction.
@@ -147,16 +147,49 @@ struct Graphics {
     /// Nearest sampling is required before shader-side decode and bilinear interpolation.
     sampler: ComBox<IGpuSamplerAbi>,
     /// Camera and environment values retain independent bounded upload slots.
-    camera: TypedGpuBuffer<u8>,
+    camera: Uniform,
     /// Background has a different camera matrix and therefore its own storage.
-    sky: TypedGpuBuffer<u8>,
+    sky: Uniform,
     /// Shared by all material draws and the optional background.
-    lighting: TypedGpuBuffer<u8>,
+    lighting: Uniform,
 }
 
 /// Validate all selected materials without allocating packed pixels or opening the window.
 fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
     scene.materials.iter().map(|material| AtlasLayout::prepare(material, &scene.images)).collect()
+}
+
+/// One packed shader block per epoch. The byte count is the complete block
+/// size, including the entire skin palette, not the number of separate binds.
+struct Uniform {
+    /// Fixed capacity shared by three generations.
+    buffer: ComBox<IGpuBufferAbi>,
+    /// Reusable by every draw and pass referencing this block.
+    current: Option<(ComBox<IGpuBufferPageAbi>, GpuBufferRange)>,
+}
+impl Uniform {
+    /// Storage is reserved at scene load.
+    fn new(mut encoder: ComMut<'_, IRenderEncoderAbi>, byte_len: u64) -> Result<Self, NcStatus> {
+        let desc = GpuBufferDesc {
+            byte_len,
+            usage: GpuBufferUsage::UNIFORM,
+            memory: GpuMemory::Upload,
+        };
+        let buffer = encoder.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result()?;
+        Ok(Self { buffer, current: None })
+    }
+    /// Acquire a free page and retain its exact returned range.
+    fn upload(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, bytes: &[u8]) -> Result<(), NcStatus> {
+        let mut page = encoder.acquire_upload_page(self.buffer.as_com_mut()).into_result()?;
+        let range = encoder.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, bytes)).into_result()?;
+        self.current = Some((page, range));
+        Ok(())
+    }
+    /// Draw recording retains a separate strong reference.
+    fn bind(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32) -> Result<(), NcStatus> {
+        let (page, range) = self.current.as_ref().ok_or(RENDER_E_STATE)?;
+        encoder.bind_uniform_buffer(view, stage, slot, page.as_com_ref(), *range).into_result()
+    }
 }
 
 /// Pack and upload one atlas at a time. On failure the partial vector drops
@@ -174,12 +207,7 @@ fn upload_materials(mut encoder: ComMut<'_, IRenderEncoderAbi>, layouts: Vec<Atl
             description: atlas.description,
             texture: texture(encoder.as_com_mut(), size, atlas.pixels)?,
             tiles: atlas.tiles,
-            parameters: TypedGpuBuffer::create_streamed(
-                encoder.as_com_mut(),
-                TypedGpuBufferDesc::Uniform {
-                    element_count: u64::from(material::UNIFORM_BYTES),
-                },
-            )?,
+            parameters: Uniform::new(encoder.as_com_mut(), u64::from(material::UNIFORM_BYTES))?,
         });
     }
     Ok(materials)
@@ -293,8 +321,7 @@ impl Graphics {
         let mesh_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::Back)?;
         let mesh_two_sided_ccw = pipeline(GpuFrontFace::Ccw, GpuCullMode::None)?;
         let mesh_two_sided_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::None)?;
-        let uniform =
-            |encoder: ComMut<'_, IRenderEncoderAbi>, size| TypedGpuBuffer::create_streamed(encoder, TypedGpuBufferDesc::Uniform { element_count: size });
+        let uniform = Uniform::new;
         let mut meshes = Vec::new();
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
@@ -303,11 +330,12 @@ impl Graphics {
             let shape = GpuBufferDesc {
                 byte_len: vertices.len() as u64,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             };
             let vertices = buffer(encoder.as_com_mut(), shape, vertices)?;
+            let vertices = encoder.current_buffer_page(vertices.as_com_ref()).into_result()?;
             let streams = [Some(GpuVertexStream {
-                buffer: vertices.as_com_ref(),
+                page: vertices.as_com_ref(),
                 offset: 0,
                 stride: VERTEX_STRIDE,
                 element_count,
@@ -320,7 +348,7 @@ impl Graphics {
                     streams: &streams,
                     indices: Some(GpuIndexDesc {
                         data: GpuIndexData::U32(&primitive.indices),
-                        update: GpuBufferUpdate::Static,
+                        sets_per_page: 0,
                     }),
                     ranges: &[GpuDrawRange { first: 0, count }],
                 },
@@ -390,7 +418,6 @@ impl Graphics {
     ) -> Result<(), NcStatus> {
         self.lighting.upload(
             encoder.as_com_mut(),
-            0,
             &Environment::uniforms(&lighting.regions, lighting.exposure, lighting.intensity),
         )?;
         if lighting.background == Background::Environment {
@@ -400,15 +427,13 @@ impl Graphics {
         self.bind_environment(encoder.as_com_mut(), view.as_com_mut())?;
         let mut frame = Vec::with_capacity(64);
         matrix_bytes(&mut frame, camera.view_projection());
-        self.camera.upload(encoder.as_com_mut(), 0, &frame)?;
-        encoder
-            .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, self.camera.as_gpu_buffer(), 0, 64)
-            .into_result()?;
+        self.camera.upload(encoder.as_com_mut(), &frame)?;
+        self.camera.bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Vertex, 0)?;
         let eye = camera.eye();
         // Upload all selected materials before recording draws. The renderer captures
         // uniform versions at each draw, so shared slots cannot change mid-recording.
         for material in &mut self.materials {
-            material.parameters.upload(encoder.as_com_mut(), 0, &pack_parameters(material, eye))?;
+            material.parameters.upload(encoder.as_com_mut(), &pack_parameters(material, eye))?;
         }
         for (index, mesh) in self.meshes.iter_mut().enumerate() {
             let mut palette = self.pose.palette(index, mesh.joints)?.peekable();
@@ -426,20 +451,11 @@ impl Graphics {
             for _ in 0..MAX_JOINTS {
                 matrix_bytes(&mut skin, palette.next().unwrap_or_else(rs_math3d::Mat4f::identity));
             }
-            mesh.skin.upload(encoder.as_com_mut(), 0, &skin)?;
-            encoder
-                .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 1, mesh.skin.as_gpu_buffer(), 0, skin.len() as u64)
-                .into_result()?;
-            encoder
-                .bind_uniform_buffer(
-                    view.as_com_mut(),
-                    GpuShaderStage::Fragment,
-                    0,
-                    gpu_material.parameters.as_gpu_buffer(),
-                    0,
-                    u64::from(material::UNIFORM_BYTES),
-                )
-                .into_result()?;
+            mesh.skin.upload(encoder.as_com_mut(), &skin)?;
+            mesh.skin.bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Vertex, 1)?;
+            gpu_material
+                .parameters
+                .bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Fragment, 0)?;
             encoder
                 .bind_texture(
                     view.as_com_mut(),
@@ -472,16 +488,7 @@ fn mirrored_basis(world: &rs_math3d::Mat4f) -> bool {
 impl Graphics {
     /// Binds the same environment and uniform settings for mesh and background rendering.
     fn bind_environment(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus> {
-        encoder
-            .bind_uniform_buffer(
-                view.as_com_mut(),
-                GpuShaderStage::Fragment,
-                1,
-                self.lighting.as_gpu_buffer(),
-                0,
-                u64::from(environment::UNIFORM_BYTES),
-            )
-            .into_result()?;
+        self.lighting.bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Fragment, 1)?;
         encoder
             .bind_texture(
                 view.as_com_mut(),
@@ -498,12 +505,10 @@ impl Graphics {
     fn record_sky(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, camera: &FrameCamera, mut view: ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus> {
         let mut rays = Vec::with_capacity(64);
         matrix_bytes(&mut rays, camera.sky_basis());
-        self.sky.upload(encoder.as_com_mut(), 0, &rays)?;
+        self.sky.upload(encoder.as_com_mut(), &rays)?;
         encoder.bind_pipeline(view.as_com_mut(), self.sky_pipeline.as_com_ref()).into_result()?;
         self.bind_environment(encoder.as_com_mut(), view.as_com_mut())?;
-        encoder
-            .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, self.sky.as_gpu_buffer(), 0, 64)
-            .into_result()?;
+        self.sky.bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Vertex, 0)?;
         encoder.draw(view.as_com_mut(), 3, 1, 0).into_result()
     }
 }
@@ -519,7 +524,7 @@ fn buffer(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: GpuBufferDesc, bytes
 fn texture(mut encoder: ComMut<'_, IRenderEncoderAbi>, size: Size, pixels: Vec<u8>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
     encoder
         .create_texture(
-            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static),
             neocogi_com_sdk::ComOption::Some(Bytes::source(pixels).as_com_ref()),
         )
         .into_result()

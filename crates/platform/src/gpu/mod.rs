@@ -11,6 +11,9 @@ use crate::gpu::testing::{derivatives as derivative_fixture, sampled as sampled_
 
 pub mod backends;
 
+/// Every driver checks this offset contract before advertising uniform pages.
+pub(crate) const UNIFORM_ALIGNMENT: u32 = 256;
+
 // Only one legal native family may instantiate the endpoint.
 #[cfg(any(
     all(not(target_arch = "wasm32"), feature = "glow", not(any(feature = "vulkan", feature = "wgpu", feature = "webgl"))),

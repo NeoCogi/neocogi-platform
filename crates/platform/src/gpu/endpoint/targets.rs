@@ -461,7 +461,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let (depth, depth_store) = depth_pass(&self.resources, selection, &mut pass)?;
             let ColorPass { info, frame, init, stores } = color_pass(pass, selection.info, previous)?;
             let mut submission = Submission::new(&mut self.render.prepared);
-            submission.read(info, stream, &self.resources)?;
+            submission.read(info, stream, &mut self.resources)?;
             Self::reclaim(&mut self.resources, &mut self.driver)?;
             let blocks = submission.validate(self.driver.core_ref(), SubmissionTarget::Exact(&surface), &self.account)?;
             self.driver.retire().map_err(failure)?;

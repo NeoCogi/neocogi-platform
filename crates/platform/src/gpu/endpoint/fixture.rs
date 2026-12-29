@@ -112,7 +112,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         B::storage_available(&self.core)
     }
     fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String> {
-        if texture.desc.update == GpuBufferUpdate::Device {
+        if texture.desc.update == GpuTextureUpdate::Device {
             return B::storage_available(&self.core);
         }
         Err("CPU fixture".into())
@@ -318,11 +318,6 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn fail_next_buffer_registration(&mut self) {
         self.local().unwrap().resources.buffers.fail_next_reservation = true;
     }
-    /// Fail the second reservation of a vertex allocation before either entry is installed.
-    #[cfg(test)]
-    pub(crate) fn fail_next_vertex_registration(&mut self) {
-        self.local().unwrap().resources.fail_next_vertex_registration();
-    }
     /// Force rollback after validating all initial index values and range metadata.
     #[cfg(test)]
     pub(crate) fn fail_next_geometry_registration(&mut self) {
@@ -331,10 +326,10 @@ impl<B: NativeResources> TestDevice<B> {
     /// Transfer a real buffer registration into a recycled slot for a recorder test.
     /// The replacement owner may only be dropped after this point.
     #[cfg(test)]
-    pub(crate) fn reuse_buffer_address(&mut self, expired: usize, replacement: ComRef<'_, IGpuBufferAbi>) {
+    pub(crate) fn reuse_page_address(&mut self, expired: usize, replacement: ComRef<'_, IGpuBufferPageAbi>) {
         let device = self.local().unwrap();
         device.collect();
-        device.resources.buffers.reuse_address(expired, replacement);
+        device.resources.pages.reuse_address(expired, replacement);
     }
     /// Read attempted work after cancellation, before aborting a CPU test frame.
     #[cfg(test)]
@@ -343,10 +338,10 @@ impl<B: NativeResources> TestDevice<B> {
     }
     /// Observe registrations only after releasing all unreachable owners.
     #[cfg(test)]
-    pub(crate) fn tables(&mut self) -> &ResourceManager<B> {
+    pub(crate) fn tables(&mut self) -> &mut ResourceManager<B> {
         let device = self.local().unwrap();
         device.collect();
-        &device.resources
+        &mut device.resources
     }
     /// Weak observation of the exclusive owner, independent of retained native storage.
     #[cfg(test)]
@@ -354,6 +349,10 @@ impl<B: NativeResources> TestDevice<B> {
         self.alive.clone()
     }
     /// Observe application reservations after reclaiming dropped handles.
+    pub fn linear_backing_bytes(&mut self) -> Result<u64, NcStatus> {
+        Ok(self.account()?.linear_bytes())
+    }
+    /// Logical storage, independently limited from physical linear requests.
     pub fn live_bytes(&mut self) -> Result<u64, NcStatus> {
         Ok(self.account()?.live_bytes())
     }
@@ -375,6 +374,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Inspect the exact block the driver would prepare.
     pub fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
+        self.local()?.resources.seal_block(&snapshot);
         // Direct native tests prepare this snapshot without passing through
         // the production stream. Do the same CPU linking before driver use.
         snapshot.prepare_links(&self.local()?.account).map_err(|error| error.status)?;
@@ -396,6 +396,13 @@ impl<B: NativeResources> TestDevice<B> {
         self.import_texture(image.as_com_ref()).map_err(|e| e.status)
     }
     /// Capture the same immutable version used in command validation.
+    pub fn page_snapshot(&mut self, handle: ComRef<'_, IGpuBufferPageAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
+        let resources = &mut self.local()?.resources;
+        let value = resources.pages.get(handle)?.version.clone();
+        resources.writers.seal(value.key);
+        Ok(value)
+    }
+    /// Inspect a fixed device destination.
     pub fn buffer_snapshot(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let value = self.local()?.resources.buffer_mut(handle)?;
         value.linear().cloned()
@@ -443,11 +450,11 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
     let allowed = Size { width: 4, height: 3 };
     let image = device.create_surface(RenderSurfaceDesc::Image(allowed)).into_result().unwrap();
 
-    let desc = |size| GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+    let desc = |size| GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
     let _accepted = device
         .create_texture(
             GpuTextureDesc {
-                update: GpuBufferUpdate::Dynamic,
+                update: GpuTextureUpdate::Dynamic,
                 ..desc(allowed)
             },
             neocogi_com_sdk::ComOption::None,
@@ -458,7 +465,7 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
         assert!(matches!(
             device.create_texture(
                 GpuTextureDesc {
-                    update: GpuBufferUpdate::Dynamic,
+                    update: GpuTextureUpdate::Dynamic,
                     ..desc(size)
                 },
                 neocogi_com_sdk::ComOption::None
@@ -503,14 +510,14 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     let sampling = (limits.max_lod_bias, limits.min_texel_offset, limits.max_texel_offset);
     assert_eq!(sampling, (2.0, -8, 7));
-    for i in 0..=GpuFeature::BufferMapping.0 {
+    for i in 0..=GpuFeature::BufferAppend.0 {
         let expected = if i == GpuFeature::Divisor.0 {
             if crate::gpu::vertex::DIRECT_INSTANCE {
                 GpuSupport::Native
             } else {
                 GpuSupport::Emulated
             }
-        } else if i == GpuFeature::BufferMapping.0
+        } else if (i == GpuFeature::BufferAppend.0 && cfg!(any(feature = "wgpu", feature = "webgl")))
             || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
             || i == GpuFeature::Blit.0
             || i == GpuFeature::PrimitiveQuery.0
@@ -522,6 +529,7 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
         {
             GpuSupport::Emulated
         } else if i == GpuFeature::Fence.0
+            || i == GpuFeature::BufferAppend.0
             || (cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0)
             || i == GpuFeature::Occlusion.0
             || i == GpuFeature::ConservativeOcclusion.0
@@ -728,7 +736,7 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
             }
         }
     }
-    let d = GpuTextureDesc::sampled_2d(Size { width: 4, height: 2 }, F::Rgba8Srgb, GpuBufferUpdate::Dynamic);
+    let d = GpuTextureDesc::sampled_2d(Size { width: 4, height: 2 }, F::Rgba8Srgb, GpuTextureUpdate::Dynamic);
     assert_eq!(report.texture_support(d, 1).into_result(), Ok(GpuSupport::Native));
     let chain = GpuTextureDesc { mip_count: 3, ..d };
     let expected = GpuSupport::Native;
@@ -758,28 +766,28 @@ fn resource_capabilities_match_all_device_usage_masks() {
         Ok(_) => panic!("unknown support tag"),
         Err(status) => assert_eq!(actual, Err(status)),
     };
+    for memory in [GpuMemory::Device, GpuMemory::Readback, GpuMemory::Upload] {
+        for bits in 0..=32 {
+            let usage = GpuBufferUsage { bits };
+            let desc = GpuBufferDesc { memory, usage, byte_len: 4 };
+            let immutable = memory == GpuMemory::Device && !usage.contains(GpuBufferUsage::COPY_DST) && !usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
+            compare(
+                report.buffer_support(desc).into_result(),
+                device.create_buffer(desc, immutable.then(|| data.as_com_ref()).into()).into_result().map(drop),
+            );
+        }
+    }
     for update in [
-        GpuBufferUpdate::Static,
-        GpuBufferUpdate::Dynamic,
-        GpuBufferUpdate::Streamed,
-        GpuBufferUpdate::Device,
+        GpuTextureUpdate::Static,
+        GpuTextureUpdate::Dynamic,
+        GpuTextureUpdate::Streamed,
+        GpuTextureUpdate::Device,
     ] {
-        let initial = if update == GpuBufferUpdate::Static {
+        let initial = if update == GpuTextureUpdate::Static {
             ComOption::Some(data.as_com_ref())
         } else {
             ComOption::None
         };
-        for bits in 0..=32 {
-            let desc = GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage { bits },
-                update,
-            };
-            compare(
-                report.buffer_support(desc).into_result(),
-                device.create_buffer(desc, initial).into_result().map(drop),
-            );
-        }
         for bits in 0..=16 {
             let desc = GpuTextureDesc {
                 usage: GpuTextureUsage { bits },
@@ -810,7 +818,7 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
 
     let report = device.encoder().capabilities().into_result().unwrap();
-    let d = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
+    let d = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
     for (desc, error) in [
         (GpuTextureDesc { depth_or_layers: 2, ..d }, NC_E_INVALID_ARG),
         (
@@ -847,7 +855,7 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
         for (mip_count, len) in [(1, 60), (2, 68), (3, 72)] {
             let desc = GpuTextureDesc {
                 mip_count,
-                ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, format, GpuBufferUpdate::Static)
+                ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, format, GpuTextureUpdate::Static)
             };
             for n in [59, 60, 67, 68, 71, 72, 73] {
                 let data = crate::gpu::source::Bytes::source(vec![5; n]);
@@ -875,7 +883,7 @@ fn mip_captures_share_live_views_and_survive_replacement() {
 
     let desc = GpuTextureDesc {
         mip_count: 3,
-        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic)
     };
     let source = crate::gpu::source::Bytes::source((0..72).collect());
     let mut texture = device.create_texture(desc, ComOption::Some(source.as_com_ref())).into_result().unwrap();
@@ -928,7 +936,7 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
     .unwrap();
     let desc = GpuTextureDesc {
         mip_count: 3,
-        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic)
     };
     let texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
@@ -963,7 +971,7 @@ fn sampled_format_probes_constrain_creation_and_detached_reports() {
     let resources = owner.clone();
     let base = GpuTextureDesc {
         mip_count: 2,
-        ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::R8Unorm, GpuBufferUpdate::Dynamic)
+        ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Dynamic)
     };
     // RGB8 uses the RGBA8 probe even with no native RGB8 support.
     let rgb = GpuTextureDesc {
@@ -1027,7 +1035,7 @@ fn texture_extent_checks_each_target_before_allocation() {
     let owner = device.framebuffer().unwrap();
     let resources = owner.clone();
     let caps = device.encoder().capabilities().into_result().unwrap();
-    let base = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
+    let base = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
     for (dimension, width, height, depth_or_layers, valid) in [
         (D::D2, 5, 5, 1, true),
         (D::D2, 6, 1, 1, false),
@@ -1072,7 +1080,7 @@ fn array_mip_selection_cannot_change_an_inferred_gl_target() {
     device.local().unwrap().sampled_formats = capabilities::SampledFormats::new(true, true, |_, _| Some([16, 16, 12, 5]));
     let caps = device.encoder().capabilities().into_result().unwrap();
 
-    let base = GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic);
+    let base = GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
     for (height, depth_or_layers, mip_count, valid) in [
         (8, 1, 1, false),
         (8, 6, 1, false),
@@ -1114,7 +1122,7 @@ fn render_target_dimensions_are_distinct_from_texture_limits() {
     for (width, height, supported) in [(7, 5, true), (7, 6, false), (8, 1, false), (1, 7, false)] {
         let size = Size { width, height };
         let desc = GpuAttachmentDesc::color(size);
-        let sample = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        let sample = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
         assert_eq!(caps.texture_support(sample, 1).into_result(), Ok(GpuSupport::Native));
         let expected = if supported { GpuSupport::Native } else { GpuSupport::Unsupported };
         assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(expected));

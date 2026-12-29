@@ -124,7 +124,7 @@ fn depth_planes_match_staging_receipts_for_odd_mips() {
     for (format, payload, staging) in [(F::Depth16Unorm, 20, 22), (F::Depth24Stencil8, 40, 53), (F::Depth32FloatStencil8, 80, 53)] {
         let desc = GpuTextureDesc {
             mip_count: 2,
-            ..GpuTextureDesc::sampled_2d(Size { width: 3, height: 3 }, format, GpuBufferUpdate::Dynamic)
+            ..GpuTextureDesc::sampled_2d(Size { width: 3, height: 3 }, format, GpuTextureUpdate::Dynamic)
         };
         let src = (0..payload as u8).collect::<Vec<_>>();
         assert_eq!(slot_bytes(desc, payload), Ok(payload + staging));

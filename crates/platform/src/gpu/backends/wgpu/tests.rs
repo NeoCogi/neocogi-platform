@@ -347,7 +347,7 @@ pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backen
     let supported = enabled.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2);
     let desc = GpuTextureDesc {
         mip_count: 4,
-        ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuBufferUpdate::Dynamic)
+        ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 8 }, format, GpuTextureUpdate::Dynamic)
     };
     assert_eq!(
         caps.texture_support(desc, 1).into_result(),

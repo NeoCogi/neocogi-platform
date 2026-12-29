@@ -7,7 +7,7 @@ use neocogi_com_sdk::{ComBox, ComMut, ComOption, ComRef, NcCopyFromBufferOffset,
 #[derive(Clone, Copy)]
 pub struct GpuVertexStream<'a> {
     /// Vertex storage registered on the same device.
-    pub buffer: ComRef<'a, IGpuBufferAbi>,
+    pub page: ComRef<'a, IGpuBufferPageAbi>,
     /// First record in bytes.
     pub offset: u64,
     /// Byte distance between consecutive records.
@@ -26,7 +26,7 @@ impl GpuVertexStream<'_> {
     }
 }
 
-/// Initial contents or a patch in the original index width.
+/// Initial contents or an appended set in the original index width.
 pub enum GpuIndexData<'a> {
     /// Unsigned 8-bit indices.
     U8(&'a [u8]),
@@ -39,8 +39,8 @@ pub enum GpuIndexData<'a> {
 pub struct GpuIndexDesc<'a> {
     /// Complete typed input including gaps between named ranges.
     pub data: GpuIndexData<'a>,
-    /// Host update policy. Device-authored indices cannot be validated.
-    pub update: GpuBufferUpdate,
+    /// Complete sets per page. Zero permits only construction.
+    pub sets_per_page: u32,
 }
 /// All borrows expire after construction. The device retains the selected buffers.
 pub struct GpuGeometryDesc<'a> {
@@ -63,7 +63,7 @@ pub fn create_geometry(encoder: &mut ComMut<'_, IRenderEncoderAbi>, desc: GpuGeo
     let mut rows = [GpuVertexStreamInfo::EMPTY; 16];
     for (slot, stream) in desc.streams.iter().enumerate() {
         if let Some(stream) = stream {
-            roots[slot] = ComOption::Some(stream.buffer);
+            roots[slot] = ComOption::Some(stream.page);
             rows[slot] = stream.info();
         }
     }
@@ -76,31 +76,34 @@ pub fn create_geometry(encoder: &mut ComMut<'_, IRenderEncoderAbi>, desc: GpuGeo
                 rows,ranges $(, $arg)*).into_result()
         };
     }
-    let Some(GpuIndexDesc { data, update }) = desc.indices else {
+    let Some(GpuIndexDesc { data, sets_per_page }) = desc.indices else {
         return create!(create_geometry);
     };
-    if update == GpuBufferUpdate::Device {
-        return Err(NC_E_INVALID_ARG);
-    }
     match data {
-        GpuIndexData::U8(v) => create!(create_indexed_geometry_u8, update, NcCopyFromBufferOffset::new(0, v)),
-        GpuIndexData::U16(v) => create!(create_indexed_geometry_u16, update, NcCopyFromBufferOffset::new(0, v)),
-        GpuIndexData::U32(v) => create!(create_indexed_geometry_u32, update, NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U8(v) => create!(create_indexed_geometry_u8, sets_per_page, NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U16(v) => create!(create_indexed_geometry_u16, sets_per_page, NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U32(v) => create!(create_indexed_geometry_u32, sets_per_page, NcCopyFromBufferOffset::new(0, v)),
     }
 }
 
-/// Replace complete elements in the original width at the given index offset.
-pub fn update_indices(
+/// Select a new validated page interval without changing the stream layout.
+pub fn set_geometry_stream(
     encoder: &mut ComMut<'_, IRenderEncoderAbi>,
     geometry: &mut ComBox<IGpuGeometryAbi>,
-    first_index: u32,
-    data: GpuIndexData<'_>,
+    slot: u32,
+    stream: GpuVertexStream<'_>,
 ) -> Result<(), NcStatus> {
-    let at = u64::from(first_index);
+    encoder
+        .set_geometry_stream(geometry.as_com_mut(), slot, stream.page, stream.info())
+        .into_result()
+}
+
+/// Append a complete replacement set in the original width.
+pub fn append_indices(encoder: &mut ComMut<'_, IRenderEncoderAbi>, geometry: &mut ComBox<IGpuGeometryAbi>, data: GpuIndexData<'_>) -> Result<(), NcStatus> {
     match data {
-        GpuIndexData::U8(v) => encoder.update_indices_u8(geometry.as_com_mut(), NcCopyFromBufferOffset::new(at, v)),
-        GpuIndexData::U16(v) => encoder.update_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(at, v)),
-        GpuIndexData::U32(v) => encoder.update_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(at, v)),
+        GpuIndexData::U8(v) => encoder.append_indices_u8(geometry.as_com_mut(), NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U16(v) => encoder.append_indices_u16(geometry.as_com_mut(), NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U32(v) => encoder.append_indices_u32(geometry.as_com_mut(), NcCopyFromBufferOffset::new(0, v)),
     }
     .into_result()
 }

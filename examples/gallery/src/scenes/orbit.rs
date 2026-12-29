@@ -112,6 +112,8 @@ pub(crate) struct Orbit {
     shapes: [Shape; 2],
     /// Three affine rows and a normalized tint per instance.
     transforms: Buffer,
+    /// Latest instance records.
+    page: Option<Page>,
 }
 impl Orbit {
     /// Compile both variants only on scene selection.
@@ -120,17 +122,18 @@ impl Orbit {
         let vertices = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
-            GpuBufferUpdate::Static,
+            GpuMemory::Device,
             data.len(),
             Some(data),
         )?;
         Ok(Self {
             sky: Screen::new(d, surface, SKY, &[], Default::default())?,
             shapes: [Shape::new(d, surface, &vertices, false)?, Shape::new(d, surface, &vertices, true)?],
+            page: None,
             transforms: gpu::buffer(
                 &mut d.encoder().into_result()?,
                 GpuBufferUsage::VERTEX,
-                GpuBufferUpdate::Streamed,
+                GpuMemory::Upload,
                 (STRIDE * COUNT) as usize,
                 None,
             )?,
@@ -157,7 +160,8 @@ impl Orbit {
             let hue = 0.5 + 0.5 * (phase * 2. + 0.4 * c.time).sin();
             data.extend_from_slice(&[(50. + 205. * hue) as u8, (249. - 152. * hue.powi(3)) as u8, (240. - 168. * hue) as u8, 123]);
         }
-        gpu::update(&mut d.encoder().into_result()?, &mut self.transforms, &data)
+        self.page = Some(gpu::upload(&mut d.encoder().into_result()?, &mut self.transforms, &data)?);
+        Ok(())
     }
     /// Switching between wire and solid requires no per-frame index reads.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View, wire: bool) -> Result<()> {
@@ -167,7 +171,7 @@ impl Orbit {
         d.bind_instance_buffer(
             v.as_com_mut(),
             1,
-            self.transforms.as_com_ref(),
+            self.page.as_ref().ok_or(RENDER_E_STATE)?.as_com_ref(),
             GpuVertexStreamInfo {
                 offset: 0,
                 stride: STRIDE,

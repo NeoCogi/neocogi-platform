@@ -407,7 +407,7 @@ impl NativeResources for Backend {
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)?;
         let range = source.dirty_range();
-        native.allocation.patch(range.start, &source.bytes().as_slice()[range])
+        native.allocation.patch(range.start, &source.bytes().as_slice()[range], source.bytes().len())
     }
     /// Images retain their actual handle and reusable upload allocation.
     fn update_image(source: &TextureVersion, native: &Rc<Texture>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -840,16 +840,18 @@ impl Allocation {
         Ok(())
     }
 
-    /// Refresh just the pending interval. Bytes outside it, including native
-    /// alignment padding, were initialized when this slot was reserved.
-    fn patch(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
-        if offset.checked_add(bytes.len()).is_none_or(|end| end > self.size as usize) {
+    /// A shorter epoch can expose previous data in the last native word.
+    /// Clear only this suffix before the single non-coherent flush.
+    fn patch(&self, offset: usize, bytes: &[u8], initialized: usize) -> Result<(), String> {
+        let padded = Self::padded_size(initialized)?;
+        if padded > self.size || offset.checked_add(bytes.len()).is_none_or(|end| end > initialized) {
             return Err("native buffer extent mismatch".into());
         }
         // SAFETY: The interval lies within the full persistent mapping.
         // Exclusive slot admission excludes all other CPU and GPU readers.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.memory.pointer.as_ptr().add(offset), bytes.len());
+            std::ptr::write_bytes(self.memory.pointer.as_ptr().add(initialized), 0, padded as usize - initialized);
         }
         self.flush()
     }
@@ -1817,7 +1819,7 @@ impl Executor {
                 _charge: charge,
                 // The pending upload owns staging until the fence. Only
                 // CPU-patched slots reuse it after the initial transfer.
-                upload: matches!(desc.update, GpuBufferUpdate::Dynamic | GpuBufferUpdate::Streamed).then_some(staging),
+                upload: matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed).then_some(staging),
             }),
             retired: self.retired_tx.clone(),
         }))
@@ -1881,7 +1883,7 @@ impl Executor {
             pixels,
             vk::BufferUsageFlags::TRANSFER_SRC,
         )?);
-        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
         self.upload_image_storage(native.clone(), staging, desc, false, receipt, None)?;
         Ok(native)
     }

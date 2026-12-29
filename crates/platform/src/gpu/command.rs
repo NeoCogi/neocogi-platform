@@ -8,6 +8,8 @@ use std::rc::Rc;
 
 /// One captured vertex/instance stream, with its immutable version and byte base.
 pub struct VertexBinding<B: crate::gpu::native::NativeResources> {
+    /// Conversions must retain and seal the original upload epoch as well.
+    pub(crate) source: Option<Rc<BufferVersion<B>>>,
     /// Pipeline stream slot.
     pub slot: u32,
     /// Exact admitted immutable bytes.

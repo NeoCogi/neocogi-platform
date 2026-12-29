@@ -134,7 +134,7 @@ mod tests {
         GpuTextureDesc {
             usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::SAMPLED,
             mip_count,
-            ..GpuTextureDesc::sampled_2d(Size { width, height }, format, GpuBufferUpdate::Device)
+            ..GpuTextureDesc::sampled_2d(Size { width, height }, format, GpuTextureUpdate::Device)
         }
     }
 

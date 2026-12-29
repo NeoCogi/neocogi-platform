@@ -315,7 +315,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 check_window_extent(info.size, self.synchronize()?, "submitted frame size differs from the window drawable size")?;
             }
             let mut submission = Submission::new(&mut self.render.prepared);
-            submission.read(info, stream, &self.resources)?;
+            submission.read(info, stream, &mut self.resources)?;
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             Self::reclaim(&mut self.resources, &mut self.driver)?;
@@ -597,10 +597,6 @@ impl NativeDevice {
     pub(crate) fn fail_next_buffer_registration(&mut self) {
         self.resources.buffers.fail_next_reservation = true;
     }
-    /// Reject the second table reservation for vertex storage.
-    pub(crate) fn fail_next_vertex_registration(&mut self) {
-        self.resources.fail_next_vertex_registration();
-    }
     /// Observe the account without retaining a public resource or running collection that
     /// would hide objects the failed operation should have drained.
     pub(crate) fn observe_charges(&self) -> impl Fn() -> (u32, u64) + use<> {
@@ -638,8 +634,10 @@ impl NativeDevice {
     }
     /// Inspect a sealed block for a test-only native measurement.
     #[cfg(feature = "glow")]
-    pub(crate) fn snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
-        self.resources.block_snapshot(block)
+    pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
+        let value = self.resources.block_snapshot(block)?;
+        self.resources.seal_block(&value);
+        Ok(value)
     }
     /// Observe pending commands without entering the device or triggering collection.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
@@ -650,7 +648,7 @@ impl NativeDevice {
     /// Copy the committed index identity, contents and dirty bit.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_indices(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> (usize, Vec<u8>, bool) {
-        self.resources.geometries.get(mesh).unwrap().audit_indices()
+        self.resources.geometries.get(mesh).unwrap().audit_indices(&self.resources.writers)
     }
     /// Check draw accounting before abort discards the rejected frame.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
@@ -662,7 +660,7 @@ impl NativeDevice {
     pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> (u64, Vec<u8>) {
         let storage = self.resources.buffer(buffer).unwrap();
         let account = &self.account;
-        (account.live_bytes(), storage.committed_bytes())
+        (account.live_bytes(), storage.linear().unwrap().bytes.as_slice().to_vec())
     }
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]

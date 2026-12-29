@@ -197,6 +197,8 @@ pub(super) struct Overlay {
     quad: Geometry,
     /// Mapped on each new presentation.
     instances: Buffer,
+    /// Initialized records for the current presentation.
+    page: Option<Page>,
     /// Number of initialized entries, never the capacity.
     count: u32,
 }
@@ -204,9 +206,9 @@ impl Overlay {
     /// Compile the UI once per window.
     pub(super) fn new(device: &mut Encoder<'_>, surface: &Surface) -> Result<Self> {
         let data = gpu::floats([0., 0., 1., 0., 1., 1., 1., 1., 0., 1., 0., 0.]);
-        let vertices = gpu::buffer(device, GpuBufferUsage::VERTEX, GpuBufferUpdate::Static, data.len(), Some(data))?;
+        let vertices = gpu::buffer(device, GpuBufferUsage::VERTEX, GpuMemory::Device, data.len(), Some(data))?;
         let quad = gpu::geometry(device, &vertices, 8, None, Default::default(), GpuDrawRange { first: 0, count: 6 })?;
-        let instances = gpu::buffer(device, GpuBufferUsage::VERTEX, GpuBufferUpdate::Streamed, 20 * MAX_RECTS, None)?;
+        let instances = gpu::buffer(device, GpuBufferUsage::VERTEX, GpuMemory::Upload, 20 * MAX_RECTS, None)?;
         let desc = PipelineDesc {
             bindings: vec![GpuShaderBinding {
                 stage: GpuShaderStage::Fragment,
@@ -229,7 +231,7 @@ impl Overlay {
             ..Default::default()
         };
         const PIXELS: &[u8; 216 * 216 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/neocogi.rgba"));
-        let desc_logo = GpuTextureDesc::sampled_2d(Size { width: 216, height: 216 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static);
+        let desc_logo = GpuTextureDesc::sampled_2d(Size { width: 216, height: 216 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
         Ok(Self {
             logo: gpu::texture(device, desc_logo, Some(PIXELS.to_vec()))?,
             linear: gpu::sampler(
@@ -243,6 +245,7 @@ impl Overlay {
             quad,
             pipeline: gpu::pipeline(device, surface.as_com_ref(), PAINT, desc)?,
             instances,
+            page: None,
             count: 0,
         })
     }
@@ -258,7 +261,7 @@ impl Overlay {
     ) -> Result<()> {
         let mut canvas = Canvas { layout, bytes: Vec::with_capacity(64000) };
         canvas.paint(controls, backend, detail, limits);
-        gpu::update(device, &mut self.instances, &canvas.bytes)?;
+        self.page = Some(gpu::upload(device, &mut self.instances, &canvas.bytes)?);
         self.count = (canvas.bytes.len() / 20) as u32;
         Ok(())
     }
@@ -279,7 +282,7 @@ impl Overlay {
             .bind_instance_buffer(
                 view.as_com_mut(),
                 1,
-                self.instances.as_com_ref(),
+                self.page.as_ref().ok_or(RENDER_E_STATE)?.as_com_ref(),
                 GpuVertexStreamInfo {
                     offset: 0,
                     stride: 20,

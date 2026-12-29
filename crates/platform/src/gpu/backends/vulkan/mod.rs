@@ -1249,6 +1249,13 @@ impl VulkanContext {
         let devices = unsafe { instance.enumerate_physical_devices() }.map_err(|err| format!("enumerate_physical_devices failed: {err:?}"))?;
 
         for device in devices {
+            // SAFETY: the handle was just enumerated from this live instance.
+            let required = unsafe { instance.get_physical_device_properties(device) }
+                .limits
+                .min_uniform_buffer_offset_alignment;
+            if required == 0 || !u64::from(crate::gpu::UNIFORM_ALIGNMENT).is_multiple_of(required) {
+                continue;
+            }
             if let Some(indices) = Self::find_queue_families(instance, surface_loader, surface, device) {
                 return Ok((device, indices));
             }

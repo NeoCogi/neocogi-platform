@@ -728,7 +728,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             GpuBufferDesc {
                 byte_len: vertices.len() as u64,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             vertices,
         )
@@ -738,7 +738,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[Some(GpuVertexStream {
-                    buffer: vertices.as_com_ref(),
+                    page: vertices.as_com_ref(),
                     offset: 0,
                     stride: VERTEX_STRIDE,
                     element_count: primitive.vertices.len().try_into().unwrap(),
@@ -756,7 +756,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             GpuBufferDesc {
                 byte_len: skin.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             skin,
         )
@@ -771,7 +771,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             GpuBufferDesc {
                 byte_len: frame.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             frame,
         )

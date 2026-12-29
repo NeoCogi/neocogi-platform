@@ -486,6 +486,7 @@ impl WgpuRenderer {
             label: Some("neocogi.wgpu.device"),
             required_features: adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::DEPTH32FLOAT_STENCIL8),
             required_limits: wgpu::Limits {
+                min_uniform_buffer_offset_alignment: crate::gpu::UNIFORM_ALIGNMENT,
                 max_vertex_buffers: adapter.limits().max_vertex_buffers.min(16),
                 max_uniform_buffers_per_shader_stage: adapter.limits().max_uniform_buffers_per_shader_stage.min(13),
                 ..wgpu::Limits::default()

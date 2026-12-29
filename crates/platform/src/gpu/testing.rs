@@ -96,15 +96,16 @@ pub struct Core {
     available: Cell<bool>,
 }
 
-/// Copies a fixture range through the production synchronous buffer ABI.
-pub fn write_buffer(
+/// Append one complete fixture payload to a fresh upload page.
+pub fn upload_page(
     gpu: &mut IRenderDeviceWrapper,
     buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>,
-    offset: u64,
     bytes: &[u8],
-) -> Result<(), neocogi_com_sdk::NcStatus> {
-    gpu.upload_buffer(buffer, neocogi_com_sdk::NcCopyFromBufferOffset::new(offset, bytes))
-        .into_result()
+) -> Result<neocogi_com_sdk::ComBox<IGpuBufferPageAbi>, neocogi_com_sdk::NcStatus> {
+    let mut page = gpu.acquire_upload_page(buffer).into_result()?;
+    gpu.append_buffer(page.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, bytes))
+        .into_result()?;
+    Ok(page)
 }
 
 /// Copy a tightly packed rectangle through the production texture upload path.
@@ -146,20 +147,27 @@ pub fn bind_uniform(
     stage: GpuShaderStage,
     slot: u32,
     bytes: &[u8],
-) -> Result<neocogi_com_sdk::ComBox<IGpuBufferAbi>, neocogi_com_sdk::NcStatus> {
+) -> Result<neocogi_com_sdk::ComBox<IGpuBufferPageAbi>, neocogi_com_sdk::NcStatus> {
     let source = neocogi_platform::render::source::Bytes::source(bytes.to_vec());
     let buffer = gpu
         .create_buffer(
             GpuBufferDesc {
                 byte_len: bytes.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
         )
         .into_result()?;
-    gpu.bind_uniform_buffer(view.as_com_mut(), stage, slot, buffer.as_com_ref(), 0, bytes.len() as u64)
-        .into_result()?;
+    let buffer = gpu.current_buffer_page(buffer.as_com_ref()).into_result()?;
+    gpu.bind_uniform_buffer(
+        view.as_com_mut(),
+        stage,
+        slot,
+        buffer.as_com_ref(),
+        GpuBufferRange { offset: 0, byte_len: bytes.len() as u64 },
+    )
+    .into_result()?;
     Ok(buffer)
 }
 impl Core {
@@ -343,7 +351,7 @@ impl NativeResources for Backend {
         #[cfg(test)]
         if let Some(probe) = preparation.probe.as_deref_mut() {
             let bytes = _source.bytes.as_slice();
-            assert_eq!(bytes.len(), probe.bytes.len());
+            assert!(bytes.len() <= probe.bytes.len());
             let span = _source.dirty_range();
             probe.attempts.push(span.clone());
             if std::mem::take(&mut probe.fail_next) {

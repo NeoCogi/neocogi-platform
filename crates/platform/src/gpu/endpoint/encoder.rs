@@ -54,7 +54,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.select_storage()?;
         }
         #[cfg(any(test, feature = "test-support"))]
-        let event = (desc.update == GpuBufferUpdate::Static && desc.usage.contains(GpuBufferUsage::VERTEX)).then(|| crate::gpu::testing::VertexEvent::Buffer {
+        let event = (source.is_some() && desc.usage.contains(GpuBufferUsage::VERTEX)).then(|| crate::gpu::testing::VertexEvent::Buffer {
             storage: buffer.content_key().storage,
             bytes: desc.byte_len as usize,
             slots: buffer.slots().len(),
@@ -110,7 +110,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         inputs: VertexBuffers<'_>,
         streams: [GpuVertexStreamInfo; 16],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        indices: Option<(GpuBufferUpdate, u64, IndexData<'_>)>,
+        indices: Option<(u32, u64, IndexData<'_>)>,
     ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
         self.render.discard_dropped_frame();
         // All widths enter the same cleanup path before rejecting an offset.
@@ -162,7 +162,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         self.resources.geometries.get(geometry)?;
         self.select_storage()?;
-        self.resources.geometries.get_mut(geometry)?.update_indices(first, data)
+        self.resources
+            .geometries
+            .get_mut(geometry)?
+            .append_indices(&mut self.resources.writers, first, data)
     }
 
     /// Count the attempt exactly once, select storage, then revalidate
@@ -441,43 +444,93 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             Ok(self.resources.buffer(buffer)?.info())
         })
     }
-    fn read_buffer(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            self.check_buffer(buffer)?;
-            self.resources.buffer(buffer)?.read_bytes(output)
-        })
-    }
-    fn upload_buffer(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+    fn acquire_upload_page(&mut self, buffer: ComMut<'_, IGpuBufferAbi>) -> ComResult<ComBox<IGpuBufferPageAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.check_buffer(buffer.as_com_ref())?;
-            let storage = self.resources.buffer_mut(buffer.as_com_ref())?;
-            let old = storage.content_key();
-            storage.write_bytes(data.offset(), data.as_slice())?;
-            if storage.content_key() != old {
-                self.resources.invalidate_vertices(old);
+            self.resources.register_page(self.identity.clone(), &self.account, buffer.as_com_ref(), true)
+        })
+    }
+    fn current_buffer_page(&mut self, buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<ComBox<IGpuBufferPageAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.check_buffer(buffer)?;
+            self.resources.register_page(self.identity.clone(), &self.account, buffer, false)
+        })
+    }
+    fn check_buffer_page(&mut self, buffer: ComRef<'_, IGpuBufferAbi>, page: ComRef<'_, IGpuBufferPageAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.check_buffer(buffer)?;
+            if self.resources.buffer(buffer)?.content_key().storage != self.resources.pages.get(page)?.version.key.storage {
+                return Err(RENDER_E_OWNER);
             }
             Ok(())
+        })
+    }
+    fn page_info(&mut self, page: ComRef<'_, IGpuBufferPageAbi>) -> ComResult<GpuPageInfo, NcStatus> {
+        ComResult::from_fn(|| {
+            self.select_storage()?;
+            Ok(self.resources.writers.info(self.resources.pages.get(page)?))
+        })
+    }
+    fn append_buffer(&mut self, page: ComMut<'_, IGpuBufferPageAbi>, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<GpuBufferRange, NcStatus> {
+        ComResult::from_fn(|| {
+            self.select_storage()?;
+            if data.offset() != 0 {
+                return Err(NC_E_INVALID_ARG);
+            }
+            self.resources.writers.append(self.resources.pages.get(page.as_com_ref())?, data.as_slice())
+        })
+    }
+    fn seal_upload_page(&mut self, page: ComMut<'_, IGpuBufferPageAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.select_storage()?;
+            let page = self.resources.pages.get(page.as_com_ref())?;
+            if page.desc.memory != GpuMemory::Upload {
+                return Err(RENDER_E_PERMISSION);
+            }
+            self.resources.writers.seal(page.version.key);
+            Ok(())
+        })
+    }
+    fn read_page(&mut self, page: ComRef<'_, IGpuBufferPageAbi>, range: GpuBufferRange, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.select_storage()?;
+            self.resources.writers.read(self.resources.pages.get(page)?, range, output)
+        })
+    }
+    fn set_geometry_stream(
+        &mut self,
+        geometry: ComMut<'_, IGpuGeometryAbi>,
+        slot: u32,
+        page: ComRef<'_, IGpuBufferPageAbi>,
+        stream: GpuVertexStreamInfo,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.select_storage()?;
+            self.resources
+                .geometries
+                .get_mut(geometry.as_com_ref())?
+                .set_stream(slot, self.resources.pages.get(page)?, &self.resources.writers, stream)
         })
     }
     fn create_geometry(
         &mut self,
         primitive: GpuPrimitiveState,
-        slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         streams: [GpuVertexStreamInfo; 16],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
@@ -490,25 +543,25 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn create_indexed_geometry_u8(
         &mut self,
         primitive: GpuPrimitiveState,
-        slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         streams: [GpuVertexStreamInfo; 16],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        update: GpuBufferUpdate,
+        update: u32,
         indices: NcCopyFromBufferOffset<'_, u8>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         let inputs = [
@@ -522,25 +575,25 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn create_indexed_geometry_u16(
         &mut self,
         primitive: GpuPrimitiveState,
-        slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         streams: [GpuVertexStreamInfo; 16],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        update: GpuBufferUpdate,
+        update: u32,
         indices: NcCopyFromBufferOffset<'_, u16>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         let inputs = [
@@ -554,25 +607,25 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn create_indexed_geometry_u32(
         &mut self,
         primitive: GpuPrimitiveState,
-        slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         streams: [GpuVertexStreamInfo; 16],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        update: GpuBufferUpdate,
+        update: u32,
         indices: NcCopyFromBufferOffset<'_, u32>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         let inputs = [
@@ -592,15 +645,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn geometry_range(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>, ordinal: u32) -> ComResult<GpuDrawRange, NcStatus> {
         self.geometry(geometry).and_then(|mesh| mesh.range(ordinal)).into()
     }
-    fn update_indices_u8(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
+    fn append_indices_u8(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
         self.update_indices(geometry.as_com_ref(), indices.offset(), IndexData::U8(indices.as_slice()))
             .into()
     }
-    fn update_indices_u16(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u16>) -> ComResult<(), NcStatus> {
+    fn append_indices_u16(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u16>) -> ComResult<(), NcStatus> {
         self.update_indices(geometry.as_com_ref(), indices.offset(), IndexData::U16(indices.as_slice()))
             .into()
     }
-    fn update_indices_u32(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u32>) -> ComResult<(), NcStatus> {
+    fn append_indices_u32(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u32>) -> ComResult<(), NcStatus> {
         self.update_indices(geometry.as_com_ref(), indices.offset(), IndexData::U32(indices.as_slice()))
             .into()
     }
@@ -676,7 +729,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         &mut self,
         view: ComMut<'_, IRenderViewAbi>,
         slot: u32,
-        buffer: ComRef<'_, IGpuBufferAbi>,
+        buffer: ComRef<'_, IGpuBufferPageAbi>,
         stream: GpuVertexStreamInfo,
     ) -> ComResult<(), NcStatus> {
         let streams = self.limits.streams;
@@ -703,11 +756,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         view: ComMut<'_, IRenderViewAbi>,
         stage: GpuShaderStage,
         slot: u32,
-        buffer: ComRef<'_, IGpuBufferAbi>,
-        offset: u64,
-        byte_len: u64,
+        buffer: ComRef<'_, IGpuBufferPageAbi>,
+        range: GpuBufferRange,
     ) -> ComResult<(), NcStatus> {
-        self.command(view, |resources, _, r| r.bind_uniform_buffer(resources, stage, slot, buffer, offset, byte_len))
+        self.command(view, |resources, _, r| {
+            r.bind_uniform_buffer(resources, stage, slot, buffer, range.offset, range.byte_len)
+        })
     }
     fn draw(&mut self, view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
@@ -786,33 +840,5 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let key = self.resources.views.binding(view.as_com_ref())?;
             self.render.cancel_view(&key)
         })
-    }
-    fn begin_map(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, info: GpuMapInfo) -> ComResult<ComBox<IGpuMappingAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            let source = buffer.as_com_ref();
-            self.check_buffer(source)?;
-            self.collect_storage()?;
-            self.resources.begin_map(self.identity.clone(), source, info)
-        })
-    }
-    fn read_map(&mut self, map: ComRef<'_, IGpuMappingAbi>, output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| self.resources.mapping(map)?.read(output))
-    }
-    fn write_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, input: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.write(input))
-    }
-    fn flush_map(&mut self, map: ComMut<'_, IGpuMappingAbi>, offset: u64, byte_len: u64) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| self.resources.mapping(map.as_com_ref())?.flush(offset, byte_len))
-    }
-    fn end_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            // Expire the token before any fallible selection or version admission.
-            let mapping = self.resources.take_mapping(map.as_com_ref())?;
-            self.select_storage()?;
-            self.resources.commit_mapping(mapping)
-        })
-    }
-    fn cancel_map(&mut self, map: ComMut<'_, IGpuMappingAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| self.resources.take_mapping(map.as_com_ref()).map(drop))
     }
 }

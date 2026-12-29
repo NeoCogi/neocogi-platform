@@ -56,7 +56,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
 
         let image = gpu
             .create_texture(
-                GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static),
                 neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
             )
             .into_result()
@@ -438,7 +438,7 @@ fn pipeline_state(gpu: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>, stat
         .unwrap()
 }
 /// Explicit initialized uniform bytes never borrow Rust structure storage.
-fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferAbi>> {
+fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferPageAbi>> {
     let bytes: Vec<_> = color.into_iter().chain([depth, 0., 0., 0.]).flat_map(f32::to_le_bytes).collect();
     [GpuShaderStage::Vertex, GpuShaderStage::Fragment]
         .into_iter()
@@ -695,13 +695,18 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Static,
+                memory: GpuMemory::Device,
             },
             neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
         )
         .into_result()
         .unwrap();
     use neocogi_platform::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
+    let vertices = {
+        let page = gpu.current_buffer_page(vertices.as_com_ref()).into_result().unwrap();
+        drop(vertices);
+        page
+    };
     // A nonzero first index exercises element-to-byte conversion in native replay.
     let geometry = create_geometry(
         &mut gpu.encoder(),
@@ -712,7 +717,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
                 None,
                 None,
                 Some(GpuVertexStream {
-                    buffer: vertices.as_com_ref(),
+                    page: vertices.as_com_ref(),
                     offset: 0,
                     stride: 12,
                     element_count: 4,
@@ -720,7 +725,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             ],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[3, 0, 1, 2, 0, 2, 3]),
-                update: GpuBufferUpdate::Static,
+                sets_per_page: 0,
             }),
             ranges: &[GpuDrawRange { first: 1, count: 6 }],
         },
@@ -728,7 +733,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     .unwrap();
     let mut image = gpu
         .create_texture(
-            GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Streamed),
+            GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Streamed),
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -774,7 +779,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     let image_b = if imported {
         let pixel = gpu
             .create_texture(
-                GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+                GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static),
                 neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 16]).as_com_ref()),
             )
             .into_result()
@@ -964,7 +969,7 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
     // driver's independent extent check without constructing an invalid image.
     let image = gpu
         .create_texture(
-            GpuTextureDesc::sampled_2d(Size { width: width as i32, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+            GpuTextureDesc::sampled_2d(Size { width: width as i32, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static),
             neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()),
         )
         .into_result();
@@ -977,7 +982,7 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
     assert!(!executor.unusable());
     let valid = gpu
         .create_texture(
-            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Static),
+            GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static),
             neocogi_com_sdk::ComOption::Some(Bytes::source(vec![255; 4]).as_com_ref()),
         )
         .into_result()
@@ -1215,18 +1220,20 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
 
-    let buffer = gpu
+    let mut buffer = gpu
         .create_buffer(
             GpuBufferDesc {
                 byte_len: 16,
                 usage: GpuBufferUsage::VERTEX,
-                update: GpuBufferUpdate::Dynamic,
+                memory: GpuMemory::Upload,
             },
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
         .unwrap();
-    let source = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+    let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[0; 16]).unwrap();
+    let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+    drop(page);
     let native = source
         .native(&mut Preparation {
             executor: &mut executor,
@@ -1377,7 +1384,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             GpuBufferDesc {
                 byte_len: 32,
                 usage: GpuBufferUsage::UNIFORM,
-                update: GpuBufferUpdate::Dynamic,
+                memory: GpuMemory::Upload,
             },
             neocogi_com_sdk::ComOption::None,
         )
@@ -1391,7 +1398,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         .create_texture(
             GpuTextureDesc {
                 mip_count: mip + 1,
-                ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic)
+                ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic)
             },
             neocogi_com_sdk::ComOption::None,
         )
@@ -1399,12 +1406,13 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         .unwrap();
     // Pin two linear captures and the first texture. The last slot
     // cannot be reused while its native owner survives.
+    let pin = |gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::vulkan::Backend>, buffer: &mut neocogi_com_sdk::ComBox<IGpuBufferAbi>| {
+        let page = crate::gpu::testing::upload_page(gpu, buffer.as_com_mut(), &[0; 16]).unwrap();
+        gpu.page_snapshot(page.as_com_ref()).unwrap()
+    };
     let pinned = (
-        gpu.buffer_snapshot(buffer.as_com_ref()).unwrap(),
-        {
-            crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[0]).unwrap();
-            gpu.buffer_snapshot(buffer.as_com_ref()).unwrap()
-        },
+        pin(&mut gpu, &mut buffer),
+        pin(&mut gpu, &mut buffer),
         gpu.texture_snapshot(image.as_com_ref()).unwrap(),
     );
     // Reserving native capacity must leave each unused slot immediately writable.
@@ -1414,9 +1422,10 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     }
     let mut handles = None;
     for fill in 1..=8u8 {
-        crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 16]).unwrap();
+        let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 16]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
-        let source = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+        let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+        drop(page);
         let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         if handles.is_none() {
             executor.reserve_buffer(&source).unwrap();
@@ -1453,14 +1462,13 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             &[fill; 16]
         );
         drop((source, pixels));
-        crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
-        assert!(matches!(gpu.buffer_snapshot(buffer.as_com_ref()), Err(RENDER_E_BUSY)));
+        assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
         assert_eq!(
             crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
             Err(RENDER_E_BUSY)
         );
         drop((native, texture));
-        crate::gpu::testing::write_buffer(&mut gpu, buffer.as_com_mut(), 0, &[fill; 4]).unwrap();
+        crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
     drop((pinned, buffer, image));
@@ -1482,7 +1490,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
 
         let mut image = gpu
             .create_texture(
-                GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuBufferUpdate::Dynamic),
+                GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic),
                 neocogi_com_sdk::ComOption::None,
             )
             .into_result()

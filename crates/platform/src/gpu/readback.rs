@@ -54,7 +54,7 @@ impl PixelRead {
             height: rect.height as u32,
             depth: 1,
         };
-        let footprint = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device).footprint(region, layout)?;
+        let footprint = GpuTextureDesc::sampled_2d(size, format, GpuTextureUpdate::Device).footprint(region, layout)?;
         #[cfg(any(feature = "glow", feature = "webgl"))]
         {
             // GLES reads four native 32-bit integers for an integer texel.
@@ -158,7 +158,7 @@ pub(crate) fn window_intermediate<B: crate::gpu::native::NativeResources>(core: 
     };
     for format in [Some(color), depth].into_iter().flatten() {
         let Some(limits) = B::attachment_limits(core, format) else { return };
-        let desc = GpuTextureDesc::sampled_2d(size, format, GpuBufferUpdate::Device);
+        let desc = GpuTextureDesc::sampled_2d(size, format, GpuTextureUpdate::Device);
         if desc.width > limits.extent[0] || desc.height > limits.extent[1] || desc.texture_bytes(MAX_IMAGE_BYTES as u64).is_err() {
             return;
         }
