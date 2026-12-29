@@ -48,6 +48,67 @@ pub struct IndexBinding<B: crate::gpu::native::NativeResources> {
     pub format: IndexFormat,
 }
 
+/// Fixed dependency on the exact earlier output. Replaying a block resolves
+/// this identity against that invocation, never against a cached image.
+pub struct PassInput {
+    /// Operation position including blits.
+    pub(crate) producer: u32,
+    /// Physical shader location or depth.
+    pub(crate) point: GpuAttachmentPoint,
+    /// Private registration shared with the target selection.
+    pub(crate) storage: attachment::Attachment,
+    /// Sampling interpretation validated at bind time.
+    pub(crate) desc: GpuTextureDesc,
+    /// Descriptor capacity retained during native lowering.
+    pub(crate) charge: BackingCharge,
+}
+/// Ordinary immutable texture or an invocation-local producer dependency.
+pub enum SampleSource<B: crate::gpu::native::NativeResources> {
+    /// A persistent captured version.
+    Texture(Rc<TextureVersion<B>>),
+    /// Only valid inside a compatible ordered batch.
+    Pass(Rc<PassInput>),
+}
+impl<B: crate::gpu::native::NativeResources> SampleSource<B> {
+    /// Reflection and sampler compatibility are fixed at recording.
+    pub fn desc(&self) -> GpuTextureDesc {
+        match self {
+            Self::Texture(v) => v.desc(),
+            Self::Pass(input) => input.desc,
+        }
+    }
+    /// A pass result never has a CPU-authored payload.
+    pub fn pixels(&self) -> Option<&[u8]> {
+        match self {
+            Self::Texture(v) => v.pixels(),
+            Self::Pass(_) => None,
+        }
+    }
+    /// Preserve either the import or dependency metadata through execution.
+    pub(crate) fn receipt(&self) -> BackingCharge {
+        match self {
+            Self::Texture(v) => v.receipt(),
+            Self::Pass(input) => input.charge.clone(),
+        }
+    }
+    /// Identity, aspect and store were checked before backend preparation.
+    pub(crate) fn native(&self, preparation: &mut B::Preparation<'_>, outputs: &[crate::gpu::blit::PassImages<B::Image>]) -> Result<Rc<B::Image>, String> {
+        match self {
+            Self::Texture(v) => v.native(preparation),
+            Self::Pass(input) => {
+                let images = outputs.get(input.producer as usize).ok_or("missing producer")?;
+                match input.point {
+                    GpuAttachmentPoint::Color(n) => images.colors.get(n as usize).and_then(Option::as_ref),
+                    GpuAttachmentPoint::Depth => images.depth.as_ref(),
+                    _ => None,
+                }
+                .cloned()
+                .ok_or_else(|| "missing stored pass output".into())
+            }
+        }
+    }
+}
+
 /// Read-only sampled image and sampler versions for one stage/slot.
 pub struct SampledBinding<B: crate::gpu::native::NativeResources> {
     /// Graphics stage consuming the pair.
@@ -55,7 +116,7 @@ pub struct SampledBinding<B: crate::gpu::native::NativeResources> {
     /// Stage-local pair slot.
     pub slot: u32,
     /// Exact texture version, independent of public owner liveness after admission.
-    pub texture: Rc<TextureVersion<B>>,
+    pub texture: SampleSource<B>,
     /// Validated output lanes for the native image view or shader tables.
     pub(crate) swizzle: [GpuSwizzle; 4],
     /// Immutable filtering/addressing snapshot.

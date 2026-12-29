@@ -267,17 +267,38 @@ pub(crate) fn validate_target(actual: crate::render::shader::ShaderTarget, profi
 }
 /// Compiled native inputs. Dropping these before issue cannot clear or present a target.
 pub(crate) struct Prepared {
-    /// Test readback needs the submitted extent.
-    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-    size: Size,
     /// Validated clear and render dimensions.
-    frame_info: FrameInfo,
+    pub(crate) frame_info: FrameInfo,
     /// Owned native draws and the versions they reference.
-    blocks: Vec<PreparedBlock>,
+    pub(crate) blocks: Vec<PreparedBlock>,
+    /// A batch must finish validation and check its extent before a backend
+    /// can run a native initialization command. Standalone calls compile inline.
+    pending: Vec<Rc<Block<Backend>>>,
+    /// Pre-allocated query slots, attached after lowering the native commands.
+    bindings: Vec<query::Binding<QueryPool>>,
     /// Offscreen destination, absent for the window.
-    target: Option<Output>,
+    pub(crate) target: Option<Output>,
 }
 
+impl Prepared {
+    /// Reserve the complete native command list before queue initialization.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn block_count(&self) -> usize {
+        self.pending.len()
+    }
+    /// Realize retained snapshots exactly once, with all dependencies resolved
+    /// against this invocation. The ABI stream is already out of scope.
+    pub(crate) fn compile(&mut self, driver: &mut Renderer, outputs: &[PassImages<<Backend as NativeResources>::Image>]) -> Result<(), RenderError> {
+        for block in self.pending.drain(..) {
+            self.blocks
+                .push(driver.prepare_pass_block(&block, self.target.as_ref(), outputs).map_err(FrameError::new)?);
+        }
+        for binding in self.bindings.drain(..) {
+            self.blocks[binding.block].bind_queries(binding)?;
+        }
+        Ok(())
+    }
+}
 impl Driver<Backend> for Renderer {
     type Prepared = Prepared;
     type Fence = CompletionFence;
@@ -362,6 +383,8 @@ impl Driver<Backend> for Renderer {
             width: dimensions.width,
             height: dimensions.height,
         };
+        let deferred = batch.deferred;
+        let outputs = batch.outputs;
         let (prepared, destination, account) = batch.into_parts();
         let bindings = query::Results::prepare(queries, prepared, size, &account, |count, storage, batch| {
             QueryPool::new(self.core_ref().clone(), count, storage, batch)
@@ -401,27 +424,87 @@ impl Driver<Backend> for Renderer {
         // Resource compilation/upload finishes before any target acquire or attachment clear.
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        for block in prepared.iter() {
-            #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-            if let Some(output) = &target {
-                blocks.push(self.prepare_output_block(block, output).map_err(FrameError::new)?);
-                continue;
+        let mut pending = Vec::new();
+        if deferred {
+            pending.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            pending.extend_from_slice(prepared);
+        } else {
+            for block in prepared {
+                blocks.push(self.prepare_pass_block(block, target.as_ref(), outputs).map_err(FrameError::new)?);
             }
-            blocks.push(self.prepare_block(block, offscreen).map_err(FrameError::new)?);
         }
-        for binding in bindings {
-            blocks[binding.block].bind_queries(binding)?;
-        }
-        Ok(Prepared {
-            #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-            size,
+        let mut result = Prepared {
             frame_info,
             blocks,
             target,
-        })
+            pending,
+            bindings,
+        };
+        if !deferred {
+            result.compile(self, outputs)?;
+        }
+        Ok(result)
     }
     fn prepared_images(prepared: &Prepared) -> PassImages<<Backend as NativeResources>::Image> {
         prepared.target.as_ref().map(Output::images).unwrap_or_default()
+    }
+    fn issue_batch(
+        &mut self,
+        passes: batch::ChargedList<Self::Prepared>,
+        outputs: &[PassImages<<Backend as NativeResources>::Image>],
+        mut capture: Option<&mut WindowCapture<Self::Fence>>,
+        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
+    ) -> batch::Issue<Self::Fence> {
+        #[cfg(feature = "vulkan")]
+        return self.render_batch(passes, outputs, capture.take());
+        #[cfg(feature = "wgpu")]
+        return self.render_batch(passes.items, outputs, capture.take());
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        {
+            use batch::Issue;
+            let mut passes = passes.items;
+            let Some(last) = passes.last() else {
+                return Issue::Rejected(NC_E_INVALID_ARG.into());
+            };
+            let window = last.target.is_none();
+            let copy = match capture.as_deref_mut().map(|out| self.prepare_copy(out, last.frame_info)).transpose() {
+                Ok(copy) => copy,
+                Err(e) => return Issue::Rejected(e.into()),
+            };
+            if let Err(e) = self.begin_batch(window) {
+                return Issue::Rejected(failure(e));
+            }
+            // Native uploads can start here. Resolve all programs before the
+            // first clear and retain any partial uploads on error.
+            let result = (|| -> Result<(), RenderError> {
+                for pass in &mut passes {
+                    pass.compile(self, outputs)?;
+                }
+                let mut copy = copy;
+                for pass in passes {
+                    match pass.target {
+                        Some(output) => {
+                            self.render_offscreen(pass.frame_info, output, &pass.blocks)?;
+                        }
+                        None => self.draw_window(
+                            pass.frame_info,
+                            &pass.blocks,
+                            copy.take(),
+                            #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+                            pixels,
+                        )?,
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = result.and(self.end_batch().map_err(failure)) {
+                return Issue::Failed(e, capture.and_then(|c| c.fence.take()).or_else(|| self.fence().ok()));
+            }
+            match capture.and_then(|c| c.fence.take()).map_or_else(|| self.fence(), Ok) {
+                Ok(fence) => Issue::Submitted(fence),
+                Err(error) => Issue::Failed(failure(error), None),
+            }
+        }
     }
     fn execute(
         &mut self,
@@ -434,46 +517,80 @@ impl Driver<Backend> for Renderer {
         if let Some(output) = target {
             return self.render_offscreen(frame_info, output, &blocks).map_err(Into::into);
         }
-        #[cfg(feature = "glow")]
-        let offscreen = target.is_some();
         #[cfg(any(feature = "glow", feature = "webgl"))]
-        let capture = capture
-            .map(|out| {
-                let read = out.read.bottom_left(frame_info.dimensions().height);
-                let copy = CompletionFence::prepare_window(self.core_ref().clone(), read).map_err(FrameError::new)?;
-                #[cfg(all(test, feature = "glow"))]
-                if std::mem::take(&mut self.reject_capture) {
-                    return Err(FrameError::new("injected window staging failure"));
-                }
-                Ok::<_, FrameError>((out, copy))
-            })
-            .transpose()?;
+        {
+            let copy = capture.map(|out| self.prepare_copy(out, frame_info)).transpose()?;
+            self.draw_window(
+                frame_info,
+                &blocks,
+                copy,
+                #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+                last_pixels,
+            )?;
+            Ok(None)
+        }
         #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-        let capture = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
-        let mut frame = match target {
-            #[cfg(feature = "vulkan")]
-            None => self.prepared_window_frame(frame_info),
-            #[cfg(not(feature = "vulkan"))]
-            None => self.frame(frame_info),
-            Some(output) => self.texture_frame(frame_info, output),
-        }?;
-        for block in &blocks {
+        {
+            #[cfg(any(feature = "wgpu", feature = "vulkan"))]
+            let capture = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
+            let mut frame = match target {
+                #[cfg(feature = "vulkan")]
+                None => self.prepared_window_frame(frame_info),
+                #[cfg(not(feature = "vulkan"))]
+                None => self.frame(frame_info),
+                Some(output) => self.texture_frame(frame_info, output),
+            }?;
+            for block in &blocks {
+                frame.execute_block(block);
+            }
+            // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
+            #[cfg(any(feature = "wgpu", feature = "vulkan"))]
+            let completed = frame.finish_frame(capture)?;
+            Ok(completed)
+        }
+    }
+}
+/// Staging closure and the only receipt slot allowed to observe it.
+#[cfg(any(feature = "glow", feature = "webgl"))]
+type WindowCopy<'a, C> = (&'a mut WindowCapture<CompletionFence>, C);
+
+#[cfg(any(feature = "glow", feature = "webgl"))]
+impl Renderer {
+    /// Reserve capture storage before the first offscreen command.
+    fn prepare_copy<'a>(
+        &mut self,
+        out: &'a mut WindowCapture<CompletionFence>,
+        frame_info: FrameInfo,
+    ) -> Result<WindowCopy<'a, impl FnOnce() -> Result<CompletionFence, String> + use<>>, FrameError> {
+        let read = out.read.bottom_left(frame_info.dimensions().height);
+        let copy = CompletionFence::prepare_window(self.core_ref().clone(), read).map_err(FrameError::new)?;
+        #[cfg(all(test, feature = "glow"))]
+        if std::mem::take(&mut self.reject_capture) {
+            return Err(FrameError::new("injected window staging failure"));
+        }
+        Ok((out, copy))
+    }
+    /// Replay the final window commands, optionally read and present once.
+    fn draw_window(
+        &mut self,
+        frame_info: FrameInfo,
+        blocks: &[PreparedBlock],
+        capture: Option<WindowCopy<'_, impl FnOnce() -> Result<CompletionFence, String>>>,
+        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
+    ) -> Result<(), RenderError> {
+        let mut frame = self.frame(frame_info)?;
+        for block in blocks {
             frame.execute_block(block);
         }
-        // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
-        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-        let completed = frame.finish_frame(capture)?;
-        #[cfg(not(any(feature = "wgpu", feature = "vulkan")))]
-        let completed = frame.finish()?;
-        #[cfg(any(feature = "glow", feature = "webgl"))]
+        frame.finish()?;
         {
             if let Some((out, copy)) = capture {
                 out.fence = Some(copy().map_err(FrameError::new)?);
             }
             #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
-            if !offscreen {
+            {
                 use glow::HasContext;
-                last_pixels.resize(prepared.size.width as usize * prepared.size.height as usize * 4, 0);
+                last_pixels.resize(frame_info.dimensions().width as usize * frame_info.dimensions().height as usize * 4, 0);
                 let gl = self.core_ref().dispatch();
                 let pack = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
                 // SAFETY: the test owns this current native context. Isolate
@@ -492,8 +609,8 @@ impl Driver<Backend> for Renderer {
                     gl.read_pixels(
                         0,
                         0,
-                        prepared.size.width,
-                        prepared.size.height,
+                        frame_info.dimensions().width,
+                        frame_info.dimensions().height,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
                         glow::PixelPackData::Slice(Some(last_pixels)),
@@ -507,11 +624,11 @@ impl Driver<Backend> for Renderer {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if !offscreen {
+            {
                 self.core_ref().present().map_err(FrameError::new)?;
             }
         }
-        Ok(completed)
+        Ok(())
     }
 }
 

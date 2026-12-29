@@ -114,12 +114,18 @@ impl<T: Version> VersionedStorage<T> {
         Ok((slot, key))
     }
 
+    /// A candidate that crossed the issue boundary occupies its history
+    /// position until the last native owner retires. The head stays readable.
+    pub(super) fn retain_device(&mut self, slot: usize, charge: &Rc<ByteCharge>) {
+        debug_assert_eq!(self.update, GpuTextureUpdate::Device);
+        debug_assert_eq!(self.previous[slot].strong_count(), 0);
+        self.previous[slot] = Rc::downgrade(charge);
+    }
+
     /// Install the preallocated replacement only after acceptance. The queue
     /// pins the old version independently until native completion.
     pub(super) fn install_device(&mut self, slot: usize, old: &Rc<ByteCharge>, version: Rc<T>) {
-        debug_assert_eq!(self.update, GpuTextureUpdate::Device);
-        debug_assert_eq!(self.previous[slot].strong_count(), 0);
-        self.previous[slot] = Rc::downgrade(old);
+        self.retain_device(slot, old);
         self.slots[0] = version;
     }
 

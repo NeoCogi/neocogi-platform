@@ -182,6 +182,12 @@ impl IRenderOutcome for Completion {
         self.outcome.message().into()
     }
 }
+/// Build a detailed report when a provider already owns an accepted
+/// operation. The provider can return its reserved fallback on failure.
+pub fn try_operation_error(error: RenderError) -> Result<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    ComArc::try_new(Completion { outcome: Outcome::new(Err(error)) })
+}
+
 /// Publishes an owned completion report; providers may retain/reuse an immutable
 /// success report to avoid allocating a new object for every successful frame.
 pub fn operation_result(result: Result<(), RenderError>) -> ComArc<IRenderOutcomeAbi> {

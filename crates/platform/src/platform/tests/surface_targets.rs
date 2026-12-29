@@ -75,8 +75,18 @@ fn image_with_depth(
     image: &ComArc<ITextureAbi>,
     compare: bool,
 ) -> ComBox<IRenderViewBlockAbi> {
+    sample_block(host, resources, Sample::Image(image), compare)
+}
+
+/// Ordinary snapshots and earlier operations use the same shader.
+enum Sample<'a> {
+    /// An immutable exported image.
+    Image(&'a ComArc<ITextureAbi>),
+    /// Stored color zero on an earlier operation.
+    Pass(u32, &'a ComArc<IRenderAttachmentAbi>),
+}
+fn sample_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, sample: Sample<'_>, compare: bool) -> ComBox<IRenderViewBlockAbi> {
     use crate::render::abi::{GpuPipelineInfo, GpuDepthState, GpuCompare};
-    let imported = host.import_texture(image.as_com_ref()).map_err(|error| error.status).unwrap();
     let sampler = host.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let source = Bytes::source(
         br#"(module
@@ -122,16 +132,35 @@ fn image_with_depth(
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    host.bind_texture(
-        view.as_com_mut(),
-        GpuShaderStage::Fragment,
-        0,
-        imported.as_com_ref(),
-        Default::default(),
-        sampler.as_com_ref(),
-    )
-    .into_result()
-    .unwrap();
+    let imported;
+    match sample {
+        Sample::Image(image) => {
+            imported = host.import_texture(image.as_com_ref()).map_err(|error| error.status).unwrap();
+            host.bind_texture(
+                view.as_com_mut(),
+                GpuShaderStage::Fragment,
+                0,
+                imported.as_com_ref(),
+                Default::default(),
+                sampler.as_com_ref(),
+            )
+            .into_result()
+            .unwrap();
+        }
+        Sample::Pass(producer, attachment) => host
+            .bind_pass_texture(
+                view.as_com_mut(),
+                GpuShaderStage::Fragment,
+                0,
+                producer,
+                GpuAttachmentPoint::Color(0),
+                attachment.as_com_ref(),
+                Default::default(),
+                sampler.as_com_ref(),
+            )
+            .into_result()
+            .unwrap(),
+    }
     host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     host.end_view(view.as_com_mut()).into_result().unwrap();
     let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -1605,11 +1634,11 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     assert_eq!(acquires(), 2);
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().no_intermediate = false);
     assert_eq!(info(device).window_capture, GpuSupport::Emulated);
-    // Acquisition fails before it can select a swapchain image, but the
-    // user pass and its readback have already run on the intermediate.
+    // Acquisition now precedes both the user pass and the intermediate copy.
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().reject_acquire = true);
     let late = capture(device, 4);
-    assert_eq!(late.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+    assert_eq!(late.status().into_result(), Ok(RENDER_E_WINDOW_RETRY.code()));
+    assert_eq!(late.accepted().into_result(), Ok(false));
     assert_eq!(acquires(), 2);
     let emulated = capture(device, 5);
     check_outcome(&emulated, "render-only generation").unwrap();
@@ -1667,7 +1696,8 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     assert_eq!(acquires(), 5);
     let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
     assert_eq!(queue.wait(presented.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
-    assert_eq!(queue.poll(rejected.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+    assert_eq!(rejected.accepted().into_result(), Ok(true));
+    assert_eq!(queue.poll(rejected.as_com_ref()).into_result(), Ok(GpuCompletion::Failed));
     assert_eq!(queue.poll(late.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
     assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     let mut out = NcOutputBuffer::new();

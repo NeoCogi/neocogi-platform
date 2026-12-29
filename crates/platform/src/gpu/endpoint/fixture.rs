@@ -126,6 +126,15 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn prepared_images(_: &()) -> PassImages<B::Image> {
         Default::default()
     }
+    fn issue_batch(
+        &mut self,
+        _passes: batch::ChargedList<Self::Prepared>,
+        _outputs: &[PassImages<B::Image>],
+        _capture: Option<&mut WindowCapture<Self::Fence>>,
+        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] _pixels: &mut Vec<u8>,
+    ) -> batch::Issue<Self::Fence> {
+        batch::Issue::Rejected(RENDER_E_BACKEND.into())
+    }
     fn execute(
         &mut self,
         _: (),

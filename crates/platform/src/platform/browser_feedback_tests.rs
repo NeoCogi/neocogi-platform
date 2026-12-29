@@ -58,7 +58,7 @@ pub(super) async fn run() {
         .unwrap();
     drop(stream);
     complete(device, &work).await;
-    let at = |operation| GpuResultIndex { block_index: 0, operation };
+    let at = |operation| GpuResultIndex { pass_index: 0, block_index: 0, operation };
     {
         let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
         assert_eq!(queue.query_result(work.as_com_ref(), at(0)).into_result(), Ok(0));

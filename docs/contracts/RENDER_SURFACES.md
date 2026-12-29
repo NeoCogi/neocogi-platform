@@ -167,6 +167,13 @@ and image blocks cannot be exchanged.
 
 ## Submission and callbacks
 
+A stream lends a block for the receiver borrow. The caller chooses a
+nonzero invocation and the device forwards it unchanged. Streams reject
+out-of-bounds indices and may restrict invocation values themselves.
+Device-local registration, target matching and retained snapshots establish
+ownership. Reusing a caller value does not revoke earlier work or prove
+identity. The same rules apply to each add in an [ordered batch](GPU_RENDERING.md#submit-several-render-passes-together).
+
 An exclusive device borrow covers submission from the first size check
 through retirement. A stream or extent provider can observe shared metadata
 but cannot start another frame on that device. A callback may drop scene
@@ -182,7 +189,8 @@ capture. This includes an initially incorrect size and a drawable that has
 become zero. The device has no record of which size the caller observed.
 Synchronize again, wait while suspended and record fresh commands. For a
 window blit recompute the destination rectangle. An earlier independent
-offscreen submission remains in effect.
+offscreen submission remains in effect. In a single ordered batch a stale
+window leaves the entire list unissued.
 
 A nonpositive request or malformed pass stays invalid. A matching extent
 does not excuse malformed commands. A later size query cannot establish
@@ -232,9 +240,7 @@ into the reserved ledger before submission and remain there until completion.
 The direct Rust frame API preserves the typed stale-extent error.
 If acquisition fails before submission and recovery succeeds, the device
 returns an owned `RENDER_E_WINDOW_RETRY`. Query the current extent and
-record a fresh frame. With a render-only window the intermediate pass
-already ran before acquisition, so its acquisition failure returns
-`RENDER_E_BACKEND`. Presentation failure after submission returns
+record a fresh frame. Acquisition precedes the intermediate pass on render-only windows too. Presentation failure after submission returns
 `RENDER_E_BACKEND` even when the next frame can use a recovered generation.
 Do not replay commands that may already have changed resources. Zero
 drawable dimensions defer reconstruction until the window can present again.

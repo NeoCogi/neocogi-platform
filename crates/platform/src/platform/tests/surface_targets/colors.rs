@@ -1,5 +1,6 @@
 //! Exercise real sparse framebuffers through the host COM interfaces.
 use super::*;
+mod batch;
 mod depth;
 mod exports;
 mod feedback;

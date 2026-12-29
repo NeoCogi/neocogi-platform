@@ -1176,9 +1176,90 @@ surface to inspect the selected window formats and sample count. The
 after resizing or changing the swapchain. `Depth24Plus` describes an
 opaque depth attachment and carries no permission to read stencil.
 
+### Submit several render passes together
+
+Use a batch when a failed window acquisition should leave an earlier pass
+unissued. A batch belongs to one device. Add explicit attachment targets
+and blits in program order, then optionally add one final window pass.
+A resizable image surface remains a standalone destination. A batch can
+contain 1 through 256 operations. Blits and clear-only passes count.
+
+```rust
+let mut batch = device.create_batch().into_result()?;
+let shadow_index = device.add_pass(
+    batch.as_com_mut(), shadow_target.as_com_ref(), shadow, casters.as_com_ref(),
+).into_result()?;
+let camera_index = device.add_window_pass(
+    batch.as_com_mut(), camera, scene.as_com_ref(), ComOption::None,
+).into_result()?;
+let work = device.submit_batch_result(batch.as_com_mut()).into_result()?;
+```
+
+During camera recording, bind the stored output of the shadow pass by
+its ordinal and exact registered attachment. The camera stream can be
+recorded ahead of time when the application knows the order.
+
+```rust
+device.bind_pass_texture(
+    view.as_com_mut(), GpuShaderStage::Fragment, 0, shadow_index,
+    GpuAttachmentPoint::Depth, depth.as_com_ref(), GpuTextureView::default(),
+    comparison.as_com_ref(),
+).into_result()?;
+```
+
+This binding needs a sampled single-level, single-sample 2D attachment.
+Use the corresponding color point for a color input. A future, discarded,
+missing or mismatched output fails validation. A subsequent write to
+the same storage does not redirect a binding. Replaying the block needs
+a compatible producer at the same ordinal in that batch. Use an ordinary
+texture import to retain pixels from an earlier submission.
+
+Each add reads the supplied stream once, passing the caller's nonzero
+invocation unchanged. The device authenticates and retains the immutable
+blocks during the receiver borrow. A failure preserves all earlier indices.
+Dropping the builder cancels unsubmitted work. Submission consumes the
+registered builder on success or rejection. Recreate it before retrying.
+
+Draw and element limits cover the whole batch, including duplicate blocks,
+clipped commands and feedback work. The existing stream block ceiling
+also applies to their sum. The batch has at most 65,536 result operations.
+One submission allows at most 4,096 visibility segments and 4,096 capture
+writes, subject to the remaining device budgets. Batch records, replayed
+commands, private attachment metadata and preparation arrays consume
+`pending_bytes`. A builder also consumes a resource registration.
+
+Load and blit read the latest stored version at that point in program order.
+Aliased targets share one private history per storage, mip and layer. Every
+write reserves another physical image through completion, even if the
+pass discards it. The previous committed head stays alive until publication.
+More than three simultaneous versions of a plane within this request,
+including that head, returns `NC_E_OUT_OF_RANGE`. Temporary pressure from
+earlier owners returns `RENDER_E_BUSY`. Immediate success publishes all
+changes together. A partial failure publishes none of these new heads.
+
+A stale window at add returns `RENDER_E_WINDOW_RETRY` before any draw.
+A stale window at submit rejects the whole list. Only a device size or
+acquisition check can produce this retry. A stream returning the same
+code yields `RENDER_E_STATE`. Vulkan records the ordered passes into
+one command buffer, with a generation-specific proof for a window slot.
+An offscreen-only Vulkan batch uses the synchronous offscreen session.
+wgpu submits staging copies and the encoded passes together and tracks
+the returned queue index. GLES and WebGL replay in order and retain the
+work through graphics completion. Once immediate rendering has begun,
+a later error cannot undo visible effects.
+
+One receipt covers every operation. Read `accepted()` even when `status()`
+reports an error. A preflight rejection has no pollable entry. An
+accepted failure keeps its first error and a registered failed completion.
+The device retains unproven work until it obtains proof or shuts down.
+Keep the receipt until terminal observation to collect errors, captures,
+query values or feedback. `GpuResultIndex.pass_index` selects the operation
+including blits in the numbering. Use `camera_index` in the example above
+and zero for the single-pass methods.
+
 ### Submit a window pass
 
-The device accepts a single frame through `submit_window_result`.
+The device accepts a single window pass through `submit_window_result`.
 Use finite linear RGBA values for `GpuLoad::Clear`. The renderer passes
 these through to the attachment without an intermediate byte conversion.
 The driver handles clamping and encoding according to the actual format.
@@ -1195,7 +1276,7 @@ let receipt = device.submit_window_result(pass, stream.as_com_ref(), ComOption::
 let status = receipt.status().into_result()?;
 ```
 
-Check the submission status before polling the receipt. The queue reserves
+Check both acceptance and the immediate status before polling the receipt. The queue reserves
 a receipt before issuing work. Holding all 64 receipts rejects another
 frame with `RENDER_E_BUSY` before presentation. Completion covers GPU work
 through the submitted frame. Display timing remains under the compositor.
@@ -1447,7 +1528,7 @@ Window capture and query results can share a receipt.
 
 ```rust
 let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
-let index = GpuResultIndex { block_index: 1, operation };
+let index = GpuResultIndex { pass_index:0, block_index: 1, operation };
 let visible = completion.query_result(work.as_com_ref(), index).into_result()? != 0;
 ```
 
@@ -1476,7 +1557,7 @@ checking these limits. It charges the host result, command index map
 and known native storage separately, including both wgpu buffers.
 Prepared commands retain their charges through GPU retirement even
 if no receipt survives. The device allows up to 65,536 operations and 4,096 queried draw segments
-per pass. The latter fits one wgpu query set. Passes also sum
+per submission. The latter fits one wgpu query set. Passes also sum
 the source draw and element costs of each occurrence against the device's
 `frame_draws` and `frame_elements`. The aggregate draw and regional clear
 count cannot exceed `MAX_RENDER_BLOCKS`. All checks precede acquisition
@@ -1557,7 +1638,7 @@ Use the same submission and block index as for [query results](#queries-on-submi
 After successful completion, the application can reuse each nonempty stream.
 
 ```rust
-let index = GpuResultIndex { block_index: 0, operation };
+let index = GpuResultIndex { pass_index:0, block_index: 0, operation };
 let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
 let info = completion.feedback_info(work.as_com_ref(), index, 0).into_result()?;
 if info.element_count != 0 {
@@ -1600,8 +1681,8 @@ is available. The device maintains frame completion and native resource retireme
 through `IRenderHost::maintain_result`.
 
 `IRenderCompletion::fence_result` inserts a point after all earlier graphics work
-on the device. The immediate `status()` reports whether the device accepted
-the fence. A rejected fence has no work to poll. An accepted fence can still
+on the device. The immediate `status()` reports the outcome of issue.
+Read `accepted()` to determine whether the device took responsibility for retirement. A rejected fence has no work to poll. An accepted fence can still
 fail asynchronously. Keep the exclusive submission handle and use the same
 device for all observations.
 
@@ -1627,7 +1708,8 @@ match queue.poll(work).into_result()? {
 `wait` accepts a timeout in nanoseconds. Expiry returns `Pending`.
 WebGL rejects positive timeouts with `RENDER_E_UNSUPPORTED`. `wait_gpu`
 orders subsequent commands without waiting on the CPU. GL uses a server
-wait, Vulkan pairs a queue signal and wait at fence insertion, and wgpu
+wait, Vulkan uses a memory barrier for batches and pairs a queue signal
+and wait for independent fences, and wgpu
 uses its single ordered queue. This covers rendering work, not scanout.
 
 `completion_result` returns `RENDER_E_BUSY` until completion has been
@@ -2576,9 +2658,8 @@ also disables presentation to prevent reuse of its synchronization objects.
 
 Out-of-date acquisition owns no frame token. After successful recovery
 `RENDER_E_WINDOW_RETRY` allows the caller to record a fresh frame only
-when no user work has been issued. When rendering through an intermediate,
-the user pass has already executed before acquisition. A late acquisition
-failure therefore returns `RENDER_E_BACKEND` even if recovery succeeds.
+when no user work has been issued. Acquisition precedes execution of
+the intermediate pass as well.
 A subsequent retirement error takes precedence over that retry.
 Out-of-date presentation occurs after submission and still queues the
 semaphore wait. Even when reconstruction succeeds, the frame returns
@@ -2627,8 +2708,9 @@ The Rust convenience methods check both the transport and the report, retain
 the operation name and return `Result<T, RenderError>`.
 `IRenderDiagnostics` and the device-wide last-error slot have been removed.
 
-The device releases its prepared references and services native retirement
-before returning the submission outcome. An operation failure other than
+Synchronous host calls release prepared references and service native
+retirement before returning. Receipt-based calls retain the submitted
+owners until completion. An operation failure other than
 `RENDER_E_WINDOW_RETRY` takes precedence over cleanup. A retirement failure takes
 precedence over a success or retry outcome. Image submissions publish a new completed image only
 after both steps succeed; failure preserves the previous completed image.
@@ -2636,6 +2718,6 @@ Destructor-only cleanup attempts retirement without emitting a new error.
 
 Explicit Vulkan frame finish observes submitted fences after releasing frame-local
 references and returns the first retirement failure using the same precedence.
-Direct Rust finish and generated COM both report that observation. COM also
-performs its own retirement after releasing prepared CPU snapshots. Dropping
+The immediate Rust frame and synchronous COM convenience paths both
+report that observation. Ordered receipt APIs use the submitted fence. Dropping
 or unwinding a frame still attempts cleanup without producing a new result.

@@ -276,6 +276,32 @@ pub struct GLRenderer {
     generic: generic::Executor,
 }
 impl GLRenderer {
+    /// Check the presentation target before any immediate draw, preserving
+    /// host bindings even on an incomplete default framebuffer.
+    pub(crate) fn begin_batch(&mut self, window: bool) -> Result<(), String> {
+        self.core.current()?;
+        if window {
+            let restore = bindings::Framebuffer::Draw.save(&self.core)?;
+            // SAFETY: the context is selected and the saved binding is live.
+            let status = unsafe {
+                self.gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
+                let status = self.gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
+                restore();
+                status
+            };
+            self.core.check_error("check default draw framebuffer")?;
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                return Err("incomplete default draw framebuffer".into());
+            }
+        }
+        self.generic.batching = true;
+        Ok(())
+    }
+    /// Seal both success and partial work before releasing its last owners.
+    pub(crate) fn end_batch(&mut self) -> Result<(), String> {
+        self.generic.batching = false;
+        self.generic.maintain()
+    }
     /// An offscreen transfer may now draw as well as copy. Restore the
     /// host's draw framebuffer after the last command even if setup or
     /// finish fails. The read framebuffer is restored by each Load.
@@ -385,6 +411,15 @@ impl GLRenderer {
             info.window_capture = crate::gpu::abi::GpuSupport::Native;
         }
         Ok(info)
+    }
+    /// Prepare without consulting any completed public attachment.
+    pub(crate) fn prepare_pass_block(
+        &mut self,
+        block: &crate::gpu::record::Block<Backend>,
+        output: Option<&Output>,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+    ) -> Result<PreparedBlock, String> {
+        self.generic.prepare_inputs(block, output.is_some(), outputs)
     }
     /// Realizes exact immutable objects, checking driver ownership even for empty/clear-only blocks.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {

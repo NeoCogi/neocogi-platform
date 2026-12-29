@@ -1120,6 +1120,10 @@ interface IRenderEncoder: IRenderDriverBound {
     fn bind_instance_buffer(&mut self, view: &mut IRenderView, slot: u32, page: &IGpuBufferPage,
                             stream: GpuVertexStreamInfo) -> ComResult<(), Status>;
     /// Install a sampled texture/sampler pair in a stage slot.
+    /// Sample a stored single-sample output of an earlier operation in this batch.
+    fn bind_pass_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32,
+                         producer: u32, point: GpuAttachmentPoint, attachment: &IRenderAttachment,
+                         selection: GpuTextureView, sampler: &IGpuSampler) -> ComResult<(), Status>;
     fn bind_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, texture: &IGpuTexture, selection: GpuTextureView, sampler: &IGpuSampler) -> ComResult<(), Status>;
     /// Observe fixed uniform storage; draws capture its selected completed write and exact range.
     fn bind_uniform_buffer(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, page: &IGpuBufferPage, range: GpuBufferRange) -> ComResult<(), Status>;
@@ -1440,8 +1444,24 @@ interface IRenderHost: IRenderEncoder {
     fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrame>, Status>;
 }
 
+/// Exclusive, single-use sequence of passes and blits on one device.
+interface IRenderBatch: IRenderDriverBound {}
+
 /// Exclusive driver owner. Lend its host or encoder for one phase at a time.
 interface IRenderDevice: IRenderHost {
+    /// Allocate an empty builder. Drop it to cancel an unsubmitted sequence.
+    fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatch>, Status>;
+    /// Snapshot one stream for an explicit target, returning its operation index.
+    fn add_pass(&mut self, batch: &mut IRenderBatch, target: &IRenderSurface,
+                pass: GpuPassInfo, stream: &IRenderStream) -> ComResult<u32, Status>;
+    /// Copy between explicit targets using the latest stored versions.
+    fn add_blit(&mut self, batch: &mut IRenderBatch, src: &IRenderSurface,
+                dst: &IRenderSurface, blit: GpuBlit) -> ComResult<u32, Status>;
+    /// Snapshot the last stream for the drawable with optional capture before presentation.
+    fn add_window_pass(&mut self, batch: &mut IRenderBatch, pass: GpuPassInfo,
+                       stream: &IRenderStream, capture: ComOption<Rect>) -> ComResult<u32, Status>;
+    /// Consume the authenticated builder on every attempt. Inspect accepted before retry.
+    fn submit_batch_result(&mut self, batch: &mut IRenderBatch) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Return an independent observer. It cannot query for this device.
     fn extent(&self) -> ComResult<ComArc<IRenderExtent>, Status>;
     /// Update the backing size before recording. Zero suspends presentation.
@@ -1546,6 +1566,8 @@ enum GpuFeature: u8 {
     RasterizerDiscard,
     /// Append ranges to preallocated linear pages.
     BufferAppend,
+    /// Ordered passes and blits with at most one final window.
+    RenderBatch,
 }
 
 /// Primitive assembly after vertex index validation.
@@ -1697,6 +1719,8 @@ enum GpuQuery: u8 {
 
 /// Select one execution of one operation on the specified submission.
 struct GpuResultIndex {
+    /// Zero-based operation position including blits. Standalone passes use zero.
+    pass_index:u32,
     /// Zero-based position in this invocation's submitted stream.
     block_index: u32,
     /// Zero-based ordinal returned when recording the operation.
@@ -1714,4 +1738,7 @@ enum GpuCompletion: u8 {
 }
 
 /// Exclusive receipt. Dropping it abandons access to the result, leaving retirement to the driver.
-interface IGpuSubmission: IRenderOutcome {}
+interface IGpuSubmission: IRenderOutcome {
+    /// True once the device assumes retirement responsibility, even on late failure.
+    fn accepted(&self) -> ComResult<bool, Status>;
+}

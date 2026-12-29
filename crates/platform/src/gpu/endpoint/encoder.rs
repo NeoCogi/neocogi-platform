@@ -740,6 +740,21 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             r.bind_instance_buffer(resources, slot, buffer, stream)
         })
     }
+    fn bind_pass_texture(
+        &mut self,
+        view: ComMut<'_, IRenderViewAbi>,
+        stage: GpuShaderStage,
+        slot: u32,
+        producer: u32,
+        point: GpuAttachmentPoint,
+        attachment: ComRef<'_, IRenderAttachmentAbi>,
+        selection: GpuTextureView,
+        sampler: ComRef<'_, IGpuSamplerAbi>,
+    ) -> ComResult<(), NcStatus> {
+        self.command(view, |resources, _, r| {
+            r.bind_pass_texture(resources, stage, slot, producer, point, attachment, selection, sampler)
+        })
+    }
     fn bind_texture(
         &mut self,
         view: ComMut<'_, IRenderViewAbi>,

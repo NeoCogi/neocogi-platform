@@ -351,7 +351,7 @@ impl Target {
             );
             self.core.device.end_command_buffer(self.command).unwrap();
             self.core.device.reset_fences(&[self.fence]).unwrap();
-            executor.submitted(self.fence, blocks, None);
+            executor.submitted(self.fence, blocks, None, None);
             self.core
                 .device
                 .queue_submit(self.core.queue, &[vk::SubmitInfo::default().command_buffers(&[self.command])], self.fence)

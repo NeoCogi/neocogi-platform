@@ -12,6 +12,10 @@ pub(crate) struct CompletionFence {
     core: Rc<Core>,
     /// Last batch completion, observable any number of times.
     fence: vk::Fence,
+    /// A slot belongs to the context. The executor drops its generation
+    /// only after observing completion and before the next reset. An empty
+    /// weak pointer also represents already-waited offscreen work.
+    generation: Option<std::rc::Weak<()>>,
     /// Single signal and wait, both covered by the fence.
     dependency: vk::Semaphore,
     /// Destruction needs an idle fallback only for outstanding work.
@@ -20,6 +24,17 @@ pub(crate) struct CompletionFence {
     pixels: Option<Rc<Readback>>,
 }
 impl CompletionFence {
+    /// Observe this specific use of a context slot, never a later reuse.
+    pub(super) fn slot(core: Rc<Core>, fence: vk::Fence, generation: std::rc::Weak<()>, pixels: Option<Rc<Readback>>) -> Self {
+        Self {
+            core,
+            fence,
+            generation: Some(generation),
+            pixels,
+            dependency: vk::Semaphore::null(),
+            may_be_in_use: true,
+        }
+    }
     /// Both batches are accepted together. No other code can reset or reuse these handles.
     pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
         Self::submit(core, None, Ok)
@@ -54,6 +69,7 @@ impl ReservedFence {
                 fence,
                 dependency: vk::Semaphore::null(),
                 may_be_in_use: false,
+                generation: None,
                 pixels: None,
             };
             let core = &proof.core;
@@ -104,6 +120,10 @@ impl Fence for CompletionFence {
     }
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         self.core.check()?;
+        if self.generation.as_ref().is_some_and(|owner| owner.strong_count() == 0) {
+            self.may_be_in_use = false;
+            return Ok(true);
+        }
         // SAFETY: no concurrent reset, destruction or reuse of this submitted fence.
         match unsafe { self.core.device.wait_for_fences(&[self.fence], true, timeout_ns) } {
             Ok(()) => {
@@ -121,6 +141,9 @@ impl Fence for CompletionFence {
 }
 impl Drop for CompletionFence {
     fn drop(&mut self) {
+        if self.generation.is_some() {
+            return;
+        }
         if self.may_be_in_use {
             self.core.wait_idle();
         }

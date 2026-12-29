@@ -17,7 +17,7 @@ use std::{ops::Range, rc::Rc};
 /// A render pass shares one set. This bound also fits wgpu's smallest set limit.
 const MAX_SEGMENTS: usize = 4096;
 /// Device-wide bound per submission.
-const MAX_RESULTS: usize = 65_536;
+pub(crate) const MAX_RESULTS: usize = 65_536;
 
 /// One operation in begin order. Its ordinal is its index in the block.
 pub(crate) struct Operation {
@@ -260,8 +260,14 @@ pub(crate) struct Binding<Q> {
 /// submission, a native query or a promise of future execution.
 #[derive(Default)]
 pub(crate) struct Results {
+    /// Retained even after completion while the receipt owns later results.
+    capacity: Option<PendingCharge>,
+    /// One pool per subsequent pass. Blits retain an empty position.
+    later: Vec<Results>,
     /// Stream order with empty blocks omitted.
     occurrences: Vec<Occurrence>,
+    /// Number of capture segments assigned to this pass.
+    captures: usize,
     /// Preallocated native result words, released with the receipt.
     words: Vec<u64>,
     /// Canonical completed capture bytes, in pass slot order.
@@ -339,6 +345,7 @@ impl Results {
                 native.push(storage);
             }
         }
+        results.captures = batch.writes.len();
         if results.words.is_empty() && batch.writes.is_empty() {
             return Ok(Vec::new());
         }
@@ -452,6 +459,38 @@ impl Results {
         });
         Ok((slots, admission.native))
     }
+    /// An operation split across passes cannot multiply either pool limit.
+    pub(crate) fn validate_segments(&self) -> Result<(), NcStatus> {
+        let mut visibility = MAX_SEGMENTS;
+        let mut captures = MAX_SEGMENTS;
+        for pass in std::iter::once(self).chain(&self.later) {
+            visibility = visibility.checked_sub(pass.words.len()).ok_or(NC_E_OUT_OF_RANGE)?;
+            captures = captures.checked_sub(pass.captures).ok_or(NC_E_OUT_OF_RANGE)?;
+        }
+        Ok(())
+    }
+    /// Preallocate all result positions before preparing native pools.
+    pub(crate) fn reserve_passes(&mut self, count: usize, account: &Rc<Account>) -> Result<(), NcStatus> {
+        let later = count.saturating_sub(1);
+        if later != 0 {
+            self.capacity = Some(account.pending(later.checked_mul(size_of::<Self>()).ok_or(NC_E_OUT_OF_RANGE)?)?);
+        }
+        self.later.try_reserve_exact(later).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.later.resize_with(later, Self::default);
+        Ok(())
+    }
+    /// The first result stays inline for ordinary submissions.
+    pub(crate) fn pass(&mut self, index: usize) -> &mut Self {
+        if index == 0 { self } else { &mut self.later[index - 1] }
+    }
+    /// Route a public result coordinate before interpreting block-local ordinals.
+    pub(crate) fn at(&self, index: GpuResultIndex) -> Result<&Self, NcStatus> {
+        if index.pass_index == 0 {
+            Ok(self)
+        } else {
+            self.later.get(index.pass_index as usize - 1).ok_or(NC_E_OUT_OF_RANGE)
+        }
+    }
     /// Release the native pool as soon as all answers are available.
     pub(crate) fn resolve(&mut self) -> Result<bool, String> {
         if let Some(reader) = &self.reader
@@ -460,6 +499,11 @@ impl Results {
             return Ok(false);
         }
         self.reader = None;
+        for pass in &mut self.later {
+            if !pass.resolve()? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
     /// Repeated reads require exactly the submitted occurrence and ordinal.
@@ -492,6 +536,29 @@ impl Results {
 mod tests {
     use super::*;
 
+    /// Exercise both dimensions independently across two legal pools.
+    #[test]
+    fn batch_segments_and_retained_result_arrays_share_one_ceiling() {
+        let account = Account::new(RenderBudget::default()).unwrap();
+        let mut results = Results::default();
+        results.reserve_passes(2, &account).unwrap();
+        let retained = size_of::<Results>() as u64;
+        assert_eq!(account.pending_bytes(), retained);
+        results.words.resize(3000, 0);
+        results.captures = 1096;
+        results.pass(1).words.resize(1096, 0);
+        results.pass(1).captures = 3000;
+        assert_eq!(results.validate_segments(), Ok(()));
+        results.pass(1).words.push(0);
+        assert_eq!(results.validate_segments(), Err(NC_E_OUT_OF_RANGE));
+        results.pass(1).words.pop();
+        results.captures += 1;
+        assert_eq!(results.validate_segments(), Err(NC_E_OUT_OF_RANGE));
+        assert!(results.resolve().unwrap());
+        assert_eq!(account.pending_bytes(), retained);
+        drop(results);
+        assert_eq!(account.pending_bytes(), 0);
+    }
     /// A simulated two-buffer resolve has three distinct allocation lifetimes.
     /// Reject one byte short before creating any backing, including the CPU words.
     #[test]

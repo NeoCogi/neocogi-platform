@@ -21,17 +21,26 @@ struct Receipt {
     /// Immutable even if a device is lost after issue.
     immediate: ComArc<IRenderOutcomeAbi>,
     /// Sole strong reference to this registration.
-    _lifetime: Rc<()>,
+    _lifetime: Rc<Report>,
+    /// Registration is independent of the immediate status code.
+    accepted: bool,
 }
+/// A preallocated receipt cannot know about late issue failures until
+/// native issue returns. The queue sets this once before returning it.
+type Report = std::cell::OnceCell<ComArc<IRenderOutcomeAbi>>;
 impl IRenderOutcome for Receipt {
     fn status(&self) -> ComResult<i32, NcStatus> {
-        self.immediate.status()
+        self._lifetime.get().unwrap_or(&self.immediate).status()
     }
     fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
-        self.immediate.message()
+        self._lifetime.get().unwrap_or(&self.immediate).message()
     }
 }
-impl IGpuSubmission for Receipt {}
+impl IGpuSubmission for Receipt {
+    fn accepted(&self) -> ComResult<bool, NcStatus> {
+        ComResult::Ok(self.accepted)
+    }
+}
 
 /// Only a pending submission may change its public completion result.
 enum State<F> {
@@ -45,7 +54,13 @@ enum State<F> {
 }
 impl<F: Fence> State<F> {
     /// Poll at most once. Never reissue the operation or overwrite its first failure.
-    fn advance(&mut self, timeout_ns: u64, result: Option<&mut transfer::Readback>, queries: &mut query::Results) -> GpuCompletion {
+    fn advance(
+        &mut self,
+        timeout_ns: u64,
+        result: Option<&mut transfer::Readback>,
+        queries: &mut query::Results,
+        fallback: &ComArc<IRenderOutcomeAbi>,
+    ) -> GpuCompletion {
         match self {
             Self::Complete => GpuCompletion::Complete,
             Self::Failed(..) => GpuCompletion::Failed,
@@ -58,7 +73,7 @@ impl<F: Fence> State<F> {
                         Ok(false) => return GpuCompletion::Pending,
                         Ok(true) => {}
                         Err(error) => {
-                            *self = Self::Failed(operation_result(Err(failure(error))), None);
+                            *self = Self::Failed(try_operation_error(failure(error)).unwrap_or_else(|_| fallback.clone()), None);
                             return GpuCompletion::Failed;
                         }
                     }
@@ -67,14 +82,14 @@ impl<F: Fence> State<F> {
                     {
                         // The GPU has finished. No further wait can repair
                         // a failed map, so release its staging immediately.
-                        *self = Self::Failed(operation_result(Err(failure(error))), None);
+                        *self = Self::Failed(try_operation_error(failure(error)).unwrap_or_else(|_| fallback.clone()), None);
                         return GpuCompletion::Failed;
                     }
                     *self = Self::Complete;
                     GpuCompletion::Complete
                 }
                 Err(error) => {
-                    let report = operation_result(Err(failure(error)));
+                    let report = try_operation_error(failure(error)).unwrap_or_else(|_| fallback.clone());
                     let Self::Pending(fence) = std::mem::replace(self, Self::Complete) else {
                         unreachable!()
                     };
@@ -85,7 +100,7 @@ impl<F: Fence> State<F> {
         }
     }
     /// Maintenance may retry proof after failure without changing the outcome.
-    fn retired(&mut self, result: Option<&mut transfer::Readback>, queries: &mut query::Results) -> bool {
+    fn retired(&mut self, result: Option<&mut transfer::Readback>, queries: &mut query::Results, fallback: &ComArc<IRenderOutcomeAbi>) -> bool {
         match self {
             Self::Failed(_, held) => {
                 if held.as_mut().is_some_and(|f| f.wait(0) == Ok(true)) {
@@ -94,7 +109,7 @@ impl<F: Fence> State<F> {
                 held.is_none()
             }
             _ => {
-                self.advance(0, result, queries);
+                self.advance(0, result, queries, fallback);
                 matches!(self, Self::Complete | Self::Failed(_, None))
             }
         }
@@ -106,7 +121,9 @@ struct Work<F> {
     /// Canonical COM identity, never dereferenced.
     address: usize,
     /// Expires on the last public release even if the address gets recycled.
-    lifetime: Weak<()>,
+    lifetime: Weak<Report>,
+    /// Reserved before any native operation for asynchronous fault reporting.
+    fallback: ComArc<IRenderOutcomeAbi>,
     /// Device-owned driver proof and terminal result.
     state: State<F>,
     /// An immutable result remains available until the caller drops its receipt.
@@ -121,46 +138,38 @@ pub(super) struct Reservation {
     /// Prepared success object, still invisible to application code.
     receipt: ComBox<IGpuSubmissionAbi>,
     /// Authentication expires when the receipt is released.
-    marker: Weak<()>,
+    marker: Weak<Report>,
     /// Reserved query storage moves to the queue only on acceptance.
-    queries: query::Results,
+    pub(super) queries: query::Results,
 }
 /// Failed immediate outcomes never enter the completion table.
 pub(super) fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
     ComBox::try_new(Receipt {
         immediate: operation_result(Err(error)),
-        _lifetime: Rc::new(()),
+        _lifetime: Rc::new(Report::new()),
+        accepted: false,
     })
 }
 
+/// The receipt and its private result share a completion boundary.
+pub(super) type Payload<F> = (F, Option<transfer::Readback>);
+
 /// Small bounded table. Entries remain here after early release until retirement.
-pub(super) struct Queue<F>(Vec<Work<F>>);
+pub(super) struct Queue<F>(Vec<Work<F>>, Option<ComArc<IRenderOutcomeAbi>>);
 impl<F: Fence> Queue<F> {
     /// A device with no submissions needs no allocation.
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self(Vec::new(), None)
     }
 
     /// Allocate the return object and table space before issuing any work.
+    #[cfg(test)]
     pub(super) fn issue(
         &mut self,
         success: &ComArc<IRenderOutcomeAbi>,
         issue: impl FnOnce() -> Result<F, RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.issue_result(success, |_| issue().map(|fence| (fence, None)))
-    }
-
-    /// The pass constructs its result table after the final stream callback.
-    pub(super) fn issue_pass(
-        &mut self,
-        success: &ComArc<IRenderOutcomeAbi>,
-        issue: impl FnOnce(&mut Self, &mut query::Results) -> Result<F, RenderError>,
-    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let Some(mut reservation) = self.reserve(success)? else {
-            return rejected(RENDER_E_BUSY.into());
-        };
-        let result = issue(self, &mut reservation.queries).map(|fence| (fence, None));
-        self.register(reservation, result)
+        self.issue_result(success, |_, _| issue().map(|fence| (fence, None)))
     }
 
     /// All registration capacity and the success receipt exist before
@@ -168,17 +177,20 @@ impl<F: Fence> Queue<F> {
     pub(super) fn issue_result(
         &mut self,
         success: &ComArc<IRenderOutcomeAbi>,
-        issue: impl FnOnce(usize) -> Result<(F, Option<transfer::Readback>), RenderError>,
+        issue: impl FnOnce(usize, &mut Option<Payload<F>>) -> Result<(F, Option<transfer::Readback>), RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let Some(reservation) = self.reserve(success)? else {
             return rejected(RENDER_E_BUSY.into());
         };
-        let result = issue(self.pixel_bytes());
-        self.register(reservation, result)
+        let mut failed = None;
+        match issue(self.pixel_bytes(), &mut failed) {
+            Err(error) if failed.is_some() => Ok(self.failed(reservation, error, failed.unwrap())),
+            result => self.register(reservation, result),
+        }
     }
     /// The trusted host has no delegated resource account. Bound all
     /// retained pixel results together, including abandoned pending copies.
-    fn pixel_bytes(&self) -> usize {
+    pub(super) fn pixel_bytes(&self) -> usize {
         self.0
             .iter()
             .filter_map(|entry| match &entry.result {
@@ -194,12 +206,22 @@ impl<F: Fence> Queue<F> {
         if self.0.len() == MAX_SUBMISSIONS {
             return Ok(None);
         }
+        // The first reservation builds one immutable fallback per device.
+        // All subsequent terminal errors can be reported without allocating
+        // another COM object if the detailed report cannot be constructed.
+        if self.1.is_none() {
+            self.1 = Some(try_operation_error(RenderError::new(
+                RENDER_E_BACKEND,
+                "GPU operation failed and diagnostic storage is unavailable",
+            ))?);
+        }
         self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let lifetime = Rc::new(());
+        let lifetime = Rc::new(Report::new());
         let marker = Rc::downgrade(&lifetime);
         let receipt = ComBox::try_new(Receipt {
             immediate: success.clone(),
             _lifetime: lifetime,
+            accepted: true,
         })?;
         Ok(Some(Reservation {
             receipt,
@@ -220,6 +242,7 @@ impl<F: Fence> Queue<F> {
                     address: receipt.as_raw().object as usize,
                     lifetime: marker,
                     state: State::Pending(fence),
+                    fallback: self.1.as_ref().unwrap().clone(),
                     queries,
                     result,
                 });
@@ -227,6 +250,25 @@ impl<F: Fence> Queue<F> {
             }
             Err(error) => rejected(error),
         }
+    }
+    /// Once issue has started, the receipt remains registered even on
+    /// terminal failure. A late extent change cannot authorize replay.
+    pub(super) fn failed(&mut self, reservation: Reservation, mut error: RenderError, (fence, result): Payload<F>) -> ComBox<IGpuSubmissionAbi> {
+        if matches!(error.status, RENDER_E_WINDOW_RETRY | RENDER_E_BUSY) {
+            error.status = RENDER_E_BACKEND;
+        }
+        let Reservation { receipt, marker, queries } = reservation;
+        let report = try_operation_error(error).unwrap_or_else(|_| self.1.as_ref().unwrap().clone());
+        let _ = marker.upgrade().expect("unreleased receipt").set(report.clone());
+        self.0.push(Work {
+            address: receipt.as_raw().object as usize,
+            lifetime: marker,
+            state: State::Failed(report, Some(fence)),
+            fallback: self.1.as_ref().unwrap().clone(),
+            queries,
+            result,
+        });
+        receipt
     }
     /// A foreign implementation cannot authorize itself via callback data.
     fn lookup(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<&mut Work<F>, NcStatus> {
@@ -243,7 +285,7 @@ impl<F: Fence> Queue<F> {
         if timeout_ns != 0 {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        Ok(entry.state.advance(timeout_ns, entry.result.as_mut(), &mut entry.queries))
+        Ok(entry.state.advance(timeout_ns, entry.result.as_mut(), &mut entry.queries, &entry.fallback))
     }
     /// Enqueue a dependency without a CPU wait or a change in observed status.
     pub(super) fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<(), NcStatus> {
@@ -267,7 +309,7 @@ impl<F: Fence> Queue<F> {
         match &entry.state {
             State::Pending(_) => Err(RENDER_E_BUSY),
             State::Failed(..) => Err(RENDER_E_BACKEND),
-            State::Complete => entry.queries.get(index),
+            State::Complete => entry.queries.at(index)?.get(index),
         }
     }
     /// Only completed occurrences may lend their immutable output storage.
@@ -281,7 +323,7 @@ impl<F: Fence> Queue<F> {
         match &entry.state {
             State::Pending(_) => Err(RENDER_E_BUSY),
             State::Failed(..) => Err(RENDER_E_BACKEND),
-            State::Complete => entry.queries.output(index, slot),
+            State::Complete => entry.queries.at(index)?.output(index, slot),
         }
     }
     /// Inspect a completed result without driving the native queue or revisiting the source.
@@ -295,75 +337,25 @@ impl<F: Fence> Queue<F> {
     }
     /// A live handle pins its outcome. An unfinished operation pins its proof.
     pub(super) fn maintain(&mut self) {
-        self.0
-            .retain_mut(|entry| !entry.state.retired(entry.result.as_mut(), &mut entry.queries) || entry.lifetime.strong_count() != 0);
+        self.0.retain_mut(|entry| {
+            let retired = entry.state.retired(entry.result.as_mut(), &mut entry.queries, &entry.fallback);
+            if retired && matches!(entry.state, State::Failed(..)) {
+                // Unreadable staging still counts toward the shared byte
+                // ceiling until the private proof actually retires.
+                entry.result = None;
+            }
+            !retired || entry.lifetime.strong_count() != 0
+        });
     }
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Reserve a receipt before the first stream callback or acquisition.
-    /// The ordinary window path handles late resize, target checks and cleanup.
-    /// Its cleanup may retire work but never consumes the reserved slot.
-    pub(super) fn submit_window(&mut self, request: Window<'_>, capture: neocogi_com_sdk::ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let Some(mut reservation) = self.work.reserve(&self.success)? else {
-            return rejected(RENDER_E_BUSY.into());
-        };
-        let result = (|| {
-            let internal;
-            let (pass, stream, account) = match request {
-                Window::Draw(pass, stream) => (pass, stream, self.account.clone()),
-                Window::Blit(src, blit) => {
-                    let (pass, blocks) = self.prepare_window_blit(src, blit)?;
-                    internal = blocks;
-                    (pass, internal.as_com_ref(), self.blit_account.clone())
-                }
-            };
-            let (info, frame) = targets::window_pass(pass)?;
-            let (fence, result) = match capture {
-                neocogi_com_sdk::ComOption::None => {
-                    self.submit(
-                        SubmissionTarget::Framebuffer,
-                        account,
-                        info,
-                        stream,
-                        Some(WindowPass { frame, queries: &mut reservation.queries }),
-                        None,
-                    )?;
-                    (transfer::SubmissionFence::standalone(self.driver.fence().map_err(failure)?), None)
-                }
-                neocogi_com_sdk::ComOption::Some(rect) => {
-                    let read = crate::gpu::readback::PixelRead::window(info.size, rect)?;
-                    if read.len > MAX_IMAGE_BYTES.saturating_sub(self.work.pixel_bytes()) {
-                        return Err(RENDER_E_BUSY.into());
-                    }
-                    let mut capture = WindowCapture { read, fence: None };
-                    let bytes = crate::gpu::resource::zeroed(capture.read.len)?;
-                    let source = self.submit(
-                        SubmissionTarget::Framebuffer,
-                        account,
-                        info,
-                        stream,
-                        Some(WindowPass { frame, queries: &mut reservation.queries }),
-                        Some(&mut capture),
-                    )?;
-                    let copy = capture.fence.ok_or(RENDER_E_BACKEND)?;
-                    let proof = match source {
-                        Some(image) => transfer::SubmissionFence::presented(copy, self.driver.fence().map_err(failure)?, image),
-                        None => transfer::SubmissionFence::standalone(copy),
-                    };
-                    (proof, Some(transfer::Readback::Pixels(bytes)))
-                }
-            };
-            Ok((fence, result))
-        })();
-        self.work.register(reservation, result)
-    }
-
     /// Insert a fence after all earlier work, outside a recording scope.
     pub(super) fn insert_fence(&mut self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.work.issue(&self.success, || {
+        self.work.issue_result(&self.success, |_, issued| {
             self.render.require_idle()?;
-            self.driver.fence().map(transfer::SubmissionFence::standalone).map_err(failure)
+            let fence = transfer::issue(issued, &mut self.driver, |driver| driver.fence().map_err(failure))?;
+            Ok((transfer::SubmissionFence::standalone(fence), None))
         })
     }
 }
@@ -382,7 +374,11 @@ mod tests {
         let handle = device.completion().fence_result().into_result().unwrap();
         assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
         let work = handle.as_com_ref();
-        let index = GpuResultIndex { block_index: 0, operation: 0 };
+        let index = GpuResultIndex {
+            pass_index: 0,
+            block_index: 0,
+            operation: 0,
+        };
         assert_eq!(other.completion().query_result(work, index).into_result(), Err(RENDER_E_OWNER));
         assert_eq!(device.completion().query_result(work, index).into_result(), Err(RENDER_E_BUSY));
         assert_eq!(other.completion().poll(work).into_result(), Err(RENDER_E_OWNER));
@@ -474,7 +470,7 @@ mod tests {
         let mut queue = Queue::new();
         let token = Rc::new(());
         let receipt = queue
-            .issue_result(&success, |retained| {
+            .issue_result(&success, |retained, _| {
                 assert_eq!(retained, 0);
                 Ok((InvalidMap(token.clone()), Some(transfer::Readback::Pixels(vec![0; 4]))))
             })
@@ -512,6 +508,23 @@ mod tests {
         }
         let mut queue = Queue::new();
         let success = operation_result(Ok(()));
+        let held = Rc::new(());
+        let reservation = queue.reserve(&success).unwrap().unwrap();
+        let failed = queue.failed(
+            reservation,
+            RENDER_E_WINDOW_RETRY.into(),
+            (Delayed(held.clone()), Some(transfer::Readback::Pixels(vec![0; 32]))),
+        );
+        assert_eq!(failed.accepted().into_result(), Ok(true));
+        assert_eq!(failed.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+        assert_eq!(queue.wait(failed.as_com_ref(), 0), Ok(GpuCompletion::Failed));
+        queue.maintain();
+        assert_eq!(queue.pixel_bytes(), 32);
+        drop(held);
+        queue.maintain();
+        assert_eq!(queue.pixel_bytes(), 0);
+        assert_eq!(queue.wait(failed.as_com_ref(), 0), Ok(GpuCompletion::Failed));
+        drop(failed);
         let blockers: Vec<_> = (0..MAX_SUBMISSIONS).map(|_| Rc::new(())).collect();
         for item in &blockers {
             drop(queue.issue(&success, || Ok(Delayed(item.clone()))).unwrap());

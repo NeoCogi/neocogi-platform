@@ -32,6 +32,14 @@ fn rejected(gpu: &mut DeviceFixture, work: ComBox<IGpuSubmissionAbi>, expected: 
     assert_eq!(gpu.completion().poll(work.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
 }
 
+/// A marker rejected after destination upload leaves a failed, registered
+/// receipt. The transfer cannot publish its candidate or invite replay.
+fn failed_issue(gpu: &mut DeviceFixture, work: ComBox<IGpuSubmissionAbi>) {
+    assert_eq!(work.accepted().into_result(), Ok(true));
+    assert_eq!(work.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+    assert_eq!(gpu.completion().poll(work.as_com_ref()).into_result(), Ok(GpuCompletion::Failed));
+}
+
 fn wait(gpu: &mut DeviceFixture, work: &ComBox<IGpuSubmissionAbi>) {
     assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
     let mut queue = gpu.completion();
@@ -165,8 +173,8 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
 }
 
 #[test]
-fn invalid_ranges_and_rejected_issue_preserve_the_old_destination() {
-    let mut gpu = setup(8);
+fn invalid_ranges_and_failed_issue_preserve_the_old_destination() {
+    let mut gpu = setup(4);
     let mut dst = destination(&mut gpu);
     let old = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     for (src_offset, dst_offset, byte_len, error) in [
@@ -192,7 +200,9 @@ fn invalid_ranges_and_rejected_issue_preserve_the_old_destination() {
         byte_len: 4,
     };
     let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
-    rejected(&mut gpu, work, RENDER_E_BACKEND);
+    failed_issue(&mut gpu, work);
+    let denied = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
+    rejected(&mut gpu, denied, NC_E_OUT_OF_RANGE);
     assert_eq!(gpu.live_bytes().unwrap(), 24);
     assert!(Rc::ptr_eq(&old, &gpu.buffer_snapshot(dst.as_com_ref()).unwrap()));
     let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
@@ -389,6 +399,58 @@ fn pitched_array_pack_unpack_and_readback_preserve_distinct_padding() {
     assert_eq!(out.as_slice(), [0, 1, 0, 2, 0, 3, 0, 4]);
 }
 
+/// Two failed native markers pin two different private texture versions
+/// beside the unchanged committed image. Neither one can be reused early.
+#[test]
+fn failed_texture_uploads_pin_their_history_slots() {
+    let mut gpu = setup(64);
+    let source = GpuTextureDesc {
+        usage: GpuTextureUsage::COPY_SRC,
+        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Static)
+    };
+    let data = crate::gpu::source::Bytes::source(vec![42]);
+    let src = gpu.create_texture(source, Some(data.as_com_ref()).into()).into_result().unwrap();
+    let mut dst = gpu
+        .create_texture(
+            GpuTextureDesc {
+                usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST,
+                update: GpuTextureUpdate::Device,
+                ..source
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let region = GpuTextureRegion {
+        mip: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    let copy = GpuTextureCopy { src: region, dst: region };
+    let mut submit = |gpu: &mut DeviceFixture| {
+        gpu.transfer()
+            .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
+            .into_result()
+            .unwrap()
+    };
+    // Delay the first fallback proof for one additional maintenance call.
+    gpu.fail_next_transfer_wait();
+    for _ in 0..2 {
+        gpu.reject_next_submission();
+        let work = submit(&mut gpu);
+        failed_issue(&mut gpu, work);
+    }
+    let denied = submit(&mut gpu);
+    rejected(&mut gpu, denied, RENDER_E_BUSY);
+    let issued = submit(&mut gpu);
+    wait(&mut gpu, &issued);
+    assert_eq!(gpu.texture_snapshot(dst.as_com_ref()).unwrap().key.revision, 1);
+}
+
 /// Generation is an internal read. Its output is visible for sampling
 /// even when the destination grants no permission to export texels.
 #[test]
@@ -441,7 +503,16 @@ fn texture_copies_and_generation_are_atomic_and_obey_usage() {
         .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
         .into_result()
         .unwrap();
-    rejected(&mut gpu, bad, RENDER_E_BACKEND);
+    failed_issue(&mut gpu, bad);
+    assert!(Rc::ptr_eq(&old, &gpu.texture_snapshot(dst.as_com_ref()).unwrap()));
+    // The fallback marker is pending. The earlier five-byte transfer
+    // still occupies five of eight bytes despite its failed status.
+    let denied = gpu
+        .transfer()
+        .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
+        .into_result()
+        .unwrap();
+    rejected(&mut gpu, denied, NC_E_OUT_OF_RANGE);
     assert!(Rc::ptr_eq(&old, &gpu.texture_snapshot(dst.as_com_ref()).unwrap()));
     let work = gpu
         .transfer()
@@ -727,33 +798,36 @@ fn imported_read_charges_native_staging_only_until_completion() {
 }
 
 /// The presentation fence may signal before a mapping callback is observed.
-/// A late callback keeps both proofs and the source alive.
+/// A late callback keeps the shared proof and the source alive.
 #[test]
 fn window_copy_waits_for_the_final_draw_and_the_readback() {
     struct Proof {
         polls: u8,
-        presentation: bool,
     }
     impl Fence for Proof {
         fn wait(&mut self, timeout: u64) -> Result<bool, String> {
-            assert_eq!(timeout, if self.presentation { 100 } else { 0 });
+            assert_eq!(timeout, 100);
             self.polls += 1;
-            Ok(self.polls > 1)
+            Ok(self.polls > 2)
         }
         fn wait_gpu(&self) -> Result<(), String> {
-            assert!(self.presentation);
             Ok(())
         }
         fn resolve_pixels(&mut self, dst: &mut [u8]) -> Result<(), String> {
-            assert!(!self.presentation && self.polls > 1);
+            assert!(self.polls > 2);
             dst.copy_from_slice(&[1, 2, 3, 4]);
             Ok(())
         }
     }
     let image = crate::gpu::testing::Image::ordinary(Core::new(), Size { width: 1, height: 1 }, 1);
     let weak = Rc::downgrade(&image);
-    let proof = |presentation| Proof { polls: 0, presentation };
-    let mut work = SubmissionFence::<Backend, _>::presented(proof(false), proof(true), image);
+    let images = PassImages {
+        colors: [Some(image), None, None, None],
+        depth: None,
+    };
+    let mut outputs = batch::ChargedList::new(&Account::new(RenderBudget::default()).unwrap(), 1).unwrap();
+    outputs.items.push(images);
+    let mut work = SubmissionFence::<Backend, _>::batch(Some(Proof { polls: 0 }), outputs, Vec::new());
     work.wait_gpu().unwrap();
     assert!(!work.wait(100).unwrap());
     assert!(!work.wait(100).unwrap());

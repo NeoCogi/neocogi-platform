@@ -321,6 +321,13 @@ pub(crate) struct PendingCharge {
     _allocation: Rc<PendingAllocation>,
 }
 
+impl PendingCharge {
+    /// Size used for validating additional occurrences of a sealed command.
+    pub(crate) fn bytes(&self) -> usize {
+        self._allocation.count as usize
+    }
+}
+
 /// One accounting reservation, shared across lowering without charging twice.
 struct PendingAllocation {
     /// Device-free accounting owner.

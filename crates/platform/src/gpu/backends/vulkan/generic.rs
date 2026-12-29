@@ -1344,6 +1344,8 @@ struct Submitted {
     /// Retain the capture even on a rejected submission or presentation,
     /// when the caller receives no completion proof.
     _capture: Option<Rc<readback::Readback>>,
+    /// Every prefix attachment and draw shares the window slot lifetime.
+    _batch: Option<super::Batch>,
 }
 
 /// Upload failure after submission prevents further native frame work on this executor.
@@ -1476,9 +1478,19 @@ impl Executor {
 
     /// Realizes immutable native snapshots against a compatible host-selected render pass.
     pub(in crate::gpu::backends::vulkan) fn prepare(&mut self, block: &Block, pass: vk::RenderPass, signature: Signature) -> Result<PreparedBlock, String> {
+        self.prepare_inputs(block, pass, signature, &[])
+    }
+    /// Resolve each dependency against this invocation before lowering the draw.
+    pub(in crate::gpu::backends::vulkan) fn prepare_inputs(
+        &mut self,
+        block: &Block,
+        pass: vk::RenderPass,
+        signature: Signature,
+        outputs: &[crate::gpu::blit::PassImages<Texture>],
+    ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|error| error.to_string())?;
         let first = self.transfers.len();
-        let result = self.prepare_inner(block, pass, signature);
+        let result = self.prepare_inner(block, pass, signature, outputs);
         if result.is_err() {
             for transfer in &mut self.transfers[first..] {
                 transfer._capacity = block.retain_capacity();
@@ -1487,7 +1499,13 @@ impl Executor {
         result
     }
     /// Converts authenticated CPU captures, publishing no partial prepared block on failure.
-    fn prepare_inner(&mut self, block: &Block, pass: vk::RenderPass, signature: Signature) -> Result<PreparedBlock, String> {
+    fn prepare_inner(
+        &mut self,
+        block: &Block,
+        pass: vk::RenderPass,
+        signature: Signature,
+        outputs: &[crate::gpu::blit::PassImages<Texture>],
+    ) -> Result<PreparedBlock, String> {
         if self.unusable() {
             return Err("Vulkan graphics executor is unavailable after a native submission failure".into());
         }
@@ -1497,7 +1515,9 @@ impl Executor {
         commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
         for command in block.commands() {
             commands.push(match command {
-                Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, pass, signature, pool.as_ref().ok_or("missing graphics descriptor pool")?)?),
+                Command::Draw(draw) => {
+                    PreparedCommand::Draw(self.draw(draw, pass, signature, pool.as_ref().ok_or("missing graphics descriptor pool")?, outputs)?)
+                }
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
                 Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(self.stencil_pipeline(signature, pass)?, *value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => {
@@ -1573,7 +1593,14 @@ impl Executor {
     }
 
     /// Captures concrete native owners before constructing descriptor writes into the private pool.
-    fn draw(&mut self, draw: &Draw, pass: vk::RenderPass, signature: Signature, pool: &Pool) -> Result<PreparedDraw, String> {
+    fn draw(
+        &mut self,
+        draw: &Draw,
+        pass: vk::RenderPass,
+        signature: Signature,
+        pool: &Pool,
+        outputs: &[crate::gpu::blit::PassImages<Texture>],
+    ) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self, pass };
         let pipeline = draw.pipeline.native(signature, &mut preparation)?;
         let mut vertices = Vec::new();
@@ -1598,7 +1625,7 @@ impl Executor {
             .transpose()?;
         let mut textures = Vec::new();
         for binding in &draw.textures {
-            let texture = binding.texture.native(&mut preparation)?;
+            let texture = binding.texture.native(&mut preparation, outputs)?;
             let sampler = binding.sampler.native(&mut preparation)?;
             textures.push(SampledBinding {
                 group: texture_group(binding.stage),
@@ -2432,8 +2459,14 @@ impl Executor {
 
     /// Moves the recorded owners into previously reserved storage before native submission.
     /// The caller has retired any earlier entry for this same context-owned fence.
-    pub(in crate::gpu::backends::vulkan) fn submitted(&mut self, fence: vk::Fence, blocks: Vec<PreparedBlock>, capture: Option<Rc<readback::Readback>>) {
-        let retain = !blocks.is_empty();
+    pub(in crate::gpu::backends::vulkan) fn submitted(
+        &mut self,
+        fence: vk::Fence,
+        blocks: Vec<PreparedBlock>,
+        capture: Option<Rc<readback::Readback>>,
+        batch: Option<super::Batch>,
+    ) {
+        let retain = !blocks.is_empty() || batch.is_some();
         let retain = retain || capture.is_some();
         if retain {
             debug_assert!(self.submitted.len() < self.submitted.capacity());
@@ -2442,6 +2475,7 @@ impl Executor {
                 fence,
                 _blocks: blocks,
                 _capture: capture,
+                _batch: batch,
             });
         }
     }

@@ -43,6 +43,31 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
             .collect()
     }
 
+    /// Sum pending work for each occurrence, even for duplicate blocks.
+    pub(crate) fn replay_bytes(&self) -> Result<usize, NcStatus> {
+        let base = self
+            ._base
+            .bytes()
+            .checked_add(size_of_val(self.operations.as_slice()))
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        self.commands
+            .iter()
+            .try_fold(base, |sum, c| sum.checked_add(c.retain_capacity()._charge.bytes()).ok_or(NC_E_OUT_OF_RANGE))
+    }
+    /// Enumerate producer references without touching native images.
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = &PassInput> {
+        self.commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::Draw(d) => Some(&d.textures),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|pair| match &pair.texture {
+                SampleSource::Pass(input) => Some(input.as_ref()),
+                SampleSource::Texture(_) => None,
+            })
+    }
     /// Native executors validate driver ownership even for clear-only blocks with no resources.
     pub fn admit_on(&self, core: &Rc<B::Core>) -> Result<(), NcStatus> {
         if !Rc::ptr_eq(&self.target.core, core) {
@@ -179,10 +204,13 @@ impl FrameCounters {
         if blocks.len() > MAX_RENDER_BLOCKS as usize {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let mut total = Self::default();
+        Self::default().include(blocks, limits)
+    }
+    /// Accumulate source costs across the entire list.
+    pub(crate) fn include<B: NativeResources>(&mut self, blocks: &[Rc<Block<B>>], limits: &RenderBudget) -> Result<(), NcStatus> {
         for block in blocks {
-            total.add(limits, block.cost.draws, block.cost.elements)?;
-            if total.draws > MAX_RENDER_BLOCKS {
+            self.add(limits, block.cost.draws, block.cost.elements)?;
+            if self.draws > MAX_RENDER_BLOCKS {
                 return Err(NC_E_OUT_OF_RANGE);
             }
         }
@@ -489,7 +517,15 @@ struct BoundInstance {
     stream: GpuVertexStreamInfo,
 }
 
-/// One weakly observed texture/sampler pair.
+/// Ordinary textures are weak until draw. A pass binding retains the
+/// registered attachment identity and defers resolution until submission.
+enum Source {
+    /// Revalidate liveness at draw time.
+    Texture(Binding<IGpuTextureAbi>),
+    /// Fixed producer, output and descriptor.
+    Pass(Rc<PassInput>),
+}
+/// One sampled source and weakly observed sampler.
 struct BoundTexture {
     /// Immutable topology and sampling family checked at bind, matched at draw.
     sampled: GpuSampledType,
@@ -498,7 +534,7 @@ struct BoundTexture {
     /// Stage-local sampled pair slot.
     slot: u32,
     /// Checked weak sampled texture construction proof.
-    texture: Binding<IGpuTextureAbi>,
+    texture: Source,
     /// Base and length validated against immutable storage at bind.
     selection: GpuTextureView,
     /// Checked weak sampler construction proof.
@@ -806,20 +842,19 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
                     if bound.sampled != expected {
                         return Err(NC_E_INVALID_ARG);
                     }
-                    let texture = {
-                        let texture = resources.gpu_textures.resolve(&bound.texture)?;
-                        texture.texture().cloned()
-                    }?;
-                    let sampler = {
-                        let sampler = resources.samplers.resolve(&bound.sampler)?;
-                        Ok::<_, NcStatus>(sampler.current.clone())
-                    }?;
-                    // Recheck every recording input even on an empty draw.
-                    // Only materialized draws need a selected backing.
-                    let texture = if !empty && (bound.selection.base_mip != 0 || bound.selection.mip_count != texture.desc().mip_count) {
-                        resources.select_mips(&bound.texture, bound.selection)?
-                    } else {
-                        texture
+                    let sampler = resources.samplers.resolve(&bound.sampler)?.current.clone();
+                    let texture = match &bound.texture {
+                        Source::Pass(input) => SampleSource::Pass(input.clone()),
+                        Source::Texture(binding) => {
+                            let texture = resources.gpu_textures.resolve(binding)?.texture()?.clone();
+                            SampleSource::Texture(
+                                if !empty && (bound.selection.base_mip != 0 || bound.selection.mip_count != texture.desc().mip_count) {
+                                    resources.select_mips(binding, bound.selection)?
+                                } else {
+                                    texture
+                                },
+                            )
+                        }
                     };
                     textures.push(SampledBinding {
                         stage: bound.stage,
@@ -975,6 +1010,59 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
             }
             desc
         };
+        self.set_texture(resources, stage, slot, Source::Texture(texture), desc, selection, sampler)
+    }
+    /// Describe an exact earlier single-sample producer. No image is imported
+    /// or read while recording, including before the first frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_pass_texture(
+        &mut self,
+        resources: &ResourceManager<B>,
+        stage: GpuShaderStage,
+        slot: u32,
+        producer: u32,
+        point: GpuAttachmentPoint,
+        attachment: ComRef<'_, IRenderAttachmentAbi>,
+        selection: GpuTextureView,
+        sampler: ComRef<'_, IGpuSamplerAbi>,
+    ) -> Result<(), NcStatus> {
+        stage_slot(stage, slot, B::binding_limits(&self.target.core).textures)?;
+        if producer as usize >= batch::MAX_OPS {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        let storage = resources.attachments.get(attachment)?.clone();
+        let allocation = resources.images.contents(&storage)?.desc;
+        let desc = allocation.texture;
+        if allocation.samples != 1 || desc.dimension != GpuTextureDimension::D2 || desc.mip_count != 1 {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
+        if !desc.usage.contains(GpuTextureUsage::SAMPLED) {
+            return Err(RENDER_E_PERMISSION);
+        }
+        let format = desc.format.info()?;
+        match point {
+            GpuAttachmentPoint::Color(n) if n < 4 && format.color_renderable => {}
+            GpuAttachmentPoint::Depth if matches!(format.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) => {}
+            _ => return Err(NC_E_INVALID_ARG),
+        }
+        selection.validate(desc)?;
+        let sampler = resources.samplers.binding(sampler)?;
+        let charge = BackingCharge::bytes(Rc::new(self.account.bytes(std::mem::size_of::<PassInput>())?));
+        let input = PassInput { producer, point, storage, desc, charge };
+        self.set_texture(resources, stage, slot, Source::Pass(Rc::new(input)), desc, selection, sampler)
+    }
+    /// Both sources use exactly the same binding and sampler rules.
+    #[allow(clippy::too_many_arguments)]
+    fn set_texture(
+        &mut self,
+        resources: &ResourceManager<B>,
+        stage: GpuShaderStage,
+        slot: u32,
+        texture: Source,
+        desc: GpuTextureDesc,
+        selection: GpuTextureView,
+        sampler: Binding<IGpuSamplerAbi>,
+    ) -> Result<(), NcStatus> {
         let state = resources.samplers.resolve(&sampler)?;
         let sampled = sampled_type(desc, selection, state.current.desc())?;
         let next = BoundTexture {

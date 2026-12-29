@@ -150,10 +150,15 @@ impl<T: Observe> IRenderDevice for Observed<T> {
         })
     }
     forward! {
-        blit_window_result(src:ComRef<'_,IRenderSurfaceAbi>,blit:GpuBlit)->ComBox<IGpuSubmissionAbi>;
-        submit_window_result(pass:GpuPassInfo,stream:ComRef<'_,IRenderStreamAbi>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
-        create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
-    }
+            blit_window_result(src:ComRef<'_,IRenderSurfaceAbi>,blit:GpuBlit)->ComBox<IGpuSubmissionAbi>;
+    create_batch()->ComBox<IRenderBatchAbi>;
+    add_pass(batch:ComMut<'_,IRenderBatchAbi>, target:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:ComRef<'_,IRenderStreamAbi>)->u32;
+    add_blit(batch:ComMut<'_,IRenderBatchAbi>, src:ComRef<'_,IRenderSurfaceAbi>, dst:ComRef<'_,IRenderSurfaceAbi>, blit:GpuBlit)->u32;
+    add_window_pass(batch:ComMut<'_,IRenderBatchAbi>, pass:GpuPassInfo, stream:ComRef<'_,IRenderStreamAbi>, capture:ComOption<Rect>)->u32;
+    submit_batch_result(batch:ComMut<'_,IRenderBatchAbi>)->ComBox<IGpuSubmissionAbi>;
+            submit_window_result(pass:GpuPassInfo,stream:ComRef<'_,IRenderStreamAbi>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
+            create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
+        }
 }
 impl<T: Observe> IRenderDriverBound for Observed<T> {
     fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
@@ -239,161 +244,162 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         ComResult::from_fn(|| self.inner.device().into_result()?.begin_view(frame, surface, root).into_result())
     }
     forward! {
-        current_buffer_page(buffer:ComRef<'_,IGpuBufferAbi>)->ComBox<IGpuBufferPageAbi>;
-        check_buffer_page(buffer:ComRef<'_,IGpuBufferAbi>,page:ComRef<'_,IGpuBufferPageAbi>)->();
-        page_info(page:ComRef<'_,IGpuBufferPageAbi>)->GpuPageInfo;
-        append_buffer(page:ComMut<'_,IGpuBufferPageAbi>,data:NcCopyFromBufferOffset<'_,u8>)->GpuBufferRange;
-        seal_upload_page(page:ComMut<'_,IGpuBufferPageAbi>)->();
-        set_geometry_stream(geometry:ComMut<'_,IGpuGeometryAbi>,slot:u32,page:ComRef<'_,IGpuBufferPageAbi>,stream:GpuVertexStreamInfo)->();
-        create_buffer(desc: GpuBufferDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuBufferAbi>;
-        create_texture(desc:GpuTextureDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuTextureAbi>;
-        texture_info(texture: ComRef<'_,IGpuTextureAbi>)->GpuTextureDesc;
-        upload_texture(texture: ComMut<'_,IGpuTextureAbi>,region:GpuTextureRegion,layout:GpuImageLayout,data:ComRef<'_,IGpuDataSourceAbi>)->();
-        create_sampler(desc: GpuSamplerDesc) -> ComBox<IGpuSamplerAbi>;
-        create_shader_result(stage: GpuShaderStage, code: ComRef<'_, IGpuDataSourceAbi>, entry: NcCopyFromBufferOffset<'_, u8>) -> ComBox<IShaderCreationResultAbi>;
-        create_pipeline(surface: ComRef<'_, IRenderSurfaceAbi>, desc: ComRef<'_, IGpuPipelineSourceAbi>, vertex: ComRef<'_, IGpuShaderAbi>, fragment: ComRef<'_, IGpuShaderAbi>) -> ComBox<IGpuPipelineAbi>;
-        buffer_info(buffer: ComRef<'_, IGpuBufferAbi>) -> GpuBufferDesc;
-        view_state(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> RenderViewState;
-        take_block(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComBox<IRenderViewBlockAbi>;
-        expire_view(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
-        end_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
-        abort_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
-        view_info(view: ComMut<'_, IRenderViewAbi>) -> RenderViewInfo;
-        push_view(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> RenderViewInfo;
-        push_clip(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> ();
-        pop(view: ComMut<'_, IRenderViewAbi>) -> ();
-        reset(view: ComMut<'_, IRenderViewAbi>) -> ();
-        begin_query(view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> u32;
-        begin_transform_feedback(view: ComMut<'_, IRenderViewAbi>, primitive: GpuFeedbackPrimitive, capacities: NcCopyFromBufferOffset<'_, u64>) -> u32;
-        pause_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
-        resume_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
-        end_transform_feedback(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
-        end_query(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
-        bind_pipeline(view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
-        create_geometry(
-            primitive: GpuPrimitiveState,
-            slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            streams: [GpuVertexStreamInfo; 16],
-            ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        ) -> ComBox<IGpuGeometryAbi>;
-        create_indexed_geometry_u8(
-            primitive: GpuPrimitiveState,
-            slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            streams: [GpuVertexStreamInfo; 16],
-            ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-            sets_per_page:u32,
-            indices: NcCopyFromBufferOffset<'_, u8>,
-        ) -> ComBox<IGpuGeometryAbi>;
-        create_indexed_geometry_u16(
-            primitive: GpuPrimitiveState,
-            slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            streams: [GpuVertexStreamInfo; 16],
-            ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-            sets_per_page:u32,
-            indices: NcCopyFromBufferOffset<'_, u16>,
-        ) -> ComBox<IGpuGeometryAbi>;
-        create_indexed_geometry_u32(
-            primitive: GpuPrimitiveState,
-            slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-            streams: [GpuVertexStreamInfo; 16],
-            ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-            sets_per_page:u32,
-            indices: NcCopyFromBufferOffset<'_, u32>,
-        ) -> ComBox<IGpuGeometryAbi>;
-        geometry_info( geometry: ComRef<'_, IGpuGeometryAbi>) -> GpuGeometryInfo;
-        geometry_stream( geometry: ComRef<'_, IGpuGeometryAbi>, slot: u32) -> GpuVertexStreamInfo;
-        geometry_range( geometry: ComRef<'_, IGpuGeometryAbi>, ordinal: u32) -> GpuDrawRange;
-        append_indices_u8(
-            geometry: ComMut<'_, IGpuGeometryAbi>,
-            indices: NcCopyFromBufferOffset<'_, u8>,
-        ) -> ();
-        append_indices_u16(
-            geometry: ComMut<'_, IGpuGeometryAbi>,
-            indices: NcCopyFromBufferOffset<'_, u16>,
-        ) -> ();
-        append_indices_u32(
-            geometry: ComMut<'_, IGpuGeometryAbi>,
-            indices: NcCopyFromBufferOffset<'_, u32>,
-        ) -> ();
-        bind_instance_buffer(
-            view: ComMut<'_, IRenderViewAbi>,
-            slot: u32,
-            buffer: ComRef<'_, IGpuBufferPageAbi>,
-            stream:GpuVertexStreamInfo,
-        ) -> ();
-        draw_geometry(
-            view: ComMut<'_, IRenderViewAbi>,
-            geometry: ComRef<'_, IGpuGeometryAbi>,
-            range_index: u32,
-            instances: u32,
-        ) -> ();
-        bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuTextureAbi>, selection:GpuTextureView, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
-        bind_uniform_buffer(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferPageAbi>, range:GpuBufferRange) -> ();
-        draw(view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
-        clear_color(view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ();
-        clear_depth(view: ComMut<'_, IRenderViewAbi>, depth: f32) -> ();
-        clear_stencil(view: ComMut<'_, IRenderViewAbi>, value: u32, mask: u32) -> ();
-        end_view(view: ComMut<'_, IRenderViewAbi>) -> ();
-        cancel_view(view: ComMut<'_, IRenderViewAbi>) -> ();
-    }
+            current_buffer_page(buffer:ComRef<'_,IGpuBufferAbi>)->ComBox<IGpuBufferPageAbi>;
+            check_buffer_page(buffer:ComRef<'_,IGpuBufferAbi>,page:ComRef<'_,IGpuBufferPageAbi>)->();
+            page_info(page:ComRef<'_,IGpuBufferPageAbi>)->GpuPageInfo;
+            append_buffer(page:ComMut<'_,IGpuBufferPageAbi>,data:NcCopyFromBufferOffset<'_,u8>)->GpuBufferRange;
+            seal_upload_page(page:ComMut<'_,IGpuBufferPageAbi>)->();
+            set_geometry_stream(geometry:ComMut<'_,IGpuGeometryAbi>,slot:u32,page:ComRef<'_,IGpuBufferPageAbi>,stream:GpuVertexStreamInfo)->();
+            create_buffer(desc: GpuBufferDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuBufferAbi>;
+            create_texture(desc:GpuTextureDesc, initial_data:ComOption<ComRef<'_,IGpuDataSourceAbi>>)->ComBox<IGpuTextureAbi>;
+            texture_info(texture: ComRef<'_,IGpuTextureAbi>)->GpuTextureDesc;
+            upload_texture(texture: ComMut<'_,IGpuTextureAbi>,region:GpuTextureRegion,layout:GpuImageLayout,data:ComRef<'_,IGpuDataSourceAbi>)->();
+            create_sampler(desc: GpuSamplerDesc) -> ComBox<IGpuSamplerAbi>;
+            create_shader_result(stage: GpuShaderStage, code: ComRef<'_, IGpuDataSourceAbi>, entry: NcCopyFromBufferOffset<'_, u8>) -> ComBox<IShaderCreationResultAbi>;
+            create_pipeline(surface: ComRef<'_, IRenderSurfaceAbi>, desc: ComRef<'_, IGpuPipelineSourceAbi>, vertex: ComRef<'_, IGpuShaderAbi>, fragment: ComRef<'_, IGpuShaderAbi>) -> ComBox<IGpuPipelineAbi>;
+            buffer_info(buffer: ComRef<'_, IGpuBufferAbi>) -> GpuBufferDesc;
+            view_state(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> RenderViewState;
+            take_block(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComBox<IRenderViewBlockAbi>;
+            expire_view(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
+            end_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
+            abort_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
+            view_info(view: ComMut<'_, IRenderViewAbi>) -> RenderViewInfo;
+            push_view(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> RenderViewInfo;
+            push_clip(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> ();
+            pop(view: ComMut<'_, IRenderViewAbi>) -> ();
+            reset(view: ComMut<'_, IRenderViewAbi>) -> ();
+            begin_query(view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> u32;
+            begin_transform_feedback(view: ComMut<'_, IRenderViewAbi>, primitive: GpuFeedbackPrimitive, capacities: NcCopyFromBufferOffset<'_, u64>) -> u32;
+            pause_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
+            resume_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
+            end_transform_feedback(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
+            end_query(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
+            bind_pipeline(view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
+            create_geometry(
+                primitive: GpuPrimitiveState,
+                slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                streams: [GpuVertexStreamInfo; 16],
+                ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+            ) -> ComBox<IGpuGeometryAbi>;
+            create_indexed_geometry_u8(
+                primitive: GpuPrimitiveState,
+                slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                streams: [GpuVertexStreamInfo; 16],
+                ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+                sets_per_page:u32,
+                indices: NcCopyFromBufferOffset<'_, u8>,
+            ) -> ComBox<IGpuGeometryAbi>;
+            create_indexed_geometry_u16(
+                primitive: GpuPrimitiveState,
+                slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                streams: [GpuVertexStreamInfo; 16],
+                ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+                sets_per_page:u32,
+                indices: NcCopyFromBufferOffset<'_, u16>,
+            ) -> ComBox<IGpuGeometryAbi>;
+            create_indexed_geometry_u32(
+                primitive: GpuPrimitiveState,
+                slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+                streams: [GpuVertexStreamInfo; 16],
+                ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+                sets_per_page:u32,
+                indices: NcCopyFromBufferOffset<'_, u32>,
+            ) -> ComBox<IGpuGeometryAbi>;
+            geometry_info( geometry: ComRef<'_, IGpuGeometryAbi>) -> GpuGeometryInfo;
+            geometry_stream( geometry: ComRef<'_, IGpuGeometryAbi>, slot: u32) -> GpuVertexStreamInfo;
+            geometry_range( geometry: ComRef<'_, IGpuGeometryAbi>, ordinal: u32) -> GpuDrawRange;
+            append_indices_u8(
+                geometry: ComMut<'_, IGpuGeometryAbi>,
+                indices: NcCopyFromBufferOffset<'_, u8>,
+            ) -> ();
+            append_indices_u16(
+                geometry: ComMut<'_, IGpuGeometryAbi>,
+                indices: NcCopyFromBufferOffset<'_, u16>,
+            ) -> ();
+            append_indices_u32(
+                geometry: ComMut<'_, IGpuGeometryAbi>,
+                indices: NcCopyFromBufferOffset<'_, u32>,
+            ) -> ();
+            bind_instance_buffer(
+                view: ComMut<'_, IRenderViewAbi>,
+                slot: u32,
+                buffer: ComRef<'_, IGpuBufferPageAbi>,
+                stream:GpuVertexStreamInfo,
+            ) -> ();
+            draw_geometry(
+                view: ComMut<'_, IRenderViewAbi>,
+                geometry: ComRef<'_, IGpuGeometryAbi>,
+                range_index: u32,
+                instances: u32,
+            ) -> ();
+    bind_pass_texture(view:ComMut<'_,IRenderViewAbi>, stage:GpuShaderStage, slot:u32, producer:u32, point:GpuAttachmentPoint, attachment:ComRef<'_,IRenderAttachmentAbi>, selection:GpuTextureView, sampler:ComRef<'_,IGpuSamplerAbi>)->();
+            bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuTextureAbi>, selection:GpuTextureView, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
+            bind_uniform_buffer(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferPageAbi>, range:GpuBufferRange) -> ();
+            draw(view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
+            clear_color(view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ();
+            clear_depth(view: ComMut<'_, IRenderViewAbi>, depth: f32) -> ();
+            clear_stencil(view: ComMut<'_, IRenderViewAbi>, value: u32, mask: u32) -> ();
+            end_view(view: ComMut<'_, IRenderViewAbi>) -> ();
+            cancel_view(view: ComMut<'_, IRenderViewAbi>) -> ();
+        }
 }

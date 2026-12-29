@@ -113,12 +113,21 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
     let mut c = device.query_mut::<IRenderCompletionAbi>().unwrap();
     for operation in [1, 2] {
         assert_eq!(
-            c.query_result(work.as_com_ref(), GpuResultIndex { block_index: 0, operation }).into_result(),
+            c.query_result(work.as_com_ref(), GpuResultIndex { pass_index: 0, block_index: 0, operation })
+                .into_result(),
             Ok(1)
         );
     }
     let buffer = c
-        .feedback_buffer(work.as_com_ref(), GpuResultIndex { block_index: 0, operation: 0 }, 0)
+        .feedback_buffer(
+            work.as_com_ref(),
+            GpuResultIndex {
+                pass_index: 0,
+                block_index: 0,
+                operation: 0,
+            },
+            0,
+        )
         .into_result()
         .unwrap();
     let z = 2.0f32.powi(-28);

@@ -70,7 +70,7 @@ fn answer(device: &mut Device, work: &ComBox<IGpuSubmissionAbi>, block_index: u3
     device
         .query_mut::<IRenderCompletionAbi>()
         .unwrap()
-        .query_result(work.as_com_ref(), GpuResultIndex { block_index, operation })
+        .query_result(work.as_com_ref(), GpuResultIndex { pass_index: 0, block_index, operation })
         .into_result()
 }
 
@@ -196,11 +196,35 @@ fn window_results_share_completion_with_a_cropped_capture() {
     } else {
         ComOption::Some(FULL)
     };
-    let work = device.submit_window_result(pass, blocks.as_com_ref(), crop).into_result().unwrap();
+    // A clear-only prefix occupies ordinal zero. The visibility and
+    // capture operations must still use the terminal window position.
+    let attachments = attachments(device);
+    let prefix = select(device, &attachments, 1);
+    let empty = stream(vec![]);
+    let mut batch = device.create_batch().into_result().unwrap();
+    device
+        .add_pass(
+            batch.as_com_mut(),
+            prefix.as_com_ref(),
+            GpuPassInfo::color(EXTENT, 1, 0, [0.; 4]),
+            empty.as_com_ref(),
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(device.add_window_pass(batch.as_com_mut(), pass, blocks.as_com_ref(), crop).into_result(), Ok(1));
+    let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     drop(blocks);
     wait(device, &work, NC_OK);
-    assert_eq!(answer(device, &work, 0, 0), Ok(1));
-    assert_eq!(answer(device, &work, 0, 2), Ok(0));
+    assert_eq!(answer(device, &work, 0, 0), Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
+    let lookup = |device: &mut Device, operation| {
+        device
+            .query_mut::<IRenderCompletionAbi>()
+            .unwrap()
+            .query_result(work.as_com_ref(), GpuResultIndex { pass_index: 1, block_index: 0, operation })
+            .into_result()
+    };
+    assert_eq!(lookup(device, 0), Ok(1));
+    assert_eq!(lookup(device, 2), Ok(0));
     if capture != GpuSupport::Unsupported {
         let mut pixels = NcOutputBuffer::new();
         device
@@ -211,7 +235,7 @@ fn window_results_share_completion_with_a_cropped_capture() {
             .unwrap();
         assert_eq!(pixels.as_slice(), RED.repeat(8));
     }
-    assert_eq!(answer(device, &work, 0, 0), Ok(1));
+    assert_eq!(lookup(device, 0), Ok(1));
 }
 
 /// The independent public fence may complete before the driver has collected

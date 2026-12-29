@@ -67,7 +67,7 @@ impl IRenderStream for Transfer {
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Compile once per device and output format using the profiled writer. A failed
     /// initialization drops all temporary handles and their private charges.
-    pub(super) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
+    pub(in crate::gpu::endpoint) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
         let key = output.map(|format| format.0);
         if let Some(resources) = self.resources.blits.get(&key) {
             return Ok(resources.clone());
@@ -174,7 +174,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 
     /// Charge private attachment copies to the presentation reserve.
-    pub(super) fn blit_block(&mut self, blit: Blit<B::Image>, cache: &BlitResources<B>, size: Size) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
+    pub(in crate::gpu::endpoint) fn blit_block(
+        &mut self,
+        blit: Blit<B::Image>,
+        cache: &BlitResources<B>,
+        size: Size,
+    ) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
         let account = self.blit_account.clone();
         let d = blit.region.dst_rect;
         let data = Bytes::source(blit.uniforms());
@@ -253,15 +258,8 @@ impl NativeDevice {
 /// attachment immutable while the final fullscreen draw presents it.
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Prepare both passes before execution and retain the exact input
-    /// blocks across the private program's compiler and writer callbacks.
-    pub(in crate::gpu::endpoint) fn present_intermediate(
-        &mut self,
-        size: Size,
-        render: D::Prepared,
-        image: &Rc<B::Image>,
-        capture: Option<&mut WindowCapture<D::Fence>>,
-    ) -> Result<(), RenderError> {
+    /// Compile the final swapchain draw without acquiring or issuing it.
+    pub(in crate::gpu::endpoint) fn prepare_presentation(&mut self, size: Size, image: &Rc<B::Image>) -> Result<D::Prepared, RenderError> {
         let rect = Rect {
             x: 0,
             y: 0,
@@ -278,7 +276,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             flip_y: false,
             filter: GpuFilter::Nearest,
         };
-        self.driver.retire().map_err(failure)?;
+
         let cache = self.blit_resources(None)?;
         // The private import charges the full color allocation to the
         // device's private reserve even for a tiny capture rectangle.
@@ -294,31 +292,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             )?;
         }
         let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
-        let presentation = self.driver.prepare(frame, batch, None, None)?;
+        let presentation = self.driver.prepare(frame, batch.defer(), None, None)?;
         let current = self.driver.window_info(size)?;
         if current.window_capture != GpuSupport::Emulated || current.colors[0] != ComOption::Some(GpuTargetFormat::Texture(B::image_format(image))) {
             return Err(RENDER_E_UNSUPPORTED.into());
         }
-        // No callbacks or acquisitions occur between the original pass
-        // and its readback. Only the presentation draw acquires an image.
-        self.driver.execute(render, None)?.ok_or(RENDER_E_BACKEND)?;
-        let copy = capture
-            .map(|out| {
-                let fence = self.driver.read_pixels(image, out.read).map_err(failure)?;
-                Ok::<_, RenderError>((out, fence))
-            })
-            .transpose()?;
-        self.driver.execute(presentation, None).map_err(|mut error| {
-            // Even a failed acquisition is too late to replay the user pass.
-            if error.status == RENDER_E_WINDOW_RETRY {
-                error.status = RENDER_E_BACKEND;
-                return error.context("window acquisition after intermediate rendering");
-            }
-            error
-        })?;
-        if let Some((out, fence)) = copy {
-            out.fence = Some(fence);
-        }
-        Ok(())
+        Ok(presentation)
     }
 }

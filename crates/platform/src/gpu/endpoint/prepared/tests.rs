@@ -399,3 +399,67 @@ fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
         );
     }
 }
+
+/// A foreign stream cannot turn its own error into authority to replay.
+#[com_object(persist = false, interfaces(IRenderStream))]
+struct ForeignRetry;
+impl IRenderStream for ForeignRetry {
+    fn view(&self, _: u64, _: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        ComResult::Err(RENDER_E_WINDOW_RETRY)
+    }
+}
+/// Stale extents precede reads, failed additions leave the ordinal free,
+/// and another device cannot consume the builder.
+#[test]
+fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() {
+    let mut device = fixture();
+    let mut other = fixture();
+    let actual = device.synchronize_size().into_result().unwrap();
+    let mut batch = device.create_batch().into_result().unwrap();
+    let (empty, calls) = source(vec![], None);
+    let foreign = other.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(foreign.accepted().into_result(), Ok(false));
+    assert_eq!(foreign.status().into_result(), Ok(RENDER_E_OWNER.code()));
+    let stale = GpuPassInfo::window(info(1).size, 1, 1, [0.; 4]);
+    assert_eq!(
+        device
+            .add_window_pass(batch.as_com_mut(), stale, empty.as_com_ref(), ComOption::None)
+            .into_result(),
+        Err(RENDER_E_WINDOW_RETRY)
+    );
+    assert_eq!(calls.get(), 0);
+    // A large failed stream must not transfer its spare allocation
+    // to an empty successful pass or inflate its retained charge.
+    let large = GpuPassInfo::window(actual, 1, MAX_RENDER_BLOCKS, [0.; 4]);
+    assert_eq!(
+        device
+            .add_window_pass(batch.as_com_mut(), large, empty.as_com_ref(), ComOption::None)
+            .into_result(),
+        Err(NC_E_INVALID_ARG)
+    );
+    assert_eq!(calls.get(), 1);
+    assert_eq!(device.recording_usage().unwrap().0, 0);
+    let fake = ComArc::<IRenderStreamAbi>::new(ForeignRetry);
+    let mut pass = GpuPassInfo::window(actual, 1, 1, [0.; 4]);
+    assert_eq!(
+        device
+            .add_window_pass(batch.as_com_mut(), pass, fake.as_com_ref(), ComOption::None)
+            .into_result(),
+        Err(RENDER_E_STATE)
+    );
+    pass.block_count = 0;
+    assert_eq!(
+        device
+            .add_window_pass(batch.as_com_mut(), pass, empty.as_com_ref(), ComOption::None)
+            .into_result(),
+        Ok(0)
+    );
+    let denied = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(denied.accepted().into_result(), Ok(false));
+    assert_eq!(
+        device
+            .add_window_pass(batch.as_com_mut(), pass, empty.as_com_ref(), ComOption::None)
+            .into_result(),
+        Err(RENDER_E_STATE)
+    );
+}

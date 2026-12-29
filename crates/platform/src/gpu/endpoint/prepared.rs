@@ -36,7 +36,10 @@ impl<'a, B: NativeResources> Submission<'a, B> {
             height: info.size.height,
         };
         for index in 0..info.block_count {
-            let token = stream.view(info.invocation, index).into_result().map_err(preparation_error)?;
+            let token = stream.view(info.invocation, index).into_result().map_err(|status| {
+                // A resize retry can be authorized only by our own drawable check.
+                preparation_error(if status == RENDER_E_WINDOW_RETRY { RENDER_E_STATE } else { status })
+            })?;
             let block = resources.block_snapshot(token).map_err(preparation_error)?;
             if !crate::gpu::scope::contains(bounds, block.root().target) {
                 return Err(preparation_error(NC_E_INVALID_ARG));
@@ -45,6 +48,10 @@ impl<'a, B: NativeResources> Submission<'a, B> {
             self.0.push(block);
         }
         Ok(())
+    }
+    /// Transfer exactly the separately reserved, complete batch contribution.
+    pub(super) fn take(self) -> Vec<Rc<Block<B>>> {
+        std::mem::take(self.0)
     }
     /// Validate authenticated snapshots after all stream callbacks return.
     pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<ValidatedBlocks<'_, B>, RenderError> {
@@ -70,6 +77,10 @@ pub(super) enum Destination {
 pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
     /// Accepted blocks in stream order.
     blocks: &'a [Rc<Block<B>>],
+    /// Delay native uploads until the final drawable check.
+    pub(super) deferred: bool,
+    /// Native outputs of earlier operations, scoped to this one preparation.
+    pub(super) outputs: &'a [PassImages<B::Image>],
     /// Derived from the same target used for every compatibility check.
     destination: Destination,
     /// The device selects the allocation budget for links and per-execution results.
@@ -79,8 +90,22 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     /// The test-only measurement path also receives immutable snapshots.
     /// Check the entire list before either caller selects a context.
     pub(super) fn new(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<Self, RenderError> {
+        Self::ordered(blocks, core, target, account, &[])
+    }
+    /// A pass binding must have an earlier producer. The builder already
+    /// authenticated the precise target and its stored aspect.
+    pub(super) fn ordered(
+        blocks: &'a [Rc<Block<B>>],
+        core: &Rc<B::Core>,
+        target: SubmissionTarget<'_, B>,
+        account: &Rc<Account>,
+        outputs: &'a [PassImages<B::Image>],
+    ) -> Result<Self, RenderError> {
         for block in blocks {
             block.admit_on(core)?;
+            if block.inputs().any(|input| input.producer as usize >= outputs.len()) {
+                return Err(RENDER_E_STATE.into());
+            }
             target.check(block.target())?;
         }
         {
@@ -91,6 +116,8 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         }
         Ok(ValidatedBlocks {
             blocks,
+            outputs,
+            deferred: false,
             account: account.clone(),
             destination: if matches!(target, SubmissionTarget::Exact(_)) {
                 Destination::Offscreen
@@ -99,12 +126,11 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
             },
         })
     }
-    /// Only passes admitting new query results need to reclaim the last
-    /// native query allocations before preparation.
-    pub(super) fn has_queries(&self) -> bool {
-        self.blocks.iter().any(|block| !block.operations.is_empty())
+    /// Retain inputs for a single issue boundary shared by multiple passes.
+    pub(super) fn defer(mut self) -> Self {
+        self.deferred = true;
+        self
     }
-
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
     pub(super) fn present(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, account: &Rc<Account>) -> Result<Self, RenderError> {

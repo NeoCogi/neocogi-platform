@@ -500,16 +500,6 @@ impl VulkanRenderer {
         })
     }
 
-    /// Compile against this output's exact subpass. Load operations do
-    /// not change compatibility, but the set of fragment locations does.
-    pub(crate) fn prepare_output_block(&mut self, block: &crate::gpu::record::Block<Backend>, output: &Output) -> Result<PreparedBlock> {
-        if let Some(colors) = &output.state.colors {
-            let pass = output.state.color_pass()?;
-            return self.generic.prepare(block, pass, generic::Signature::colors(colors));
-        }
-        self.prepare_block(block, true)
-    }
-
     /// Realize a sparse pass and its dense framebuffer before recording.
     /// Allocation guards keep all failures private, including FBO rejection.
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output> {
@@ -599,6 +589,23 @@ impl VulkanRenderer {
         })
     }
 
+    /// Compile against this output’s exact subpass and declared inputs.
+    pub(crate) fn prepare_pass_block(
+        &mut self,
+        block: &crate::gpu::record::Block<Backend>,
+        output: Option<&Output>,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+    ) -> Result<PreparedBlock> {
+        if let Some(output) = output {
+            if let Some(colors) = &output.state.colors {
+                return self
+                    .generic
+                    .prepare_inputs(block, output.state.color_pass()?, generic::Signature::colors(colors), outputs);
+            }
+            return self.prepare_block(block, true);
+        }
+        self.generic.prepare_inputs(block, self.context.render_pass, self.context.signature(), outputs)
+    }
     /// Compiles immutable resources before acquiring or clearing a presentation target.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock> {
         self.ensure_usable()?;
@@ -644,6 +651,123 @@ impl VulkanRenderer {
     }
 }
 
+/// Prefix draws retain their exact native owners, including framebuffers,
+/// until the same slot fence that covers the final window draw completes.
+struct Batch {
+    /// Offscreen render pass used by simple RGBA8 destinations.
+    default_pass: vk::RenderPass,
+    /// Additional render and copy passes in submission order.
+    passes: crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>,
+    /// Unique per submission, expired by completion collection before reset.
+    _generation: Rc<()>,
+}
+/// One acquired image transaction. Move the owners before queue_submit
+/// and distinguish errors after a successful submission from uncertainty.
+#[derive(Default)]
+struct WindowWork {
+    /// Optional final color copy.
+    capture: Option<Rc<generic::readback::Readback>>,
+    /// Absent for the legacy immediate Rust frame interface.
+    batch: Option<Batch>,
+    /// True only if the native queue expressly accepted the command list.
+    submitted: bool,
+}
+impl VulkanRenderer {
+    /// Check and acquire before native uploads. A positive resize result
+    /// therefore never follows a submitted prefix or a swap.
+    pub(crate) fn render_batch(
+        &mut self,
+        mut passes: crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+        capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
+    ) -> crate::gpu::endpoint::batch::Issue<CompletionFence> {
+        use crate::gpu::endpoint::batch::Issue;
+        let generation = Rc::new(());
+        let setup = (|| -> std::result::Result<_, FrameError> {
+            self.ensure_usable()?;
+            let last = passes.items.last().ok_or_else(|| FrameError::new("empty render batch"))?;
+            if last.target.is_some() {
+                return Ok(None);
+            }
+            let size = last.frame_info.dimensions();
+            let extent = self.context.extent;
+            if self.context.reconfigure || extent.width != size.width as u32 || extent.height != size.height as u32 {
+                return Err(FrameError::window_retry("Vulkan drawable changed before acquisition"));
+            }
+            let pixels = capture
+                .map(|out| -> Result<_> {
+                    // Emulated capture reads the private RGBA image.
+                    let bgra = self.context.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                        && presentation_bgra(self.context.swapchain_format).ok_or("unsupported presentation capture")?;
+                    let read = if bgra { out.read.blue_first() } else { out.read };
+                    Ok(Rc::new(generic::readback::Readback::new(&self.context.core, read)?))
+                })
+                .transpose()?;
+            self.context.wait_for_frame_slot()?;
+            self.generic.collect()?;
+            self.generic.reserve_submission()?;
+            Ok(Some((self.context.acquire_frame()?, pixels)))
+        })();
+        let acquired = match setup {
+            Err(e) => return Issue::Rejected(e.into()),
+            Ok(value) => value,
+        };
+        for pass in &mut passes.items {
+            if let Err(e) = pass.compile(self, outputs) {
+                // A signalled acquire semaphore must never go back to Ready.
+                if acquired.is_some() {
+                    self.context.presentation = PresentationState::Unavailable;
+                }
+                return Issue::Failed(e, self.completed_uploads());
+            }
+        }
+        let Some((acquired, pixels)) = acquired else {
+            let result = self
+                .offscreen
+                .as_mut()
+                .ok_or_else(|| String::from("missing offscreen session"))
+                .and_then(|out| out.render_batch(&self.generic, passes));
+            return match result {
+                Ok(()) => Issue::Submitted(self.completed_batch()),
+                Err(e) => Issue::Failed(FrameError::new(e).into(), self.completed_uploads()),
+            };
+        };
+        let mut last = passes.items.pop().expect("checked above");
+        let clear = [
+            Self::color_to_vk_clear(last.frame_info.clear()),
+            vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: last.frame_info.clear_depth(),
+                    stencil: 0,
+                },
+            },
+        ];
+        let fence = self.context.in_flight_fences[acquired.frame];
+        let proof = CompletionFence::slot(self.context.core.clone(), fence, Rc::downgrade(&generation), pixels.clone());
+        let default_pass = self.offscreen.as_ref().map_or(vk::RenderPass::null(), |o| o.render_pass);
+        let mut work = WindowWork {
+            capture: pixels,
+            batch: Some(Batch {
+                passes,
+                default_pass,
+                _generation: generation,
+            }),
+            submitted: false,
+        };
+        match self.context.draw_frame(acquired, clear, &mut last.blocks, &mut self.generic, &mut work) {
+            Ok(()) => Issue::Submitted(proof),
+            Err(e) => Issue::Failed(e.into(), work.submitted.then_some(proof)),
+        }
+    }
+    /// Synchronous offscreen and texture sessions already waited their fences.
+    fn completed_batch(&self) -> CompletionFence {
+        CompletionFence::slot(self.context.core.clone(), vk::Fence::null(), std::rc::Weak::new(), None)
+    }
+    /// Never infer completion if either synchronous session lost its proof.
+    fn completed_uploads(&self) -> Option<CompletionFence> {
+        (!self.generic.unusable() && !self.offscreen.as_ref().is_some_and(offscreen::Offscreen::unusable)).then(|| self.completed_batch())
+    }
+}
 impl VulkanRenderer {
     /// Starts an ordered generic frame without acquiring presentation.
     fn begin(&mut self, width: i32, height: i32, clr: [f32; 4]) -> Result<()> {
@@ -713,8 +837,16 @@ impl VulkanRenderer {
                     depth_stencil: vk::ClearDepthStencilValue { depth: self.clear_depth, stencil: 0 },
                 },
             ];
-            self.context
-                .draw_frame(acquired, clear, &mut commands, &mut self.generic, capture.as_ref().map(|c| c.pixels.clone()))?;
+            self.context.draw_frame(
+                acquired,
+                clear,
+                &mut commands,
+                &mut self.generic,
+                &mut WindowWork {
+                    capture: capture.as_ref().map(|c| c.pixels.clone()),
+                    ..Default::default()
+                },
+            )?;
             if let Some(capture) = capture {
                 *capture.output = Some(capture.fence.issue(Some(capture.pixels), Ok)?);
             }
@@ -1752,11 +1884,11 @@ impl VulkanContext {
         clear_values: [vk::ClearValue; 2],
         commands: &mut Vec<PreparedBlock>,
         generic: &mut generic::Executor,
-        capture: Option<Rc<generic::readback::Readback>>,
+        work: &mut WindowWork,
     ) -> std::result::Result<(), FrameError> {
         // Every exit after acquisition commits synchronization before reporting whether the
         // frame was accepted. Uncertain native work permanently disables the presentation path.
-        let result = self.draw_acquired_frame(acquired, clear_values, commands, generic, capture);
+        let result = self.draw_acquired_frame(acquired, clear_values, commands, generic, work);
         match self.presentation.finish(result)? {
             PresentOutcome::Accepted => Ok(()),
             PresentOutcome::Rejected => Err(FrameError::new("Vulkan presentation rejected an out-of-date swapchain after submission")),
@@ -1770,7 +1902,7 @@ impl VulkanContext {
         clear_values: [vk::ClearValue; 2],
         commands: &mut Vec<PreparedBlock>,
         generic: &mut generic::Executor,
-        capture: Option<Rc<generic::readback::Readback>>,
+        work: &mut WindowWork,
     ) -> Result<PresentOutcome> {
         if self.core.check().is_err() {
             return Err("device is lost; VulkanContext is disabled".into());
@@ -1782,7 +1914,7 @@ impl VulkanContext {
 
         // UI drawing and custom rendering share one graphics command buffer per acquired image.
         let command_buffer = self.command_buffers[frame];
-        self.record_command_buffer(command_buffer, image_index, clear_values, commands, generic, capture.as_deref())?;
+        self.record_command_buffer(command_buffer, image_index, clear_values, commands, generic, work)?;
         let wait_semaphores = [self.image_available_semaphores[frame]];
         // Include depth attachment work when reusing the acquired image's private depth backing.
         let wait_stages = [vk::PipelineStageFlags::ALL_GRAPHICS];
@@ -1805,13 +1937,14 @@ impl VulkanContext {
             self.device.reset_fences(&[fence]).map_err(|err| self.handle_vk_error("reset_fences", err))?;
             // Install native owners before the driver can observe this submission. An error
             // leaves them retained under the terminal acquired-frame state until idle/teardown.
-            generic.submitted(fence, std::mem::take(commands), capture);
+            generic.submitted(fence, std::mem::take(commands), work.capture.take(), work.batch.take());
             self.device.queue_submit(self.graphics_queue, &submit_infos, fence)
         };
         #[cfg(test)]
         let submit_result = surface_tests::submit_result(submit_result);
         submit_result.map_err(|err| self.handle_vk_error("queue_submit", err))?;
 
+        work.submitted = true;
         let swapchains = [self.swapchain];
         let image_indices = [image_index];
         let present_info = vk::PresentInfoKHR::default()
@@ -1847,7 +1980,7 @@ impl VulkanContext {
         clear_values: [vk::ClearValue; 2],
         commands: &[PreparedBlock],
         generic: &generic::Executor,
-        capture: Option<&generic::readback::Readback>,
+        work: &WindowWork,
     ) -> Result<()> {
         // The caller retains the command owners during replay and moves them into the ledger
         // only after this command buffer is ready to submit.
@@ -1856,6 +1989,10 @@ impl VulkanContext {
             self.device
                 .begin_command_buffer(command_buffer, &begin_info)
                 .map_err(|err| format!("begin_command_buffer failed: {err:?}"))?;
+        }
+
+        if let Some(batch) = &work.batch {
+            offscreen::Offscreen::record_batch(&self.device, batch.default_pass, command_buffer, generic, &batch.passes.items)?;
         }
 
         let render_pass_info = vk::RenderPassBeginInfo::default()
@@ -1888,8 +2025,33 @@ impl VulkanContext {
             if let Some(pool) = commands.iter().find_map(PreparedBlock::query_pool) {
                 pool.feedback.finish(command_buffer);
             }
-            if let Some(pixels) = capture {
-                pixels.encode(command_buffer, self.swapchain_images[image_index as usize], true);
+            if let Some(pixels) = &work.capture {
+                if self.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                    pixels.encode(command_buffer, self.swapchain_images[image_index as usize], true);
+                } else {
+                    let source = work
+                        .batch
+                        .as_ref()
+                        .and_then(|b| b.passes.items.last())
+                        .and_then(|p| p.target.as_ref())
+                        .ok_or("missing intermediate capture source")?;
+                    pixels.encode(command_buffer, source.state.image.native.raw, false);
+                }
+            }
+            if work.batch.is_some() {
+                // Supply the wait_gpu dependency in this graphics submit.
+                // Later queue work cannot pass the final writes or readback.
+                self.device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
+                    &[],
+                    &[],
+                );
             }
             self.device
                 .end_command_buffer(command_buffer)

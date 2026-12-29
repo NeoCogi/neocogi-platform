@@ -48,6 +48,10 @@ impl Drop for CompletionFence {
     }
 }
 impl CompletionFence {
+    /// Observe the render submission itself, without submitting a marker.
+    pub(super) fn submitted(core: Rc<Core>, index: wgpu::SubmissionIndex) -> Self {
+        Self { core, index, pixels: None }
+    }
     /// A failed submit can also consume pending uploads. Invalidate the physical owner.
     pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
         let index = core.scoped(|| Ok(core.queue.submit([]))).inspect_err(|_| core.fail_submission())?;
@@ -84,10 +88,16 @@ impl super::WgpuRenderer {
     /// Configure native channel order and allocate padded storage before acquisition.
     pub(crate) fn prepare_capture<'a>(&self, capture: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>, String> {
         use wgpu::TextureFormat::*;
-        let read = match self.presentation.config().format {
-            Bgra8Unorm | Bgra8UnormSrgb => capture.read.blue_first(),
-            Rgba8Unorm | Rgba8UnormSrgb => capture.read,
-            _ => return Err("unsupported presentation read format".into()),
+        let config = self.presentation.config();
+        // Emulated capture reads the private RGBA image.
+        let read = if !super::direct_capture(config.format, config.usage) {
+            capture.read
+        } else {
+            match config.format {
+                Bgra8Unorm | Bgra8UnormSrgb => capture.read.blue_first(),
+                Rgba8Unorm | Rgba8UnormSrgb => capture.read,
+                _ => return Err("unsupported presentation read format".into()),
+            }
         };
         Ok(Capture {
             staging: Staging::new(&self.core, read)?,

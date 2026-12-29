@@ -108,7 +108,7 @@ impl Trails {
             return Ok(());
         };
         let mut completion = d.completion().into_result()?;
-        let index = |operation| GpuResultIndex { block_index: 0, operation };
+        let index = |operation| GpuResultIndex { pass_index: 0, block_index: 0, operation };
         let primitives = completion.query_result(work.as_com_ref(), index(1)).into_result()?;
         let info = completion.feedback_info(work.as_com_ref(), index(0), 0).into_result()?;
         if primitives != u64::from(RECORDS / 3) || info.stride != 32 || info.element_count != RECORDS {

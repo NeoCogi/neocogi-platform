@@ -3,22 +3,22 @@
 use super::*;
 use crate::gpu::{blit::Aspects, resource::attachment};
 use neocogi_com_sdk::ComOption;
-mod depth;
+pub(super) mod depth;
 mod present;
 mod snapshot;
 pub(super) use snapshot::Export;
 
 /// All input images are snapshots. No head is overwritten while recording
 /// and load validity is checked before invoking any stream provider.
-struct ColorPass<I> {
+pub(super) struct ColorPass<I> {
     /// Invocation and block count for the normal submission path.
-    info: RenderInfo,
+    pub(super) info: RenderInfo,
     /// Window or single-color drivers consume the first clear directly.
-    frame: FrameInfo,
+    pub(super) frame: FrameInfo,
     /// Indexed by fragment location, even for a single nonzero slot.
-    init: Colors<ColorInit<I>>,
+    pub(super) init: Colors<ColorInit<I>>,
     /// Store or discard is independent for every active location.
-    stores: [GpuStore; 4],
+    pub(super) stores: [GpuStore; 4],
 }
 
 /// Validate all four clear lanes. Integer lanes consumed by the format
@@ -63,7 +63,7 @@ fn clear_color(format: GpuTextureFormat, ops: GpuColorOps) -> Result<GpuClearCol
 
 /// Validate presence, initialization and typed values for every attachment.
 /// DontCare is initialized to zero to protect untouched pixels.
-fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>) -> Result<ColorPass<I>, NcStatus> {
+pub(super) fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>) -> Result<ColorPass<I>, NcStatus> {
     let render = RenderInfo {
         size: pass.size,
         invocation: pass.invocation,
@@ -120,11 +120,53 @@ type DepthPass<I> = (Option<DepthInit<I>>, Aspects);
 
 /// Track the validity of both aspects even though they share one image.
 /// A store of one must never make a discarded sibling readable.
-fn depth_pass<B: NativeResources>(
-    resources: &ResourceManager<B>,
+pub(super) fn depth_pass<B: NativeResources>(
+    images: &attachment::Heads<B>,
     target: &attachment::Target,
     pass: &mut GpuPassInfo,
 ) -> Result<DepthPass<B::Image>, NcStatus> {
+    let (load, store, clear, stencil) = depth_ops(target, pass)?;
+    let Some(selected) = &target.depth else { return Ok((None, store)) };
+    let contents = images.contents(&selected.storage)?;
+    let plane = &contents.planes[selected.plane];
+    if (load.depth && !plane.stored.depth) || (load.stencil && !plane.stored.stencil) {
+        return Err(RENDER_E_STATE);
+    }
+    let previous = if load.any() { Some(plane.image.clone().ok_or(RENDER_E_STATE)?) } else { None };
+    let format = contents.desc.texture.format;
+    Ok((
+        Some(DepthInit {
+            format,
+            clear,
+            stencil,
+            load,
+            previous,
+            #[cfg(not(feature = "wgpu"))]
+            region: None,
+        }),
+        store,
+    ))
+}
+
+/// Validate attachment operations before calling a stream. A Load needs a
+/// prior image only at submission, after the earlier writes are known.
+pub(super) fn validate_ops(target: &attachment::Target, mut pass: GpuPassInfo) -> Result<(), NcStatus> {
+    depth_ops(target, &mut pass)?;
+    for op in &mut pass.colors {
+        if let ComOption::Some(color) = op
+            && color.load == GpuLoad::Load
+        {
+            if target.info.samples != 1 {
+                return Err(RENDER_E_UNSUPPORTED);
+            }
+            color.load = GpuLoad::DontCare;
+        }
+    }
+    color_pass::<()>(pass, target.info, Default::default()).map(|_| ())
+}
+
+/// Decode depth/stencil commands independently of the selected revision.
+fn depth_ops(target: &attachment::Target, pass: &mut GpuPassInfo) -> Result<(Aspects, Aspects, f32, u8), NcStatus> {
     let mut load = Aspects::default();
     let mut store = Aspects::default();
     let mut clear = 1.;
@@ -156,29 +198,10 @@ fn depth_pass<B: NativeResources>(
         }
         _ => return Err(NC_E_INVALID_ARG),
     }
-    let Some(selected) = &target.depth else { return Ok((None, store)) };
     if target.info.samples != 1 && (load.any() || store.any()) {
         return Err(RENDER_E_UNSUPPORTED);
     }
-    let contents = resources.images.contents(&selected.storage)?;
-    let plane = &contents.planes[selected.plane];
-    if (load.depth && !plane.stored.depth) || (load.stencil && !plane.stored.stencil) {
-        return Err(RENDER_E_STATE);
-    }
-    let previous = if load.any() { Some(plane.image.clone().ok_or(RENDER_E_STATE)?) } else { None };
-    let format = contents.desc.texture.format;
-    Ok((
-        Some(DepthInit {
-            format,
-            clear,
-            stencil,
-            load,
-            previous,
-            #[cfg(not(feature = "wgpu"))]
-            region: None,
-        }),
-        store,
-    ))
+    Ok((load, store, clear, stencil))
 }
 
 /// The window has no history. Both color and depth must be initialized
@@ -220,34 +243,6 @@ fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRe
     Ok(image)
 }
 
-/// No output is observable until the renderer has accepted all work,
-/// serviced retirement, and established a real queue completion point.
-fn execute_offscreen<B: NativeResources, D: Driver<B>>(
-    driver: &mut D,
-    frame: FrameInfo,
-    blocks: ValidatedBlocks<'_, B>,
-    init: PassInit<B::Image>,
-    queries: Option<&mut query::Results>,
-    #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
-) -> Result<(PassImages<B::Image>, D::Fence), RenderError> {
-    let mask = crate::gpu::blit::color_mask(&init.colors);
-    let depth = init.depth.is_some();
-    let prepared = driver.prepare(frame, blocks, Some(init), queries)?;
-    let images = D::prepared_images(&prepared);
-    if crate::gpu::blit::color_mask(&images.colors) != mask || images.depth.is_some() != depth {
-        return Err(RENDER_E_BACKEND.into());
-    }
-    driver
-        .execute(
-            prepared,
-            None,
-            #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-            last_pixels,
-        )?
-        .ok_or(RENDER_E_BACKEND)?;
-    driver.retire().map_err(failure)?;
-    Ok((images, driver.fence().map_err(failure)?))
-}
 impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachmentAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -331,6 +326,20 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         dst: ComRef<'_, IRenderSurfaceAbi>,
         blit: GpuBlit,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        if self.resources.surfaces.get(src).is_ok_and(|s| s.target.selection.is_some())
+            && self.resources.surfaces.get(dst).is_ok_and(|s| s.target.selection.is_some())
+        {
+            return self
+                .single(false, |device| {
+                    let src = device.resources.surfaces.get(src)?.target.clone();
+                    let dst = device.resources.surfaces.get(dst)?.target.clone();
+                    if dst.samples() != 1 {
+                        return Err(RENDER_E_UNSUPPORTED.into());
+                    }
+                    Ok(crate::gpu::resource::batch::Op::Blit(src, dst, blit))
+                })
+                .into();
+        }
         if let Err(error) = self.collect_result() {
             return completion::rejected(error).into();
         }
@@ -339,6 +348,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             Ok(None) => return completion::rejected(RENDER_E_BUSY.into()).into(),
             Err(error) => return ComResult::Err(error),
         };
+        let mut partial = None;
         let result = (|| {
             self.render.require_idle()?;
             let samples = self.resources.surfaces.get(src)?.target.samples();
@@ -349,7 +359,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 if samples != 1 {
                     return Err(RENDER_E_UNSUPPORTED.into());
                 }
-                return Ok((self.blit_depth(src, dst, blit)?, None));
+                return Err(NC_E_INVALID_ARG.into());
             }
             let source = stored(&self.resources, self.resources.surfaces.get(src)?, blit.src)?.ok_or(NC_E_NOT_FOUND)?;
             let destination = self.resources.surfaces.get(dst)?;
@@ -376,37 +386,66 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             self.render.discard_dropped_frame();
             let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
             let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&cache.target), &self.blit_account)?;
+            let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
+            let prepared = self.driver.prepare(
+                frame,
+                blocks.defer(),
+                Some(PassInit {
+                    samples: 1,
+                    colors: [Some(init), None, None, None],
+                    depth: None,
+                }),
+                None,
+            )?;
+            let images = D::prepared_images(&prepared);
+            let image = images.colors[0].clone().ok_or(RENDER_E_BACKEND)?;
+            // Pre-register any implicit destination. Exclusive access keeps
+            // the borrowed record stable through the final driver call.
+            let handle = if surface.selection.is_none() {
+                Some(self.resources.register_texture(self.identity.clone(), image)?)
+            } else {
+                None
+            };
+            let destination = self.resources.surfaces.get_mut(dst)?;
             let write = surface
                 .selection
                 .as_ref()
                 .map(|target| self.resources.images.blit_write(target.color(blit.dst)?))
                 .transpose()?;
-            let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
-            let (images, fence) = execute_offscreen(
-                &mut self.driver,
-                frame,
-                blocks,
-                PassInit {
-                    samples: 1,
-                    colors: [Some(init), None, None, None],
-                    depth: None,
-                },
+            let mut passes = batch::ChargedList::new(&self.blit_account, 1)?;
+            let mut outputs = batch::ChargedList::new(&self.blit_account, 1)?;
+            passes.items.push(prepared);
+            outputs.items.push(images);
+            let issued = self.driver.issue_batch(
+                passes,
+                &outputs.items,
                 None,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
-            )?;
-            // A transfer writes just the chosen destination storage,
-            // using location zero on its private single-color framebuffer.
-            let image = images.colors[0].clone().ok_or(RENDER_E_BACKEND)?;
-            if let Some(write) = write {
-                write.accept(&images.colors, [GpuStore::Store; 4]);
-            } else {
-                let handle = self.resources.register_texture(self.identity.clone(), image.clone())?;
-                self.resources.surfaces.get_mut(dst)?.completed = Some(handle);
+            );
+            match issued {
+                batch::Issue::Rejected(error) => Err(error),
+                batch::Issue::Failed(error, fence) => {
+                    if let Some(write) = write {
+                        write.retain_slots(&outputs.items[0].colors);
+                    }
+                    partial = Some(transfer::SubmissionFence::batch(fence, outputs, Vec::new()));
+                    Err(error)
+                }
+                batch::Issue::Submitted(fence) => {
+                    if let Some(write) = write {
+                        write.accept(&outputs.items[0].colors, [GpuStore::Store; 4]);
+                    } else {
+                        destination.completed = handle;
+                    }
+                    Ok((transfer::SubmissionFence::batch(Some(fence), outputs, Vec::new()), None))
+                }
             }
-            Ok((transfer::SubmissionFence::rendered(fence, image), None))
         })();
-        self.work.register(reservation, result).into()
+        match (partial, result) {
+            (Some(proof), Err(error)) => ComResult::Ok(self.work.failed(reservation, error, (proof, None))),
+            (_, result) => self.work.register(reservation, result).into(),
+        }
     }
 
     fn read_pixels_result(
@@ -420,7 +459,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             return completion::rejected(error).into();
         }
         self.work
-            .issue_result(&self.success, |retained| {
+            .issue_result(&self.success, |retained, failed| {
                 self.render.require_idle()?;
                 let surface = self.resources.surfaces.get(src)?;
                 if surface.target.samples() != 1 {
@@ -433,8 +472,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 }
                 let result = transfer::Readback::Pixels(crate::gpu::resource::zeroed(read.len)?);
                 self.driver.retire().map_err(failure)?;
-                let fence = self.driver.read_pixels(&image, read).map_err(failure)?;
-                Ok((transfer::SubmissionFence::rendered(fence, image), Some(result)))
+                let fence = transfer::issue(failed, &mut self.driver, |d| d.read_pixels(&image, read).map_err(failure));
+                transfer::finish_read(failed, fence, image, result)
             })
             .into()
     }
@@ -444,60 +483,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         pass: GpuPassInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        if let Err(error) = self.collect_result() {
-            return completion::rejected(error).into();
-        }
-        let result = self.work.issue_pass(&self.success, |queue, queries| {
-            self.render.require_idle()?;
-            let surface = self.resources.surfaces.get(target)?.target.clone();
-            let selection = surface.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
-            let mut previous: Images<B::Image> = Default::default();
-            for (i, color) in selection.colors.iter().enumerate() {
-                if let Some(id) = color {
-                    previous[i] = self.resources.images.image(id)?;
-                }
-            }
-            let mut pass = pass;
-            let (depth, depth_store) = depth_pass(&self.resources, selection, &mut pass)?;
-            let ColorPass { info, frame, init, stores } = color_pass(pass, selection.info, previous)?;
-            let mut submission = Submission::new(&mut self.render.prepared);
-            submission.read(info, stream, &mut self.resources)?;
-            Self::reclaim(&mut self.resources, &mut self.driver)?;
-            let blocks = submission.validate(self.driver.core_ref(), SubmissionTarget::Exact(&surface), &self.account)?;
-            self.driver.retire().map_err(failure)?;
-            // The last writer or stream callback may have dropped the last
-            // receipt holding the device result count and storage.
-            queue.maintain();
-            // Borrow every distinct head and reserve all slots before the
-            // first native allocation. Even a full final slot rejects the set.
-            let writes = self.resources.images.writes(selection)?;
-            let (images, fence) = execute_offscreen(
-                &mut self.driver,
-                frame,
-                blocks,
-                PassInit {
-                    samples: selection.info.samples,
-                    colors: init,
-                    depth,
-                },
-                Some(queries),
-                #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-                &mut self.last_pixels,
-            )?;
-            // The set of private images was checked against the pass before
-            // execution. No allocation, callback or failure can split commit.
-            for write in writes.colors.into_iter().flatten() {
-                write.accept(&images.colors, stores);
-            }
-            if let Some(write) = writes.depth {
-                write.accept_depth(images.depth.clone(), depth_store);
-            }
-            Ok(transfer::SubmissionFence::rendered_pass(fence, images))
-        });
-        // Provider calls may drop the final handles. Release the temporary
-        // snapshot set and collect its weak registrations even on a short read.
-        self.collect();
-        result.into()
+        self.single_target(target, pass, stream).into()
     }
 }
 

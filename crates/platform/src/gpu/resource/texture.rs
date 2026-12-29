@@ -274,6 +274,11 @@ impl<B: NativeResources> TextureObject<B> {
         ))
     }
 
+    /// A failed upload cannot make its private slot immediately reusable.
+    pub(crate) fn retain_copy(&mut self, slot: usize, candidate: &TextureVersion<B>) {
+        self.storage.retain_device(slot, &candidate.charge);
+    }
+
     /// Change the visible revision only after queue acceptance. Existing
     /// views still pin the old charge independently of this weak lookup.
     pub(crate) fn install_copy(&mut self, slot: usize, previous: &TextureVersion<B>, value: Rc<TextureVersion<B>>) {

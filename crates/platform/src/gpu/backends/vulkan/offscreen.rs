@@ -28,6 +28,8 @@ pub(super) struct Offscreen {
     submission: Submission,
     /// Native descriptor/backing/accounting owners survive a failed completion observation.
     pending: Vec<PreparedBlock>,
+    /// All explicit passes, including clear-only destinations.
+    batch: Option<crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>>,
     /// Exact attachment aggregate survives uncertain use, including an empty clear-only frame.
     attachment: Option<Rc<OutputState>>,
 }
@@ -74,6 +76,7 @@ impl Offscreen {
             fence: fence.into_inner(),
             submission: Submission::Ready,
             pending: Vec::new(),
+            batch: None,
             attachment: None,
         })
     }
@@ -96,6 +99,77 @@ impl Offscreen {
         if self.unusable() {
             return Err("offscreen Vulkan submission is unavailable after an unfinished frame".into());
         }
+        let mut pending = Vec::new();
+        pending.try_reserve_exact(blocks.len()).map_err(|error| error.to_string())?;
+        pending.extend(blocks.iter().cloned());
+        self.begin()?;
+        Self::record(
+            &self.core.device,
+            self.render_pass,
+            self.command_buffer,
+            executor,
+            output,
+            clear,
+            width,
+            height,
+            blocks,
+        )?;
+        self.pending = pending;
+        self.attachment = Some(output.clone());
+        self.submit()
+    }
+
+    /// Record offscreen-only batches into the existing synchronous command
+    /// session. Retain every intermediate owner across an uncertain submit.
+    pub(super) fn render_batch(
+        &mut self,
+        executor: &generic::Executor,
+        passes: crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>,
+    ) -> Result<()> {
+        self.begin()?;
+        Self::record_batch(&self.core.device, self.render_pass, self.command_buffer, executor, &passes.items)?;
+        self.batch = Some(passes);
+        self.submit()
+    }
+
+    /// The same recording works as the prefix of a swapchain command buffer.
+    pub(super) fn record_batch(
+        device: &ash::Device,
+        default_pass: vk::RenderPass,
+        command: vk::CommandBuffer,
+        executor: &generic::Executor,
+        passes: &[crate::gpu::endpoint::execute::Prepared],
+    ) -> Result<()> {
+        for pass in passes {
+            let output = pass.target.as_ref().ok_or("misplaced window pass")?;
+            let size = pass.frame_info.dimensions();
+            Self::record(
+                device,
+                default_pass,
+                command,
+                executor,
+                &output.state,
+                VulkanRenderer::color_to_vk_clear(pass.frame_info.clear()),
+                size.width as u32,
+                size.height as u32,
+                &pass.blocks,
+            )?;
+        }
+        Ok(())
+    }
+    /// Source image transitions, render and query resolution form one unit.
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        device: &ash::Device,
+        default_pass: vk::RenderPass,
+        command: vk::CommandBuffer,
+        executor: &generic::Executor,
+        output: &Rc<OutputState>,
+        clear: vk::ClearValue,
+        width: u32,
+        height: u32,
+        blocks: &[PreparedBlock],
+    ) -> Result<()> {
         let signature = generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None);
         let signature = output.colors.as_ref().map_or(signature, generic::Signature::colors);
         let mut clears = [clear; 5];
@@ -120,9 +194,6 @@ impl Offscreen {
         for block in blocks {
             executor.admit(block, signature)?;
         }
-        let mut pending = Vec::new();
-        pending.try_reserve_exact(blocks.len()).map_err(|error| error.to_string())?;
-        pending.extend(blocks.iter().cloned());
         let blit = output
             .colors
             .as_ref()
@@ -136,26 +207,16 @@ impl Offscreen {
             width: size.width as u32,
             height: size.height as u32,
         };
-        let device = &self.core.device;
-        // SAFETY: Ready proves no GPU access to this command storage. All handles belong to
-        // the retained Core; output/framebuffer and realized blocks outlive recording/submission.
+        // SAFETY: the caller is recording outside a render pass and
+        // retains all attachment and block owners through command completion.
         unsafe {
-            device
-                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset offscreen commands: {e:?}"))?;
-            device
-                .begin_command_buffer(
-                    self.command_buffer,
-                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| format!("begin offscreen commands: {e:?}"))?;
-            let pass = self.render_pass;
+            let pass = default_pass;
             let pass = if let Some(colors) = &output.colors {
                 for (image, init) in colors.images.iter().zip(&colors.init) {
                     if let (Some(image), Some(init)) = (image, init)
                         && let Some(previous) = &init.previous
                     {
-                        initialize(device, self.command_buffer, image, previous, extent, vk::ImageAspectFlags::COLOR);
+                        initialize(device, command, image, previous, extent, vk::ImageAspectFlags::COLOR);
                     }
                 }
                 if let Some(depth) = &colors.depth
@@ -168,17 +229,17 @@ impl Offscreen {
                     if depth.init.format.info().is_ok_and(|i| i.class != crate::gpu::abi::GpuTextureClass::Depth) {
                         aspects |= vk::ImageAspectFlags::STENCIL;
                     }
-                    initialize(device, self.command_buffer, &depth.image, previous, extent, aspects);
+                    initialize(device, command, &depth.image, previous, extent, aspects);
                 }
                 output.color_pass()?
             } else {
                 pass
             };
             if let Some(pool) = blocks.iter().find_map(PreparedBlock::query_pool) {
-                pool.reset(self.command_buffer);
+                pool.reset(command);
             }
             device.cmd_begin_render_pass(
-                self.command_buffer,
+                command,
                 &vk::RenderPassBeginInfo::default()
                     .render_pass(pass)
                     .framebuffer(framebuffer)
@@ -192,7 +253,7 @@ impl Offscreen {
         }
         for block in blocks {
             executor.record(
-                self.command_buffer,
+                command,
                 block,
                 crate::gpu::abi::Size {
                     width: width as i32,
@@ -207,20 +268,47 @@ impl Offscreen {
         }
         // SAFETY: Recording began above and every admitted block left this render pass active.
         unsafe {
-            device.cmd_end_render_pass(self.command_buffer);
+            device.cmd_end_render_pass(command);
             if let Some(pool) = blocks.iter().find_map(PreparedBlock::query_pool) {
-                pool.feedback.finish(self.command_buffer);
+                pool.feedback.finish(command);
             }
             if let Some((depth, transfer, regions)) = blit {
-                blit_depth(device, self.command_buffer, depth, transfer, &regions);
+                blit_depth(device, command, depth, transfer, &regions);
             }
+        }
+        Ok(())
+    }
+    /// No caller can reuse outstanding offscreen command storage.
+    fn begin(&self) -> Result<()> {
+        if self.unusable() {
+            return Err("unfinished offscreen submission".into());
+        }
+        let device = &self.core.device;
+        // SAFETY: Ready proves no GPU access to this command storage. All handles belong to
+        // the retained Core; output/framebuffer and realized blocks outlive recording/submission.
+        unsafe {
+            device
+                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset offscreen commands: {e:?}"))?;
+            device
+                .begin_command_buffer(
+                    self.command_buffer,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| format!("begin offscreen commands: {e:?}"))?;
+        }
+        Ok(())
+    }
+    /// End a fully recorded list. Failed submit or wait keeps the owners.
+    fn submit(&mut self) -> Result<()> {
+        let device = &self.core.device;
+        // SAFETY: begin succeeded and all passes were closed.
+        unsafe {
             device
                 .end_command_buffer(self.command_buffer)
                 .map_err(|e| format!("end offscreen commands: {e:?}"))?;
             device.reset_fences(&[self.fence]).map_err(|e| format!("reset offscreen fence: {e:?}"))?;
         }
-        self.pending = pending;
-        self.attachment = Some(output.clone());
         let command_buffers = [self.command_buffer];
         let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
         // Ownership is installed before submit: even a failed native call cannot release resources
@@ -239,6 +327,7 @@ impl Offscreen {
             Ok(()) => {
                 self.submission = Submission::Ready;
                 self.pending.clear();
+                self.batch.take();
                 self.attachment.take();
                 Ok(())
             }
@@ -256,6 +345,7 @@ impl Drop for Offscreen {
             self.core.wait_idle();
         }
         self.pending.clear();
+        self.batch.take();
         self.attachment.take();
         // SAFETY: Successful completion or idle/device loss ends all pending use; Core remains
         // alive until after these handles are destroyed and owns their exact native device.

@@ -11,10 +11,13 @@ use crate::{
         resource::{ResourceManager, TextureVersion, TextureRecord, SurfaceRecord},
     },
 };
-use neocogi_com_sdk::{com_object, ComBox, ComArc, ComInterface, ComRef, ComResult, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_NOT_FOUND};
+use neocogi_com_sdk::{
+    ComMut, ComOption, com_object, ComBox, ComArc, ComInterface, ComRef, ComResult, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_NOT_FOUND,
+};
 use std::rc::{Rc, Weak};
 use crate::render::{FrameInfo, Color, prelude::Dimensioni};
 
+pub(crate) mod batch;
 mod capabilities;
 mod completion;
 mod encoder;
@@ -121,6 +124,14 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Snapshot the private destinations. Only the caller accepting the
     /// entire pass after execution can make their contents visible.
     fn prepared_images(prepared: &Self::Prepared) -> PassImages<B::Image>;
+    /// Execute all prepared operations under one completion proof.
+    fn issue_batch(
+        &mut self,
+        passes: batch::ChargedList<Self::Prepared>,
+        outputs: &[PassImages<B::Image>],
+        capture: Option<&mut WindowCapture<Self::Fence>>,
+        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
+    ) -> batch::Issue<Self::Fence>;
     /// Consume a fully prepared list without borrowing the stream or resource table.
     fn execute(
         &mut self,
@@ -138,15 +149,6 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
 enum ReservationTest {
     /// Simulate a recoverable allocation error before creating a GL store.
     Fail,
-}
-
-/// An explicit window pass always has a receipt for query and feedback results.
-/// Convenience rendering has neither a pass override nor a result destination.
-struct WindowPass<'a> {
-    /// Validated load operations for the window attachments.
-    frame: FrameInfo,
-    /// Receipt storage filled by successful preparation.
-    queries: &'a mut query::Results,
 }
 
 #[com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive)]
@@ -308,8 +310,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         account: Rc<Account>,
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
-        pass: Option<WindowPass<'_>>,
-        capture: Option<&mut WindowCapture<D::Fence>>,
     ) -> Result<Option<Rc<B::Image>>, RenderError> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
@@ -333,41 +333,45 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     "window drawable size changed during frame preparation",
                 )?;
             }
-            if pass.is_some() && batch.has_queries() {
-                // Waiting on an earlier receipt proves completion but the
-                // native commands can still hold the slot map and pool.
-                // Retire both those owners and receipts dropped by providers.
-                self.driver.retire().map_err(failure)?;
-                self.work.maintain();
-            }
             let packed = || {
                 let [r, g, b, a] = info.clear.to_le_bytes();
                 FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
             };
-            let explicit = pass.is_some();
-            let (frame, queries) = match pass {
-                Some(pass) => (pass.frame, Some(pass.queries)),
-                None => (packed()?, None),
-            };
-            let prepared = self.driver.prepare(frame, batch, None, queries)?;
-            // Vulkan may replace the swapchain during preparation. Validate
-            // against that generation before acquiring or executing anything.
-            if explicit {
-                let current = self.driver.window_info(info.size)?;
-                if capture.is_some() && current.window_capture == GpuSupport::Unsupported {
-                    return Err(RENDER_E_UNSUPPORTED.into());
-                }
-            }
-            #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-            if window && let Some(image) = D::prepared_images(&prepared).colors[0].clone() {
+            let prepared = self.driver.prepare(packed()?, if window { batch.defer() } else { batch }, None, None)?;
+            if window {
                 drop(submission);
-                self.present_intermediate(info.size, prepared, &image, capture)?;
-                // Retain the source of the standalone read in its completion ticket.
-                return Ok(Some(image));
+                let mut passes = batch::ChargedList::new(&account, 2)?;
+                #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+                let source = D::prepared_images(&prepared).colors[0].clone();
+                passes.items.push(prepared);
+                #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+                if let Some(image) = source {
+                    self.driver.retire().map_err(failure)?;
+                    passes.items.push(self.prepare_presentation(info.size, &image)?);
+                }
+                check_window_extent(info.size, self.driver.window_size(&self.extent)?, "drawable changed before synchronous issue")?;
+                // No result queries or public receipt. The native ledger
+                // owns all submitted blocks through completion.
+                return match self.driver.issue_batch(
+                    passes,
+                    &[],
+                    None,
+                    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
+                    &mut self.last_pixels,
+                ) {
+                    batch::Issue::Submitted(_) => Ok(None),
+                    batch::Issue::Rejected(error) => Err(error),
+                    batch::Issue::Failed(mut error, _) => {
+                        if matches!(error.status, RENDER_E_WINDOW_RETRY | RENDER_E_BUSY) {
+                            error.status = RENDER_E_BACKEND
+                        }
+                        Err(error)
+                    }
+                };
             }
             self.driver.execute(
                 prepared,
-                capture,
+                None,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
             )
@@ -395,6 +399,39 @@ impl<B: NativeResources, D: Driver<B>> IRenderDriverBound for Device<B, D> {
     }
 }
 impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
+    fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatchAbi>, NcStatus> {
+        self.create_batch_handle().into()
+    }
+    fn add_pass(
+        &mut self,
+        batch: ComMut<'_, IRenderBatchAbi>,
+        target: ComRef<'_, IRenderSurfaceAbi>,
+        pass: GpuPassInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+    ) -> ComResult<u32, NcStatus> {
+        self.batch_add_pass(batch, target, pass, stream).into()
+    }
+    fn add_blit(
+        &mut self,
+        batch: ComMut<'_, IRenderBatchAbi>,
+        src: ComRef<'_, IRenderSurfaceAbi>,
+        dst: ComRef<'_, IRenderSurfaceAbi>,
+        blit: GpuBlit,
+    ) -> ComResult<u32, NcStatus> {
+        self.batch_add_blit(batch, src, dst, blit).into()
+    }
+    fn add_window_pass(
+        &mut self,
+        batch: ComMut<'_, IRenderBatchAbi>,
+        pass: GpuPassInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+        capture: ComOption<Rect>,
+    ) -> ComResult<u32, NcStatus> {
+        self.batch_add_window_pass(batch, pass, stream, capture).into()
+    }
+    fn submit_batch_result(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.submit_batch(batch).into()
+    }
     fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
         ComResult::Ok(self.extent.clone())
     }
@@ -413,9 +450,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         self.submit_window(completion::Window::Draw(pass, stream), capture).into()
     }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self
-            .submit(SubmissionTarget::Framebuffer, self.account.clone(), info, stream, None, None)
-            .map(|_| ());
+        let result = self.submit(SubmissionTarget::Framebuffer, self.account.clone(), info, stream).map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -544,7 +579,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             let target = record.target.clone();
             let image = self
-                .submit(SubmissionTarget::Exact(&target), self.account.clone(), info, stream, None, None)?
+                .submit(SubmissionTarget::Exact(&target), self.account.clone(), info, stream)?
                 .ok_or(RENDER_E_BACKEND)?;
             let image = self.resources.register_texture(self.identity.clone(), image)?;
             self.resources.surfaces.get_mut(surface)?.completed = Some(image);

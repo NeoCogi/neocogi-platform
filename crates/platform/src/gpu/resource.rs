@@ -22,6 +22,7 @@ pub(crate) use geometry::{Geometry, IndexData, VertexBuffers, VertexInputs, vali
 pub(crate) use geometry::{primitive_list, Ramp};
 
 pub(crate) mod attachment;
+pub(crate) mod batch;
 pub(crate) use page::Page;
 pub(crate) use buffer::BufferObject;
 
@@ -289,6 +290,8 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) buffers: Table<IGpuBufferAbi, BufferObject<B>>,
     /// Registered generation snapshots, including independent upload writers.
     pub(crate) pages: Table<IGpuBufferPageAbi, Page<B>>,
+    /// Builders retain sealed blocks independently of their original owners.
+    pub(crate) batches: Table<IRenderBatchAbi, batch::Builder<B>>,
     /// Mutable bytes live only here until first consumption.
     pub(crate) writers: page::Writers<B>,
     /// Meshes pin the precise vertex versions selected at creation or retarget.
@@ -404,6 +407,7 @@ impl<B: NativeResources> ResourceManager<B> {
             buffers: Table::default(),
             gpu_textures: Table::default(),
             pages: Table::default(),
+            batches: Table::default(),
             writers: page::Writers::new(),
             geometries: Table::default(),
             textures: Table::default(),
@@ -433,6 +437,7 @@ impl<B: NativeResources> ResourceManager<B> {
             || self.geometries.has_dropped()
             || self.gpu_textures.has_dropped()
             || self.pages.has_dropped()
+            || self.batches.has_dropped()
             || self.samplers.has_dropped()
             || self.pipelines.has_dropped()
             || self.shaders.has_dropped()
@@ -444,6 +449,7 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Reclaim dead entries before quota-sensitive operations and during maintenance.
     /// Submitted versions carry their own receipts through native completion.
     pub(crate) fn remove_dropped_handles(&mut self) {
+        self.batches.collect();
         // Sealed work may be the final owner of a target or version.
         self.blocks.collect();
         self.collect_buffers();
@@ -629,7 +635,7 @@ pub struct BackingCharge {
 }
 impl BackingCharge {
     /// Only admitted resource storage can create a native receipt.
-    fn bytes(receipt: Rc<ByteCharge>) -> Self {
+    pub(crate) fn bytes(receipt: Rc<ByteCharge>) -> Self {
         Self { _receipt: receipt }
     }
 }

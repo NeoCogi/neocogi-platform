@@ -281,6 +281,13 @@ impl IGpuCapabilities for Capabilities {
         })
     }
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
+        if feature == GpuFeature::RenderBatch {
+            return ComResult::Ok(if cfg!(any(feature = "glow", feature = "webgl")) {
+                GpuSupport::Emulated
+            } else {
+                GpuSupport::Native
+            });
+        }
         if feature == GpuFeature::BufferAppend && cfg!(any(feature = "glow", feature = "vulkan")) {
             return ComResult::Ok(GpuSupport::Native);
         }

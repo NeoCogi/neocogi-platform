@@ -25,6 +25,39 @@ struct Window {
     _alive: Rc<()>,
 }
 impl IRenderDevice for Device {
+    fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatchAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn add_pass(
+        &mut self,
+        _batch: ComMut<'_, IRenderBatchAbi>,
+        _target: ComRef<'_, IRenderSurfaceAbi>,
+        _pass: GpuPassInfo,
+        _stream: ComRef<'_, IRenderStreamAbi>,
+    ) -> ComResult<u32, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn add_blit(
+        &mut self,
+        _batch: ComMut<'_, IRenderBatchAbi>,
+        _src: ComRef<'_, IRenderSurfaceAbi>,
+        _dst: ComRef<'_, IRenderSurfaceAbi>,
+        _blit: GpuBlit,
+    ) -> ComResult<u32, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn add_window_pass(
+        &mut self,
+        _batch: ComMut<'_, IRenderBatchAbi>,
+        _pass: GpuPassInfo,
+        _stream: ComRef<'_, IRenderStreamAbi>,
+        _capture: ComOption<Rect>,
+    ) -> ComResult<u32, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn submit_batch_result(&mut self, _batch: ComMut<'_, IRenderBatchAbi>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
     fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -364,6 +397,19 @@ impl IRenderEncoder for Device {
         _geometry: ComRef<'_, IGpuGeometryAbi>,
         _range_index: u32,
         _instances: u32,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn bind_pass_texture(
+        &mut self,
+        _view: ComMut<'_, IRenderViewAbi>,
+        _stage: GpuShaderStage,
+        _slot: u32,
+        _producer: u32,
+        _point: GpuAttachmentPoint,
+        _attachment: ComRef<'_, IRenderAttachmentAbi>,
+        _selection: GpuTextureView,
+        _sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

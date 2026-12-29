@@ -6,16 +6,16 @@ struct RenderInfo {
     size: Size,
     /// Packed RGBA attachment clear color, red in the least significant byte.
     clear: u32,
-    /// Unique stream-read authority, expired immediately after render returns.
+    /// Caller-selected nonzero value passed unchanged to the stream.
     invocation: u64,
     /// Exact bounded number of contributions in painter order.
     block_count: u32,
 }
 
-/// Owned sealed contributions readable only during one active synchronous submission.
+/// A batch snapshots each borrowed contribution synchronously during add.
 interface IRenderStream {
     /// Borrows a sealed block from the stream. The stream keeps its box alive for the receiver borrow.
-    /// Invalid indices and expired invocations reject; the renderer authenticates private provenance.
+    /// Reject invalid indices. A stream may restrict invocations. The device authenticates each returned block.
     fn view(&self, invocation: u64, block: u32) -> ComResult<&IRenderViewBlock, Status>;
 }
 

@@ -653,6 +653,8 @@ pub(in crate::gpu::backends::glow) struct Executor {
     uploads: Vec<Upload>,
     /// Clear-only outputs need attachment ownership independently of block count.
     pending_targets: Vec<Rc<OutputState>>,
+    /// The enclosing ordered replay seals all pending parents together.
+    pub(super) batching: bool,
     /// Real native fence/completion ownership.
     submitted: Vec<Submitted>,
     /// Source capacity follows preparatory native work through completion.
@@ -672,6 +674,7 @@ impl Executor {
             pending: Vec::new(),
             uploads: Vec::new(),
             pending_targets: Vec::new(),
+            batching: false,
             submitted: Vec::new(),
             upload_capacity: Vec::new(),
         }
@@ -723,7 +726,7 @@ impl Executor {
     /// reporting the first error even if several stages fail.
     pub(in crate::gpu::backends::glow) fn maintain(&mut self) -> Result<(), String> {
         let closed = self.close_array();
-        let completion = self.poll();
+        let completion = if self.batching { self.check() } else { self.poll() };
         self.drain();
         // Deletion can itself fail context selection after a successful poll.
         closed.and(completion).and_then(|()| self.core.ensure_live())
@@ -797,19 +800,28 @@ impl Executor {
     }
     /// Complete immutable block realization precedes target acquisition and has no foreign callbacks.
     pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
+        self.prepare_inputs(block, offscreen, &[])
+    }
+    /// Resolve each dependency against this invocation before lowering the draw.
+    pub(in crate::gpu::backends::glow) fn prepare_inputs(
+        &mut self,
+        block: &Block,
+        offscreen: bool,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+    ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|error| error.to_string())?;
         self.collect()?;
         let capacity = block.retain_capacity();
         self.upload_capacity.try_reserve(capacity.len()).map_err(|error| error.to_string())?;
         let before = self.uploads.len();
-        let result = self.prepare_inner(block, offscreen);
+        let result = self.prepare_inner(block, offscreen, outputs);
         if self.uploads.len() > before {
             self.upload_capacity.extend(capacity);
         }
         result
     }
     /// Partial failure leaves actual initialized candidates and charges in the upload tracker.
-    fn prepare_inner(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
+    fn prepare_inner(&mut self, block: &Block, offscreen: bool, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
         let mut commands = Vec::new();
         commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
         for command in block.commands() {
@@ -817,7 +829,7 @@ impl Executor {
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
                 Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(*value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => PreparedCommand::Depth(*depth, *clip),
-                Command::Draw(draw) => PreparedCommand::Draw(self.prepare_draw(draw, offscreen)?),
+                Command::Draw(draw) => PreparedCommand::Draw(self.prepare_draw(draw, offscreen, outputs)?),
             });
         }
         self.check()?;
@@ -832,7 +844,7 @@ impl Executor {
         })
     }
     /// Captures native owners and independent import receipts, never the source draw or sealed block.
-    fn prepare_draw(&mut self, draw: &Draw, offscreen: bool) -> Result<PreparedDraw, String> {
+    fn prepare_draw(&mut self, draw: &Draw, offscreen: bool, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self };
         let pipeline = draw.pipeline.native(offscreen, &mut preparation)?;
         let mut vertices = Vec::new();
@@ -850,7 +862,7 @@ impl Executor {
         for binding in &draw.textures {
             textures.push((
                 texture_unit(binding.stage, binding.slot),
-                binding.texture.native(&mut preparation)?,
+                binding.texture.native(&mut preparation, outputs)?,
                 binding.sampler.native(&mut preparation)?,
                 binding.texture.receipt(),
             ));

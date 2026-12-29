@@ -144,6 +144,15 @@ impl<B: NativeResources> Contents<B> {
 }
 
 impl<B: NativeResources> Write<'_, B> {
+    /// A failed implicit-source blit has a live private write but cannot
+    /// publish its data. Only its weak occupancy is externally relevant.
+    pub(crate) fn retain_slots(self, images: &crate::gpu::blit::Images<B::Image>) {
+        for (i, slot) in self.slots.into_iter().enumerate() {
+            if let Some((index, slot)) = slot {
+                self.contents.planes[index].slots[slot] = Rc::downgrade(images[i].as_ref().expect("validated attachment set"));
+            }
+        }
+    }
     /// Advance the single depth/stencil plane once. Discarded aspects
     /// cannot be loaded even if the other aspect pins the physical image.
     pub(crate) fn accept_depth(self, image: Option<Rc<B::Image>>, stored: crate::gpu::blit::Aspects) {
@@ -447,10 +456,123 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
     }
 }
 
+impl Attachment {
+    /// Compare retained registrations, independent of public handle lifetime.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+/// Private heads used while planning a batch. Only touched storages are copied.
+/// The committed heads remain live until the last infallible replacement.
+pub(crate) type Heads<B> = Table<Attachment, Contents<B>>;
+impl<B: NativeResources> Table<Attachment, Contents<B>> {
+    /// Snapshot each aliased storage once. Cloning metadata does not duplicate
+    /// an image or make an occupied weak slot available.
+    pub(crate) fn stage(
+        &mut self,
+        actual: &Self,
+        target: &Target,
+        account: &Rc<Account>,
+        charges: &mut Vec<crate::gpu::budget::PendingCharge>,
+    ) -> Result<(), NcStatus> {
+        for selected in target.colors.iter().flatten().chain(&target.depth) {
+            let key = Rc::as_ptr(&selected.storage.0) as usize;
+            if self.entries.contains_key(&key) {
+                continue;
+            }
+            let old = actual.contents(&selected.storage)?;
+            charges.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            charges.push(account.pending(std::mem::size_of::<Contents<B>>() + std::mem::size_of_val(old.planes.as_slice()))?);
+            self.reserve()?;
+            let mut planes = Vec::new();
+            planes.try_reserve_exact(old.planes.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            planes.extend(old.planes.iter().map(|p| Plane {
+                size: p.size,
+                offset: p.offset,
+                image: p.image.clone(),
+                stored: p.stored,
+                slots: p.slots.clone(),
+            }));
+            self.install(
+                key,
+                Rc::downgrade(&selected.storage.0),
+                Contents {
+                    key: old.key,
+                    desc: old.desc,
+                    planes,
+                    snapshots: old.snapshots.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+    /// An issued failure keeps every private allocation occupied through
+    /// retirement without changing the committed revision or readable pixels.
+    pub(crate) fn retain_slots(self, actual: &mut Self) {
+        for (key, (_, head)) in self.entries {
+            let old = &mut actual.entries.get_mut(&key).expect("retained selection").1;
+            for (committed, planned) in old.planes.iter_mut().zip(head.planes) {
+                committed.slots = planned.slots;
+            }
+        }
+    }
+    /// No callbacks, allocations or new lookups of public handles are
+    /// permitted here. The batch retains every registered storage identity.
+    pub(crate) fn publish(self, actual: &mut Self) {
+        for (key, (_, head)) in self.entries {
+            actual.entries.get_mut(&key).expect("retained selection").1 = head;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::gpu::testing::{Backend, Core, Image};
+    /// A failed batch with two private writes must still fill the three
+    /// physical slots until the first of its private owners retires.
+    #[test]
+    fn failed_issue_keeps_only_occupancy() {
+        let size = Size { width: 2, height: 2 };
+        let core = Core::new();
+        let mut actual = Heads::<Backend>::default();
+        let id = actual.registration();
+        actual.install(
+            Rc::as_ptr(&id) as usize,
+            Rc::downgrade(&id),
+            Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 2, revision: 0 }).unwrap(),
+        );
+        let target = Target {
+            info: color_info(size),
+            colors: [Some(Selection { storage: Attachment(id), plane: 0 }), None, None, None],
+            depth: None,
+        };
+        let plane = target.colors[0].as_ref().unwrap();
+        let original = Image::ordinary(core.clone(), size, 0);
+        actual
+            .blit_write(plane)
+            .unwrap()
+            .accept(&[Some(original.clone()), None, None, None], [GpuStore::Store; 4]);
+        let mut planned = Heads::default();
+        planned
+            .stage(&actual, &target, &Account::new(RenderBudget::default()).unwrap(), &mut Vec::new())
+            .unwrap();
+        let mut retained = Vec::new();
+        for i in 1..=2 {
+            let image = Image::ordinary(core.clone(), size, i);
+            planned
+                .blit_write(plane)
+                .unwrap()
+                .accept(&[Some(image.clone()), None, None, None], [GpuStore::Store; 4]);
+            retained.push(image);
+        }
+        planned.retain_slots(&mut actual);
+        assert_eq!(actual.contents(&plane.storage).unwrap().key.revision, 1);
+        assert!(Rc::ptr_eq(&actual.image(plane).unwrap().unwrap(), &original));
+        assert_eq!(actual.blit_write(plane).err(), Some(RENDER_E_BUSY));
+        retained.pop();
+        assert_eq!(actual.blit_write(plane).unwrap().revision, 2);
+    }
     /// A fresh candidate must never overwrite a captured version. A failed
     /// attempt keeps both readability and the previous revision number.
     #[test]

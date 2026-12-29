@@ -23,24 +23,21 @@ fn plane(target: &attachment::Target, point: GpuAttachmentPoint) -> Result<(&att
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// A failed copy leaves every head unchanged. The output is always a
-    /// fresh allocation, including a disjoint copy within one plane.
-    pub(super) fn blit_depth(
-        &mut self,
-        src: ComRef<'_, IRenderSurfaceAbi>,
-        dst: ComRef<'_, IRenderSurfaceAbi>,
+    /// Derive prior aspect loads from committed or transaction-local heads.
+    pub(in crate::gpu::endpoint) fn depth_init(
+        &self,
+        heads: &attachment::Heads<B>,
+        from: &attachment::Target,
+        to: &attachment::Target,
         blit: GpuBlit,
-    ) -> Result<transfer::SubmissionFence<B, D::Fence>, RenderError> {
+    ) -> Result<(DepthInit<B::Image>, Aspects), RenderError> {
         if blit.filter != GpuFilter::Nearest || blit.src != blit.dst {
             return Err(NC_E_INVALID_ARG.into());
         }
-        let from = self.resources.surfaces.get(src)?.target.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
-        let surface = self.resources.surfaces.get(dst)?.target.clone();
-        let to = surface.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
         let (source, aspects) = plane(from, blit.src)?;
         let (destination, _) = plane(to, blit.dst)?;
-        let src_storage = self.resources.images.contents(&source.storage)?;
-        let dst_storage = self.resources.images.contents(&destination.storage)?;
+        let src_storage = heads.contents(&source.storage)?;
+        let dst_storage = heads.contents(&destination.storage)?;
         let format = src_storage.desc.texture.format;
         if format != dst_storage.desc.texture.format {
             return Err(NC_E_INVALID_ARG.into());
@@ -90,24 +87,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 init.region = Some(crate::gpu::blit::DepthBlit::new(image, blit)?);
             }
         }
-        self.driver.retire().map_err(failure)?;
-        let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(&surface), &self.account)?;
-        let write = self.resources.images.blit_write(destination)?;
-        let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
-        let (images, fence) = execute_offscreen(
-            &mut self.driver,
-            frame,
-            blocks,
-            PassInit {
-                samples: 1,
-                colors: Default::default(),
-                depth: Some(init),
-            },
-            None,
-            #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-            &mut self.last_pixels,
-        )?;
-        write.accept_depth(images.depth.clone(), aspects);
-        Ok(transfer::SubmissionFence::rendered_pass(fence, images))
+        Ok((init, aspects))
     }
 }

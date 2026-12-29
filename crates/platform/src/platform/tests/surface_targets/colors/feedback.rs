@@ -127,7 +127,15 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             device
                 .query_mut::<IRenderCompletionAbi>()
                 .unwrap()
-                .feedback_info(work.as_com_ref(), GpuResultIndex { block_index: 0, operation: 1 }, 0)
+                .feedback_info(
+                    work.as_com_ref(),
+                    GpuResultIndex {
+                        pass_index: 0,
+                        block_index: 0,
+                        operation: 1,
+                    },
+                    0,
+                )
                 .into_result()
         };
         assert_eq!(info(device), Err(RENDER_E_BUSY));
@@ -143,7 +151,7 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             }
         }
         for block_index in 0..2 {
-            let at = |operation| GpuResultIndex { block_index, operation };
+            let at = |operation| GpuResultIndex { pass_index: 0, block_index, operation };
             {
                 let mut c = device.query_mut::<IRenderCompletionAbi>().unwrap();
                 assert_eq!(c.query_result(work.as_com_ref(), at(0)).into_result(), Ok(u64::from(!separate && !empty_root)));
@@ -159,7 +167,11 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
         }
         assert_eq!(read(device, &target, 0, NC_OK), vec![if separate || empty_root { [0; 4] } else { GREEN }; 8]);
         let slot = u32::from(separate);
-        let index = GpuResultIndex { block_index: 0, operation: 1 };
+        let index = GpuResultIndex {
+            pass_index: 0,
+            block_index: 0,
+            operation: 1,
+        };
         let buffer = device
             .query_mut::<IRenderCompletionAbi>()
             .unwrap()
@@ -195,7 +207,7 @@ fn capture_triangle(device: &mut Device, resources: &Resources) -> (ComArc<IRend
     device.end_view(view.as_com_mut()).into_result().unwrap();
     let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    (stream(vec![block]), GpuResultIndex { block_index: 0, operation })
+    (stream(vec![block]), GpuResultIndex { pass_index: 0, block_index: 0, operation })
 }
 
 /// Measure actual GL allocation calls on both sides of feedback registration.
@@ -543,7 +555,7 @@ fn completed_feedback_and_queries_outlive_the_scene_without_transfer_capacity() 
     };
     wait(device, &work, NC_OK);
     device.maintain().unwrap();
-    let at = |operation| GpuResultIndex { block_index: 0, operation };
+    let at = |operation| GpuResultIndex { pass_index: 0, block_index: 0, operation };
     let check = |device: &mut Device| {
         let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
         assert_eq!(completion.query_result(work.as_com_ref(), at(2)).into_result(), Ok(3));

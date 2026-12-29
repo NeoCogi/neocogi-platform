@@ -580,6 +580,8 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     clears: HashMap<(Signature, ClearKind), Rc<ClearPipeline>>,
     /// Actual native owners follow their real queue completion signals.
     submitted: Vec<Submitted>,
+    /// One ordered issue retains preflight capacity even on a partial upload.
+    batch: Option<Vec<CommandCharge>>,
     /// Unpublished storage is retained before its first queued initialization use.
     uploads: Vec<Upload>,
     /// Inject one real mapped-buffer submission error after valid initialization has been issued.
@@ -721,6 +723,7 @@ impl Executor {
             clears: HashMap::new(),
             submitted: Vec::new(),
             uploads: Vec::new(),
+            batch: None,
             #[cfg(test)]
             submit_failure: false,
         }
@@ -748,8 +751,17 @@ impl Executor {
     }
     /// Use the destination signature for all pipelines, including regional clears.
     pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
+        self.prepare_inputs(block, signature, &[])
+    }
+    /// Resolve each dependency against this invocation before lowering the draw.
+    pub(super) fn prepare_inputs(
+        &mut self,
+        block: &Block,
+        signature: Signature,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+    ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
-        self.preflight(block.retain_capacity(), |executor| executor.prepare_inner(block, signature))
+        self.preflight(block.retain_capacity(), |executor| executor.prepare_inner(block, signature, outputs))
     }
     /// A fresh copy destination follows the normal native upload path.
     pub(in crate::gpu::backends::wgpu) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
@@ -783,8 +795,34 @@ impl Executor {
     pub(in crate::gpu::backends::wgpu) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
         self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
+    /// Begin after acquiring the only surface image. Queue writes and
+    /// staging copies now belong to the same submit as every render pass.
+    pub(super) fn begin_batch(&mut self) -> Result<(), String> {
+        self.reserve_submission()?;
+        self.batch = Some(Vec::new());
+        Ok(())
+    }
+    /// Seal queued initializations even if compilation or encoding failed.
+    /// Return the actual submission index so no marker submit is needed.
+    pub(super) fn end_batch(
+        &mut self,
+        command: Option<wgpu::CommandBuffer>,
+        blocks: Vec<PreparedBlock>,
+        attachments: Vec<Rc<Image>>,
+    ) -> Result<Option<wgpu::SubmissionIndex>, String> {
+        let capacity = self.batch.take().expect("paired batch");
+        if command.is_none() && self.uploads.is_empty() {
+            return Ok(None);
+        }
+        self.submit(command, blocks, attachments, capacity).map(Some)
+    }
     /// Even failed preparation seals queued initialization and retains its exact owners/receipts.
     fn preflight<T>(&mut self, capacity: Vec<CommandCharge>, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if let Some(held) = &mut self.batch {
+            held.try_reserve(capacity.len()).map_err(|e| e.to_string())?;
+            held.extend(capacity);
+            return self.core.clone().scoped(|| operation(self));
+        }
         self.collect()?;
         self.reserve_submission()?;
         let core = self.core.clone();
@@ -912,12 +950,12 @@ impl Executor {
     }
 
     /// Converts only authenticated immutable CPU snapshots, without entering a native pass.
-    fn prepare_inner(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
+    fn prepare_inner(&mut self, block: &Block, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
         let mut commands = Vec::new();
         commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
         for command in block.commands() {
             commands.push(match command {
-                Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, signature)?),
+                Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, signature, outputs)?),
                 Command::ClearColor { rgba, clip, .. } => self.clear(
                     signature,
                     ClearKind::Color,
@@ -1200,7 +1238,7 @@ impl Executor {
     }
 
     /// Captures every binding owner before constructing borrowed bind-group descriptors.
-    fn draw(&mut self, draw: &Draw, signature: Signature) -> Result<PreparedDraw, String> {
+    fn draw(&mut self, draw: &Draw, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self };
         let pipeline = draw.pipeline.native(PipelineKey::new(signature, draw), &mut preparation)?;
         let textures: Vec<_> = draw
@@ -1210,7 +1248,7 @@ impl Executor {
                 Ok((
                     texture_group(binding.stage),
                     binding.slot,
-                    binding.texture.native(&mut preparation)?,
+                    binding.texture.native(&mut preparation, outputs)?,
                     binding.sampler.native(&mut preparation)?,
                     binding.texture.receipt(),
                 ))

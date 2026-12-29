@@ -570,8 +570,18 @@ impl WgpuRenderer {
     }
 
     /// Pipeline cache keys include every active and missing location.
-    pub(crate) fn prepare_output_block(&mut self, block: &crate::gpu::record::Block<Backend>, output: &Output) -> Result<PreparedBlock, String> {
-        self.generic.prepare_for(block, output.signature())
+    /// Prepare without consulting any completed public attachment.
+    pub(crate) fn prepare_pass_block(
+        &mut self,
+        block: &crate::gpu::record::Block<Backend>,
+        output: Option<&Output>,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+    ) -> Result<PreparedBlock, String> {
+        let signature = match output {
+            Some(output) => output.signature(),
+            None => generic::Signature::single(self.presentation.config().format, true),
+        };
+        self.generic.prepare_inputs(block, signature, outputs)
     }
     /// Realizes resources before target acquisition using its concrete attachment signature.
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
@@ -651,29 +661,26 @@ impl WgpuRenderer {
         result.map_err(FrameError::new)
     }
 
-    /// Retains actual attachment and blocks before uncertain submit, even for a clear-only frame.
-    fn finish_target(
-        &mut self,
-        target: FrameTarget,
-        present: &mut Option<wgpu::SurfaceTexture>,
-        capture: Option<completion::Capture<'_>>,
-    ) -> Result<Option<Rc<Image>>, FrameError> {
-        let view = match &target {
+    /// Encode one ordered pass. Its source copies precede its render pass,
+    /// and query resolution precedes the next pass in the same encoder.
+    fn record_target(
+        &self,
+        target: &FrameTarget,
+        commands: &[PreparedBlock],
+        encoder: &mut wgpu::CommandEncoder,
+        attachments: &mut Vec<Rc<Image>>,
+    ) -> Result<(), FrameError> {
+        let view = match target {
             FrameTarget::Window(frame) => frame.texture.create_view(&Default::default()),
             FrameTarget::Texture(output) => output.image.view.clone(),
         };
-        let mut encoder = self
-            .core
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.encoder") });
-        let mut attachments = Vec::new();
         let depth;
 
         // Keep source copies and destination views aligned by location.
         // The render pass and every pipeline must have identical holes.
         let mut colors: [Option<wgpu::RenderPassColorAttachment<'_>>; 4] = Default::default();
         let mut span = 1;
-        match &target {
+        match target {
             FrameTarget::Texture(Output { colors: Some(set), .. }) => {
                 span = 0;
                 depth = set.depth.as_ref().map(|d| {
@@ -736,7 +743,113 @@ impl WgpuRenderer {
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
         }
-        Self::record_commands(&self.generic, &self.commands, [self.width, self.height], &mut encoder, &colors[..span], depth)?;
+        Self::record_commands(&self.generic, commands, [self.width, self.height], encoder, &colors[..span], depth)?;
+        Ok(())
+    }
+
+    /// Acquire before any initialization writes. Encode all passes including
+    /// emulated presentation into one graphics command buffer. Retain every
+    /// referenced block and attachment until the queue index has completed.
+    pub(crate) fn render_batch(
+        &mut self,
+        mut passes: Vec<crate::gpu::endpoint::execute::Prepared>,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+        capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
+    ) -> crate::gpu::endpoint::batch::Issue<CompletionFence> {
+        use crate::gpu::endpoint::batch::Issue;
+        let mut attachments = Vec::new();
+        let mut blocks = Vec::new();
+        let start = (|| -> Result<_, FrameError> {
+            let last = passes.last().ok_or_else(|| FrameError::new("empty render batch"))?;
+            let size = last.frame_info.dimensions();
+            attachments.try_reserve_exact(14 * passes.len()).map_err(|e| FrameError::new(e.to_string()))?;
+            blocks
+                .try_reserve_exact(passes.iter().map(|p| p.block_count()).sum())
+                .map_err(|e| FrameError::new(e.to_string()))?;
+            if last.target.is_none() {
+                self.configure_surface(size.width as u32, size.height as u32)?;
+            }
+            let copy = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
+            let window = if last.target.is_none() { Some(self.acquire_surface_frame()?) } else { None };
+            self.generic.begin_batch().map_err(FrameError::new)?;
+            Ok((window, copy))
+        })();
+        let (mut window, copy) = match start {
+            Err(e) => return Issue::Rejected(e.into()),
+            Ok(pair) => pair,
+        };
+        let core = self.core.clone();
+        let mut present = None;
+        let encoded = core.scoped(|| {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            let mut copied = false;
+            for mut pass in passes.drain(..) {
+                pass.compile(self, outputs).map_err(|e| e.message)?;
+                let size = pass.frame_info.dimensions();
+                self.begin(size.width, size.height, pass.frame_info.clear());
+                self.clear_depth = pass.frame_info.clear_depth();
+                let target = match pass.target {
+                    None => FrameTarget::Window(window.take().ok_or("missing acquired output")?),
+                    Some(output) => FrameTarget::Texture(output),
+                };
+                self.record_target(&target, &pass.blocks, &mut encoder, &mut attachments)
+                    .map_err(|e| e.to_string())?;
+                blocks.append(&mut pass.blocks);
+                if let Some(request) = &copy
+                    && !copied
+                {
+                    let texture = match &target {
+                        FrameTarget::Window(frame) => Some(&frame.texture),
+                        FrameTarget::Texture(output) if output.window_depth => Some(&output.image._texture),
+                        _ => None,
+                    };
+                    if let Some(source) = texture {
+                        request.staging.record(&mut encoder, source);
+                        copied = true;
+                    }
+                }
+                if let FrameTarget::Window(frame) = target {
+                    present = Some(frame);
+                }
+            }
+            Ok(encoder.finish())
+        });
+        let (command, error) = match encoded {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
+        };
+        let index = match self.generic.end_batch(command, blocks, attachments) {
+            Ok(Some(index)) => index,
+            Ok(None) => return Issue::Rejected(FrameError::new(error.unwrap_or_default()).into()),
+            Err(e) => return Issue::Failed(FrameError::new(error.unwrap_or(e)).into(), None),
+        };
+        if let Some(error) = error {
+            return Issue::Failed(FrameError::new(error).into(), Some(CompletionFence::submitted(core, index)));
+        }
+        let fence = match copy {
+            Some(request) => request.staging.map(core, index),
+            None => CompletionFence::submitted(core, index),
+        };
+        if let Some(frame) = present
+            && let Err(error) = self.present(frame)
+        {
+            return Issue::Failed(error.into(), Some(fence));
+        }
+        Issue::Submitted(fence)
+    }
+    /// Retains actual attachment and blocks before uncertain submit, even for a clear-only frame.
+    fn finish_target(
+        &mut self,
+        target: FrameTarget,
+        present: &mut Option<wgpu::SurfaceTexture>,
+        capture: Option<completion::Capture<'_>>,
+    ) -> Result<Option<Rc<Image>>, FrameError> {
+        let mut encoder = self
+            .core
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.encoder") });
+        let mut attachments = Vec::new();
+        self.record_target(&target, &self.commands, &mut encoder, &mut attachments)?;
         if let Some(request) = &capture {
             let FrameTarget::Window(frame) = &target else {
                 return Err(FrameError::new("window capture requires a surface"));
