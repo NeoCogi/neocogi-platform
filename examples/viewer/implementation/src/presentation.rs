@@ -72,8 +72,6 @@ struct Mesh {
     material: usize,
     /// Zero denotes a rigid instance with one world matrix.
     joints: usize,
-    /// This instance's sampled palette is captured by its own draw.
-    skin: Uniform,
     /// Shares the vertex stream and owns the immutable U32 triangle list.
     geometry: ComBox<IGpuGeometryAbi>,
 }
@@ -126,6 +124,8 @@ struct GpuMaterial {
 
 /// Rendering state separate from imported scene semantics and camera interaction.
 struct Graphics {
+    /// Append all palettes for this recording to as few pages as the device allows.
+    palettes: Palettes,
     /// Animation is the only plugin state retained after GPU upload.
     pose: scene::Sampler,
     /// Ordinary winding for rigid and skinned geometry.
@@ -159,7 +159,51 @@ fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
     scene.materials.iter().map(|material| AtlasLayout::prepare(material, &scene.images)).collect()
 }
 
-/// One packed shader block per epoch. The byte count is the complete block
+/// Every draw binds all 64 matrices, including the identity tail. One
+/// complete record is already a multiple of the uniform offset alignment.
+const PALETTE_BYTES: usize = MAX_JOINTS * 64;
+
+/// Consecutive primitives share one upload page. Only very large scenes
+/// require multiple buffers. The last buffer reserves just its own records.
+struct Palettes {
+    /// Each allocation holds at most this many complete shader blocks.
+    per_buffer: usize,
+    /// One page per buffer for the current frame. Draws pin earlier ranges.
+    blocks: Vec<Uniform>,
+}
+impl Palettes {
+    /// Size each allocation in 4 KiB records, never individual uniform bytes.
+    fn new(mut encoder: ComMut<'_, IRenderEncoderAbi>, count: usize) -> Result<Self, NcStatus> {
+        let limit = encoder.capabilities().into_result()?.limits().into_result()?.max_buffer_bytes;
+        let per_buffer = usize::try_from(limit / (PALETTE_BYTES as u64)).unwrap_or(usize::MAX);
+        if per_buffer == 0 {
+            return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
+        }
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(count.div_ceil(per_buffer))
+            .map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
+        for start in (0..count).step_by(per_buffer) {
+            let bytes = (count - start).min(per_buffer) as u64 * PALETTE_BYTES as u64;
+            blocks.push(Uniform::new(encoder.as_com_mut(), bytes)?);
+        }
+        Ok(Self { per_buffer, blocks })
+    }
+    /// The caller visits consecutive mesh ordinals starting at zero each
+    /// frame. Starting a group also discards any partial previous recording.
+    fn bind(&mut self, index: usize, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderViewAbi>, data: &[u8]) -> Result<(), NcStatus> {
+        let uniform = &mut self.blocks[index / self.per_buffer];
+        if index.is_multiple_of(self.per_buffer) {
+            uniform.upload(encoder.as_com_mut(), data)?;
+        } else {
+            let (page, range) = uniform.current.as_mut().ok_or(RENDER_E_STATE)?;
+            *range = encoder.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, data)).into_result()?;
+        }
+        uniform.bind(encoder, view, GpuShaderStage::Vertex, 1)
+    }
+}
+
+/// One selected shader block per binding. The byte count is the complete block
 /// size, including the entire skin palette, not the number of separate binds.
 struct Uniform {
     /// Fixed capacity shared by three generations.
@@ -356,7 +400,6 @@ impl Graphics {
             meshes.push(Mesh {
                 material: primitive.material,
                 joints: primitive.joints,
-                skin: uniform(encoder.as_com_mut(), (MAX_JOINTS * 64) as u64)?,
                 geometry,
             });
         }
@@ -392,6 +435,7 @@ impl Graphics {
             .into_result()?;
         Ok(Self {
             pose: scene.sampler()?,
+            palettes: Palettes::new(encoder.as_com_mut(), meshes.len())?,
             camera: uniform(encoder.as_com_mut(), 64)?,
             sky: uniform(encoder.as_com_mut(), 64)?,
             lighting: uniform(encoder.as_com_mut(), u64::from(environment::UNIFORM_BYTES))?,
@@ -435,7 +479,8 @@ impl Graphics {
         for material in &mut self.materials {
             material.parameters.upload(encoder.as_com_mut(), &pack_parameters(material, eye))?;
         }
-        for (index, mesh) in self.meshes.iter_mut().enumerate() {
+        let mut skin = Vec::with_capacity(PALETTE_BYTES);
+        for (index, mesh) in self.meshes.iter().enumerate() {
             let mut palette = self.pose.palette(index, mesh.joints)?.peekable();
             let mirrored = mesh.joints == 0 && palette.peek().is_some_and(mirrored_basis);
             let gpu_material = &self.materials[mesh.material];
@@ -447,12 +492,11 @@ impl Graphics {
                 (true, true) => &self.mesh_two_sided_cw,
             };
             encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
-            let mut skin = Vec::with_capacity(MAX_JOINTS * 64);
+            skin.clear();
             for _ in 0..MAX_JOINTS {
                 matrix_bytes(&mut skin, palette.next().unwrap_or_else(rs_math3d::Mat4f::identity));
             }
-            mesh.skin.upload(encoder.as_com_mut(), &skin)?;
-            mesh.skin.bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Vertex, 1)?;
+            self.palettes.bind(index, encoder.as_com_mut(), view.as_com_mut(), &skin)?;
             gpu_material
                 .parameters
                 .bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Fragment, 0)?;

@@ -733,6 +733,14 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             vertices,
         )
         .unwrap();
+        let vertices = target
+            .window
+            .encoder()
+            .into_result()
+            .unwrap()
+            .current_buffer_page(vertices.as_com_ref())
+            .into_result()
+            .unwrap();
         let geometry = create_geometry(
             &mut target.window.encoder().into_result().unwrap(),
             GpuGeometryDesc {
@@ -776,14 +784,45 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             frame,
         )
         .unwrap();
+        let frame = target
+            .window
+            .encoder()
+            .into_result()
+            .unwrap()
+            .current_buffer_page(frame.as_com_ref())
+            .into_result()
+            .unwrap();
+        let skin = target
+            .window
+            .encoder()
+            .into_result()
+            .unwrap()
+            .current_buffer_page(skin.as_com_ref())
+            .into_result()
+            .unwrap();
         target
             .submit(size, (index + 1) as u64, |mut encoder, mut view| {
                 encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
                 encoder
-                    .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, frame.as_com_ref(), 0, 64)
+                    .bind_uniform_buffer(
+                        view.as_com_mut(),
+                        GpuShaderStage::Vertex,
+                        0,
+                        frame.as_com_ref(),
+                        GpuBufferRange { offset: 0, byte_len: 64 },
+                    )
                     .into_result()?;
                 encoder
-                    .bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 1, skin.as_com_ref(), 0, (MAX_JOINTS * 64) as u64)
+                    .bind_uniform_buffer(
+                        view.as_com_mut(),
+                        GpuShaderStage::Vertex,
+                        1,
+                        skin.as_com_ref(),
+                        GpuBufferRange {
+                            offset: 0,
+                            byte_len: (MAX_JOINTS * 64) as u64,
+                        },
+                    )
                     .into_result()?;
                 encoder.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result()
             })
@@ -928,7 +967,6 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
                 .submit(camera.drawable_size(), invocation, |mut encoder, view| {
                     graphics.lighting.upload(
                         encoder.as_com_mut(),
-                        0,
                         &Environment::uniforms(&lighting.regions, lighting.exposure, lighting.intensity),
                     )?;
                     graphics.record_sky(encoder.as_com_mut(), &camera, view)
@@ -1029,21 +1067,24 @@ fn hdr_interpolation_probe() {
     target
         .submit(target.window.size().into_result().unwrap(), 1, |mut encoder, mut view| {
             encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
-            let uniform = TypedGpuBuffer::create_static(
+            let byte_len = u64::from(environment::UNIFORM_BYTES);
+            let uniform = buffer(
                 encoder.as_com_mut(),
-                TypedGpuBufferDesc::Uniform {
-                    element_count: u64::from(environment::UNIFORM_BYTES),
+                GpuBufferDesc {
+                    usage: GpuBufferUsage::UNIFORM,
+                    memory: GpuMemory::Device,
+                    byte_len,
                 },
-                &Environment::uniforms(&data.regions, 1., 1.),
+                Environment::uniforms(&data.regions, 1., 1.),
             )?;
+            let page = encoder.current_buffer_page(uniform.as_com_ref()).into_result()?;
             encoder
                 .bind_uniform_buffer(
                     view.as_com_mut(),
                     GpuShaderStage::Fragment,
                     1,
-                    uniform.as_gpu_buffer(),
-                    0,
-                    u64::from(environment::UNIFORM_BYTES),
+                    page.as_com_ref(),
+                    GpuBufferRange { offset: 0, byte_len },
                 )
                 .into_result()?;
             encoder

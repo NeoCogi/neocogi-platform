@@ -98,7 +98,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                     .into_result()
                     .unwrap();
                 let v = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap().1.unwrap().buffer;
-                gpu.tables().writers.seal(v.key);
+                gpu.tables().writers.seal(&v);
                 v
             } else {
                 let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 16]).unwrap();

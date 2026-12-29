@@ -103,12 +103,40 @@ checks it before registering input, acquiring a drawable or creating a
 context. Private presentation and color blits use a separate bounded account.
 Application handles cannot select that account.
 
+Resource tables share one address lookup implementation. Each table keeps
+the current weak registrations and a separate dense vector of its own
+concrete payload type. A position is valid only during the current device
+borrow. Removing a registration moves the tail into its position and updates
+the reverse lookup. A saved binding always checks its original generation.
+An open page carries a private writer index until sealing transfers its
+allocation to the recorded version. A sealed version never follows that
+index again, even if the writer position has since been reused.
+
 Resources belong to the device. Geometry keeps its vertex storage alive.
 Pipelines store the output layout by value. Views and sealed blocks keep the
 actual target and captured versions. Two passes may share geometry, textures
 and compatible pipelines. They cannot submit each other's image blocks, even
 if they select exactly the same attachment. Views of one window framebuffer
 share its logical target.
+
+A linear buffer reserves its full capacity when created. `GpuMemory::Device`
+starts with initialized bytes, `Upload` has three append-only pages and
+`Readback` serves ordered copy destinations. A page retains one generation
+of a slot. Capturing a range does not prevent further appends. Explicit
+sealing or first preparation closes the generation. Only the last reference
+and native retirement together allow slot reuse. Keep the logical data
+limit separate from the cost of host bytes, native storage, alignment and
+any staging allocations. Geometry retains its vertex pages and owns its
+index sets. Validate changed streams and complete index sets before drawing.
+
+The device accepts an ordered batch of explicit passes and blits with at
+most one window pass, always last. Its private attachment versions let
+a later pass name a stored plane of a particular earlier operation even
+when another operation overwrites it. Reject a stale drawable before
+issuing the prefix. An accepted failure still owns resources and requires
+terminal observation. One Vulkan or wgpu queue submission covers an
+ordinary frame. GLES and WebGL execute the ordered commands on their
+current context and use a final completion marker.
 
 [Sun Garden](../../examples/gallery/src/scenes/garden.rs) uses one geometry
 for a depth-only light pass and a window pass with color and depth. Each

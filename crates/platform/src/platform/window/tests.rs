@@ -147,8 +147,21 @@ impl IInputSink for Sink {
     }
 }
 
-/// Exercise ordered image work on a real driver. No public registration
-/// survives until the host observes the submitted texture and buffer.
+/// A dependent access to a Device buffer needs a successful completion.
+/// Keep submission failure distinct from a timeout or asynchronous failure.
+fn wait_transfer(window: &mut ComBox<IPlatformWindowAbi>, work: &ComBox<crate::render::abi::IGpuSubmissionAbi>, label: &str) {
+    use crate::render::abi::GpuCompletion;
+    check_outcome(work, label).unwrap();
+    let mut queue = window.completion().into_result().unwrap();
+    assert_eq!(
+        queue.wait(work.as_com_ref(), 5_000_000_000).into_result(),
+        Ok(GpuCompletion::Complete),
+        "{label}"
+    );
+}
+
+/// Exercise ordered image work on a real driver. Release the source,
+/// texture and buffer owners before waiting for any completion.
 fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcOutputBuffer};
@@ -222,6 +235,13 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         .current_buffer_page(packed.as_com_ref())
         .into_result()
         .unwrap();
+    // A captured Device page pins the destination version. Its ordered
+    // write must complete successfully before a dependent buffer read.
+    // Drop the original handles first to exercise independent ownership.
+    drop((source, texture, packed));
+    for work in [&copy, &mips, &pack] {
+        wait_transfer(window, work, "texture transfer");
+    }
     let buffer = window
         .transfer()
         .into_result()
@@ -229,12 +249,11 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 7 })
         .into_result()
         .unwrap();
-    drop((source, texture, packed));
-    let mut completion = window.completion().into_result().unwrap();
-    for work in [&copy, &mips, &pack, &pixels, &buffer] {
-        check_outcome(work, "texture transfer").unwrap();
-        assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    drop(page);
+    for work in [&pixels, &buffer] {
+        wait_transfer(window, work, "texture readback");
     }
+    let mut completion = window.completion().into_result().unwrap();
     for (read, count) in [(&pixels, 5), (&buffer, 7)] {
         let mut bytes = NcOutputBuffer::new();
         completion.readback(read.as_com_ref(), bytes.output(0, count)).into_result().unwrap();
@@ -404,7 +423,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         texture_transfers(&mut window);
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
-        use crate::render::abi::{GpuBufferCopy, GpuCompletion};
+        use crate::render::abi::GpuBufferCopy;
         let desc = GpuBufferDesc {
             byte_len: 13,
             usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC | GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
@@ -431,7 +450,12 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             )
             .into_result()
             .unwrap();
-        let second = transfer
+        drop(buffer);
+        wait_transfer(&mut window, &first, "unaligned copy");
+        let second = window
+            .transfer()
+            .into_result()
+            .unwrap()
             .copy_within_buffer_result(
                 dst.as_com_mut(),
                 GpuBufferCopy {
@@ -449,6 +473,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .current_buffer_page(dst.as_com_ref())
             .into_result()
             .unwrap();
+        drop(dst);
+        wait_transfer(&mut window, &second, "disjoint self-copy");
         let read = window
             .transfer()
             .into_result()
@@ -456,12 +482,9 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .read_buffer_result(current.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 13 })
             .into_result()
             .unwrap();
-        drop((dst, buffer));
+        drop(current);
+        wait_transfer(&mut window, &read, "linear readback");
         let mut completion = window.completion().into_result().unwrap();
-        for work in [&first, &second, &read] {
-            check_outcome(work, "linear transfer").unwrap();
-            assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
-        }
         let mut bytes = NcOutputBuffer::new();
         completion.readback(read.as_com_ref(), bytes.output(0, 13)).into_result().unwrap();
         assert_eq!(bytes.as_slice(), &[0, 3, 3, 3, 0, 0, 0, 0, 0, 3, 3, 3, 0]);
@@ -489,10 +512,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 )
                 .into_result()
                 .unwrap();
-            check_outcome(&copy, "bounded self-copy").unwrap();
-            let mut queue = window.completion().into_result().unwrap();
-            assert_eq!(queue.wait(copy.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
-            check_outcome(&window.device().into_result().unwrap().maintain_result().into_result().unwrap(), "retire copy").unwrap();
+            wait_transfer(&mut window, &copy, "bounded self-copy");
         }
     }
     let fence = {

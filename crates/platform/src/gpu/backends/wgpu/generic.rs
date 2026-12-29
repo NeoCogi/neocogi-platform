@@ -896,6 +896,8 @@ impl Executor {
                     remaining.fetch_sub(1, Ordering::Release);
                 });
             }
+            #[cfg(feature = "test-support")]
+            crate::gpu::testing::submitting();
             let submission = core.queue.submit(copies.map(wgpu::CommandEncoder::finish).into_iter().chain(command));
             #[cfg(test)]
             if failure {
@@ -915,6 +917,8 @@ impl Executor {
                 });
                 let mut encoder = core.device.create_command_encoder(&Default::default());
                 encoder.copy_buffer_to_buffer(&source, 0, &target, 0, 4);
+                #[cfg(feature = "test-support")]
+                crate::gpu::testing::submitting();
                 core.queue.submit(Some(encoder.finish()));
             }
             core.queue.on_submitted_work_done(move || {

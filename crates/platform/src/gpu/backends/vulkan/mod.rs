@@ -1938,6 +1938,8 @@ impl VulkanContext {
             // Install native owners before the driver can observe this submission. An error
             // leaves them retained under the terminal acquired-frame state until idle/teardown.
             generic.submitted(fence, std::mem::take(commands), work.capture.take(), work.batch.take());
+            #[cfg(feature = "test-support")]
+            crate::gpu::testing::submitting();
             self.device.queue_submit(self.graphics_queue, &submit_infos, fence)
         };
         #[cfg(test)]

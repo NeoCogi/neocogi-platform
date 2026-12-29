@@ -337,6 +337,29 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
         )
         .unwrap();
         assert_eq!((graphics.materials.len(), graphics.meshes.len()), (3, 4));
+        // The four draws append complete palettes to a single generation.
+        // One palette occupies 4,096 bytes, including identity padding.
+        assert_eq!(graphics.palettes.blocks.len(), 1);
+        let desc = target
+            .window
+            .encoder()
+            .into_result()
+            .unwrap()
+            .buffer_info(graphics.palettes.blocks[0].buffer.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!((desc.memory, desc.byte_len), (GpuMemory::Upload, 4 * 4096));
+        let single = Palettes::new(target.window.encoder().into_result().unwrap(), 1).unwrap();
+        let desc = target
+            .window
+            .encoder()
+            .into_result()
+            .unwrap()
+            .buffer_info(single.blocks[0].buffer.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!((desc.byte_len, desc.byte_len * 3), (4096, 12288));
+        drop(single);
         let pixels = std::array::from_fn(|frame| {
             if frame == 1 {
                 camera.input(UiInput::Scroll(Point { x: 0, y: -160 }));
@@ -516,14 +539,15 @@ fn failed_environment_upload_releases_scene_owners() {
     }
 }
 
-/// Each selected mesh still needs two geometry buffers even if every instance shares one material.
+/// Each selected mesh still holds one geometry registration. Palette pages
+/// are shared and the temporary vertex and page handles expire during setup.
 #[cfg(feature = "test-support")]
 #[test]
 #[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
 fn visible_geometry_still_obeys_the_normal_resource_limit() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
-    let count = RenderBudget::default().resources / 2 + 1;
+    let count = RenderBudget::default().resources + 1;
     let scene = triangle_scene(None, None, |_, document, _| {
         document["nodes"] = serde_json::Value::Array(vec![serde_json::json!({"mesh":0}); count as usize]);
         document["scenes"][0]["nodes"] = serde_json::json!((0..count).collect::<Vec<_>>());

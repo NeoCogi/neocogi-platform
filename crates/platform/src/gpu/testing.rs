@@ -55,6 +55,30 @@ fn trace<E: 'static, T>(key: &'static std::thread::LocalKey<Cell<Option<Vec<E>>>
     (result, key.take().unwrap())
 }
 
+#[cfg(all(feature = "test-support", any(feature = "wgpu", feature = "vulkan"), not(target_arch = "wasm32")))]
+thread_local! {
+    /// The shared trace helper uses zero-sized entries to count calls
+    /// without allocating or borrowing the provider across COM dispatch.
+    static SUBMISSIONS: Cell<Option<Vec<()>>> = const { Cell::new(None) };
+}
+
+/// Count explicit calls to vkQueueSubmit or wgpu Queue::submit on this
+/// thread, including standalone copies and fences. Presentation is separate.
+#[cfg(all(feature = "test-support", any(feature = "wgpu", feature = "vulkan"), not(target_arch = "wasm32")))]
+pub fn count_submissions<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let (result, calls) = trace(&SUBMISSIONS, run);
+    (result, calls.len())
+}
+
+/// Record a queue call even when the driver subsequently reports an error.
+#[cfg(all(feature = "test-support", any(feature = "wgpu", feature = "vulkan"), not(target_arch = "wasm32")))]
+pub(crate) fn submitting() {
+    if let Some(mut calls) = SUBMISSIONS.take() {
+        calls.push(());
+        SUBMISSIONS.set(Some(calls));
+    }
+}
+
 /// Observe successful static vertex allocations, geometry creation and draw captures.
 pub fn trace_vertices<T>(run: impl FnOnce() -> T) -> (T, Vec<VertexEvent>) {
     trace(&VERTICES, run)
@@ -222,7 +246,7 @@ pub(crate) struct RefreshProbe {
     /// Attempted byte spans, including failed uploads.
     pub(crate) attempts: Vec<std::ops::Range<usize>>,
     /// Native contents after the latest successful upload.
-    pub(crate) bytes: [u8; 16],
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// Explicit preparation capability for this virtual driver; no hidden fallback selection.
@@ -351,7 +375,7 @@ impl NativeResources for Backend {
         #[cfg(test)]
         if let Some(probe) = preparation.probe.as_deref_mut() {
             let bytes = _source.bytes.as_slice();
-            assert!(bytes.len() <= probe.bytes.len());
+            probe.bytes.resize(bytes.len(), 0);
             let span = _source.dirty_range();
             probe.attempts.push(span.clone());
             if std::mem::take(&mut probe.fail_next) {

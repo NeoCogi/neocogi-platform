@@ -220,6 +220,14 @@ fn check_garden_stream(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bo
     use neocogi_platform_examples::sdk::gpu::testing::{trace_vertices, VertexEvent::*};
     let (_, mut events) = trace_vertices(|| {
         advance(app, 0.1, false);
+        // Exclude setup. The second light and camera passes share one
+        // native submit, including any uniform staging copies.
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+        {
+            let (_, calls) = neocogi_platform_examples::sdk::gpu::testing::count_submissions(|| advance(app, 0.1, false));
+            assert_eq!(calls, 1, "Garden graphics queue submissions");
+        }
+        #[cfg(not(any(feature = "vulkan", feature = "wgpu")))]
         advance(app, 0.1, false);
     });
     assert!(!app.detail().contains("UNAVAILABLE"), "Garden requires depth comparison sampling");

@@ -60,7 +60,7 @@ impl Drop for Pipeline {
 impl Executor {
     /// Reuse across values and clips. Eviction does not affect prepared work.
     pub(super) fn stencil_pipeline(&mut self, signature: Signature, pass: vk::RenderPass) -> Result<Rc<Pipeline>, String> {
-        if let Some(pipeline) = self.stencil.get(&signature) {
+        if let Some((_, pipeline)) = self.stencil.iter().find(|(key, _)| *key == signature) {
             return Ok(pipeline.clone());
         }
         if !matches!(signature.depth, Some(vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT)) {
@@ -71,7 +71,7 @@ impl Executor {
         }
         self.stencil.try_reserve(1).map_err(|e| e.to_string())?;
         let pipeline = Rc::new(Pipeline::new(&self.core, signature, pass)?);
-        self.stencil.insert(signature, pipeline.clone());
+        self.stencil.push((signature, pipeline.clone()));
         Ok(pipeline)
     }
 }

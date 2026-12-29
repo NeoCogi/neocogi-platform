@@ -271,7 +271,7 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     append(&mut gpu, &mut mesh, &[3, 4, 5]).unwrap();
     assert_eq!(&a.bytes.as_slice()[..6], &[0, 0, 1, 0, 2, 0]);
     let b = snapshot(&mut gpu, &mesh);
-    gpu.tables().writers.seal(b.key);
+    gpu.tables().writers.seal(&b);
     append(&mut gpu, &mut mesh, &[6, 7, 8]).unwrap();
     let c = snapshot(&mut gpu, &mesh);
     append(&mut gpu, &mut mesh, &[9, 10, 11]).unwrap();

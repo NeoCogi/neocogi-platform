@@ -113,7 +113,10 @@ fn creation_propagates_context_loss_during_buffer_deletion() {
 fn deletion_reclaims_another_buffer_released_by_the_provider() {
     let _session = native_session();
     let (mut device, probe, counts) = fixture_with_budget(RenderBudget {
-        live_bytes: 32,
+        // Two 4-byte uploads or one 8-byte upload, three pages each.
+        // Every page reserves both a CPU and a GLES allocation.
+        live_bytes: 24,
+        linear_backing_bytes: 48,
         transfer_bytes: 0,
         feedback_bytes: 0,
         ..Default::default()
@@ -132,7 +135,7 @@ fn deletion_reclaims_another_buffer_released_by_the_provider() {
         .into_result()
         .unwrap();
     assert_eq!(counts.select.remaining.get(), 0);
-    assert_eq!(probe.live_bytes(device.as_com_mut()).unwrap(), 32);
+    assert_eq!(probe.live_bytes(device.as_com_mut()).unwrap(), 24);
 }
 
 /// A never-drawn static buffer owns a native allocation. The texture's

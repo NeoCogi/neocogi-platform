@@ -232,6 +232,7 @@ fn mixed_window(
             gpu_contracts::RenderBudget {
                 resources: 1024,
                 live_bytes: 256 << 20,
+                linear_backing_bytes: 1 << 30,
                 pending_bytes: 8 << 20,
                 frame_draws: 16384,
                 frame_elements: 1 << 26,

@@ -14,61 +14,108 @@ pub(crate) struct Page<B: NativeResources> {
     _owner: ResourceCharge,
 }
 
-/// Sole owner of open bytes. One-way transfer to a captured version on seal
-/// requires a OnceCell because an earlier draw may already reference that version.
-struct Writer<B: NativeResources> {
-    /// References the same epoch as every recorded draw.
-    version: Rc<BufferVersion<B>>,
-    /// Length is the initialized prefix. Capacity was reserved at creation.
-    bytes: UploadBytes,
+/// Open writers and a free list share a vector. Old pages keep a
+/// sealed allocation, so a recycled position cannot refer to them.
+enum Writer<B: NativeResources> {
+    /// Reused before the vector is allowed to grow.
+    Free(Option<usize>),
+    /// Pins the generation while draws may still append to its prefix.
+    Open {
+        /// Immutable identity shared with all recorded ranges.
+        version: Rc<BufferVersion<B>>,
+        /// Fixed capacity allocated with the buffer.
+        bytes: UploadBytes,
+    },
 }
-/// Empty in workloads with immutable resources only.
-pub(crate) struct Writers<B: NativeResources>(HashMap<ContentKey, Writer<B>>);
+/// Only the resource manager can mutate the open bytes. The single
+/// publication cell lets earlier immutable draws observe the final prefix.
+pub(crate) struct Writers<B: NativeResources> {
+    /// One slot per simultaneously open page at the high water mark.
+    slots: Vec<Writer<B>>,
+    /// Head of the singly linked list of reusable positions.
+    free: Option<usize>,
+    /// Skip command traversal when all writers are closed.
+    open: usize,
+}
 impl<B: NativeResources> Writers<B> {
-    /// No heap storage until the first open.
+    /// No allocation until the first open.
     pub(super) fn new() -> Self {
-        Self(HashMap::new())
+        Self { slots: Vec::new(), free: None, open: 0 }
     }
     /// Reserve before modifying a slot or registering an index owner.
     pub(super) fn reserve(&mut self) -> Result<(), NcStatus> {
-        self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)
+        if self.free.is_none() {
+            self.slots.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        }
+        Ok(())
     }
-    /// Move an idle allocation into the writer. The initial private index set
-    /// may already occupy a prefix. Public acquisitions always start empty.
+    /// Move an idle allocation into its writer. A private index generation
+    /// can have a complete first set. Public acquisitions start empty.
     pub(super) fn open(&mut self, storage: &mut LinearStorage<B>, slot: usize, prefix: usize) {
+        let writer = self.free.unwrap_or(self.slots.len());
         let version = &mut storage.slots[slot];
         let value = Rc::get_mut(version).expect("unpublished or idle");
-        let mut bytes = match std::mem::replace(&mut value.bytes, VersionBytes::Page(Default::default())) {
+        let mut bytes = match std::mem::replace(&mut value.bytes, VersionBytes::Page { writer, sealed: Default::default() }) {
             VersionBytes::Upload(bytes) => bytes,
-            VersionBytes::Page(cell) => cell.into_inner().expect("idle pages are sealed"),
+            VersionBytes::Page { sealed, .. } => sealed.into_inner().expect("idle pages are sealed"),
             VersionBytes::Owned(_) => unreachable!("immutable data"),
         };
         bytes.bytes.truncate(prefix);
-        let previous = self.0.insert(value.key, Writer { version: version.clone(), bytes });
-        debug_assert!(previous.is_none());
+        let item = Writer::Open { version: version.clone(), bytes };
+        if let Some(index) = self.free {
+            let Writer::Free(next) = std::mem::replace(&mut self.slots[index], item) else {
+                unreachable!("vacant position")
+            };
+            self.free = next;
+        } else {
+            self.slots.push(item);
+        }
+        self.open += 1;
         storage.current = slot;
     }
-    /// Immutable CPU access includes appends made after the preceding draw.
+    /// An occupied publication cell takes precedence over any later writer
+    /// that reused the same index, including during replay.
+    fn position(version: &BufferVersion<B>) -> Option<usize> {
+        match &version.bytes {
+            VersionBytes::Page { writer, sealed } if sealed.get().is_none() => Some(*writer),
+            _ => None,
+        }
+    }
+    /// CPU reads see the initialized prefix, including later appends.
     pub(crate) fn bytes<'a>(&'a self, version: &'a BufferVersion<B>) -> &'a [u8] {
-        self.0.get(&version.key).map_or_else(|| version.bytes.as_slice(), |w| w.bytes.bytes())
+        let Some(i) = Self::position(version) else { return version.bytes.as_slice() };
+        let Writer::Open { bytes, .. } = &self.slots[i] else {
+            unreachable!("open page")
+        };
+        bytes.bytes()
     }
-    /// One initialized interval, with all earlier intervals frozen in place.
-    pub(super) fn active(&mut self, key: ContentKey) -> Option<&mut Vec<u8>> {
-        self.0.get_mut(&key).map(|w| &mut w.bytes.bytes)
+    /// Expose the single writer only for an open generation.
+    pub(super) fn active(&mut self, version: &BufferVersion<B>) -> Option<&mut Vec<u8>> {
+        let Writer::Open { bytes, .. } = &mut self.slots[Self::position(version)?] else {
+            unreachable!("open page")
+        };
+        Some(&mut bytes.bytes)
     }
-    /// The submission path can skip immutable command traversal.
+    /// No work for immutable or sealed submissions.
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.open == 0
     }
-    /// No allocation or copy. Duplicate seals and immutable snapshots are inert.
-    pub(crate) fn seal(&mut self, key: ContentKey) {
-        let Some(Writer { version, bytes }) = self.0.remove(&key) else { return };
-        let VersionBytes::Page(cell) = &version.bytes else {
-            unreachable!("open slot")
+    /// Move the allocation to the shared generation without copying.
+    /// Duplicate seals are inert and cannot affect a reused position.
+    pub(crate) fn seal(&mut self, value: &BufferVersion<B>) {
+        let Some(i) = Self::position(value) else { return };
+        let Writer::Open { version, bytes } = std::mem::replace(&mut self.slots[i], Writer::Free(self.free)) else {
+            unreachable!("open page")
+        };
+        debug_assert!(std::ptr::eq(value, version.as_ref()));
+        let VersionBytes::Page { sealed, .. } = &version.bytes else {
+            unreachable!("open page")
         };
         let len = bytes.bytes.len();
-        assert!(cell.set(bytes).is_ok(), "a page can be sealed only once");
+        assert!(sealed.set(bytes).is_ok(), "one publication");
         version.dirty.set((len != 0).then_some((0, len)));
+        self.free = Some(i);
+        self.open -= 1;
     }
     /// Validate the entire append before modifying bytes, including any gap.
     pub(crate) fn append(&mut self, page: &Page<B>, data: &[u8]) -> Result<GpuBufferRange, NcStatus> {
@@ -78,7 +125,7 @@ impl<B: NativeResources> Writers<B> {
         if data.is_empty() {
             return Err(NC_E_INVALID_ARG);
         }
-        let bytes = self.active(page.version.key).ok_or(RENDER_E_STATE)?;
+        let bytes = self.active(&page.version).ok_or(RENDER_E_STATE)?;
         let uniform = page.desc.usage.contains(GpuBufferUsage::UNIFORM);
         let offset = bytes
             .len()
@@ -105,7 +152,7 @@ impl<B: NativeResources> Writers<B> {
             initialized: self.bytes(&page.version).len() as u64,
             usage: page.desc.usage,
             memory: page.desc.memory,
-            sealed: !self.0.contains_key(&page.version.key),
+            sealed: Self::position(&page.version).is_none(),
         }
     }
     /// Synchronous reads are limited to CPU-authored pages. GPU results use receipts.

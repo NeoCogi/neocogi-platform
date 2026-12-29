@@ -311,6 +311,8 @@ impl Offscreen {
         }
         let command_buffers = [self.command_buffer];
         let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
+        #[cfg(feature = "test-support")]
+        crate::gpu::testing::submitting();
         // Ownership is installed before submit: even a failed native call cannot release resources
         // whose execution status is uncertain. Failed sessions can retire only after idle or loss.
         // SAFETY: Command recording ended successfully; the reset fence and all referenced

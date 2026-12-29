@@ -103,6 +103,8 @@ impl ReservedFence {
             // An error can leave queue ownership uncertain. Arm the idle
             // fallback before calling Vulkan, including on rejected receipts.
             proof.may_be_in_use = true;
+            #[cfg(feature = "test-support")]
+            crate::gpu::testing::submitting();
             core.device
                 .queue_submit(core.queue, &batches, proof.fence)
                 .and_then(observe)

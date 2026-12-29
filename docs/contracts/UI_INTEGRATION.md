@@ -30,6 +30,21 @@ The separate 0.4 UI contracts cannot consume a 0.5 platform object.
    frame and discard the collected blocks. Otherwise resolve the last
    view, end the frame and return the encoder before submitting the stream.
 
+For changing widget vertices and uniforms, allocate fixed `Upload` buffers
+when the widget is created. Acquire one page per buffer for the attempt.
+Append each complete value and bind its returned range. Include uniform
+alignment gaps in the creation size. Keep a range if two draws need the
+same value. A retained block pins its page even after GPU completion.
+Release obsolete blocks before relying on `maintain_result` for progress.
+
+Only the application calls `create_batch`. Add scene passes and blits
+before the final `add_window_pass` containing the ordered UI layers.
+For a sampled offscreen output, pass its returned operation index,
+attachment point and attachment to `bind_pass_texture`. Keep the window
+operation index for result lookups. Retain the report before inspecting
+`accepted()`. Re-record on a pre-issue size retry. Drain accepted work
+even if a layer disappears or an immediate operation reports an error.
+
 The [generated consumer](../../tests/typed-buffers/schemas/tests/typed_buffer.ncidl)
 and [native test](../../tests/typed-buffers/src/tests/compositor.rs) exercise
 this boundary independently of the UI checkout. A compositor prepares an

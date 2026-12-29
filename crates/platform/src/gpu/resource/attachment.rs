@@ -37,6 +37,8 @@ pub(crate) struct Plane<I> {
     pub(crate) stored: crate::gpu::blit::Aspects,
     /// Queued work and old exports can pin at most three physical versions.
     slots: [Weak<I>; 3],
+    /// Scratch count for admission, reset when staging each new batch.
+    pub(crate) planned: u8,
 }
 
 /// Canonical payload shared by all exports of a complete multi-plane revision.
@@ -107,6 +109,7 @@ impl<B: NativeResources> Contents<B> {
                     image: None,
                     stored: Default::default(),
                     slots: Default::default(),
+                    planned: 0,
                 });
             }
         }
@@ -391,12 +394,8 @@ pub(crate) struct Writes<'a, B: NativeResources> {
 impl<B: NativeResources> Table<Attachment, Contents<B>> {
     /// Live private references keep the address reserved independently of public handles.
     pub(crate) fn contents(&self, id: &Attachment) -> Result<&Contents<B>, NcStatus> {
-        let ptr = Rc::as_ptr(&id.0);
-        self.entries
-            .get(&(ptr as usize))
-            .filter(|(m, _)| m.as_ptr() == ptr)
-            .map(|(_, v)| v)
-            .ok_or(RENDER_E_OWNER)
+        let i = self.index.lookup(Rc::as_ptr(&id.0) as usize)?;
+        Ok(&self.entries[i])
     }
     /// Resolve one plane without changing the lifetime of the other planes.
     pub(crate) fn image(&self, selection: &Selection) -> Result<Option<Rc<B::Image>>, NcStatus> {
@@ -428,16 +427,20 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
         if let Some(depth) = &target.depth {
             keys[4] = Rc::as_ptr(&depth.storage.0) as usize;
         }
-        let [a, b, c, d, entry] = self.entries.get_disjoint_mut(keys.each_ref());
+        // One-element slices borrow each selected position once. Empty
+        // slices at the end denote holes and cannot overlap a selection.
+        let end = self.entries.len();
+        let spans = keys.map(|key| self.index.positions.get(&key).map_or(end..end, |&i| i..i + 1));
+        let [a, b, c, d, entry] = self.entries.get_disjoint_mut(spans).map_err(|_| RENDER_E_OWNER)?;
         let mut colors = [None, None, None, None];
         for (i, entry) in [a, b, c, d].into_iter().enumerate() {
             if keys[i] != i {
-                let (_, contents) = entry.filter(|(m, _)| m.as_ptr() as usize == keys[i]).ok_or(RENDER_E_OWNER)?;
+                let contents = entry.first_mut().ok_or(RENDER_E_OWNER)?;
                 colors[i] = Some(contents.write(planes[i])?);
             }
         }
         let depth = if let Some(selection) = &target.depth {
-            let (_, contents) = entry.filter(|(m, _)| m.as_ptr() as usize == keys[4]).ok_or(RENDER_E_OWNER)?;
+            let contents = entry.first_mut().ok_or(RENDER_E_OWNER)?;
             Some(contents.write([Some(selection.plane), None, None, None])?)
         } else {
             None
@@ -447,12 +450,8 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
 
     /// Only the device can advance a head after resolving the exact same generation.
     pub(crate) fn contents_mut(&mut self, id: &Attachment) -> Result<&mut Contents<B>, NcStatus> {
-        let ptr = Rc::as_ptr(&id.0);
-        self.entries
-            .get_mut(&(ptr as usize))
-            .filter(|(m, _)| m.as_ptr() == ptr)
-            .map(|(_, v)| v)
-            .ok_or(RENDER_E_OWNER)
+        let i = self.index.lookup(Rc::as_ptr(&id.0) as usize)?;
+        Ok(&mut self.entries[i])
     }
 }
 
@@ -477,7 +476,7 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
     ) -> Result<(), NcStatus> {
         for selected in target.colors.iter().flatten().chain(&target.depth) {
             let key = Rc::as_ptr(&selected.storage.0) as usize;
-            if self.entries.contains_key(&key) {
+            if self.index.positions.contains_key(&key) {
                 continue;
             }
             let old = actual.contents(&selected.storage)?;
@@ -492,6 +491,7 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
                 image: p.image.clone(),
                 stored: p.stored,
                 slots: p.slots.clone(),
+                planned: u8::from(p.image.is_some()),
             }));
             self.install(
                 key,
@@ -509,8 +509,8 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
     /// An issued failure keeps every private allocation occupied through
     /// retirement without changing the committed revision or readable pixels.
     pub(crate) fn retain_slots(self, actual: &mut Self) {
-        for (key, (_, head)) in self.entries {
-            let old = &mut actual.entries.get_mut(&key).expect("retained selection").1;
+        for ((key, _), head) in self.index.keys.into_iter().zip(self.entries) {
+            let old = &mut actual.entries[actual.index.positions[&key]];
             for (committed, planned) in old.planes.iter_mut().zip(head.planes) {
                 committed.slots = planned.slots;
             }
@@ -519,8 +519,8 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
     /// No callbacks, allocations or new lookups of public handles are
     /// permitted here. The batch retains every registered storage identity.
     pub(crate) fn publish(self, actual: &mut Self) {
-        for (key, (_, head)) in self.entries {
-            actual.entries.get_mut(&key).expect("retained selection").1 = head;
+        for ((key, _), head) in self.index.keys.into_iter().zip(self.entries) {
+            actual.entries[actual.index.positions[&key]] = head;
         }
     }
 }
@@ -557,6 +557,9 @@ mod tests {
         planned
             .stage(&actual, &target, &Account::new(RenderBudget::default()).unwrap(), &mut Vec::new())
             .unwrap();
+        // Staged heads share the original table's registrations. An
+        // explicit sweep must leave this live target in place.
+        planned.collect();
         let mut retained = Vec::new();
         for i in 1..=2 {
             let image = Image::ordinary(core.clone(), size, i);

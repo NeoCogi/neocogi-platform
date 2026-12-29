@@ -393,8 +393,8 @@ fn invalid_node_transforms_are_owned_file_errors() {
     let rotation = [0., 0., 1e20_f32, 1e20];
     let write = |q: [f32; 4]| {
         triangle_asset::write_triangle(root, None, None, |_, json, bytes| {
-            for (out, value) in bytes[..36].chunks_exact_mut(4).zip([0., 0., 0., 1., 0., 0., 0., 1., 0.]) {
-                out.copy_from_slice(&f32::to_le_bytes(value));
+            for (out, value) in bytes[..36].as_chunks_mut::<4>().0.iter_mut().zip([0., 0., 0., 1., 0., 0., 0., 1., 0.]) {
+                *out = f32::to_le_bytes(value);
             }
             json["accessors"][0]["min"] = serde_json::json!([0, 0, 0]);
             json["nodes"][0]["rotation"] = serde_json::json!(q);

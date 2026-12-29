@@ -346,6 +346,122 @@ fn vertex_pipeline(device: &mut Fixture, surface: &ComArc<IRenderSurfaceAbi>) ->
     )
 }
 
+/// Measure the actual ranges retained by one hundred draws, then ask
+/// the backend for each one twice. Only one prefix refresh may occur.
+#[test]
+fn hundred_draws_share_one_refresh_and_replay_without_uploading() {
+    use crate::gpu::testing::{Preparation, RefreshProbe};
+    use neocogi_com_sdk::ComOption;
+    let mut gpu = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let core = gpu.core();
+    let surface = gpu.framebuffer().unwrap();
+    let stage = GpuShaderStage::Vertex;
+    let pipeline = make_pipeline(
+        &mut gpu,
+        &surface,
+        r#"(module
+        (struct Transform (a vec4) (b vec4) (c vec4) (d vec4))
+        (uniform transform Transform vertex 0)
+        (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+          (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+          (return (+ (vec4 (index p i) 0.0 1.0) (. transform a))))
+        (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#,
+        vec![],
+        vec![],
+        vec![GpuShaderBinding {
+            stage,
+            slot: 0,
+            kind: GpuBindingKind::Uniform(64),
+        }],
+    );
+    const LEN: u64 = 25_408;
+    let mut upload = gpu
+        .create_buffer(
+            GpuBufferDesc {
+                byte_len: LEN,
+                usage: GpuBufferUsage::UNIFORM,
+                memory: GpuMemory::Upload,
+            },
+            ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(gpu.linear_backing_bytes().unwrap(), LEN * 3 * if cfg!(feature = "wgpu") { 3 } else { 2 });
+
+    // The CPU fixture creates native storage lazily. Prime one slot and
+    // keep the two others pinned so this test exercises a resident slot.
+    let mut acquire = || gpu.acquire_upload_page(upload.as_com_mut()).into_result().unwrap();
+    let mut prior = acquire();
+    let _second = acquire();
+    let _third = acquire();
+    gpu.append_buffer(prior.as_com_mut(), NcCopyFromBufferOffset::new(0, &[255; 64]))
+        .into_result()
+        .unwrap();
+    gpu.seal_upload_page(prior.as_com_mut()).into_result().unwrap();
+    let native = gpu.page_snapshot(prior.as_com_ref()).unwrap().native(&mut Preparation::new(&core)).unwrap();
+    drop((prior, native));
+    let allocations = core.created();
+    let mut page = gpu.acquire_upload_page(upload.as_com_mut()).into_result().unwrap();
+    // The CPU fence returns Pending exactly once. Recording must leave
+    // that first poll for the caller, even across a hundred appends.
+    let fence = gpu.completion().fence_result().into_result().unwrap();
+    let retirements = gpu.retirements();
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let mut peak = 0;
+    for i in 0..100u8 {
+        let range = gpu
+            .append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[i; 64]))
+            .into_result()
+            .unwrap();
+        assert_eq!((range.offset, range.byte_len), (u64::from(i) * 256, 64));
+        gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, page.as_com_ref(), range)
+            .into_result()
+            .unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        peak = peak.max(gpu.recording_usage().unwrap().0);
+    }
+    assert_eq!(
+        gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0; 64]))
+            .into_result()
+            .err(),
+        Some(NC_E_OUT_OF_RANGE)
+    );
+    assert_eq!(gpu.retirements(), retirements);
+    assert_eq!(gpu.completion().poll(fence.as_com_ref()).into_result(), Ok(GpuCompletion::Pending));
+    assert_eq!(gpu.completion().poll(fence.as_com_ref()).into_result(), Ok(GpuCompletion::Complete));
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    gpu.seal_upload_page(page.as_com_mut()).into_result().unwrap();
+    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    drop((page, upload, owner));
+    let mut probe = RefreshProbe {
+        bytes: vec![255; LEN as usize],
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let mut count = 0;
+        for command in &block.commands {
+            if let Command::Draw(draw) = command {
+                let data = &draw.uniforms[0].data;
+                assert_eq!(data.offset() as usize, count * 256);
+                let _ = data.buffer.native(&mut Preparation::with_probe(&core, &mut probe)).unwrap();
+                assert_eq!(&probe.bytes[count * 256..count * 256 + 64], &[count as u8; 64]);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 100);
+        assert_eq!(core.created(), allocations);
+        assert_eq!(probe.attempts.as_slice(), std::slice::from_ref(&(0..LEN as usize)));
+    }
+    assert!(probe.bytes[64..256].iter().all(|b| *b == 0));
+    eprintln!("100 draws, peak pending recording bytes {peak}");
+}
+
 /// Multiple initialized ranges can share one generation through replay.
 #[test]
 fn same_frame_uniform_draws_capture_only_the_requested_revisions() {

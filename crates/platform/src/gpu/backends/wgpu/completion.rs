@@ -54,7 +54,13 @@ impl CompletionFence {
     }
     /// A failed submit can also consume pending uploads. Invalidate the physical owner.
     pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
-        let index = core.scoped(|| Ok(core.queue.submit([]))).inspect_err(|_| core.fail_submission())?;
+        let index = core
+            .scoped(|| {
+                #[cfg(feature = "test-support")]
+                crate::gpu::testing::submitting();
+                Ok(core.queue.submit([]))
+            })
+            .inspect_err(|_| core.fail_submission())?;
         Ok(Self { core, index, pixels: None })
     }
     /// Start mapping only after the executor has registered both native
@@ -71,7 +77,13 @@ impl CompletionFence {
             staging.record(&mut encoder, &image._texture);
             Ok(encoder.finish())
         })?;
-        let index = core.scoped(|| Ok(core.queue.submit([command]))).inspect_err(|_| core.fail_submission())?;
+        let index = core
+            .scoped(|| {
+                #[cfg(feature = "test-support")]
+                crate::gpu::testing::submitting();
+                Ok(core.queue.submit([command]))
+            })
+            .inspect_err(|_| core.fail_submission())?;
         Ok(staging.map(core, index))
     }
 }

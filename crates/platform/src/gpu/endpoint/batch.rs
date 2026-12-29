@@ -119,7 +119,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // Only a complete read transfers ownership out of the guard.
         let blocks = guard.take();
         if window {
-            check_window_extent(info.size, self.synchronize()?, "stale batch window after stream")?;
+            check_window_extent(info.size, self.synchronize()?, "window drawable size changed during frame preparation")?;
         }
         Ok(blocks)
     }
@@ -422,8 +422,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let mut passes = ChargedList::new(&account, entries.len() + 1)?;
             let mut totals = FrameCounters::default();
             let mut queries = 0usize;
-            let mut counts = std::collections::HashMap::new();
-            counts.try_reserve(entries.len() * 5).map_err(|_| NC_E_OUT_OF_MEMORY)?;
             let mut window = None;
             for entry in &entries {
                 let (surface, point) = match &entry.op {
@@ -471,10 +469,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     {
                         continue;
                     }
-                    let storage = heads.contents(&plane.storage)?;
-                    let n = counts.entry((storage.key.storage, plane.plane)).or_insert(0usize);
-                    *n += 1;
-                    if *n + usize::from(storage.planes[plane.plane].image.is_some()) > 3 {
+                    let p = &mut heads.contents_mut(&plane.storage)?.planes[plane.plane];
+                    p.planned += 1;
+                    if p.planned > 3 {
                         return Err(NC_E_OUT_OF_RANGE.into());
                     }
                 }

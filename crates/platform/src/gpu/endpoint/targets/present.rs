@@ -68,8 +68,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Compile once per device and output format using the profiled writer. A failed
     /// initialization drops all temporary handles and their private charges.
     pub(in crate::gpu::endpoint) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
-        let key = output.map(|format| format.0);
-        if let Some(resources) = self.resources.blits.get(&key) {
+        if let Some(resources) = self.resources.blits.iter().find(|r| r.output == output) {
             return Ok(resources.clone());
         }
         self.resources.blits.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -129,8 +128,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             .into_result()
         };
         let samplers = [sampler(GpuFilter::Nearest)?, sampler(GpuFilter::Linear)?];
-        let cache = Rc::new(BlitResources { target, pipeline, samplers });
-        self.resources.blits.insert(key, cache.clone());
+        let cache = Rc::new(BlitResources { output, target, pipeline, samplers });
+        self.resources.blits.push(cache.clone());
         Ok(cache)
     }
 

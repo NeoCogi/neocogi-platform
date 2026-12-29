@@ -80,18 +80,38 @@ readback in `unsubmitted_target_variants_release_the_source_and_all_charges`
 on GLES, `independent_texture_frames_preserve_pixels_and_native_surface_configuration`
 on Vulkan and wgpu, and `cargo xtask test-browser` on WebGL 2.
 
-Each column of the 8×8 target holds one draw. The three dynamic draws
-must be red, yellow and cyan after overlapping edits. A final CPU write
-with all three snapshots retained must leave those columns unchanged.
-Streamed replacements produce magenta, green with zero alpha, then blue.
-An attempt to create a fourth live version must return `RENDER_E_BUSY`.
-The next draw must still be blue. A static buffer must stay magenta after a denied
-write. The test checks all four channels on every row.
+Each column of the 8×8 target holds one draw. Six 16-byte values on
+one upload page produce red, yellow, cyan, magenta, transparent green
+and blue. A further append exceeds capacity. The seventh draw still
+uses the previous blue range. A rejected append to a device page
+leaves its original magenta visible in column eight. The test checks
+all four channels on every row.
 
-The recorder tests also check mapped vertex bytes before and after commit,
-cancellation, fixed capacity and slot reuse after releasing the block.
-A separate device copy test verifies that an active frame rejects the copy
-and that retrying it after `end_frame` advances the destination exactly once.
+The recorder's `hundred_draws_share_one_refresh_and_replay_without_uploading`
+checks 100 distinct 64-byte values with 256-byte offsets. Its resident test
+allocation receives one 25,408-byte prefix and zero refreshes on the second
+traversal. A pending CPU fence still returns its initial pending result
+after recording all 100 draws, with no driver retirements. The viewer
+appends one entire 4,096-byte skin palette per draw,
+sharing a page between meshes. The allocation test checks both a single
+palette (12,288 logical bytes over three pages) and four in the same frame.
+
+The [Gallery integration test](../../examples/native/tests/gallery.rs)
+rejects six consecutive windows in each multipass scene. No render
+operation is accepted for those attempts. Print retains its two
+successful setup reports on the first rejection only. The same test
+delays completion across navigation, checks that a failed constructor
+and a failed acceptance query still drain, preserves a capture across
+selection, and checks first-error retention and bounded native waits.
+The failure probes change application observations around real work.
+Backend tests separately inject driver errors.
+
+On Vulkan and wgpu the test counts explicit queue submissions on the
+calling thread during a second ordinary Garden frame, after setup. It
+requires one call for the light and camera passes together, including
+any buffer copies, and excludes presentation. This probe requires
+`test-support`. GLES and WebGL 2 order calls in one context and expose
+no corresponding native queue count.
 
 ## Unified Vulkan provider
 

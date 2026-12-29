@@ -418,7 +418,7 @@ impl<B: NativeResources> TestDevice<B> {
     pub fn page_snapshot(&mut self, handle: ComRef<'_, IGpuBufferPageAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let resources = &mut self.local()?.resources;
         let value = resources.pages.get(handle)?.version.clone();
-        resources.writers.seal(value.key);
+        resources.writers.seal(&value);
         Ok(value)
     }
     /// Inspect a fixed device destination.

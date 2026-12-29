@@ -487,7 +487,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             if page.desc.memory != GpuMemory::Upload {
                 return Err(RENDER_E_PERMISSION);
             }
-            self.resources.writers.seal(page.version.key);
+            self.resources.writers.seal(&page.version);
             Ok(())
         })
     }

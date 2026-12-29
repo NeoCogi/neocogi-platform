@@ -34,7 +34,7 @@ impl VersionBytes {
     fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
         match self {
             Self::Upload(data) => Ok(data.bytes_mut()),
-            Self::Owned(_) | Self::Page(_) => Err(RENDER_E_PERMISSION),
+            Self::Owned(_) | Self::Page { .. } => Err(RENDER_E_PERMISSION),
         }
     }
 }

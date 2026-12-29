@@ -1414,7 +1414,7 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
     /// Descriptor capacity follows the same final-owner and completion boundary as buffers.
     pools: DescriptorPools,
     /// Bounded compatible passes for partial stencil replacement.
-    stencil: std::collections::HashMap<Signature, Rc<stencil::Pipeline>>,
+    stencil: Vec<(Signature, Rc<stencil::Pipeline>)>,
     /// Usually empty because initialization waits before returning; errors retain uncertain use.
     transfers: Vec<Transfer>,
     /// A native submit/wait failure is not a panel-local recoverable recording error.
@@ -2053,6 +2053,8 @@ impl Executor {
             _receipt: receipt,
             _capacity: Vec::new(),
         });
+        #[cfg(feature = "test-support")]
+        crate::gpu::testing::submitting();
         // The aggregate is installed before submission: neither an error nor a failed wait can
         // release queued source/destination objects while native completion remains uncertain.
         // SAFETY: Transfer owns the recorded command, fence, staging and destination

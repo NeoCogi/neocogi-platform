@@ -722,7 +722,7 @@ impl NativeDevice {
 
     /// A rejected first blit must leave the private account unallocated.
     pub(crate) fn has_window_blit_resources(&self) -> bool {
-        self.resources.blits.contains_key(&None)
+        self.resources.blits.iter().any(|r| r.output.is_none())
     }
 
     /// Exercise cleanup of already allocated staging without issuing work.

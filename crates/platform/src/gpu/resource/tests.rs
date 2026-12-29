@@ -279,10 +279,10 @@ impl<T> Table<IGpuBufferPageAbi, T> {
     /// Only its public table key changes. The recorder's weak generation stays intact.
     pub(crate) fn reuse_address(&mut self, expired: usize, replacement: ComRef<'_, IGpuBufferPageAbi>) {
         let address = replacement.as_raw().object as usize;
-        let (marker, value) = self.entries.remove(&address).unwrap();
-        assert_ne!(marker.strong_count(), 0);
-        assert!(!self.entries.contains_key(&expired));
-        self.install(expired, marker, value);
+        let i = self.index.positions.remove(&address).unwrap();
+        assert_ne!(self.index.keys[i].1.strong_count(), 0);
+        assert!(self.index.positions.insert(expired, i).is_none());
+        self.index.keys[i].0 = expired;
         assert!(self.contains(expired));
     }
 }
@@ -1526,6 +1526,45 @@ fn pipeline_preserves_descriptor_failure_after_surface_release() {
         .unwrap_err();
     assert_eq!(err, NC_E_INVALID_ARG);
     assert_eq!(account.live_bytes(), before);
+}
+
+/// Removing a middle slot moves the tail. Its earlier binding must
+/// continue to name the same value. Reusing a dead address must not give
+/// the old generation access to the new payload.
+#[test]
+fn dense_registration_movement_preserves_weak_generation_identity() {
+    let mut table = Table::<IGpuBufferAbi, u32>::default();
+    let mut install = |id, value| {
+        table.reserve().unwrap();
+        let marker = table.registration();
+        table.install(id, Rc::downgrade(&marker), value);
+        let key = Binding {
+            object: id,
+            lifetime: Rc::downgrade(&marker),
+            interface: std::marker::PhantomData,
+        };
+        (marker, key)
+    };
+    let (_first, a) = install(7, 1);
+    let (middle, b) = install(8, 2);
+    let (tail, c) = install(9, 3);
+    drop(middle);
+    table.collect();
+    assert_eq!(table.resolve(&a), Ok(&1));
+    assert_eq!(table.resolve(&b), Err(NC_E_DROPPED));
+    assert_eq!(table.resolve(&c), Ok(&3));
+    drop(tail);
+    // A matching tail address alone cannot resurrect its expired owner.
+    assert_eq!(table.index.lookup(9), Err(RENDER_E_OWNER));
+    assert_eq!(table.resolve(&c), Err(NC_E_DROPPED));
+    table.reserve().unwrap();
+    let replacement = table.registration();
+    table.install(9, Rc::downgrade(&replacement), 4);
+    assert_eq!(table.resolve(&c), Err(NC_E_DROPPED));
+    assert_eq!(table.entries[table.index.lookup(9).unwrap()], 4);
+    drop(replacement);
+    table.collect();
+    assert_eq!(table.entries, [1]);
 }
 
 /// Exercise all paths through collection. An old drop can precede, follow

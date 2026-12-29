@@ -115,29 +115,114 @@ impl<I> Binding<I> {
     }
 }
 
-/// A typed table of private values. All mutation requires the device borrow.
+/// Every table has the same address lookup and weak generation checks.
+/// The index never owns or erases a payload. Positions are private and
+/// only valid during the current borrow of the table.
+#[derive(Default)]
+struct Registrations {
+    /// Private address to dense position. No foreign callbacks on lookup.
+    positions: HashMap<usize, usize>,
+    /// Reverse mapping and lifetime of the handle at each position.
+    keys: Vec<(usize, Weak<Registration>)>,
+    /// The index owns one reference, each live handle one more.
+    live: Rc<()>,
+}
+impl Registrations {
+    /// Reserve both directions before publishing a value.
+    fn reserve(&mut self, n: usize) -> Result<(), NcStatus> {
+        self.positions.try_reserve(n).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.keys.try_reserve(n).map_err(|_| NC_E_OUT_OF_MEMORY)
+    }
+    /// Replacement in place is possible if the allocator has already
+    /// reused an expired address. Old bindings still hold the old marker.
+    fn install(&mut self, address: usize, marker: Weak<Registration>) -> usize {
+        let position = *self.positions.entry(address).or_insert(self.keys.len());
+        if position == self.keys.len() {
+            self.keys.push((address, marker));
+        } else {
+            debug_assert_eq!(self.keys[position].1.strong_count(), 0);
+            self.keys[position].1 = marker;
+        }
+        position
+    }
+    /// Authenticating a direct handle requires a live local registration.
+    fn lookup(&self, address: usize) -> Result<usize, NcStatus> {
+        // Consecutive appends and draws often use the most recently registered
+        // page or view. Check the dense tail before hashing its address. A
+        // swap removal can change the tail, so both paths use the current
+        // key table and the same liveness and generation checks.
+        let i = match self.keys.last() {
+            Some((last, _)) if *last == address => self.keys.len() - 1,
+            _ => *self.positions.get(&address).ok_or(RENDER_E_OWNER)?,
+        };
+        if self.keys[i].1.strong_count() == 0 {
+            return Err(RENDER_E_OWNER);
+        }
+        Ok(i)
+    }
+    /// A saved binding also requires the exact generation.
+    fn resolve(&self, address: usize, lifetime: &Weak<Registration>) -> Result<usize, NcStatus> {
+        let i = self.lookup(address).map_err(|_| NC_E_DROPPED)?;
+        if !Weak::ptr_eq(&self.keys[i].1, lifetime) {
+            return Err(NC_E_DROPPED);
+        }
+        Ok(i)
+    }
+    /// The counter skips all scans until the last owner of some entry drops.
+    fn has_dropped(&self) -> bool {
+        self.keys.len() + 1 > Rc::strong_count(&self.live)
+    }
+    /// Remove a dead key and return the exact index to swap-remove in
+    /// the typed vector. New temporary objects are normally at the tail.
+    /// A destructor can release a handle we already examined. Wrap around
+    /// only if the count still indicates another dead registration.
+    fn take_dead(&mut self, cursor: &mut usize) -> Option<usize> {
+        if !self.has_dropped() {
+            return None;
+        }
+        // Staged attachment tables borrow registrations minted by the
+        // committed table. The counter is only a hint there, so even a
+        // full all-live scan must terminate.
+        for _ in 0..self.keys.len() {
+            if *cursor == 0 {
+                *cursor = self.keys.len();
+            }
+            *cursor -= 1;
+            if self.keys[*cursor].1.strong_count() != 0 {
+                continue;
+            }
+            let (address, _) = self.keys.swap_remove(*cursor);
+            self.positions.remove(&address);
+            if let Some((moved, _)) = self.keys.get(*cursor) {
+                *self.positions.get_mut(moved).expect("registered tail") = *cursor;
+            }
+            return Some(*cursor);
+        }
+        None
+    }
+}
+
+/// Private values remain in a contiguous, statically typed allocation.
+/// Entries and keys always use the same order. All mutation requires the
+/// device borrow and no client code runs between their paired mutations.
 pub(crate) struct Table<I, T> {
-    /// Values are released on collection or when the device dies.
-    entries: HashMap<usize, (Weak<Registration>, T)>,
-    /// Try the most recent address first when callers repeatedly replace a
-    /// temporary resource. This hint never determines identity or liveness.
-    recent: Option<usize>,
-    /// Unit tests can force try_reserve to fail without exhausting memory.
+    /// Shared lookup implementation for every resource kind.
+    index: Registrations,
+    /// Values released on collection or when the device dies.
+    entries: Vec<T>,
+    /// Test admission failure before any registration is visible.
     #[cfg(test)]
     pub(crate) fail_next_reservation: bool,
-    /// The table owns one reference, each live handle one more.
-    live: Rc<()>,
-    /// Distinguish interface registrations from private storage keys.
+    /// Distinguish COM registrations from private storage keys.
     interface: std::marker::PhantomData<fn() -> I>,
 }
 impl<I, T> Default for Table<I, T> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            recent: None,
+            index: Registrations::default(),
+            entries: Vec::new(),
             #[cfg(test)]
             fail_next_reservation: false,
-            live: Rc::new(()),
             interface: std::marker::PhantomData,
         }
     }
@@ -145,28 +230,44 @@ impl<I, T> Default for Table<I, T> {
 impl<I, T> Table<I, T> {
     /// Mint one distinct generation. No public handle exposes this marker.
     pub(crate) fn registration(&self) -> Rc<Registration> {
-        Rc::new(Registration { _live: self.live.clone() })
+        Rc::new(Registration { _live: self.index.live.clone() })
     }
     /// Reserve before installing either half of a two-table registration.
     fn reserve(&mut self) -> Result<(), NcStatus> {
-        let additional = 1;
         #[cfg(test)]
-        let additional = if std::mem::take(&mut self.fail_next_reservation) {
-            usize::MAX
-        } else {
-            additional
-        };
-        self.entries.try_reserve(additional).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        Ok(())
+        if std::mem::take(&mut self.fail_next_reservation) {
+            return Err(NC_E_OUT_OF_MEMORY);
+        }
+        self.index.reserve(1)?;
+        self.entries.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)
     }
-    /// Install a unique key after reservation. No callback may intervene.
+    /// Install after reservation without a fallible step or client call.
     fn install(&mut self, object: usize, marker: Weak<Registration>, value: T) {
-        self.entries.insert(object, (marker, value));
-        self.recent = Some(object);
+        let i = self.index.install(object, marker);
+        if i == self.entries.len() {
+            self.entries.push(value)
+        } else {
+            self.entries[i] = value
+        }
+    }
+    /// A clean table skips both the index scan and any payload access.
+    fn has_dropped(&self) -> bool {
+        self.index.has_dropped()
+    }
+    /// Remove dead registrations before charging more resources.
+    pub(crate) fn collect(&mut self) {
+        self.collect_with(|_| ());
+    }
+    /// Notify dependent caches only after index and values agree.
+    fn collect_with(&mut self, mut removed: impl FnMut(&T)) {
+        let mut cursor = self.entries.len();
+        while let Some(i) = self.index.take_dead(&mut cursor) {
+            removed(&self.entries.swap_remove(i));
+        }
     }
 }
 impl<I: ComInterface, T> Table<I, T> {
-    /// Register only an object this device just constructed. A failure drops the provisional value.
+    /// Only locally constructed handles are registered.
     pub(crate) fn insert(&mut self, handle: ComRef<'_, I>, marker: Weak<Registration>, value: T) -> Result<Binding<I>, NcStatus> {
         let object = handle.as_raw().object as usize;
         self.reserve()?;
@@ -177,93 +278,36 @@ impl<I: ComInterface, T> Table<I, T> {
             interface: std::marker::PhantomData,
         })
     }
-    /// Direct arguments must be live objects created locally. Do not invoke foreign methods.
+    /// Direct arguments must be live local objects.
     pub(crate) fn get(&self, handle: ComRef<'_, I>) -> Result<&T, NcStatus> {
-        self.entries
-            .get(&(handle.as_raw().object as usize))
-            .filter(|(m, _)| m.strong_count() != 0)
-            .map(|(_, v)| v)
-            .ok_or(RENDER_E_OWNER)
+        Ok(&self.entries[self.index.lookup(handle.as_raw().object as usize)?])
     }
     /// Borrow storage only after the last provider or destructor callback.
     pub(crate) fn get_mut(&mut self, handle: ComRef<'_, I>) -> Result<&mut T, NcStatus> {
-        self.entries
-            .get_mut(&(handle.as_raw().object as usize))
-            .filter(|(m, _)| m.strong_count() != 0)
-            .map(|(_, v)| v)
-            .ok_or(RENDER_E_OWNER)
+        Ok(&mut self.entries[self.index.lookup(handle.as_raw().object as usize)?])
     }
     /// Save a weak typed reference across calls.
     pub(crate) fn binding(&self, handle: ComRef<'_, I>) -> Result<Binding<I>, NcStatus> {
         let object = handle.as_raw().object as usize;
-        let (marker, _) = self.entries.get(&object).filter(|(m, _)| m.strong_count() != 0).ok_or(RENDER_E_OWNER)?;
+        let i = self.index.lookup(object)?;
         Ok(Binding {
             object,
-            lifetime: marker.clone(),
+            lifetime: self.index.keys[i].1.clone(),
             interface: std::marker::PhantomData,
         })
     }
-    /// Resolve an earlier binding again at draw time.
+    /// Recheck the generation at draw time.
     pub(crate) fn resolve(&self, key: &Binding<I>) -> Result<&T, NcStatus> {
-        self.entries
-            .get(&key.object)
-            .filter(|(m, _)| key.live() && Weak::ptr_eq(m, &key.lifetime))
-            .map(|(_, v)| v)
-            .ok_or(NC_E_DROPPED)
+        Ok(&self.entries[self.index.resolve(key.object, &key.lifetime)?])
     }
-    /// Resolve an exclusive table entry from exactly the weak generation
-    /// authenticated at bind time, including after object address reuse.
+    /// Resolve the original binding after possible movement or address reuse.
     pub(crate) fn resolve_mut(&mut self, key: &Binding<I>) -> Result<&mut T, NcStatus> {
-        self.entries
-            .get_mut(&key.object)
-            .filter(|(m, _)| key.live() && Weak::ptr_eq(m, &key.lifetime))
-            .map(|(_, v)| v)
-            .ok_or(NC_E_DROPPED)
+        Ok(&mut self.entries[self.index.resolve(key.object, &key.lifetime)?])
     }
-    /// Test observation uses the same lifetime rule as a direct handle lookup.
+    /// Check a live registration using the same rule as direct lookup.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn contains(&self, key: usize) -> bool {
-        self.entries.get(&key).is_some_and(|(m, _)| m.strong_count() > 0)
-    }
-}
-impl<I, T> Table<I, T> {
-    /// One marker belongs to the table and one to each live generation.
-    /// This check never walks the allocation or calls a destructor.
-    fn has_dropped(&self) -> bool {
-        self.entries.len() + 1 > Rc::strong_count(&self.live)
-    }
-
-    /// Remove dead registrations before charging more resources.
-    pub(crate) fn collect(&mut self) {
-        self.collect_with(|_| ());
-    }
-
-    /// Release dependent cache entries when a logical registration expires.
-    /// The hook only observes the removed local value, never foreign code.
-    fn collect_with(&mut self, mut removed: impl FnMut(&T)) {
-        // Clean tables take constant time, including during bulk creation.
-        // Dropping an allocation can in turn release another public handle.
-        if !self.has_dropped() {
-            return;
-        }
-        // Scanning capacity on every temporary release is costly after a
-        // large batch. Only a dead generation is eligible for removal.
-        if let Some(object) = self.recent.take()
-            && let std::collections::hash_map::Entry::Occupied(entry) = self.entries.entry(object)
-            && entry.get().0.strong_count() == 0
-        {
-            removed(&entry.remove().1);
-        }
-        while self.has_dropped() {
-            self.entries.retain(|_, (m, value)| {
-                if m.strong_count() == 0 {
-                    removed(value);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        self.index.lookup(key).is_ok()
     }
 }
 
@@ -283,7 +327,7 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     last_storage: u64,
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
-    pub(crate) blits: HashMap<Option<u8>, Rc<BlitResources<B>>>,
+    pub(crate) blits: Vec<Rc<BlitResources<B>>>,
     /// Bounded converted streams identified by immutable pipeline and source revision.
     converted: Vec<fetch::Converted<B>>,
     /// Public registrations may expire while captures still hold a page.
@@ -402,7 +446,7 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn new() -> Self {
         Self {
             last_storage: 0,
-            blits: HashMap::new(),
+            blits: Vec::new(),
             converted: Vec::new(),
             buffers: Table::default(),
             gpu_textures: Table::default(),
@@ -472,11 +516,11 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Release both kinds of logical owner before looking for orphaned storage.
     fn collect_buffers(&mut self) {
         self.geometries.collect_with(|mesh| {
-            if let Some(key) = mesh.index_key() {
-                self.writers.seal(key);
+            if let Some(version) = mesh.index_version() {
+                self.writers.seal(version);
             }
         });
-        self.pages.collect_with(|page| self.writers.seal(page.version.key));
+        self.pages.collect_with(|page| self.writers.seal(&page.version));
         self.buffers.collect_with(|buffer| {
             for slot in buffer.slots() {
                 fetch::discard(&mut self.converted, slot.key);
@@ -592,7 +636,12 @@ pub enum VersionBytes {
     Upload(buffer::UploadBytes),
     /// The manager exclusively owns a page's writer until sealing moves
     /// the allocation here. One publication per generation, no bytes copied.
-    Page(std::cell::OnceCell<buffer::UploadBytes>),
+    Page {
+        /// A private index valid only while sealed is empty. Never exposed through a handle.
+        writer: usize,
+        /// First preparation transfers the allocation here exactly once.
+        sealed: std::cell::OnceCell<buffer::UploadBytes>,
+    },
 }
 impl VersionBytes {
     /// Admitted logical size, excluding allocation padding.
@@ -608,7 +657,7 @@ impl VersionBytes {
         match self {
             Self::Owned(bytes) => bytes,
             Self::Upload(bytes) => bytes.bytes(),
-            Self::Page(bytes) => bytes.get().expect("page must be sealed before native use").bytes(),
+            Self::Page { sealed, .. } => sealed.get().expect("page must be sealed before native use").bytes(),
         }
     }
     /// Copies the complete defined contents into an already admitted output allocation.
@@ -1058,6 +1107,8 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
 /// Cached drawing resources for one device's transfers into a specific target format.
 /// Cached per-format state. Transient inputs are owned only by their commands.
 pub(crate) struct BlitResources<B: NativeResources> {
+    /// None selects presentation. Other entries are keyed by the destination format.
+    pub(crate) output: Option<GpuTextureFormat>,
     /// Synthetic destination shared by recording and validation, never a public surface.
     pub(crate) target: Rc<SurfaceTarget<B>>,
     /// The one program reads a sampler and the source/destination transform.

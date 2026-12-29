@@ -159,16 +159,16 @@ impl<B: NativeResources> ResourceManager<B> {
         for command in &block.commands {
             if let Command::Draw(draw) = command {
                 for v in &draw.vertex_buffers {
-                    self.writers.seal(v.buffer.key);
+                    self.writers.seal(&v.buffer);
                     if let Some(src) = &v.source {
-                        self.writers.seal(src.key);
+                        self.writers.seal(src);
                     }
                 }
                 for u in &draw.uniforms {
-                    self.writers.seal(u.data.buffer.key);
+                    self.writers.seal(&u.data.buffer);
                 }
                 if let Some(index) = &draw.index {
-                    self.writers.seal(index.buffer.key);
+                    self.writers.seal(&index.buffer);
                 }
             }
         }

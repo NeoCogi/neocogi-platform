@@ -25,6 +25,32 @@ fn upload(gpu: &mut testing::TestDevice<Backend>, usage: GpuBufferUsage, byte_le
     .unwrap()
 }
 
+/// Sealing returns a writer position immediately, even while the sealed
+/// generation is pinned. Repeated seal and drop must not seal its replacement.
+#[test]
+fn a_reused_writer_never_reopens_an_older_page() {
+    let mut gpu = setup();
+    let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX, 8);
+    let mut older = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[7; 4]).unwrap();
+    gpu.seal_upload_page(older.as_com_mut()).into_result().unwrap();
+    let mut newer = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[2; 4]).unwrap();
+    gpu.seal_upload_page(older.as_com_mut()).into_result().unwrap();
+    assert_eq!(
+        gpu.append_buffer(older.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])).into_result().err(),
+        Some(RENDER_E_STATE)
+    );
+    let before = gpu.page_snapshot(older.as_com_ref()).unwrap();
+    drop(older);
+    gpu.maintain().unwrap();
+    assert!(!gpu.page_info(newer.as_com_ref()).into_result().unwrap().sealed);
+    gpu.append_buffer(newer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[3; 4]))
+        .into_result()
+        .unwrap();
+    let after = gpu.page_snapshot(newer.as_com_ref()).unwrap();
+    assert_eq!(before.bytes.as_slice(), &[7; 4]);
+    assert_eq!(after.bytes.as_slice(), &[2, 2, 2, 2, 3, 3, 3, 3]);
+}
+
 /// Gaps are readable zeroes. Padding after the last payload is inaccessible.
 #[test]
 fn mixed_usage_alignment_overflow_sealing_and_exact_read() {

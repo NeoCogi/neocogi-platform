@@ -349,7 +349,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     self.driver.retire().map_err(failure)?;
                     passes.items.push(self.prepare_presentation(info.size, &image)?);
                 }
-                check_window_extent(info.size, self.driver.window_size(&self.extent)?, "drawable changed before synchronous issue")?;
+                // Vulkan already chose and validated the swapchain after the
+                // last stream callback in prepare_window, including a private
+                // presentation pass when needed. Acquisition handles later
+                // WSI changes. Other drivers still need this final observation.
+                if !D::VALIDATES_WINDOW_SIZE {
+                    check_window_extent(info.size, self.driver.window_size(&self.extent)?, "drawable changed before synchronous issue")?;
+                }
                 // No result queries or public receipt. The native ledger
                 // owns all submitted blocks through completion.
                 return match self.driver.issue_batch(

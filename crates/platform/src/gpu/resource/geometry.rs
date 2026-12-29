@@ -136,8 +136,8 @@ impl<B: NativeResources> Geometry<B> {
     }
 
     /// Remove any orphan writer when the geometry is collected.
-    pub(super) fn index_key(&self) -> Option<ContentKey> {
-        self.indices.as_ref().map(|i| i.storage.capture().key)
+    pub(super) fn index_version(&self) -> Option<&Rc<BufferVersion<B>>> {
+        self.indices.as_ref().map(|i| i.storage.capture())
     }
 
     /// Retargeting preserves every vertex bound proved at creation.
@@ -464,14 +464,15 @@ impl<B: NativeResources> IndexBuffer<B> {
     /// Once a writable interval exists, lowering cannot fail. Earlier draws
     /// keep their own base and counts even when they share this page.
     fn append(&mut self, writers: &mut Writers<B>, data: IndexData<'_>, ranges: &[GpuDrawRange]) -> Result<(), NcStatus> {
-        let old = self.storage.capture().key;
+        let old = self.storage.capture();
         if writers.active(old).is_none_or(|bytes| bytes.len() == self.storage.len) {
             writers.reserve()?;
+            let old = old.clone();
             let (slot, _) = self.storage.fresh(true)?;
-            writers.seal(old);
+            writers.seal(&old);
             writers.open(&mut self.storage, slot, 0);
         }
-        let bytes = writers.active(self.storage.capture().key).expect("selected writer");
+        let bytes = writers.active(self.storage.capture()).expect("selected writer");
         let start = bytes.len();
         bytes.resize(start + self.stride, 0);
         self.base = (start / self.format.width()) as u32;
@@ -481,7 +482,7 @@ impl<B: NativeResources> IndexBuffer<B> {
             data.copy_to(self.format, &mut bytes[start..]);
         }
         if bytes.len() == self.storage.len {
-            writers.seal(self.storage.capture().key);
+            writers.seal(self.storage.capture());
         }
         Ok(())
     }
