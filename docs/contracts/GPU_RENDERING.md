@@ -537,7 +537,8 @@ reuse. Busy returns immediately, leaves every published byte unchanged and keeps
 recording/reads available. Host maintenance releases completed native owners before
 a retry. These direct transfers complete synchronously.
 
-GL/WebGL use SubData/TexSubImage; WGPU uses queue writes into the same native
+Native GLES3 maps idle linear ranges. WebGL2 uses `bufferSubData`.
+Both use `TexSubImage` for texture refreshes. WGPU uses queue writes into the same native
 storage. Vulkan refreshes persistent mapped buffers or copies reusable staging
 into the same image. Native transfers remain fallible preparation work. CPU upload
 success publishes the CPU contents; native preparation may subsequently fail.
@@ -2400,6 +2401,13 @@ until retirement. Signed native-size overflow
 rejects before allocation. Each uniform input must match its reflected byte
 length. Vertex streams have explicit byte offsets, stride,
 step mode and formats. WebGL uses separate native targets for vertex data and private indices.
+
+Native GLES3 refreshes idle linear allocations with `glMapBufferRange` for
+writing, invalidating only the replaced interval. The backend initializes
+any exposed uniform padding and checks both GL errors and the boolean from
+`glUnmapBuffer`. A failed refresh requires a complete rewrite before reuse.
+WebGL2 uses `bufferSubData` on the already classified buffer. Both refresh
+paths restore the caller's copy-write binding and preserve the current VAO.
 
 Every GL/WebGL CPU texture upload establishes the same complete unpack state,
 including in-place refresh of dynamic and streamed native slots. The adapter

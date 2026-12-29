@@ -231,6 +231,10 @@ impl Core {
     /// is adopted. A repeated selection could fail independently.
     #[cfg(not(target_arch = "wasm32"))]
     fn from_current(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Result<Rc<Self>, OpenError> {
+        // External dispatches also use the upload and readback map paths.
+        if resolve(&context, "glMapBufferRange")?.is_null() {
+            return Err("missing GLES function glMapBufferRange".into());
+        }
         let unmap_buffer = {
             let ptr = resolve(&context, "glUnmapBuffer")?;
             if ptr.is_null() {

@@ -221,6 +221,49 @@ fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
     Ok((target, hint, native_len))
 }
 
+/// Upload one checked interval of the selected copy-write buffer. No GL
+/// object, callback, allocation or error branch may interrupt a live map.
+#[cfg(not(target_arch = "wasm32"))]
+fn write_range(core: &Core, offset: i32, data: &[u8], padding: usize) -> Result<(), String> {
+    let target = glow::COPY_WRITE_BUFFER;
+    let len = i32::try_from(data.len() + padding).map_err(|_| "invalid GL map length")?;
+    let flags = glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_RANGE_BIT;
+    // SAFETY: the caller bound the idle allocation and checked its capacity.
+    // Only the requested interval is invalidated. Nothing reads mapped bytes.
+    let dst = unsafe { core.dispatch().map_buffer_range(target, offset, len, flags) };
+    if dst.is_null() {
+        core.check_error("map upload buffer")?;
+        return Err("glMapBufferRange returned null".into());
+    }
+    // SAFETY: a successful map exposes len writable bytes distinct from
+    // the CPU source. Initialize the complete interval, including std140 tail.
+    let valid = unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+        dst.add(data.len()).write_bytes(0, padding);
+        (core.unmap_buffer)(target) != 0
+    };
+    let status = core.check_error("unmap upload buffer");
+    if !valid {
+        return Err("GL invalidated the mapped upload buffer".into());
+    }
+    status
+}
+
+/// WebGL2 exposes synchronous copies. The private tail is at most 15 bytes.
+#[cfg(target_arch = "wasm32")]
+fn write_range(core: &Core, offset: i32, data: &[u8], padding: usize) -> Result<(), String> {
+    // SAFETY: both ranges fit the current idle store. JS does not retain the
+    // borrowed Wasm view after bufferSubData returns.
+    unsafe {
+        core.dispatch().buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, offset, data);
+        if padding != 0 {
+            core.dispatch()
+                .buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, offset + data.len() as i32, &[0; 15][..padding]);
+        }
+    }
+    core.check_error("copy upload buffer")
+}
+
 /// Statically selected resource family; its native objects are never Rust trait objects over COM.
 pub struct Backend;
 /// Exclusive native construction capability; only this backend owns an executor reference.
@@ -303,30 +346,32 @@ impl NativeResources for Backend {
     fn buffer(source: &BufferVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Buffer>, String> {
         preparation.executor.create_buffer(source)
     }
-    /// BufferSubData preserves the same native name and fixed storage allocation.
+    /// Refresh a fixed store through an independent binding. The creation
+    /// path has already classified WebGL index objects as element arrays.
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         let executor = &mut preparation.executor;
         executor.core.current()?;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
-        let (target, _, native_len) = buffer_layout(source)?;
-        let range = source.dirty_range();
-        executor.uploads.push(Upload::Buffer { _resource: native.clone() });
+        let (_, _, capacity) = buffer_layout(source)?;
+        let span = source.dirty_range();
         let bytes = source.bytes().as_slice();
-        // SAFETY: The owning context is current and common admission ended all
-        // older logical/native use before these fixed-range writes.
-        unsafe {
-            executor.gl.bind_vertex_array(None);
-            executor.gl.bind_buffer(target, Some(native.raw));
-            executor.gl.buffer_sub_data_u8_slice(target, range.start as i32, &bytes[range.clone()]);
-            // An allocation-only slot has undefined GL contents until the
-            // first full refresh. Initialize the hidden uniform tail as well.
-            let padding = native_len as usize - bytes.len();
-            if padding != 0 && range.end == bytes.len() {
-                executor.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
-            }
-            executor.gl.bind_buffer(target, None);
-        }
-        executor.check()
+        let tail = if span.end == bytes.len() { capacity as usize - bytes.len() } else { 0 };
+        let restore = super::bindings::TransferBuffer::CopyWrite.save(&executor.core)?;
+        executor.uploads.push(Upload::Buffer { _resource: native.clone() });
+        // SAFETY: this idle store belongs to the current context. Check the
+        // bind before any write so a failed bind cannot modify a foreign store.
+        unsafe { executor.gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(native.raw)) };
+        let result = executor
+            .core
+            .check_error("bind upload buffer")
+            .and_then(|()| write_range(&executor.core, span.start as i32, &bytes[span], tail));
+        let cleanup = executor.core.ensure_live().and_then(|()| {
+            restore();
+            executor.core.check_error("restore upload binding")
+        });
+        // GL_FALSE from unmap can invalidate even bytes outside this range.
+        // Keep the whole canonical store dirty until a full retry succeeds.
+        result.and(cleanup).inspect_err(|_| source.mark_dirty(0..bytes.len()))
     }
     /// Pixel replacement writes existing image storage; earlier captures forbid entry.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {

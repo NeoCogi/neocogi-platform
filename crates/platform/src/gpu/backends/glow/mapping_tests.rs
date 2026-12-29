@@ -1,7 +1,50 @@
 //! Native mapping regressions share the production context and completion path.
 use super::*;
 
-/// SubData and TexSubImage retain fixed native names through repeated completed writes.
+/// Verify nonzero offsets, failure before a map exists and GL_FALSE without
+/// a GL error. The latter must never be published as a successful upload.
+#[test]
+#[ignore = "requires native GL ES3"]
+fn mapped_range_preserves_neighbors_and_propagates_both_failure_modes() {
+    let _session = super::super::tests::NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    video.gl_attr().set_context_profile(sdl2::video::GLProfile::GLES);
+    video.gl_attr().set_context_version(3, 0);
+    let window = video.window("checked map", 8, 8).opengl().hidden().build().unwrap();
+    let context = window.gl_create_context().unwrap();
+    // SAFETY: dispatch and the transferred context come from this SDL window.
+    let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
+    // SAFETY: Core takes the only context owner for the dispatch above.
+    let mut core = unsafe { Core::from_sdl(gl.clone(), window, context) }.unwrap();
+    let target = glow::COPY_WRITE_BUFFER;
+    // SAFETY: current context, private test buffer and checked read interval.
+    unsafe {
+        let buffer = gl.create_buffer().unwrap();
+        gl.bind_buffer(target, Some(buffer));
+        gl.buffer_data_u8_slice(target, &[1; 8], glow::STREAM_DRAW);
+        write_range(&core, 2, &[3, 4], 2).unwrap();
+        let read = gl.map_buffer_range(target, 0, 8, glow::MAP_READ_BIT);
+        assert!(!read.is_null());
+        assert_eq!(std::slice::from_raw_parts(read, 8), &[1, 1, 3, 4, 0, 0, 1, 1]);
+        // A second map must fail and leave the existing one intact.
+        assert!(write_range(&core, 0, &[0], 0).unwrap_err().contains("map upload"));
+        assert_ne!((core.unmap_buffer)(target), 0);
+        // Simulate the driver's independent corruption indicator. The
+        // stand-in leaves the real mapping for the test harness to close.
+        unsafe extern "system" fn invalidated(_: u32) -> u8 {
+            0
+        }
+        let real = std::mem::replace(&mut Rc::get_mut(&mut core).unwrap().unmap_buffer, invalidated);
+        let failed = write_range(&core, 2, &[5], 0);
+        assert_ne!(real(target), 0);
+        assert!(failed.unwrap_err().contains("invalidated"));
+        gl.delete_buffer(buffer);
+        core.check_error("checked mapping test").unwrap();
+    }
+}
+
+/// Mapped writes and TexSubImage retain fixed native names through repeated completed writes.
 #[test]
 #[ignore = "requires native GL ES3; run with SDL_VIDEODRIVER=offscreen"]
 fn uploaded_resource_slots_keep_native_names_across_uploads() {
@@ -66,13 +109,21 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 assert_eq!(source.dirty_range(), 0..source.bytes().len());
             }
             foreign.bind();
+            // SAFETY: this context owns the application VAO and copy destination.
+            let (vao, copy) = unsafe {
+                let copy = gl.create_buffer().unwrap();
+                gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(copy));
+                (gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING), copy)
+            };
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();
             assert_eq!(*first.get_or_insert(backing.raw), backing.raw);
-            // SAFETY: The preparation context owns the current bindings.
+            // SAFETY: same current context, both the caller binding and
+            // vertex array must survive mapped writes to either buffer kind.
             unsafe {
-                for binding in [glow::VERTEX_ARRAY_BINDING, glow::ELEMENT_ARRAY_BUFFER_BINDING, glow::ARRAY_BUFFER_BINDING] {
-                    assert_eq!(gl.get_parameter_i32(binding), 0);
-                }
+                assert_ne!(vao, 0);
+                assert_eq!(gl.get_parameter_i32(glow::VERTEX_ARRAY_BINDING), vao);
+                assert_eq!(gl.get_parameter_buffer(glow::COPY_WRITE_BUFFER_BINDING), Some(copy));
+                gl.delete_buffer(copy);
             }
             drop((source, backing));
             executor.complete().unwrap();
