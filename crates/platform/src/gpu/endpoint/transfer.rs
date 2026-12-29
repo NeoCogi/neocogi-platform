@@ -92,6 +92,8 @@ enum Inputs<B: NativeResources, F> {
     },
     /// Both sides of an accepted feedback export survive early handle release.
     Feedback {
+        /// Published destination awaiting this proof.
+        written: Rc<BufferVersion<B>>,
         /// The completed immutable prefix.
         _data: Rc<crate::gpu::feedback::Data>,
         /// Prior contents supplying any untouched bytes.
@@ -101,6 +103,8 @@ enum Inputs<B: NativeResources, F> {
     },
     /// The previous destination supplies all bytes outside the edited interval.
     Copy {
+        /// Only linear destinations publish an asynchronous page generation.
+        written: Option<Rc<BufferVersion<B>>>,
         /// May be the previous destination for a self-copy.
         _source: Capture<B>,
         /// Prior destination, retained independently of public handle expiry.
@@ -152,7 +156,16 @@ impl<B: NativeResources, F: Fence> Fence for SubmissionFence<B, F> {
             // Polling the copy also observes any deferred mapping callback.
             return Ok(present.wait(timeout_ns)? && self.fence.wait(0)?);
         }
-        self.fence.wait(timeout_ns)
+        let result = self.fence.wait(timeout_ns);
+        if !matches!(result, Ok(false)) {
+            match &self._inputs {
+                Inputs::Feedback { written, .. } | Inputs::Copy { written: Some(written), .. } => {
+                    written.complete_write(result.as_ref().map(|_| ()).map_err(|_| RENDER_E_BACKEND))
+                }
+                _ => {}
+            }
+        }
+        result
     }
     fn wait_gpu(&self) -> Result<(), String> {
         if let Inputs::Present { present, .. } = &self._inputs {
@@ -194,7 +207,7 @@ enum Operation<'a> {
 /// callbacks without holding a reference into the device tables.
 #[derive(Clone, Copy)]
 enum Handle<'a> {
-    /// Direct buffer access also rejects mapped vertex streams.
+    /// An exclusive destination or self-copy.
     Buffer(ComRef<'a, IGpuBufferAbi>),
     /// One pinned source epoch.
     Page(ComRef<'a, IGpuBufferPageAbi>),
@@ -359,9 +372,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 self.driver.prepare_buffer(&candidate).map_err(failure)?;
                 let fence = self.driver.fence().map_err(failure)?;
                 // The caller borrows dst for this whole call. Keep only the candidate across driver callbacks.
-                self.resources.buffer_mut(dst)?.install_copy(slot, &previous, candidate);
+                self.resources.buffer_mut(dst)?.install_copy(slot, &previous, candidate.clone());
                 self.resources.invalidate_vertices(previous.key);
                 let inputs = Inputs::Feedback {
+                    written: candidate,
                     _data: data,
                     _previous: previous,
                     _transfer: transfer,
@@ -405,6 +419,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 Self::reclaim(&mut self.resources, &mut self.driver)?;
                 Staging::collect(&mut self.staging);
                 let source = from.capture(&mut self.resources)?;
+                if let Capture::Buffer(version) = &source {
+                    version.ready()?;
+                }
                 let previous = to.map(|target| target.capture(&mut self.resources)).transpose()?;
                 let mut edit = op.edit(&source, previous.as_ref())?;
                 let count = edit.count(to.is_none());
@@ -443,10 +460,27 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 };
                 let write = |target: &mut [u8]| edit.apply(bytes, target);
                 let fence = |driver: &mut D| driver.fence().map_err(failure);
-                let accepted = match (to, &previous) {
+                let (accepted, written) = match (to, &previous) {
                     (None, None) => {
                         let storage = self.account.bytes(count)?;
                         let mut bytes = zeroed(count)?;
+                        if let (Operation::Read(_, start, _), Capture::Buffer(page)) = (&op, &source)
+                            && matches!(page.role(), crate::gpu::resource::LinearRole::Readback)
+                            && let Some(fence) = self.driver.read_linear(page, *start as usize)?
+                        {
+                            let result = Readback::Transfer {
+                                bytes: TransferBytes::Native(bytes),
+                                _storage: storage,
+                                _transfer: transfer,
+                            };
+                            return Ok((
+                                SubmissionFence {
+                                    fence,
+                                    _inputs: Inputs::Read { _source: source, _staging: None },
+                                },
+                                Some(result),
+                            ));
+                        }
                         write(&mut bytes)?;
                         let result = Readback::Transfer {
                             bytes: TransferBytes::Ready(bytes),
@@ -467,9 +501,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let (slot, candidate) = target.copy_candidate(count, write)?;
                         self.driver.prepare_buffer(&candidate).map_err(failure)?;
                         let proof = fence(&mut self.driver)?;
-                        self.resources.buffer_mut(handle)?.install_copy(slot, old, candidate);
+                        self.resources.buffer_mut(handle)?.install_copy(slot, old, candidate.clone());
                         self.resources.invalidate_vertices(old.key);
-                        proof
+                        (proof, Some(candidate))
                     }
                     (Some(Handle::Texture(handle)), Some(Capture::Texture(old))) => {
                         let target = self.resources.gpu_textures.get_mut(handle)?;
@@ -477,11 +511,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         self.driver.prepare_image(candidate.clone()).map_err(failure)?;
                         let proof = fence(&mut self.driver)?;
                         self.resources.gpu_textures.get_mut(handle)?.install_copy(slot, old, candidate);
-                        proof
+                        (proof, None)
                     }
                     _ => unreachable!("capture uses the exact destination handle"),
                 };
                 let inputs = Inputs::Copy {
+                    written,
                     _source: source,
                     _previous: previous.expect("accepted copy has a destination"),
                     _transfer: transfer,

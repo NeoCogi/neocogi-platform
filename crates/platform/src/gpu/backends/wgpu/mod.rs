@@ -598,6 +598,10 @@ impl WgpuRenderer {
     pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.generic.prepare_transfer_buffer(source)
     }
+    /// Use the page's preallocated map-read buffer, reporting busy on overlap.
+    pub(crate) fn read_linear_page(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>, offset: usize) -> Result<Option<CompletionFence>, String> {
+        self.generic.read_linear_page(source, offset)
+    }
     /// Imported images complete their native error transaction before resource publication.
     pub fn prepare_texture(&mut self, texture: std::rc::Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<(), String> {
         self.generic.prepare_texture(texture)

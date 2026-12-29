@@ -592,8 +592,26 @@ destination again for installation. Each copy
 retains the old revision and prepares a complete replacement with untouched
 bytes preserved. Pinned slots return `RENDER_E_BUSY` when the ring is
 full. A quota failure returns `NC_E_OUT_OF_RANGE`. A rejected issue
-leaves the old version unchanged. The new revision becomes visible to
-later ordered commands when the submission succeeds.
+leaves the old version unchanged. A successful issue selects the
+new revision. It can already be captured through `current_buffer_page`.
+Wait for completion before binding it, reading it as a transfer source,
+or preserving its bytes in a partial destination write. These operations
+return `RENDER_E_BUSY` while pending. A failed wait permanently invalidates
+that generation with `RENDER_E_BACKEND`. A later successful retirement
+releases owners but cannot change this outcome. A full overwrite with an
+independent source can recover the allocation without touching invalid
+bytes. Prior page handles keep their original generation and outcome.
+
+For wgpu, each Readback slot reserves a primary and separate write and
+read staging buffers. Each is rounded to four bytes and charged upfront.
+A read copies the primary to the slot's MAP_READ buffer, then waits for
+both the queue and the mapping callback. Only the requested byte interval
+goes into the receipt. The mapping is released before the next use of
+that slot. A concurrent request can return `RENDER_E_BUSY`. The primary's
+private copy-source permission never authorizes an application copy.
+A failed or unobserved read mapping at proof destruction disables the
+device before staging could be reused. Releasing a public receipt early
+still leaves its private proof in the retirement queue.
 
 Readback snapshots the exact submitted range. Dropping or modifying the
 source after acceptance cannot change it. Reading a pending

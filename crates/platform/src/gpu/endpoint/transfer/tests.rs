@@ -103,6 +103,15 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
     let old = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     assert_eq!(old.key.revision, 1);
     assert_eq!(old.bytes.as_slice(), &[0, 0, 1, 2, 3, 0, 0, 0]);
+    let early = {
+        let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
+        gpu.transfer()
+            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
+            .into_result()
+            .unwrap()
+    };
+    rejected(&mut gpu, early, RENDER_E_BUSY);
+    wait(&mut gpu, &first);
     let prior = {
         let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
         gpu.transfer()
@@ -755,4 +764,92 @@ fn window_copy_waits_for_the_final_draw_and_the_readback() {
     assert_eq!(pixels, [1, 2, 3, 4]);
     drop(work);
     assert!(weak.upgrade().is_none());
+}
+
+/// Failure belongs to the exact generation. Later retirement can release
+/// native owners but cannot make an unsuccessful write readable.
+#[test]
+fn failed_write_denies_partial_preservation_and_all_reads_until_replaced() {
+    let mut gpu = setup(64);
+    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
+    let page = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[42; 8]).unwrap();
+    let mut dst = destination(&mut gpu);
+    let region = GpuBufferCopy {
+        src_offset: 0,
+        dst_offset: 0,
+        byte_len: 8,
+    };
+    gpu.fail_next_transfer_wait();
+    let work = gpu
+        .transfer()
+        .copy_buffer_result(page.as_com_ref(), dst.as_com_mut(), region)
+        .into_result()
+        .unwrap();
+    let invalid = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
+    assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().ready(), Err(RENDER_E_BUSY));
+    assert_eq!(gpu.completion().poll(work.as_com_ref()).into_result(), Ok(GpuCompletion::Failed));
+    drop(work);
+    for _ in 0..3 {
+        gpu.maintain().unwrap();
+    }
+    let partial = gpu
+        .transfer()
+        .copy_buffer_result(page.as_com_ref(), dst.as_com_mut(), GpuBufferCopy { byte_len: 7, ..region })
+        .into_result()
+        .unwrap();
+    rejected(&mut gpu, partial, RENDER_E_BACKEND);
+    let replacement = gpu
+        .transfer()
+        .copy_buffer_result(page.as_com_ref(), dst.as_com_mut(), region)
+        .into_result()
+        .unwrap();
+    wait(&mut gpu, &replacement);
+    let range = GpuBufferRange { offset: 0, byte_len: 8 };
+    let stale = gpu.transfer().read_buffer_result(invalid.as_com_ref(), range).into_result().unwrap();
+    rejected(&mut gpu, stale, RENDER_E_BACKEND);
+    let current = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
+    let read = gpu.transfer().read_buffer_result(current.as_com_ref(), range).into_result().unwrap();
+    wait(&mut gpu, &read);
+    let mut out = NcOutputBuffer::new();
+    gpu.completion().readback(read.as_com_ref(), out.output(0, 8)).into_result().unwrap();
+    assert_eq!(out.as_slice(), &[42; 8]);
+}
+
+/// The native copy-source bit on a dedicated readback primary is private.
+#[test]
+fn readback_allows_only_ordered_host_results() {
+    let mut gpu = setup(32);
+    let mut readback = buffer(&mut gpu, GpuMemory::Readback, GpuBufferUsage::COPY_DST);
+    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
+    let input = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[8, 9, 10]).unwrap();
+    let copy = GpuBufferCopy {
+        src_offset: 0,
+        dst_offset: 2,
+        byte_len: 3,
+    };
+    let work = gpu
+        .transfer()
+        .copy_buffer_result(input.as_com_ref(), readback.as_com_mut(), copy)
+        .into_result()
+        .unwrap();
+    wait(&mut gpu, &work);
+    let page = gpu.current_buffer_page(readback.as_com_ref()).into_result().unwrap();
+    let range = GpuBufferRange { offset: 1, byte_len: 5 };
+    let mut bytes = NcOutputBuffer::new();
+    assert_eq!(
+        gpu.read_page(page.as_com_ref(), range, bytes.output(0, 5)).into_result(),
+        Err(RENDER_E_PERMISSION)
+    );
+    let mut dst = destination(&mut gpu);
+    let denied = gpu
+        .transfer()
+        .copy_buffer_result(page.as_com_ref(), dst.as_com_mut(), copy)
+        .into_result()
+        .unwrap();
+    rejected(&mut gpu, denied, RENDER_E_PERMISSION);
+    let read = gpu.transfer().read_buffer_result(page.as_com_ref(), range).into_result().unwrap();
+    drop((page, readback, src, input));
+    wait(&mut gpu, &read);
+    gpu.completion().readback(read.as_com_ref(), bytes.output(0, 5)).into_result().unwrap();
+    assert_eq!(bytes.as_slice(), [0, 8, 9, 10, 0]);
 }

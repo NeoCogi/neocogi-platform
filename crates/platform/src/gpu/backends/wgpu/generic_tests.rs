@@ -1397,3 +1397,54 @@ fn gl_sample_coverage(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wg
         assert_eq!(pixel, if i % 4 < 2 { [255; 4] } else { [0, 255, 0, 255] }, "resolved pixel {i}");
     }
 }
+
+/// Copy a non-word-sized page through its preallocated MAP_READ storage.
+/// A second mapping waits for the first proof to release its mapped view.
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
+    use crate::gpu::native::Fence;
+    let (native, queue) = device();
+    let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    let create = |gpu: &mut Fixture, usage, memory| {
+        gpu.create_buffer(GpuBufferDesc { byte_len: 7, usage, memory }, neocogi_com_sdk::ComOption::None)
+            .into_result()
+            .unwrap()
+    };
+    let mut dst = create(&mut gpu, GpuBufferUsage::COPY_DST, GpuMemory::Readback);
+    assert_eq!(gpu.linear_backing_bytes().unwrap(), 3 * (7 + 3 * 8));
+    let mut src = create(&mut gpu, GpuBufferUsage::COPY_SRC, GpuMemory::Upload);
+    let page = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+    let proof = gpu
+        .transfer()
+        .copy_buffer_result(
+            page.as_com_ref(),
+            dst.as_com_mut(),
+            GpuBufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                byte_len: 7,
+            },
+        )
+        .into_result()
+        .unwrap();
+    assert_eq!(gpu.completion().wait(proof.as_com_ref(), 1).into_result().unwrap(), GpuCompletion::Complete);
+    let value = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
+    executor.reserve_buffer(&value).unwrap();
+    for _ in 0..2 {
+        let mut read = executor.read_linear_page(&value, 1).unwrap().unwrap();
+        assert!(executor.read_linear_page(&value, 0).unwrap().is_none());
+        assert!(read.wait(5_000_000_000).unwrap());
+        let mut bytes = [0; 5];
+        read.resolve_pixels(&mut bytes).unwrap();
+        assert_eq!(bytes, [2, 3, 4, 5, 6]);
+    }
+    // Emulate a failed outer scope discarding the proof before its
+    // callback is observed. A stale mapping cannot be recycled.
+    drop(executor.read_linear_page(&value, 0).unwrap().unwrap());
+    assert!(executor.core.check().is_err());
+    assert!(executor.read_linear_page(&value, 0).is_err());
+    assert!(pollster::block_on(scope.pop()).is_none());
+}

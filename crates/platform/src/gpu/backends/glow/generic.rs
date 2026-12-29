@@ -203,7 +203,7 @@ fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
         LinearRole::Index => glow::ELEMENT_ARRAY_BUFFER,
         // Select the padded store for buffers with both vertex and uniform access.
         LinearRole::Buffer(mask) if mask.contains(GpuBufferUsage::UNIFORM) => glow::UNIFORM_BUFFER,
-        LinearRole::Buffer(_) => glow::ARRAY_BUFFER,
+        LinearRole::Buffer(_) | LinearRole::Readback => glow::ARRAY_BUFFER,
     };
     let hint = if source.reusable() { glow::STREAM_DRAW } else { glow::STATIC_DRAW };
     let len = source.bytes().as_slice().len();

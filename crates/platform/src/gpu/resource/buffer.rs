@@ -39,6 +39,21 @@ impl VersionBytes {
     }
 }
 impl<B: NativeResources> BufferVersion<B> {
+    /// A dependent CPU operation must observe successful completion first.
+    pub(crate) fn ready(&self) -> Result<(), NcStatus> {
+        match &self.contents {
+            Contents::Ready => Ok(()),
+            Contents::Submitted(outcome) => outcome.get().copied().unwrap_or(Err(RENDER_E_BUSY)),
+        }
+    }
+    /// Completion and maintenance both retain the exact generation. The
+    /// first terminal observation wins even if a failed wait is retried.
+    pub(crate) fn complete_write(&self, outcome: Result<(), NcStatus>) {
+        let Contents::Submitted(result) = &self.contents else {
+            unreachable!("ordered destination")
+        };
+        let _ = result.set(outcome);
+    }
     /// Start one charged linear version. The driver installs its native
     /// allocation before registration for buffers and geometry indices.
     pub(super) fn linear(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, reusable: bool, bytes: VersionBytes, charge: Rc<ByteCharge>) -> Self {
@@ -47,6 +62,7 @@ impl<B: NativeResources> BufferVersion<B> {
             key,
             role,
             reusable,
+            contents: Contents::Ready,
             dirty: Cell::new(None),
             bytes,
             native: NativeSlot::default(),
@@ -150,7 +166,7 @@ impl<B: NativeResources> LinearStorage<B> {
         let uniform = matches!(role, LinearRole::Buffer(u) if u.contains(GpuBufferUsage::UNIFORM));
         let mut slots = Vec::new();
         for _ in 0..if reusable { 3 } else { 1 } {
-            let charge = account.linear(len, uniform, reusable)?;
+            let charge = account.linear(len, uniform, matches!(role, LinearRole::Readback))?;
             let bytes = VersionBytes::Upload(UploadBytes::new(len)?);
             slots.push(Rc::new(BufferVersion::linear(core, key, role, reusable, bytes, charge)));
         }
@@ -227,7 +243,12 @@ impl<B: NativeResources> BufferObject<B> {
             }
         }
         let owner = account.resource()?;
-        let mut storage = LinearStorage::new(core, account, key, LinearRole::Buffer(desc.usage), len, reusable)?;
+        let role = if desc.memory == GpuMemory::Readback {
+            LinearRole::Readback
+        } else {
+            LinearRole::Buffer(desc.usage)
+        };
+        let mut storage = LinearStorage::new(core, account, key, role, len, reusable)?;
         if let Some(source) = source {
             if source.byte_count().into_result()? != desc.byte_len {
                 return Err(NC_E_INVALID_ARG);
@@ -277,6 +298,9 @@ impl<B: NativeResources> BufferObject<B> {
         if !self.info.usage.contains(GpuBufferUsage::COPY_DST) && !self.info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
             return Err(RENDER_E_PERMISSION);
         }
+        if written != self.storage.len {
+            self.storage.capture().ready()?;
+        }
         let (slot, _) = self.storage.fresh(true)?;
         let current = self.storage.capture().clone();
         let value = Rc::get_mut(&mut self.storage.slots[slot]).expect("idle destination");
@@ -285,6 +309,7 @@ impl<B: NativeResources> BufferObject<B> {
             bytes.copy_from_slice(current.bytes.as_slice())
         }
         write(bytes)?;
+        value.contents = Contents::Submitted(Default::default());
         *value.dirty.get_mut() = Some((0, self.storage.len));
         Ok((slot, self.storage.slots[slot].clone()))
     }

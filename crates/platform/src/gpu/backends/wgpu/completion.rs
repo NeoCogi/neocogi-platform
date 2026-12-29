@@ -5,16 +5,21 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// The mapping callback may run later than the queue submission signal.
 struct Readback {
-    /// Region and output row layout.
-    read: PixelRead,
-    /// Native staging pitch aligned for copies.
-    stride: usize,
-    /// Private COPY_DST and MAP_READ allocation.
-    buffer: wgpu::Buffer,
+    /// Layout used only after a successful mapping callback.
+    layout: Layout,
+    /// The last reference outside the page prevents premature map reuse.
+    buffer: Rc<wgpu::Buffer>,
     /// A single callback. No blocking receive on the device thread.
     ready: Receiver<Result<(), wgpu::BufferAsyncError>>,
     /// Record a failed map independently of a successful queue wait.
     mapped: Option<Result<(), wgpu::BufferAsyncError>>,
+}
+/// Convert the padded native transfer into the exact receipt payload.
+enum Layout {
+    /// Rows may require orientation and channel conversion.
+    Pixels(PixelRead, usize),
+    /// Whole page copied, requested interval may start between words.
+    Bytes(usize),
 }
 use crate::gpu::native::Fence;
 use std::{rc::Rc, time::Duration};
@@ -28,11 +33,30 @@ pub(crate) struct CompletionFence {
     /// Submission following all earlier commands and buffered queue writes.
     index: wgpu::SubmissionIndex,
 }
+impl Drop for CompletionFence {
+    fn drop(&mut self) {
+        if let Some(read) = &self.pixels {
+            if matches!(read.mapped, Some(Ok(()))) {
+                read.buffer.unmap();
+            } else if matches!(read.layout, Layout::Bytes(_)) {
+                // A failed or unobserved callback can leave the reusable
+                // buffer in wgpu's mapped state. Unmap is legal only after a
+                // successful callback. Quarantine before releasing our lease.
+                self.core.fail_submission();
+            }
+        }
+    }
+}
 impl CompletionFence {
     /// A failed submit can also consume pending uploads. Invalidate the physical owner.
     pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
         let index = core.scoped(|| Ok(core.queue.submit([]))).inspect_err(|_| core.fail_submission())?;
         Ok(Self { core, index, pixels: None })
+    }
+    /// Start mapping only after the executor has registered both native
+    /// buffers and submitted their aligned copy to the ordered queue.
+    pub(super) fn read_linear(core: Rc<Core>, index: wgpu::SubmissionIndex, buffer: Rc<wgpu::Buffer>, offset: usize) -> Self {
+        Readback::map(core, index, buffer, Layout::Bytes(offset))
     }
     /// Encode one checked rectangle, then request a read mapping. Device
     /// polling drives the callback even when the application stops drawing.
@@ -145,6 +169,12 @@ impl Staging {
     /// Mapping follows queue submission. The completion object owns its callback.
     pub(super) fn map(self, core: Rc<Core>, index: wgpu::SubmissionIndex) -> CompletionFence {
         let Self { read, stride, buffer } = self;
+        Readback::map(core, index, Rc::new(buffer), Layout::Pixels(read, stride as usize))
+    }
+}
+impl Readback {
+    /// The owner thread drives all callbacks through queue polling.
+    fn map(core: Rc<Core>, index: wgpu::SubmissionIndex, buffer: Rc<wgpu::Buffer>, layout: Layout) -> CompletionFence {
         let (send, ready) = mpsc::channel();
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
             // Teardown may drop the receiving proof before wgpu delivers this callback.
@@ -153,25 +183,23 @@ impl Staging {
         CompletionFence {
             core,
             index,
-            pixels: Some(Readback {
-                read,
-                stride: stride as usize,
-                buffer,
-                ready,
-                mapped: None,
-            }),
+            pixels: Some(Readback { layout, buffer, ready, mapped: None }),
         }
     }
 }
 impl Fence for CompletionFence {
     fn resolve_pixels(&mut self, bytes: &mut [u8]) -> Result<(), String> {
         let pixels = self.pixels.as_mut().ok_or("missing pixel transfer")?;
-        pixels.mapped.take().ok_or("pixel buffer not mapped")?.map_err(|e| e.to_string())?;
+        pixels.mapped.as_ref().ok_or("missing readback mapping")?.as_ref().map_err(|e| e.to_string())?;
         let mapped = pixels.buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
-        let result = pixels.read.pack(&mapped, pixels.stride, bytes);
-        drop(mapped);
-        pixels.buffer.unmap();
-        result
+        match pixels.layout {
+            Layout::Pixels(read, stride) => read.pack(&mapped, stride, bytes),
+            Layout::Bytes(start) => {
+                let end = start.checked_add(bytes.len()).ok_or("readback overflow")?;
+                bytes.copy_from_slice(mapped.get(start..end).ok_or("readback range")?);
+                Ok(())
+            }
+        }
     }
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         self.core.check()?;

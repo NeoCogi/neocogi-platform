@@ -87,7 +87,7 @@ impl<B: NativeResources> Geometry<B> {
                 continue;
             };
             let page = resources.pages.get(input)?;
-            crate::gpu::vertex::validate_span(span, page.initialized(&resources.writers))?;
+            crate::gpu::vertex::validate_span(span, page.initialized(&resources.writers)?)?;
             let buffer = &page.version;
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
             streams[slot] = Some(Stream { buffer: buffer.clone(), span });
@@ -146,7 +146,7 @@ impl<B: NativeResources> Geometry<B> {
         if old.stride != span.stride || old.element_count != span.element_count {
             return Err(NC_E_INVALID_ARG);
         }
-        crate::gpu::vertex::validate_span(span, page.initialized(writers))?;
+        crate::gpu::vertex::validate_span(span, page.initialized(writers)?)?;
         self.streams[slot as usize] = Some(Stream { buffer: page.version.clone(), span });
         Ok(())
     }

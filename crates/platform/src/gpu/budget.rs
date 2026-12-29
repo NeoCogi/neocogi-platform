@@ -161,7 +161,7 @@ impl Account {
     /// Reserve canonical CPU data, native storage and wgpu upload staging.
     /// wgpu-core may stage an immutable mapped-at-creation buffer internally.
     /// Reserve that padded capacity conservatively through native retirement.
-    pub(crate) fn linear(self: &Rc<Self>, len: usize, uniform: bool, _reusable: bool) -> Result<Rc<ByteCharge>, NcStatus> {
+    pub(crate) fn linear(self: &Rc<Self>, len: usize, uniform: bool, readback: bool) -> Result<Rc<ByteCharge>, NcStatus> {
         let align = if cfg!(feature = "vulkan") || (cfg!(any(feature = "glow", feature = "webgl")) && uniform) {
             16
         } else if cfg!(feature = "wgpu") {
@@ -170,7 +170,7 @@ impl Account {
             1
         };
         let native = len.checked_next_multiple_of(align).ok_or(NC_E_OUT_OF_RANGE)?;
-        let copies = if cfg!(feature = "wgpu") { 2 } else { 1 };
+        let copies = if cfg!(feature = "wgpu") { 2 + usize::from(readback) } else { 1 };
         let physical = native.checked_mul(copies).and_then(|n| n.checked_add(len)).ok_or(NC_E_OUT_OF_RANGE)?;
         Ok(Rc::new(self.backing(len, physical)?))
     }

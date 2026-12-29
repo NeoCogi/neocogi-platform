@@ -76,6 +76,11 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     }
     /// Copy a stored image rectangle into private native staging.
     fn read_pixels(&mut self, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
+    /// Read a reusable Readback page. Drivers with exact CPU mirrors may
+    /// return None and let the host stage the canonical interval directly.
+    fn read_linear(&mut self, _source: &crate::gpu::resource::BufferVersion<B>, _offset: usize) -> Result<Option<Self::Fence>, RenderError> {
+        Ok(None)
+    }
     /// Initialize a new destination before accepting its copy.
     fn prepare_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
     /// Borrow the real physical owner without caching a second core.

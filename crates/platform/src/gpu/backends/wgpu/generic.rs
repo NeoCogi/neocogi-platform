@@ -499,7 +499,7 @@ macro_rules! allocation {
         }
     };
 }
-allocation!(Buffer, BufferAllocation, wgpu::Buffer, staging: Option<wgpu::Buffer>);
+allocation!(Buffer, BufferAllocation, wgpu::Buffer, staging: Option<wgpu::Buffer>, readback:Option<Rc<wgpu::Buffer>>);
 allocation!(Sampler, SamplerAllocation, wgpu::Sampler);
 
 #[cfg(test)]
@@ -755,6 +755,30 @@ impl Executor {
     pub(in crate::gpu::backends::wgpu) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
+    /// A second read can start only after the previous mapping has been
+    /// consumed and unmapped. The page snapshot retains the primary and charge.
+    pub(super) fn read_linear_page(&mut self, source: &BufferVersion, offset: usize) -> Result<Option<super::CompletionFence>, String> {
+        self.preflight(Vec::new(), |executor| {
+            let native = source.native(&mut Preparation { executor })?;
+            let staging = native.readback.as_ref().ok_or("missing dedicated readback storage")?;
+            if Rc::strong_count(staging) != 1 {
+                return Ok(None);
+            }
+            let staging = staging.clone();
+            let core = executor.core.clone();
+            let command = core.scoped(|| {
+                let mut encoder = core.device.create_command_encoder(&Default::default());
+                encoder.copy_buffer_to_buffer(&native.raw, 0, &staging, 0, staging.size());
+                Ok(encoder.finish())
+            })?;
+            // Register a strong native owner even for a resident page. This
+            // retains its staging on an uncertain submit, before any receipt.
+            executor.uploads.try_reserve(1).map_err(|err| err.to_string())?;
+            executor.uploads.push(Upload::Buffer { _resource: native });
+            let index = executor.submit(Some(command), Vec::new(), Vec::new(), Vec::new())?;
+            Ok(Some(super::CompletionFence::read_linear(core, index, staging, offset)))
+        })
+    }
     /// Native slots resolve all constructor scopes before publishing Ready; no global rollback exists.
     pub(in crate::gpu::backends::wgpu) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
         self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))
@@ -943,6 +967,8 @@ impl Executor {
     fn allocate_buffer(&mut self, source: &BufferVersion, bytes: Option<&[u8]>) -> Result<Rc<Buffer>, String> {
         let usage = match source.role() {
             LinearRole::Index => wgpu::BufferUsages::INDEX,
+            // Internal COPY_SRC only. Public readback never grants a copy capability.
+            LinearRole::Readback => wgpu::BufferUsages::COPY_SRC,
             LinearRole::Buffer(mask) => {
                 let mut flags = wgpu::BufferUsages::empty();
                 if mask.contains(GpuBufferUsage::VERTEX) {
@@ -964,7 +990,15 @@ impl Executor {
         let reusable = source.reusable();
         // Resolve validation/OOM scopes before touching mapped memory.
         // A failed create_buffer may return a placeholder handle.
-        let (raw, staging) = self.core.scoped(|| {
+        let (raw, staging, readback) = self.core.scoped(|| {
+            let readback = matches!(source.role(), LinearRole::Readback).then(|| {
+                Rc::new(self.core.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("neocogi.readback.page"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }))
+            });
             let staging = reusable.then(|| {
                 self.core.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("neocogi.staging"),
@@ -979,13 +1013,14 @@ impl Executor {
                 usage: if reusable { usage | wgpu::BufferUsages::COPY_DST } else { usage },
                 mapped_at_creation: !reusable,
             });
-            Ok((raw, staging))
+            Ok((raw, staging, readback))
         })?;
         let value = Rc::new(Buffer {
             allocation: Some(BufferAllocation {
                 _core: self.core.clone(),
                 raw,
                 staging,
+                readback,
                 _charge: source.receipt(),
             }),
             retired: self.retired_tx.clone(),

@@ -127,11 +127,12 @@ impl<B: NativeResources> Writers<B> {
 }
 impl<B: NativeResources> Page<B> {
     /// Give existing validators the actual readable byte count.
-    pub(crate) fn initialized(&self, writers: &Writers<B>) -> GpuBufferDesc {
-        GpuBufferDesc {
+    pub(crate) fn initialized(&self, writers: &Writers<B>) -> Result<GpuBufferDesc, NcStatus> {
+        self.version.ready()?;
+        Ok(GpuBufferDesc {
             byte_len: writers.bytes(&self.version).len() as u64,
             ..self.desc
-        }
+        })
     }
 }
 

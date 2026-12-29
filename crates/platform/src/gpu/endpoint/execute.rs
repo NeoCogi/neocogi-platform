@@ -336,6 +336,13 @@ impl Driver<Backend> for Renderer {
         self.select()?;
         self.create_texture(size, pixels).map_err(|e| e.to_string())
     }
+    #[cfg(feature = "wgpu")]
+    fn read_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>, offset: usize) -> Result<Option<Self::Fence>, RenderError> {
+        self.read_linear_page(source, offset)
+            .map_err(failure)?
+            .map(Some)
+            .ok_or_else(|| RENDER_E_BUSY.into())
+    }
     fn prepare_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.prepare_transfer_buffer(source)
     }

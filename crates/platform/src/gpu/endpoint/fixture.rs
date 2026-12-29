@@ -19,6 +19,9 @@ struct Cpu<B: NativeResources> {
     /// Simulate rejection after preparation and before the acceptance point.
     #[cfg(test)]
     reject_next: bool,
+    /// Fail one wait after accepting an ordered transfer.
+    #[cfg(test)]
+    fail_transfer_wait: bool,
     /// One observation error before an otherwise ordinary readback.
     #[cfg(test)]
     fail_read_wait: bool,
@@ -71,7 +74,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
             signaled: false,
             pixels: None,
             #[cfg(test)]
-            fail_wait: false,
+            fail_wait: std::mem::take(&mut self.fail_transfer_wait),
         })
     }
     fn core_ref(&self) -> &Rc<B::Core> {
@@ -229,6 +232,8 @@ impl<B: NativeResources> TestDevice<B> {
                 remaining_slots: None,
                 #[cfg(test)]
                 fail_read_wait: false,
+                #[cfg(test)]
+                fail_transfer_wait: false,
             },
             compiler,
             extent,
@@ -273,6 +278,11 @@ impl<B: NativeResources> TestDevice<B> {
         self.local().unwrap().driver.reject_next = true;
     }
     /// Simulate a wait failure that cannot prove retirement.
+    #[cfg(test)]
+    pub(crate) fn fail_next_transfer_wait(&mut self) {
+        self.local().unwrap().driver.fail_transfer_wait = true;
+    }
+    /// Fail one private readback wait.
     #[cfg(test)]
     pub(crate) fn fail_next_read_wait(&mut self) {
         self.local().unwrap().driver.fail_read_wait = true;

@@ -1687,6 +1687,7 @@ impl Executor {
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let usage = match source.role() {
             LinearRole::Index => vk::BufferUsageFlags::INDEX_BUFFER,
+            LinearRole::Readback => vk::BufferUsageFlags::TRANSFER_DST,
             LinearRole::Buffer(mask) => {
                 let mut flags = vk::BufferUsageFlags::empty();
                 if mask.contains(GpuBufferUsage::VERTEX) {

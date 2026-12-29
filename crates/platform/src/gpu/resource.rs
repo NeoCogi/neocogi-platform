@@ -639,8 +639,21 @@ impl BackingCharge {
 pub enum LinearRole {
     /// Any permitted combination of public operations.
     Buffer(GpuBufferUsage),
+    /// COPY_DST with an internal native map-read path where required.
+    Readback,
     /// Private topology, interpreted by the draw's index format.
     Index,
+}
+
+/// Initialization is immediately readable. An ordered write has a single
+/// terminal outcome shared by the submitted proof and any page snapshots.
+/// A later successful retirement cannot turn an inconclusive wait into data.
+enum Contents {
+    /// Initialized by the CPU before exposure.
+    Ready,
+    /// Exclusive access ends before the asynchronous queue signals, so
+    /// publication of the outcome through a shared version is write-once.
+    Submitted(std::cell::OnceCell<Result<(), NcStatus>>),
 }
 
 /// Immutable buffer version owns its native realization, with no native-to-version back-reference.
@@ -649,6 +662,8 @@ pub struct BufferVersion<B: NativeResources> {
     pub(crate) key: ContentKey,
     /// Fixes compatible native device/context before first realization.
     pub(crate) core: Rc<B::Core>,
+    /// Authority to consume CPU staging bytes for this generation.
+    contents: Contents,
     /// Fixed native target. Logical length is the initialized byte length.
     role: LinearRole,
     /// Native allocation policy is fixed independently of the role.

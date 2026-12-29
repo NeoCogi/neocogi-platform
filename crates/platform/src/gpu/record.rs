@@ -948,7 +948,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
     ) -> Result<(), NcStatus> {
         let dst = self.instances.get_mut(slot as usize).ok_or(NC_E_INVALID_ARG)?;
         let object = resources.pages.binding(buffer)?;
-        let value = resources.pages.resolve(&object)?.initialized(&resources.writers);
+        let value = resources.pages.resolve(&object)?.initialized(&resources.writers)?;
         crate::gpu::vertex::validate_span(stream, value)?;
         *dst = Some(BoundInstance { object, stream });
         Ok(())
@@ -1008,7 +1008,7 @@ impl<B: crate::gpu::native::NativeResources> Recorder<B> {
         }
         let object = resources.pages.binding(buffer)?;
         {
-            let buffer = resources.pages.resolve(&object)?.initialized(&resources.writers);
+            let buffer = resources.pages.resolve(&object)?.initialized(&resources.writers)?;
             if !buffer.usage.contains(GpuBufferUsage::UNIFORM) {
                 return Err(RENDER_E_PERMISSION);
             }
