@@ -90,7 +90,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn command<T>(
         &mut self,
         view: ComMut<'_, IRenderViewAbi>,
-        apply: impl FnOnce(&ResourceManager<B>, &mut FrameCounters, &mut Recorder<B>) -> Result<T, NcStatus>,
+        apply: impl FnOnce(&ResourceManager<B>, &mut FrameCounters, &mut Recorder<'_, B>) -> Result<T, NcStatus>,
     ) -> ComResult<T, NcStatus> {
         ComResult::from_fn(|| {
             // Even a clear can charge command bytes. A stream released after

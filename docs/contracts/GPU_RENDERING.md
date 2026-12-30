@@ -2464,6 +2464,13 @@ rejects the view and releases its pending commands. Cancellation cannot erase
 that error. A rejected frame requires abort or drop. Attempted work counts
 across all views of that frame, including cancellations.
 
+The device reuses its view stack and temporary binding tables across views.
+Each begin applies the current root and account limits, including when an
+internal blit used a larger stack in the meantime. Ending or abandoning a
+recording releases temporary bindings. An explicit `reset(view)` only restores
+the root mapping and clip and keeps bindings, work and charges intact.
+Immutable blocks own captured resources independently. Applications need
+no additional reservation, handle recycling or cleanup protocol.
 
 The root in `encoder.view_info(view)` gives the visible rectangle in widget-local
 coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.

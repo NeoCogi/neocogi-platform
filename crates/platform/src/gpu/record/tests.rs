@@ -2767,3 +2767,75 @@ fn attempted_work_overflow_is_sticky_until_a_fresh_frame() {
         next.add(&limits, 1, 1).unwrap();
     }
 }
+
+/// Every terminal path releases transient bindings while preserving their allocations.
+#[test]
+fn scratch_reuse_survives_view_and_frame_transitions() {
+    let mut device = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let surface = device.framebuffer().unwrap();
+    let mut previous = None;
+    for turn in 0..100 {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut next = root();
+        next.local.x += turn;
+        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), next).into_result().unwrap();
+        let scratch = &device.render_state().scratch;
+        let pointers = (scratch.instances.as_ptr(), scratch.textures.as_ptr(), scratch.uniforms.as_ptr());
+        if let Some(last) = previous.replace(pointers) {
+            assert_eq!(last, pointers);
+        }
+        assert_eq!(scratch.instances.len(), 16);
+        assert!(scratch.instances.iter().all(Option::is_none));
+        assert!(scratch.uniforms.is_empty() && scratch.textures.is_empty());
+        assert_eq!(scratch.stack.root().local.x, next.local.x);
+        let _page = crate::gpu::testing::bind_uniform(&mut device, &mut view, GpuShaderStage::Vertex, 0, &[0; 16]).unwrap();
+        device.reset(view.as_com_mut()).into_result().unwrap();
+        assert_eq!(device.render_state().scratch.uniforms.len(), 1);
+        match turn % 6 {
+            0 => {
+                device.end_view(view.as_com_mut()).into_result().unwrap();
+                drop(device.take_block(frame.as_com_mut()).into_result().unwrap());
+                device.end_frame(frame.as_com_mut()).into_result().unwrap();
+            }
+            1 => device.cancel_view(view.as_com_mut()).into_result().unwrap(),
+            2 => device.expire_view(frame.as_com_mut()).into_result().unwrap(),
+            3 => device.abort_frame(frame.as_com_mut()).into_result().unwrap(),
+            4 => assert_eq!(device.pop(view.as_com_mut()), ComResult::Err(NC_E_INVALID_ARG)),
+            _ => {
+                drop(view);
+                assert_eq!(device.render_state().scratch.uniforms.len(), 1);
+                drop(frame);
+                device.recording_usage().unwrap();
+            }
+        }
+        let scratch = &device.render_state().scratch;
+        assert!(scratch.uniforms.is_empty());
+        assert_eq!(scratch.stack.depth(), 0);
+    }
+}
+
+/// Root validation precedes allocation of any binding table on a cold device.
+#[test]
+fn invalid_initial_root_preserves_empty_scratch_and_permits_retry() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = device.framebuffer().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut invalid = root();
+    invalid.target.width -= 1;
+    assert_eq!(
+        device.begin_view(frame.as_com_mut(), surface.as_com_ref(), invalid).into_result().err(),
+        Some(NC_E_INVALID_ARG)
+    );
+    let scratch = &device.render_state().scratch;
+    assert_eq!(scratch.stack.depth(), 0);
+    assert_eq!(
+        (scratch.instances.capacity(), scratch.textures.capacity(), scratch.uniforms.capacity()),
+        (0, 0, 0)
+    );
+    assert_eq!(device.recording_usage().unwrap(), (0, 0));
+    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    device.cancel_view(view.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+}

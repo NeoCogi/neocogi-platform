@@ -171,3 +171,23 @@ fn physical_edges_are_exact_and_preserve_wide_intersections() {
         })
     );
 }
+
+/// A private blit may grow storage but cannot change the next public stack limit.
+#[test]
+fn reusing_the_stack_reinstalls_the_active_depth_and_root() {
+    let mut stack = ViewStack::new(root(), 1).unwrap();
+    assert_eq!(stack.push_clip(root().local), Err(NC_E_OUT_OF_RANGE));
+    stack.clear();
+    stack.begin(root(), 64).unwrap();
+    stack.push_clip(root().local).unwrap();
+    let allocation = stack.states.as_ptr();
+    stack.clear();
+    assert!(stack.begin(root(), 0).is_err());
+    assert_eq!(stack.depth(), 0);
+    let mut next = root();
+    next.target.x += 1;
+    stack.begin(next, 1).unwrap();
+    assert_eq!(stack.states.as_ptr(), allocation);
+    assert_eq!(stack.root().target.x, next.target.x);
+    assert_eq!(stack.push_clip(root().local), Err(NC_E_OUT_OF_RANGE));
+}

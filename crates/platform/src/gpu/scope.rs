@@ -22,8 +22,33 @@ pub struct ViewStack {
 }
 
 impl ViewStack {
+    /// Device-owned capacity between views. Only a successful begin makes the stack usable.
+    pub(super) fn idle() -> Self {
+        let empty = Rect { x: 0, y: 0, width: 0, height: 0 };
+        Self {
+            root: RenderViewRoot { local: empty, target: empty },
+            limit: 0,
+            states: Vec::new(),
+        }
+    }
+
+    /// Release the previous view's mapping without freeing its stack allocation.
+    pub(super) fn clear(&mut self) {
+        self.states.clear();
+        self.root = Self::idle().root;
+        self.limit = 0;
+    }
+
     /// Validates a visible host root and reserves the entire bounded stack.
     pub fn new(root: RenderViewRoot, limit: u32) -> Result<Self, NcStatus> {
+        let mut stack = Self::idle();
+        stack.begin(root, limit)?;
+        Ok(stack)
+    }
+
+    /// A private blit and an application view can reuse capacity with different limits.
+    pub(super) fn begin(&mut self, root: RenderViewRoot, limit: u32) -> Result<(), NcStatus> {
+        debug_assert!(self.states.is_empty());
         if limit == 0
             || limit > 64
             || root.local.width < 0
@@ -37,16 +62,17 @@ impl ViewStack {
         {
             return Err(NC_E_INVALID_ARG);
         }
-        let mut states = Vec::new();
-        states.try_reserve_exact(limit as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.states.try_reserve_exact(limit as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let bounds = Rect {
             x: 0,
             y: 0,
             width: root.target.width,
             height: root.target.height,
         };
-        states.push(ViewState { viewport: bounds, clip: bounds });
-        Ok(Self { root, limit: limit as usize, states })
+        self.states.push(ViewState { viewport: bounds, clip: bounds });
+        self.root = root;
+        self.limit = limit as usize;
+        Ok(())
     }
 
     /// Immutable host root retained in sealed block provenance.
