@@ -1560,18 +1560,19 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
 fn uncertain_completion_submit_drains_before_destroying_objects() {
     use crate::gpu::{backends::vulkan::CompletionFence, native::Fence};
     let core = core();
-    let mut previous = CompletionFence::insert(core.clone()).unwrap();
+    let mut previous = CompletionFence::insert(core.clone(), &mut Default::default()).unwrap();
     let mut observed = false;
-    let failure = CompletionFence::submit(core.clone(), None, |()| {
+    let mut state = crate::gpu::native::IssueState::default();
+    let failure = CompletionFence::submit(core.clone(), None, &mut state, |()| {
         observed = true;
         Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
     });
-    assert!(observed);
+    assert!(observed && state.attempted());
     assert!(failure.err().unwrap().contains("submit completion fence"));
     // The rejected submit drained this device. The earlier marker is already
     // signalled and subsequent submissions use a healthy queue.
     assert!(previous.wait(0).unwrap());
-    let mut next = CompletionFence::insert(core).unwrap();
+    let mut next = CompletionFence::insert(core, &mut Default::default()).unwrap();
     assert!(next.wait(5_000_000_000).unwrap());
 }
 

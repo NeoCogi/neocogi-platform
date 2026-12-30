@@ -28,6 +28,7 @@ fn destination(gpu: &mut DeviceFixture) -> Buffer {
 
 /// Check both error channels, including the absence of work after rejection.
 fn rejected(gpu: &mut DeviceFixture, work: ComBox<IGpuSubmissionAbi>, expected: NcStatus) {
+    assert_eq!(work.accepted().into_result(), Ok(false));
     assert_eq!(work.status().into_result(), Ok(expected.code()));
     assert_eq!(gpu.completion().poll(work.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
 }
@@ -713,6 +714,27 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
     // private buffer plus the canonical scratch) until actual completion.
     // Never reuse that failed read on a later successful observation.
     let baseline = gpu.live_bytes().unwrap();
+    // Both calls return the same status. Only the attempted native read
+    // owns staging and needs a fallback proof. Neither owns a destination.
+    for attempted in [false, true] {
+        gpu.fail_read_issue(attempted);
+        let work = request(&mut gpu, &source, 1, &mut first, 0);
+        rejected(&mut gpu, work, RENDER_E_BACKEND);
+        assert_eq!(gpu.live_bytes().unwrap(), baseline + if attempted { 8 } else { 0 });
+        assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 0);
+    }
+    // The old request times out again when a new rectangle supersedes it.
+    // Keep its source alive. Maintenance alone must release the allowance.
+    gpu.maintain_result().into_result().unwrap();
+    let account = gpu.account().unwrap();
+    gpu.delay_read();
+    for x in [1, 2] {
+        let denied = request(&mut gpu, &source, x, &mut first, 0);
+        rejected(&mut gpu, denied, RENDER_E_BUSY);
+    }
+    assert_eq!(account.live_bytes(), baseline + 8);
+    gpu.maintain_result().into_result().unwrap();
+    assert_eq!(account.live_bytes(), baseline);
     gpu.fail_next_read_wait();
     let uncertain = request(&mut gpu, &source, 1, &mut first, 0);
     rejected(&mut gpu, uncertain, RENDER_E_BACKEND);
@@ -755,6 +777,19 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
     let completed = request(&mut gpu, &other, 1, &mut first, 0);
     wait(&mut gpu, &completed);
     assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 1);
+    drop(completed);
+
+    // No proof for the private read. Its staging must stay protected and
+    // the failed read can never be used to complete a different copy.
+    let baseline = gpu.live_bytes().unwrap();
+    gpu.fail_read_issue(true);
+    gpu.reject_next_submission();
+    for _ in 0..3 {
+        let denied = request(&mut gpu, &other, 1, &mut first, 0);
+        rejected(&mut gpu, denied, RENDER_E_BACKEND);
+        assert_eq!(gpu.live_bytes().unwrap(), baseline + 8);
+        assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 1);
+    }
 }
 
 /// One four-byte image, its four-byte readback and a native four-byte

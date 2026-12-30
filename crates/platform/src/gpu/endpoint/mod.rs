@@ -4,7 +4,7 @@
 use crate::{
     render::{abi::*, backend::abi::*, source::DriverIdentity},
     gpu::{
-        native::NativeResources,
+        native::{IssueState, NativeResources},
         record::{Block, RenderState},
         budget::Account,
         target::{SubmissionTarget, SurfaceTarget},
@@ -68,7 +68,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// A point in the execution order of this exact device.
     type Fence: crate::gpu::native::Fence;
     /// Record completion of all preceding work on this device.
-    fn fence(&mut self) -> Result<Self::Fence, String>;
+    fn fence(&mut self, state: &mut IssueState) -> Result<Self::Fence, String>;
     /// A staged native copy may briefly wait for the source pixels.
     /// Browser calls must yield to the event loop before polling again.
     const COPY_WAIT_NS: u64 = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };
@@ -78,14 +78,19 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
         Ok(read.packed_len())
     }
     /// Copy a stored image rectangle into private native staging.
-    fn read_pixels(&mut self, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
+    fn read_pixels(&mut self, state: &mut IssueState, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
     /// Read a reusable Readback page. Drivers with exact CPU mirrors may
     /// return None and let the host stage the canonical interval directly.
-    fn read_linear(&mut self, _source: &crate::gpu::resource::BufferVersion<B>, _offset: usize) -> Result<Option<Self::Fence>, RenderError> {
+    fn read_linear(
+        &mut self,
+        _state: &mut IssueState,
+        _source: &crate::gpu::resource::BufferVersion<B>,
+        _offset: usize,
+    ) -> Result<Option<Self::Fence>, RenderError> {
         Ok(None)
     }
     /// Initialize a new destination before accepting its copy.
-    fn prepare_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
+    fn prepare_buffer(&mut self, state: &mut IssueState, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
     /// Select the owning context before destruction, including early failure.
@@ -110,7 +115,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Allocate and initialize an immutable native image.
     fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<B::Image>, String>;
     /// Prepare an imported version without acquiring a target.
-    fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String>;
+    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), String>;
     /// Finish fallible resource preparation before target acquisition.
     /// An explicit Load supplies the exact previous accepted image. All
     /// blits preserve untouched pixels or start with transparent black.
@@ -617,7 +622,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             let buffer = self.resources.gpu_textures.get(texture)?;
             let version = buffer.texture()?.clone();
             self.select_resource_storage()?;
-            let result = self.driver.prepare_image(version).map_err(failure);
+            let result = self.driver.prepare_image(&mut IssueState::default(), version).map_err(failure);
             self.cleanup(result)?;
             Ok(())
         })();

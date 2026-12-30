@@ -299,23 +299,41 @@ impl Prepared {
         Ok(())
     }
 }
+impl Renderer {
+    /// A native resource can fail during creation or after a real write.
+    /// Keep one observation through all nested preparation calls. No other
+    /// transfer can enter the same renderer while this borrow is active.
+    fn track_upload<T>(&mut self, state: &mut IssueState, operation: impl FnOnce(&mut Self) -> T) -> T {
+        *self.upload_state() = IssueState::default();
+        let result = operation(self);
+        if std::mem::take(self.upload_state()).attempted() {
+            state.begin();
+        }
+        result
+    }
+}
 impl Driver<Backend> for Renderer {
     type Prepared = Prepared;
     type Fence = CompletionFence;
-    fn fence(&mut self) -> Result<Self::Fence, String> {
+    fn fence(&mut self, state: &mut IssueState) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
-        return self.insert_fence();
+        return self.insert_fence(state);
         #[cfg(not(feature = "vulkan"))]
-        CompletionFence::insert(self.core_ref().clone())
+        CompletionFence::insert(self.core_ref().clone(), state)
     }
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
     fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
         read.staging_bytes()
     }
-    fn read_pixels(&mut self, image: &Rc<<Backend as NativeResources>::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
+    fn read_pixels(
+        &mut self,
+        state: &mut IssueState,
+        image: &Rc<<Backend as NativeResources>::Image>,
+        read: crate::gpu::readback::PixelRead,
+    ) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
         self.ensure_usable()?;
-        CompletionFence::read_pixels(self.core_ref().clone(), image, read)
+        CompletionFence::read_pixels(self.core_ref().clone(), image, read, state)
     }
     fn core_ref(&self) -> &Rc<<Backend as NativeResources>::Core> {
         Renderer::core_ref(self)
@@ -358,18 +376,23 @@ impl Driver<Backend> for Renderer {
         self.create_texture(size, pixels).map_err(|e| e.to_string())
     }
     #[cfg(feature = "wgpu")]
-    fn read_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>, offset: usize) -> Result<Option<Self::Fence>, RenderError> {
-        self.read_linear_page(source, offset)
+    fn read_linear(
+        &mut self,
+        state: &mut IssueState,
+        source: &crate::gpu::resource::BufferVersion<Backend>,
+        offset: usize,
+    ) -> Result<Option<Self::Fence>, RenderError> {
+        self.track_upload(state, |renderer| renderer.read_linear_page(source, offset))
             .map_err(failure)?
             .map(Some)
             .ok_or_else(|| RENDER_E_BUSY.into())
     }
-    fn prepare_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
-        self.prepare_transfer_buffer(source)
+    fn prepare_buffer(&mut self, state: &mut IssueState, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
+        self.track_upload(state, |renderer| renderer.prepare_transfer_buffer(source))
     }
-    fn prepare_image(&mut self, texture: Rc<TextureVersion<Backend>>) -> Result<(), String> {
+    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<Backend>>) -> Result<(), String> {
         // The caller already authenticated the texture and selected its context.
-        self.prepare_texture(texture)
+        self.track_upload(state, |renderer| renderer.prepare_texture(texture))
     }
     fn prepare(
         &mut self,
@@ -498,9 +521,9 @@ impl Driver<Backend> for Renderer {
                 Ok(())
             })();
             if let Err(e) = result.and(self.end_batch().map_err(failure)) {
-                return Issue::Failed(e, capture.and_then(|c| c.fence.take()).or_else(|| self.fence().ok()));
+                return Issue::Failed(e, capture.and_then(|c| c.fence.take()).or_else(|| self.fence(&mut IssueState::default()).ok()));
             }
-            match capture.and_then(|c| c.fence.take()).map_or_else(|| self.fence(), Ok) {
+            match capture.and_then(|c| c.fence.take()).map_or_else(|| self.fence(&mut IssueState::default()), Ok) {
                 Ok(fence) => Issue::Submitted(fence),
                 Err(error) => Issue::Failed(failure(error), None),
             }

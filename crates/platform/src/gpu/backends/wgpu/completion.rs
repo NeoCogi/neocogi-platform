@@ -1,4 +1,5 @@
 //! Queue indices identify individual submissions even when later frames are in flight.
+use crate::gpu::native::IssueState;
 use super::{Core, Image};
 use crate::gpu::readback::PixelRead;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -53,11 +54,12 @@ impl CompletionFence {
         Self { core, index, pixels: None }
     }
     /// A failed submit can also consume pending uploads. Invalidate the physical owner.
-    pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
+    pub(crate) fn insert(core: Rc<Core>, state: &mut IssueState) -> Result<Self, String> {
         let index = core
             .scoped(|| {
                 #[cfg(feature = "test-support")]
                 crate::gpu::testing::submitting();
+                state.begin();
                 Ok(core.queue.submit([]))
             })
             .inspect_err(|_| core.fail_submission())?;
@@ -70,7 +72,7 @@ impl CompletionFence {
     }
     /// Encode one checked rectangle, then request a read mapping. Device
     /// polling drives the callback even when the application stops drawing.
-    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead) -> Result<Self, String> {
+    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead, state: &mut IssueState) -> Result<Self, String> {
         let staging = Staging::new(&core, read)?;
         let command = core.scoped(|| {
             let mut encoder = core.device.create_command_encoder(&Default::default());
@@ -81,6 +83,7 @@ impl CompletionFence {
             .scoped(|| {
                 #[cfg(feature = "test-support")]
                 crate::gpu::testing::submitting();
+                state.begin();
                 Ok(core.queue.submit([command]))
             })
             .inspect_err(|_| core.fail_submission())?;

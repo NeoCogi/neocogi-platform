@@ -5,6 +5,21 @@ use crate::gpu::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+/// One operation can cross multiple native boundaries. Once a queue or
+/// immediate operation was attempted, no later error can undo that fact.
+#[derive(Default)]
+pub(crate) struct IssueState(bool);
+impl IssueState {
+    /// Call immediately before a potentially observable native operation.
+    pub(crate) fn begin(&mut self) {
+        self.0 = true;
+    }
+    /// A rejection is possible only while this is false.
+    pub(crate) fn attempted(&self) -> bool {
+        self.0
+    }
+}
+
 /// Physical limits for one renderable image. These values are
 /// detached from the device so callers can retain capability snapshots.
 #[derive(Clone, Copy)]

@@ -365,9 +365,9 @@ impl VulkanRenderer {
     }
     /// New queue submissions require the full renderer lifecycle to remain usable.
     /// Previously issued proofs can still be observed after a presentation failure.
-    pub(crate) fn insert_fence(&self) -> Result<CompletionFence> {
+    pub(crate) fn insert_fence(&self, state: &mut crate::gpu::native::IssueState) -> Result<CompletionFence> {
         self.ensure_usable()?;
-        CompletionFence::insert(self.core_ref().clone())
+        CompletionFence::insert(self.core_ref().clone(), state)
     }
     /// Every public native-work entry checks the genuine retained lifecycle owners.
     /// Collection, diagnostics and destruction remain available after terminal failure.
@@ -633,6 +633,10 @@ impl VulkanRenderer {
         self.ensure_usable()?;
         self.generic.reserve_buffer(source)
     }
+    /// Exclusively observe native writes during a standalone transfer.
+    pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
+        &mut self.generic.upload_state
+    }
     /// Prepare the exact destination version, retaining uploads under the
     /// same completion rules as ordinary resource initialization.
     pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
@@ -848,7 +852,7 @@ impl VulkanRenderer {
                 },
             )?;
             if let Some(capture) = capture {
-                *capture.output = Some(capture.fence.issue(Some(capture.pixels), Ok)?);
+                *capture.output = Some(capture.fence.issue(Some(capture.pixels), &mut Default::default(), Ok)?);
             }
             Ok(())
         })();

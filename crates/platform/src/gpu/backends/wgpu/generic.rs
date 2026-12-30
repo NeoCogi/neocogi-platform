@@ -361,7 +361,9 @@ impl NativeResources for Backend {
             _resource: native.clone(),
             _receipt: Some(source.receipt()),
         });
-        executor.core.scoped(|| write_levels(&executor.core.queue, &native._texture, desc, &bytes))
+        executor
+            .core
+            .scoped(|| write_levels(&mut executor.upload_state, &executor.core.queue, &native._texture, desc, &bytes))
     }
     fn sampler(source: &SamplerVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Sampler>, String> {
         let core = preparation.executor.core.clone();
@@ -404,9 +406,17 @@ impl NativeResources for Backend {
 }
 /// Queue writes accept tight rows. Use one exact byte slice per
 /// level so the row pitch shrinks independently at each upload.
-fn write_levels(queue: &wgpu::Queue, texture: &wgpu::Texture, desc: GpuTextureDesc, pixels: &[u8]) -> Result<(), String> {
+fn write_levels(
+    state: &mut crate::gpu::native::IssueState,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    desc: GpuTextureDesc,
+    pixels: &[u8],
+) -> Result<(), String> {
     for (index, level) in desc.levels().map_err(|e| e.to_string())?.enumerate() {
         let [width, height, depth_or_array_layers] = level.extent;
+        let data = level.bytes(pixels).map_err(|e| e.to_string())?;
+        state.begin();
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
@@ -418,7 +428,7 @@ fn write_levels(queue: &wgpu::Queue, texture: &wgpu::Texture, desc: GpuTextureDe
                     wgpu::TextureAspect::All
                 },
             },
-            level.bytes(pixels).map_err(|e| e.to_string())?,
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(level.row as u32),
@@ -564,6 +574,9 @@ enum ClearKind {
 /// One existing driver owns completion and retirement. Only tiny host clear variants are cached here;
 /// application realizations live in their returned versions and are never indexed globally.
 pub(in crate::gpu::backends::wgpu) struct Executor {
+    /// Set at an actual upload or queue call. The exclusive transfer entry
+    /// resets this before each operation and consumes it even on failure.
+    pub(super) upload_state: crate::gpu::native::IssueState,
     /// Actual physical device identity/lifetime, independent from the driver facade.
     pub(super) core: Rc<Core>,
     /// Only actual native construction clones this producer.
@@ -712,6 +725,7 @@ impl Executor {
         let (retired_tx, retired_rx) = mpsc::channel();
         Self {
             core,
+            upload_state: Default::default(),
             retired_tx,
             retired_rx,
             clears: HashMap::new(),
@@ -899,7 +913,9 @@ impl Executor {
             }
             #[cfg(feature = "test-support")]
             crate::gpu::testing::submitting();
-            let submission = core.queue.submit(copies.map(wgpu::CommandEncoder::finish).into_iter().chain(command));
+            let commands = copies.map(wgpu::CommandEncoder::finish).into_iter().chain(command);
+            self.upload_state.begin();
+            let submission = core.queue.submit(commands);
             #[cfg(test)]
             if failure {
                 // This reaches WGPU's actual queue-submit validation, after valid native work.
@@ -1232,7 +1248,7 @@ impl Executor {
                 self.uploads.push(Upload::Image { _resource: image.clone(), _receipt: None });
             }
             if let Some(bytes) = pixels {
-                write_levels(&core.queue, &image._texture, desc, bytes)?;
+                write_levels(&mut self.upload_state, &core.queue, &image._texture, desc, bytes)?;
             }
             Ok(image)
         });

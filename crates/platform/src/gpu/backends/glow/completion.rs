@@ -1,4 +1,5 @@
 //! Fence ownership stays tied to the originating context generation.
+use crate::gpu::native::IssueState;
 use super::{Core, Image, FramebufferAllocation};
 use crate::gpu::readback::PixelRead;
 
@@ -127,9 +128,9 @@ pub(crate) struct CompletionFence {
 impl CompletionFence {
     /// The offscreen texture's row zero is the logical top. Attach it to
     /// a temporary read FBO and preserve the caller's complete pack state.
-    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead) -> Result<Self, String> {
+    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead, state: &mut IssueState) -> Result<Self, String> {
         let pixels = Self::allocate(&core, read)?;
-        Self::copy_pixels(core, Some(image), pixels)
+        Self::copy_pixels(core, Some(image), pixels, state)
     }
 
     /// Reserve the PBO and check the default read framebuffer before drawing.
@@ -150,7 +151,7 @@ impl CompletionFence {
         if status != glow::FRAMEBUFFER_COMPLETE {
             return Err("incomplete window framebuffer".into());
         }
-        Ok(move || Self::copy_pixels(core, None, pixels))
+        Ok(move || Self::copy_pixels(core, None, pixels, &mut IssueState::default()))
     }
 
     /// Reserve all pack storage, restoring client state even after GL errors.
@@ -176,7 +177,7 @@ impl CompletionFence {
     }
 
     /// Select either a private FBO or the back buffer for one asynchronous copy.
-    fn copy_pixels(core: Rc<Core>, image: Option<&Image>, pixels: Readback) -> Result<Self, String> {
+    fn copy_pixels(core: Rc<Core>, image: Option<&Image>, pixels: Readback, state: &mut IssueState) -> Result<Self, String> {
         core.current()?;
         let gl = core.dispatch();
         let rect = pixels.read.rect;
@@ -219,6 +220,7 @@ impl CompletionFence {
                     gl.pixel_store_i32(name, value);
                 }
                 let (channels, element, _) = pixels.read.gl_encoding();
+                state.begin();
                 gl.read_pixels(rect.x, rect.y, rect.width, rect.height, channels, element, glow::PixelPackData::BufferOffset(0));
                 for (name, value) in names.into_iter().zip(saved) {
                     gl.pixel_store_i32(name, value);
@@ -234,16 +236,17 @@ impl CompletionFence {
                 return Err("incomplete pixel read framebuffer".into());
             }
         }
-        let mut fence = Self::insert(core)?;
+        let mut fence = Self::insert(core, state)?;
         fence.pixels = Some(pixels);
         Ok(fence)
     }
     /// Flush even if the application will issue no more draws before polling.
-    pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
+    pub(crate) fn insert(core: Rc<Core>, state: &mut IssueState) -> Result<Self, String> {
         core.current()?;
         // SAFETY: commands target the selected, live owner. A successful sync
         // immediately has a destructor even if flush reports an error.
         unsafe {
+            state.begin();
             let sync = core.dispatch().fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?;
             let fence = Self { core, sync, pixels: None };
             fence.core.dispatch().flush();

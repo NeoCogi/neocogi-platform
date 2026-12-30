@@ -265,6 +265,18 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         assert_eq!(probe.acquires, acquires + 2);
         assert_eq!(probe.retirement_errors, 2);
     });
+    // Repeated rejection on an unavailable executor must never fill the
+    // 64 completion reports or trigger a second native marker attempt.
+    {
+        use crate::render::abi::{IRenderCompletionAbi, RENDER_E_OWNER};
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        for _ in 0..65 {
+            let work = completion.fence_result().into_result().unwrap();
+            assert!(!work.accepted().into_result().unwrap());
+            assert_eq!(work.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+            assert_eq!(completion.poll(work.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+        }
+    }
     probe.local(device.as_com_mut()).unwrap().inject_surface_loss();
     let window = ComBox::<IPlatformWindowAbi>::new(object);
     check_surface_loss_input(&events, native.id(), &window);

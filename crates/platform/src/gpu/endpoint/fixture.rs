@@ -22,13 +22,22 @@ struct Cpu<B: NativeResources> {
     /// Fail one wait after accepting an ordered transfer.
     #[cfg(test)]
     fail_transfer_wait: bool,
+    /// Inject an error either before or after the first native read.
+    #[cfg(test)]
+    read_error: Option<(usize, bool)>,
+    /// Keep the next read pending through an additional poll.
+    #[cfg(test)]
+    delay_read: bool,
     /// One observation error before an otherwise ordinary readback.
     #[cfg(test)]
     fail_read_wait: bool,
 }
 /// Deterministic stand-in for a device that needs one maintenance pass before signalling.
 struct CpuFence {
-    /// The second poll always succeeds.
+    /// Consume an extra timeout before normal progress.
+    #[cfg(test)]
+    delay: bool,
+    /// The second ordinary poll always succeeds.
     signaled: bool,
     /// For a readback, repeat the source X coordinate in every byte.
     pixels: Option<u8>,
@@ -41,6 +50,10 @@ impl crate::gpu::native::Fence for CpuFence {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_wait) {
             return Err("fixture could not observe completion".into());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.delay) {
+            return Ok(false);
         }
         Ok(std::mem::replace(&mut self.signaled, true) || timeout_ns != 0)
     }
@@ -57,22 +70,41 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     type Prepared = ();
     type Fence = CpuFence;
     const COPY_WAIT_NS: u64 = 0;
-    fn read_pixels(&mut self, _: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
+    fn read_pixels(&mut self, state: &mut IssueState, _: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
+        #[cfg(test)]
+        if let Some((remaining, attempted)) = &mut self.read_error {
+            if *remaining != 0 {
+                *remaining -= 1;
+            } else {
+                let attempted = *attempted;
+                self.read_error = None;
+                if attempted {
+                    state.begin();
+                }
+                return Err("fixture pixel read failure".into());
+            }
+        }
+        state.begin();
         Ok(CpuFence {
             signaled: false,
             pixels: Some(read.rect.x as u8),
             #[cfg(test)]
+            delay: std::mem::take(&mut self.delay_read),
+            #[cfg(test)]
             fail_wait: std::mem::take(&mut self.fail_read_wait),
         })
     }
-    fn fence(&mut self) -> Result<CpuFence, String> {
+    fn fence(&mut self, state: &mut IssueState) -> Result<CpuFence, String> {
         #[cfg(test)]
         if std::mem::take(&mut self.reject_next) {
             return Err("fixture rejected submission".into());
         }
+        state.begin();
         Ok(CpuFence {
             signaled: false,
             pixels: None,
+            #[cfg(test)]
+            delay: false,
             #[cfg(test)]
             fail_wait: std::mem::take(&mut self.fail_transfer_wait),
         })
@@ -111,12 +143,16 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn upload_image(&mut self, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, String> {
         Err("CPU fixture".into())
     }
-    fn prepare_buffer(&mut self, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
-        B::storage_available(&self.core)
+    fn prepare_buffer(&mut self, state: &mut IssueState, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
+        B::storage_available(&self.core)?;
+        state.begin();
+        Ok(())
     }
-    fn prepare_image(&mut self, texture: Rc<TextureVersion<B>>) -> Result<(), String> {
+    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), String> {
         if texture.desc.update == GpuTextureUpdate::Device {
-            return B::storage_available(&self.core);
+            B::storage_available(&self.core)?;
+            state.begin();
+            return Ok(());
         }
         Err("CPU fixture".into())
     }
@@ -242,6 +278,10 @@ impl<B: NativeResources> TestDevice<B> {
                 #[cfg(test)]
                 fail_read_wait: false,
                 #[cfg(test)]
+                read_error: None,
+                #[cfg(test)]
+                delay_read: false,
+                #[cfg(test)]
                 fail_transfer_wait: false,
             },
             compiler,
@@ -290,6 +330,16 @@ impl<B: NativeResources> TestDevice<B> {
     #[cfg(test)]
     pub(crate) fn fail_next_transfer_wait(&mut self) {
         self.local().unwrap().driver.fail_transfer_wait = true;
+    }
+    /// Keep the native source pending when the caller changes rectangles.
+    #[cfg(test)]
+    pub(crate) fn delay_read(&mut self) {
+        self.local().unwrap().driver.delay_read = true;
+    }
+    /// Fail one native read before or after issue.
+    #[cfg(test)]
+    pub(crate) fn fail_read_issue(&mut self, attempted: bool) {
+        self.local().unwrap().driver.read_error = Some((0, attempted));
     }
     /// Fail one private readback wait.
     #[cfg(test)]
@@ -1238,6 +1288,26 @@ fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
     drop(handle);
     gpu.local().unwrap().collect();
     assert!(gpu.local().unwrap().export.is_none());
+
+    // If the second strip may have issued, both referenced mips survive
+    // invalidation. Only the first has a proof and can retire normally.
+    let first = write(&mut gpu, &other, 0);
+    let last = write(&mut gpu, &other, 1);
+    gpu.local().unwrap().driver.read_error = Some((1, true));
+    gpu.reject_next_submission();
+    assert_eq!(
+        gpu.targets().completed_attachment(other.as_com_ref()).into_result().err(),
+        Some(RENDER_E_BACKEND)
+    );
+    write(&mut gpu, &other, 0);
+    write(&mut gpu, &other, 1);
+    assert_eq!((first.strong_count(), last.strong_count()), (1, 1));
+    for _ in 0..3 {
+        gpu.local().unwrap().collect();
+    }
+    assert_eq!((first.strong_count(), last.strong_count()), (0, 1));
+    drop(gpu);
+    assert_eq!(last.strong_count(), 0);
 }
 
 /// Export-only workloads reclaim stale entries on the next export. A live

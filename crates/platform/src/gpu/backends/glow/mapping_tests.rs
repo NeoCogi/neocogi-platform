@@ -132,6 +132,19 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 assert_eq!(gl.get_parameter_buffer(glow::COPY_WRITE_BUFFER_BINDING), Some(copy));
                 gl.delete_buffer(copy);
             }
+            if fill == 3 {
+                // Fail after installing a provisional owner but before a GL
+                // write. Collection must not arm another sync for this use.
+                let failed = executor.standalone_upload(|executor| {
+                    executor.uploads.push(Upload::Buffer { _resource: backing.clone() });
+                    Err("failed binding".into())
+                });
+                assert!(failed.is_err());
+                assert!(executor.uploads.is_empty());
+                let submitted = executor.submitted.len();
+                executor.complete().unwrap();
+                assert_eq!(executor.submitted.len(), submitted);
+            }
             drop((source, backing));
             executor.complete().unwrap();
             // SAFETY: Finish on the same context before the next refresh.

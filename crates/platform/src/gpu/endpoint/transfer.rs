@@ -303,23 +303,38 @@ impl Handle<'_> {
 /// Cross a native issue boundary after validating all arguments. Drivers
 /// retain actual allocations before their first command. A second marker can
 /// retire partial work, otherwise the device quarantines the failed operation.
-/// Busy is reserved for readback staging found occupied before a copy.
 pub(super) fn issue<B: NativeResources, D: Driver<B>, T>(
     failed: &mut Option<completion::Payload<SubmissionFence<B, D::Fence>>>,
     driver: &mut D,
-    operation: impl FnOnce(&mut D) -> Result<T, RenderError>,
+    operation: impl FnOnce(&mut D, &mut IssueState) -> Result<T, RenderError>,
 ) -> Result<T, RenderError> {
-    operation(driver).inspect_err(|e| {
-        if e.status != RENDER_E_BUSY {
+    let mut state = IssueState::default();
+    operation(driver, &mut state).inspect_err(|_| {
+        if state.attempted() {
             *failed = Some((
                 SubmissionFence {
-                    fence: driver.fence().ok(),
+                    fence: driver.fence(&mut state).ok(),
                     _inputs: Inputs::Fence,
                 },
                 None,
             ));
         }
     })
+}
+
+/// A private read has no public submission. If the read itself fails after
+/// issue, an independent marker can retire the source, never deliver pixels.
+pub(super) fn private_read<B: NativeResources, D: Driver<B>>(
+    driver: &mut D,
+    image: &Rc<B::Image>,
+    read: crate::gpu::readback::PixelRead,
+) -> batch::Issue<D::Fence> {
+    let mut state = IssueState::default();
+    match driver.read_pixels(&mut state, image, read) {
+        Ok(proof) => batch::Issue::Submitted(proof),
+        Err(e) if state.attempted() => batch::Issue::Failed(failure(e), driver.fence(&mut state).ok()),
+        Err(e) => batch::Issue::Rejected(failure(e)),
+    }
 }
 
 /// On either outcome the submitted allocations and quota follow the proof.
@@ -396,7 +411,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 let target = self.resources.buffer_mut(dst)?;
                 let previous = target.linear()?.clone();
                 if range.is_empty() {
-                    let proof = issue(failed, &mut self.driver, |d| d.fence().map_err(failure))?;
+                    let proof = issue(failed, &mut self.driver, |d, state| d.fence(state).map_err(failure))?;
                     return Ok((SubmissionFence::standalone(proof), None));
                 }
                 let transfer = self.account.transfer(range.len())?;
@@ -404,9 +419,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     bytes[range].copy_from_slice(&data.bytes);
                     Ok(())
                 })?;
-                let fence = issue(failed, &mut self.driver, |d| {
-                    d.prepare_buffer(&candidate).map_err(failure)?;
-                    d.fence().map_err(failure)
+                let fence = issue(failed, &mut self.driver, |d, state| {
+                    d.prepare_buffer(state, &candidate).map_err(failure)?;
+                    d.fence(state).map_err(failure)
                 });
                 if fence.is_ok() {
                     target.install_copy(slot, &previous, candidate.clone());
@@ -478,7 +493,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                             _transfer: self.account.transfer(count)?,
                             bytes: TransferBytes::Native(zeroed(count)?),
                         };
-                        let fence = issue(failed, &mut self.driver, |d| d.read_pixels(image, read).map_err(failure));
+                        let fence = issue(failed, &mut self.driver, |d, state| d.read_pixels(state, image, read).map_err(failure));
                         return finish(failed, fence, Inputs::Read { _source: source, _staging: Some(staging) }, Some(result));
                     }
                     let Handle::Texture(handle) = from else {
@@ -491,14 +506,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     (source.bytes()?, self.account.transfer(count)?)
                 };
                 let write = |target: &mut [u8]| edit.apply(bytes, target);
-                let fence = |driver: &mut D| driver.fence().map_err(failure);
+                let fence = |driver: &mut D, state: &mut IssueState| driver.fence(state).map_err(failure);
                 let (accepted, written) = match (to, &previous) {
                     (None, None) => {
                         let storage = self.account.bytes(count)?;
                         let mut bytes = zeroed(count)?;
                         let native = match (&op, &source) {
                             (Operation::Read(_, start, _), Capture::Buffer(page)) if matches!(page.role(), crate::gpu::resource::LinearRole::Readback) => {
-                                issue(failed, &mut self.driver, |d| d.read_linear(page, *start as usize))
+                                issue(failed, &mut self.driver, |d, state| d.read_linear(state, page, *start as usize))
                             }
                             _ => Ok(None),
                         };
@@ -520,9 +535,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     (Some(Handle::Buffer(handle)), Some(Capture::Buffer(old))) => {
                         let target = self.resources.buffer_mut(handle)?;
                         let (slot, candidate) = target.copy_candidate(count, write)?;
-                        let proof = issue(failed, &mut self.driver, |d| {
-                            d.prepare_buffer(&candidate).map_err(failure)?;
-                            fence(d)
+                        let proof = issue(failed, &mut self.driver, |d, state| {
+                            d.prepare_buffer(state, &candidate).map_err(failure)?;
+                            fence(d, state)
                         });
                         if proof.is_ok() {
                             target.install_copy(slot, old, candidate.clone());
@@ -533,9 +548,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     (Some(Handle::Texture(handle)), Some(Capture::Texture(old))) => {
                         let target = self.resources.gpu_textures.get_mut(handle)?;
                         let (slot, candidate) = target.copy_candidate(write)?;
-                        let proof = issue(failed, &mut self.driver, |d| {
-                            d.prepare_image(candidate.clone()).map_err(failure)?;
-                            fence(d)
+                        let proof = issue(failed, &mut self.driver, |d, state| {
+                            d.prepare_image(state, candidate.clone()).map_err(failure)?;
+                            fence(d, state)
                         });
                         if proof.is_ok() {
                             target.install_copy(slot, old, candidate.clone());

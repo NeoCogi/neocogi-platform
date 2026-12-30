@@ -1717,6 +1717,17 @@ observed, then returns the same immutable outcome. The immediate status
 never changes. The device rejects a foreign or rejected handle with
 `RENDER_E_OWNER`. Up to 64 pending or retained receipts may occupy the
 table. A full table rejects new fences with `RENDER_E_BUSY` before issue.
+The backend records the first actual native fence attempt. A failure
+before it returns an unaccepted receipt without a report or fallback
+marker. The error code alone cannot identify this boundary. A pixel
+read that may have issued retains its source and staging allowance
+until completion or terminal teardown. A fallback fence only proves
+retirement. It cannot turn a failed read into usable pixels. Private
+import reads and export strips reserve their owners independently
+before issue and never create a public completion report. A different
+source version or rectangle cancels eligibility for the previous read
+even while its fence is pending. Maintenance can then release its
+allowance without requiring the client to drop the old source.
 Dropping a receipt makes its result inaccessible. The device retains its
 native proof while work is outstanding. Maintenance and further submissions
 poll this table, and shutdown retires or safely abandons native work.

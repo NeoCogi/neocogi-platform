@@ -1,4 +1,5 @@
 //! A host fence and a queue dependency independent of recycled frame fences.
+use crate::gpu::native::IssueState;
 use super::{Core, Image, generic::readback::Readback};
 use crate::gpu::readback::PixelRead;
 use crate::gpu::native::Fence;
@@ -36,17 +37,22 @@ impl CompletionFence {
         }
     }
     /// Both batches are accepted together. No other code can reset or reuse these handles.
-    pub(crate) fn insert(core: Rc<Core>) -> Result<Self, String> {
-        Self::submit(core, None, Ok)
+    pub(crate) fn insert(core: Rc<Core>, state: &mut IssueState) -> Result<Self, String> {
+        Self::submit(core, None, state, Ok)
     }
     /// Signal the same completion primitive after the pixel copy.
-    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead) -> Result<Self, String> {
+    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead, state: &mut IssueState) -> Result<Self, String> {
         let pixels = Readback::record(&core, image, read)?;
-        Self::submit(core, Some(pixels), Ok)
+        Self::submit(core, Some(pixels), state, Ok)
     }
     /// Tests can inject an observation error after the real Vulkan call.
-    pub(super) fn submit(core: Rc<Core>, pixels: Option<Readback>, observe: impl FnOnce(()) -> Result<(), vk::Result>) -> Result<Self, String> {
-        ReservedFence::new(core)?.issue(pixels.map(Rc::new), observe)
+    pub(super) fn submit(
+        core: Rc<Core>,
+        pixels: Option<Readback>,
+        state: &mut IssueState,
+        observe: impl FnOnce(()) -> Result<(), vk::Result>,
+    ) -> Result<Self, String> {
+        ReservedFence::new(core)?.issue(pixels.map(Rc::new), state, observe)
     }
 }
 
@@ -83,7 +89,12 @@ impl ReservedFence {
 
     /// The window copy is already in the frame's graphics submission.
     /// An offscreen read supplies a separate private command buffer here.
-    pub(super) fn issue(self, pixels: Option<Rc<Readback>>, observe: impl FnOnce(()) -> Result<(), vk::Result>) -> Result<CompletionFence, String> {
+    pub(super) fn issue(
+        self,
+        pixels: Option<Rc<Readback>>,
+        state: &mut IssueState,
+        observe: impl FnOnce(()) -> Result<(), vk::Result>,
+    ) -> Result<CompletionFence, String> {
         let mut proof = self.0;
         proof.pixels = pixels;
         let core = &proof.core;
@@ -102,6 +113,7 @@ impl ReservedFence {
             // semaphore is signalled exactly once before its unique wait.
             // An error can leave queue ownership uncertain. Arm the idle
             // fallback before calling Vulkan, including on rejected receipts.
+            state.begin();
             proof.may_be_in_use = true;
             #[cfg(feature = "test-support")]
             crate::gpu::testing::submitting();

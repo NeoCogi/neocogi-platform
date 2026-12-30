@@ -354,7 +354,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     pub(super) fn insert_fence(&mut self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.work.issue_result(&self.success, |_, issued| {
             self.render.require_idle()?;
-            let fence = transfer::issue(issued, &mut self.driver, |driver| driver.fence().map_err(failure))?;
+            let fence = transfer::issue(issued, &mut self.driver, |driver, state| driver.fence(state).map_err(failure))?;
             Ok((transfer::SubmissionFence::standalone(fence), None))
         })
     }

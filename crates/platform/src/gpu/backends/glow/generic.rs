@@ -54,26 +54,28 @@ impl Encoding {
     /// The owning context must be current and its unpack state reset.
     /// The bound immutable image, level footprint and complete slice
     /// must have the same admitted format and dimensions.
-    unsafe fn write_level(self, gl: &glow::Context, target: u32, mip: i32, level: GpuTextureLevel, data: &[u8]) -> Result<(), String> {
+    unsafe fn write_level(
+        self,
+        gl: &glow::Context,
+        target: u32,
+        mip: i32,
+        level: GpuTextureLevel,
+        data: &[u8],
+        state: &mut crate::gpu::native::IssueState,
+    ) -> Result<(), String> {
         let [w, h, _z] = level.extent.map(|v| v as i32);
         if matches!(target, glow::TEXTURE_3D | glow::TEXTURE_2D_ARRAY) {
+            if let Self::Texels(_, _, element) = self {
+                unpack_slice(data, element)?;
+            }
+            state.begin();
             // SAFETY: the caller supplied the exact tightly packed layer
             // stack. The descriptor excludes compressed volume textures.
             unsafe {
                 match self {
-                    Self::Texels(_, channels, element) => gl.tex_sub_image_3d(
-                        target,
-                        mip,
-                        0,
-                        0,
-                        0,
-                        w,
-                        h,
-                        _z,
-                        channels,
-                        element,
-                        glow::PixelUnpackData::Slice(Some(unpack_slice(data, element)?)),
-                    ),
+                    Self::Texels(_, channels, element) => {
+                        gl.tex_sub_image_3d(target, mip, 0, 0, 0, w, h, _z, channels, element, glow::PixelUnpackData::Slice(Some(data)))
+                    }
                     Self::Blocks(format) => {
                         gl.compressed_tex_sub_image_3d(target, mip, 0, 0, 0, w, h, _z, format, glow::CompressedPixelUnpackData::Slice(data))
                     }
@@ -87,21 +89,17 @@ impl Encoding {
             } else {
                 target
             };
+            if let Self::Texels(_, _, element) = self {
+                unpack_slice(bytes, element)?;
+            }
+            state.begin();
             // SAFETY: one complete face or one 2D level, with no row or
             // slice padding. The six face enums follow canonical upload order.
             unsafe {
                 match self {
-                    Self::Texels(_, channels, element) => gl.tex_sub_image_2d(
-                        face,
-                        mip,
-                        0,
-                        0,
-                        w,
-                        h,
-                        channels,
-                        element,
-                        glow::PixelUnpackData::Slice(Some(unpack_slice(bytes, element)?)),
-                    ),
+                    Self::Texels(_, channels, element) => {
+                        gl.tex_sub_image_2d(face, mip, 0, 0, w, h, channels, element, glow::PixelUnpackData::Slice(Some(bytes)))
+                    }
                     Self::Blocks(format) => gl.compressed_tex_sub_image_2d(face, mip, 0, 0, w, h, format, glow::CompressedPixelUnpackData::Slice(bytes)),
                 }
             }
@@ -349,10 +347,10 @@ impl NativeResources for Backend {
         // SAFETY: this idle store belongs to the current context. Check the
         // bind before any write so a failed bind cannot modify a foreign store.
         unsafe { executor.gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(native.raw)) };
-        let result = executor
-            .core
-            .check_error("bind upload buffer")
-            .and_then(|()| write_range(&executor.core, span.start as i32, &bytes[span], tail));
+        let result = executor.core.check_error("bind upload buffer").and_then(|()| {
+            executor.upload_state.begin();
+            write_range(&executor.core, span.start as i32, &bytes[span], tail)
+        });
         let cleanup = executor.core.ensure_live().and_then(|()| {
             restore();
             executor.core.check_error("restore upload binding")
@@ -381,7 +379,7 @@ impl NativeResources for Backend {
             executor.gl.bind_texture(native.target, Some(native.raw));
             for (mip, level) in levels.enumerate() {
                 let data = level.bytes(&bytes).map_err(|e| e.to_string())?;
-                encoding.write_level(&executor.gl, native.target, mip as i32, level, data)?;
+                encoding.write_level(&executor.gl, native.target, mip as i32, level, data, &mut executor.upload_state)?;
             }
             executor.gl.bind_texture(native.target, None);
         }
@@ -630,6 +628,9 @@ enum PreparedCommand {
 }
 /// Existing driver owns work and retirement endpoints; no global resource realization maps remain.
 pub(in crate::gpu::backends::glow) struct Executor {
+    /// Set at an actual upload or queue call. The exclusive transfer entry
+    /// resets this before each operation and consumes it even on failure.
+    pub(super) upload_state: crate::gpu::native::IssueState,
     /// Dispatch selected through the actual physical owner.
     gl: Rc<glow::Context>,
     /// Hardware-only shared lifetime, with neither channel endpoint nor submitted work.
@@ -663,6 +664,7 @@ impl Executor {
             gl,
             core,
             active_array: None,
+            upload_state: Default::default(),
             retired_tx,
             retired_rx,
             pending: Vec::new(),
@@ -882,15 +884,26 @@ impl Executor {
             clip: draw.clip,
         })
     }
+    /// Prepare a single destination. A failed bind or allocation may have
+    /// installed a provisional owner without writing a byte. It must not
+    /// force a phantom submission on the next maintenance call.
+    fn standalone_upload(&mut self, upload: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        self.collect()?;
+        let start = self.uploads.len();
+        self.upload_state = Default::default();
+        let result = upload(self);
+        if result.is_err() && !self.upload_state.attempted() {
+            self.uploads.truncate(start);
+        }
+        result
+    }
     /// A fresh copy destination follows the normal native upload path.
     pub(in crate::gpu::backends::glow) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        self.collect()?;
-        source.native(&mut Preparation { executor: self }).map(|_| ())
+        self.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))
     }
     /// Common typed atlas preparation uses the exact version's own image slot without target work.
     pub(in crate::gpu::backends::glow) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
-        self.collect()?;
-        source.native(&mut Preparation { executor: self }).map(|_| ())
+        self.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))
     }
     /// GL rounds a std140 range to sixteen bytes. A short block at the
     /// allocation end can use the native zero tail. An interior block must
@@ -955,6 +968,9 @@ impl Executor {
             // checking GL errors so a failed upload retains no hidden binding.
             self.gl.bind_vertex_array(None);
             self.gl.bind_buffer(target, Some(value.raw));
+            if bytes.is_some() {
+                self.upload_state.begin();
+            }
             match bytes {
                 None => self.gl.buffer_data_size(target, native_len, hint),
                 Some(bytes) if bytes.len() == native_len as usize => self.gl.buffer_data_u8_slice(target, bytes, hint),
@@ -1127,7 +1143,7 @@ impl Executor {
             if let Some(pixels) = pixels {
                 for (mip, level) in levels.enumerate() {
                     let data = level.bytes(pixels).map_err(|e| e.to_string())?;
-                    encoding.write_level(&self.gl, target, mip as i32, level, data)?;
+                    encoding.write_level(&self.gl, target, mip as i32, level, data, &mut self.upload_state)?;
                     self.check()?;
                 }
             }

@@ -438,6 +438,10 @@ impl GLRenderer {
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.generic.reserve_buffer(source)
     }
+    /// Exclusively observe native writes during a standalone transfer.
+    pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
+        &mut self.generic.upload_state
+    }
     /// Prepare the exact destination version, retaining uploads under the
     /// same completion rules as ordinary resource initialization.
     pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {

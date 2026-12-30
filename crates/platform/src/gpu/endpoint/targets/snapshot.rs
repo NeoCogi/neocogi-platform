@@ -22,7 +22,7 @@ const CHUNK: usize = MAX_IMAGE_BYTES / BATCH;
 /// One pending strip. Its proof must retire before the physical source.
 struct Strip<B: NativeResources, F> {
     /// Never use partially written bytes before observing this proof.
-    fence: F,
+    fence: Option<F>,
     /// Keep the physical source if a later pass replaces this plane.
     _image: Rc<B::Image>,
     /// Exact destination interval in canonical mip-major order.
@@ -60,7 +60,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
         // Dropping the public handle or writing any plane supersedes the
         // whole read, even when the client never asks for another export.
         old.owner = None;
-        old.pending.retain_mut(|strip| strip.fence.wait(0) != Ok(true));
+        old.pending.retain_mut(|strip| strip.fence.as_mut().is_none_or(|f| f.wait(0) != Ok(true)));
         if old.pending.is_empty() {
             *slot = None;
         }
@@ -94,12 +94,23 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
             if D::readback_bytes(read)? > CHUNK || start + read.len > self.snapshot.bytes.len() {
                 return Err(NC_E_OUT_OF_RANGE);
             }
-            let fence = driver.read_pixels(image, read).map_err(|_| RENDER_E_BACKEND)?;
             self.pending.push(Strip {
-                fence,
+                fence: None,
                 _image: image.clone(),
                 bytes: start..start + read.len,
             });
+            let strip = self.pending.last_mut().expect("reserved strip");
+            match transfer::private_read(driver, image, read) {
+                batch::Issue::Submitted(fence) => strip.fence = Some(fence),
+                batch::Issue::Rejected(error) => {
+                    self.pending.pop();
+                    return Err(error.status);
+                }
+                batch::Issue::Failed(error, proof) => {
+                    strip.fence = proof;
+                    return Err(error.status);
+                }
+            }
             self.row += rows;
             if self.row == size.height as usize {
                 self.plane += 1;
@@ -117,12 +128,20 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
                 self.issue(driver, contents)?;
             }
             while let Some(strip) = self.pending.last_mut() {
-                if !strip.fence.wait(D::COPY_WAIT_NS).map_err(|_| RENDER_E_BACKEND)? {
+                if !strip
+                    .fence
+                    .as_mut()
+                    .ok_or(RENDER_E_BACKEND)?
+                    .wait(D::COPY_WAIT_NS)
+                    .map_err(|_| RENDER_E_BACKEND)?
+                {
                     return Err(RENDER_E_BUSY);
                 }
                 let mut strip = self.pending.pop().expect("signalled strip");
                 strip
                     .fence
+                    .as_mut()
+                    .expect("observed proof")
                     .resolve_pixels(&mut self.snapshot.bytes[strip.bytes])
                     .map_err(|_| RENDER_E_BACKEND)?;
             }

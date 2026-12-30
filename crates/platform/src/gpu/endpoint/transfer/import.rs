@@ -43,10 +43,10 @@ pub(super) struct Source {
 /// public handle or future write authority is retained.
 pub(in crate::gpu::endpoint) struct Staging<B: NativeResources, F> {
     /// Own the proof before the physical source and its scratch receipts.
-    fence: F,
+    fence: Option<F>,
     /// Retain both the native image and its per-import byte charge until
     /// the copy retires, even if the caller has already dropped the handle.
-    _version: Rc<TextureVersion<B>>,
+    version: Rc<TextureVersion<B>>,
     /// Recording a draw can pin the same version independently. Only the
     /// actual public import can authorize a retry or keep the result wanted.
     /// A failed wait clears this binding. Only retirement is then legal.
@@ -64,7 +64,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
     /// A wait error never proves completion. Stop offering the read to
     /// clients and keep the proof and charges until a later successful poll.
     fn wait(&mut self, timeout: u64) -> Result<bool, RenderError> {
-        self.fence.wait(timeout).map_err(|error| {
+        self.fence.as_mut().ok_or(RENDER_E_BACKEND)?.wait(timeout).map_err(|error| {
             self.source = None;
             failure(error)
         })
@@ -92,10 +92,13 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         read: PixelRead,
     ) -> Result<Source, RenderError> {
         if let Some(old) = slot
-            && (old.source.as_ref().is_none_or(|s| !s.matches(&source)) || old.rect != read.rect)
+            && (old.source.as_ref().is_none_or(|s| !s.live() || !s.matches(&source)) || !Rc::ptr_eq(&old.version, version) || old.rect != read.rect)
         {
             // Distinct requests never receive the earlier bytes. Do not
             // accumulate outstanding private readbacks under repeated retries.
+            // Supersession is permanent even if the old read is still in
+            // flight and its original public import remains live.
+            old.source = None;
             if !old.wait(0)? {
                 return Err(RENDER_E_BUSY.into());
             }
@@ -109,22 +112,38 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
                 bytes: zeroed(read.len)?,
             };
             let image = version.imported_image().ok_or(RENDER_E_PERMISSION)?;
-            let fence = driver.read_pixels(image, read).map_err(failure)?;
-            *slot = Some(Self {
-                fence,
-                _version: version.clone(),
+            let pending = slot.insert(Self {
+                fence: None,
+                version: version.clone(),
                 source: Some(source),
                 _staging: staging,
                 rect: read.rect,
                 data,
             });
+            match private_read(driver, image, read) {
+                batch::Issue::Submitted(fence) => pending.fence = Some(fence),
+                batch::Issue::Rejected(error) => {
+                    *slot = None;
+                    return Err(error);
+                }
+                batch::Issue::Failed(error, proof) => {
+                    pending.source = None;
+                    pending.fence = proof;
+                    return Err(error);
+                }
+            }
         }
         // Bound the native wait. Never spin on a browser's main thread.
         if !slot.as_mut().expect("read issued or matched").wait(D::COPY_WAIT_NS)? {
             return Err(RENDER_E_BUSY.into());
         }
         let mut pending = slot.take().expect("completion observed");
-        pending.fence.resolve_pixels(&mut pending.data.bytes).map_err(failure)?;
+        pending
+            .fence
+            .as_mut()
+            .expect("observed proof")
+            .resolve_pixels(&mut pending.data.bytes)
+            .map_err(failure)?;
         Ok(pending.data)
     }
 }

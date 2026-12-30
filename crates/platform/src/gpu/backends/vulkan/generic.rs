@@ -1395,6 +1395,9 @@ impl Drop for Transfer {
 
 /// One direct Vulkan executor realizes exactly the same CPU command vocabulary as other backends.
 pub(in crate::gpu::backends::vulkan) struct Executor {
+    /// Set at an actual upload or queue call. The exclusive transfer entry
+    /// resets this before each operation and consumes it even on failure.
+    pub(super) upload_state: crate::gpu::native::IssueState,
     /// Cache-free raw instance/device lifetime.
     core: Rc<Core>,
     /// Dedicated upload command pool never selects or acquires presentation targets.
@@ -1434,6 +1437,7 @@ impl Executor {
         Ok(Self {
             core,
             uploads,
+            upload_state: Default::default(),
             retired_tx,
             retired_rx,
             submitted: Vec::new(),
@@ -2053,6 +2057,7 @@ impl Executor {
         crate::gpu::testing::submitting();
         // The aggregate is installed before submission: neither an error nor a failed wait can
         // release queued source/destination objects while native completion remains uncertain.
+        self.upload_state.begin();
         // SAFETY: Transfer owns the recorded command, fence, staging and destination
         // before the queue can observe them, including an uncertain failure result.
         let submission = unsafe { device.queue_submit(core.queue, &[vk::SubmitInfo::default().command_buffers(&[command])], fence) };

@@ -472,7 +472,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 }
                 let result = transfer::Readback::Pixels(crate::gpu::resource::zeroed(read.len)?);
                 self.driver.retire().map_err(failure)?;
-                let fence = transfer::issue(failed, &mut self.driver, |d| d.read_pixels(&image, read).map_err(failure));
+                let fence = transfer::issue(failed, &mut self.driver, |d, state| d.read_pixels(state, &image, read).map_err(failure));
                 transfer::finish_read(failed, fence, image, result)
             })
             .into()
