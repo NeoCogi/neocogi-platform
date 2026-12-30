@@ -35,12 +35,12 @@
 //! and submitted blocks retain typed native owners through completion. GFX owns all UI
 //! shaders, vertex layouts, atlas selection and batching.
 
-use std::{rc::Rc};
 use neocogi_platform::render::abi::{RenderError, Size};
+use std::rc::Rc;
 
-use ash::{khr, vk, Entry};
+use crate::gpu::{attachment::OpenError, native_window::NativeWindow};
+use ash::{Entry, khr, vk};
 use neocogi_platform::render::prelude::*;
-use crate::gpu::{native_window::NativeWindow, attachment::OpenError};
 
 use crate::gpu::resource_guard::ResourceGuard;
 
@@ -50,13 +50,14 @@ mod queries;
 pub(crate) use queries::QueryPool;
 mod dispatch;
 mod generic;
+pub(crate) use generic::NativeRows;
 mod offscreen;
 mod pass;
-pub use generic::{Backend, Core, Texture as Image};
-pub(crate) use generic::PreparedBlock;
 use crate::gpu::direct::{self, Replay};
 #[cfg(test)]
 use crate::gpu::sampled_fixture as sampled;
+pub(crate) use generic::PreparedBlock;
+pub use generic::{Backend, Core, Texture as Image};
 #[cfg(test)]
 pub(crate) mod surface_tests;
 
@@ -164,15 +165,6 @@ struct AcquiredVulkanFrame {
     suboptimal: bool,
 }
 
-/// Which target the borrowed frame will finish against.
-enum FrameTarget {
-    /// The selected generation is ready. Open Rust frames reobserve the surface at finish
-    /// because callers can resize the window while holding the frame.
-    Window { reobserve_extent: bool },
-    /// Device images are selected without touching any swapchain synchronization slot.
-    Texture(Rc<OutputState>),
-}
-
 /// Readiness of complete presentation storage and the active acquired-image lifecycle.
 ///
 /// Complete presentation storage is required before preparation or acquisition.
@@ -277,20 +269,10 @@ enum RebuildPoint {
 pub struct VulkanRenderer {
     /// Generic caches and completion owners drop before context-owned fences and presentation.
     generic: generic::Executor,
-    /// Independent image submission state is destroyed before its logical device.
+    /// Lazy render pass only. All targets use the same graphics slots.
     offscreen: Option<offscreen::Offscreen>,
     /// Native Vulkan state owned exclusively by the backend.
     context: VulkanContext,
-    /// Realized generic blocks in painter order, with no UI-specific commands.
-    commands: Vec<PreparedBlock>,
-    /// Color cleared at the beginning of the shared graphics render pass.
-    clear_color: [f32; 4],
-    /// Normalized value passed to the next window depth load operation.
-    clear_depth: f32,
-    /// Logical microui frame width used when scaling application rectangles.
-    width: u32,
-    /// Logical microui frame height used when scaling application rectangles.
-    height: u32,
 }
 
 /// Raw window copies preserve stored bytes in either RGBA or BGRA order.
@@ -331,16 +313,7 @@ impl VulkanRenderer {
         let context = VulkanContext::new(window, width, height)?;
         let generic = generic::Executor::new(context.core.clone())?;
 
-        Ok(Self {
-            offscreen: None,
-            context,
-            commands: Vec::new(),
-            generic,
-            clear_color: [0., 0., 0., 1.],
-            clear_depth: 1.,
-            width,
-            height,
-        })
+        Ok(Self { offscreen: None, context, generic })
     }
 
     /// Retains only physical device lifetime; queued work and input remain with their existing owners.
@@ -372,7 +345,7 @@ impl VulkanRenderer {
     /// Every public native-work entry checks the genuine retained lifecycle owners.
     /// Collection, diagnostics and destruction remain available after terminal failure.
     pub(crate) fn ensure_usable(&self) -> Result<()> {
-        if self.context.is_unusable() || self.generic.unusable() || self.offscreen.as_ref().is_some_and(offscreen::Offscreen::unusable) {
+        if self.context.is_unusable() || self.generic.unusable() {
             Err("Vulkan renderer is unavailable after a native lifecycle failure".into())
         } else {
             Ok(())
@@ -387,7 +360,7 @@ impl VulkanRenderer {
     /// Describe the selected swapchain generation. Rebuilds can select
     /// another supported format, so never cache this on a framebuffer view.
     pub(crate) fn presentation_info(&self, size: Size) -> std::result::Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
-        use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
+        use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F, RENDER_E_BACKEND, RENDER_E_UNSUPPORTED};
         self.ensure_usable().map_err(|_| RENDER_E_BACKEND)?;
         let color = presentation_color(self.context.swapchain_format).ok_or(RENDER_E_UNSUPPORTED)?;
         let depth = match self.context.depth_format {
@@ -470,19 +443,6 @@ impl VulkanRenderer {
         Ok(())
     }
 
-    /// The borrowed frame keeps the selected generation fixed until finish or drop.
-    fn window_frame(&mut self, info: FrameInfo, reobserve_extent: bool) -> std::result::Result<VulkanFrame<'_>, FrameError> {
-        self.ensure_usable().map_err(FrameError::new)?;
-        let dimensions = info.dimensions();
-        self.begin(dimensions.width, dimensions.height, info.clear()).map_err(FrameError::new)?;
-        self.clear_depth = info.clear_depth();
-        Ok(VulkanFrame {
-            replay: Replay::default(),
-            backend: Some(self),
-            target: Some(FrameTarget::Window { reobserve_extent }),
-        })
-    }
-
     /// Realize a sparse pass and its dense framebuffer before recording.
     /// Allocation guards keep all failures private, including FBO rejection.
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output> {
@@ -508,6 +468,13 @@ impl VulkanRenderer {
             };
             Ok(self.generic.own_color(native, size, None, format))
         })?;
+        let depth_regions = set
+            .depth
+            .as_ref()
+            .and_then(|depth| depth.init.region.as_ref().map(|transfer| (depth, transfer)))
+            .map(|(depth, transfer)| offscreen::depth_regions(depth, transfer))
+            .transpose()?
+            .unwrap_or_default();
         let loads = set
             .init
             .iter()
@@ -563,6 +530,7 @@ impl VulkanRenderer {
                 target: direct::identity::<Backend>(&self.context.core, &image),
                 image,
                 colors: Some(set),
+                depth_regions,
                 framebuffer,
             }),
         })
@@ -574,17 +542,21 @@ impl VulkanRenderer {
         block: &crate::gpu::record::Block<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
-    ) -> Result<PreparedBlock> {
-        if let Some(output) = output {
-            if let Some(colors) = &output.state.colors {
-                return self
-                    .generic
-                    .prepare_inputs(block, output.state.color_pass()?, generic::Signature::colors(colors), outputs);
+    ) -> std::result::Result<PreparedBlock, RenderError> {
+        let (pass, signature) = match output {
+            Some(output) => {
+                let pass = if output.state.colors.is_some() {
+                    output.state.color_pass().map_err(FrameError::new)?
+                } else {
+                    self.offscreen.as_ref().ok_or_else(|| FrameError::new("missing color pass"))?.render_pass
+                };
+                (pass, output.state.signature())
             }
-            return self.lower_native(block, true);
-        }
-        self.generic.prepare_inputs(block, self.context.render_pass, self.context.signature(), outputs)
+            None => (self.context.render_pass, self.context.signature()),
+        };
+        self.generic.prepare_checked(block, pass, signature, outputs)
     }
+    #[cfg(test)]
     /// Compiles immutable resources before acquiring or clearing a presentation target.
     fn lower_native(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock> {
         self.ensure_usable()?;
@@ -628,200 +600,261 @@ impl VulkanRenderer {
     }
 }
 
-/// Prefix draws retain their exact native owners, including framebuffers,
-/// until the same slot fence that covers the final window draw completes.
+/// Both graphics slots can record a window, an offscreen batch or a mix.
+const SLOTS: usize = 2;
+
+use crate::gpu::abi::{RENDER_E_BACKEND, RENDER_E_BUSY};
+use crate::gpu::endpoint::{
+    batch::{ChargedList, Issue},
+    execute::Prepared,
+};
+
+/// Explicit public calls cannot block waiting for a graphics slot.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// The caller will poll an accepted receipt.
+    Receipt,
+    /// An ordinary frame may wait for space. An image must be complete on return.
+    Synchronous,
+}
+
+/// A direct Rust frame does not have to allocate a second pass vector.
+enum Passes {
+    /// Includes the actual capacity charge, through the last GPU use.
+    Ordered(ChargedList<Prepared>),
+    /// A direct Rust frame owns exactly one destination.
+    Direct(Prepared),
+    /// Headless test harness uses an independent target and command buffer.
+    #[cfg(test)]
+    Fixture(Vec<PreparedBlock>),
+}
+
+impl Passes {
+    /// Borrow the entire painter sequence without copying command owners.
+    fn items(&self) -> &[Prepared] {
+        match self {
+            Self::Ordered(list) => &list.items,
+            Self::Direct(pass) => std::slice::from_ref(pass),
+            #[cfg(test)]
+            Self::Fixture(blocks) => {
+                unreachable!("headless target has {} separate commands", blocks.len())
+            }
+        }
+    }
+}
+
+/// Exactly one owner for each slot's current use. An expired generation
+/// proves completion to old receipts after the persistent fence is reused.
 struct Batch {
-    /// Offscreen render pass used by simple RGBA8 destinations.
+    /// Render pass used by single-color image targets.
     default_pass: vk::RenderPass,
-    /// Additional render and copy passes in submission order.
-    passes: crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>,
-    /// Unique per submission, expired by completion collection before reset.
-    _generation: Rc<()>,
-}
-/// One acquired image transaction. Move the owners before queue_submit
-/// and distinguish errors after a successful submission from uncertainty.
-#[derive(Default)]
-struct WindowWork {
-    /// Optional final color copy.
+    /// In painter order, including clear-only attachments and query owners.
+    passes: Passes,
+    /// Physical allocations and any staging used by this invocation.
+    uploads: generic::Uploads,
+    /// Remains independently readable after the slot retires.
     capture: Option<Rc<generic::readback::Readback>>,
-    /// Absent for the legacy immediate Rust frame interface.
-    batch: Option<Batch>,
-    /// True only if the native queue expressly accepted the command list.
-    submitted: bool,
+    /// Observed only by weak references in receipts.
+    generation: Rc<()>,
 }
+
+impl Batch {
+    /// The headless fixture retains blocks through the same fence poll.
+    #[cfg(test)]
+    fn fixture(blocks: Vec<PreparedBlock>) -> Self {
+        Self {
+            default_pass: vk::RenderPass::null(),
+            passes: Passes::Fixture(blocks),
+            uploads: Default::default(),
+            capture: None,
+            generation: Rc::new(()),
+        }
+    }
+}
+
+/// The context may hold an acquired image or a recording command buffer
+/// at any point after admission. No native call is safe from an unwind
+/// handler. Forbid reuse and leave cleanup to normal device shutdown.
+struct GraphicsAttempt<'a>(&'a mut VulkanContext);
+
+impl Drop for GraphicsAttempt<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.presentation = PresentationState::Unavailable;
+        }
+    }
+}
+
 impl VulkanRenderer {
-    /// Check and acquire before native uploads. A positive resize result
-    /// therefore never follows a submitted prefix or a swap.
+    /// One graphics submission, regardless of destination count.
     pub(crate) fn render_batch(
         &mut self,
-        mut passes: crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>,
+        passes: ChargedList<Prepared>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
         capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
-    ) -> crate::gpu::endpoint::batch::Issue<CompletionFence> {
-        use crate::gpu::endpoint::batch::Issue;
-        let generation = Rc::new(());
-        let setup = (|| -> std::result::Result<_, FrameError> {
-            self.ensure_usable()?;
-            let last = passes.items.last().ok_or_else(|| FrameError::new("empty render batch"))?;
-            if last.target.is_some() {
-                return Ok(None);
-            }
-            let size = last.frame_info.dimensions();
-            let extent = self.context.extent;
-            if self.context.reconfigure || extent.width != size.width as u32 || extent.height != size.height as u32 {
-                return Err(FrameError::window_retry("Vulkan drawable changed before acquisition"));
+        delivery: Delivery,
+    ) -> Issue<CompletionFence> {
+        self.submit_graphics(Passes::Ordered(passes), outputs, capture, delivery, None)
+    }
+
+    /// Retire a previous generation before any new upload, acquire or fence reset.
+    fn select_slot(&mut self, delivery: Delivery) -> std::result::Result<usize, RenderError> {
+        self.ensure_usable().map_err(FrameError::new)?;
+        self.generic.collect().map_err(FrameError::new)?;
+        let first = self.context.current_frame;
+        if self.generic.slots[first].is_none() {
+            return Ok(first);
+        }
+        let other = (first + 1) % SLOTS;
+        if self.generic.slots[other].is_none() {
+            return Ok(other);
+        }
+        if delivery == Delivery::Receipt {
+            return Err(RENDER_E_BUSY.into());
+        }
+        self.context.wait_for_frame_slot().map_err(FrameError::new)?;
+        self.generic.collect().map_err(FrameError::new)?;
+        if self.generic.slots[first].is_some() {
+            return Err(RENDER_E_BUSY.into());
+        }
+        Ok(first)
+    }
+
+    /// Build all native inputs, output passes and captures without writing
+    /// user payloads. The last operation alone can select the swapchain.
+    fn submit_graphics(
+        &mut self,
+        mut passes: Passes,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+        capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
+        delivery: Delivery,
+        replay: Option<&Replay<Backend>>,
+    ) -> Issue<CompletionFence> {
+        let frame = match self.select_slot(delivery) {
+            Ok(frame) => frame,
+            Err(error) => return Issue::Rejected(error),
+        };
+        self.generic.begin_uploads();
+        let ready = (|| -> std::result::Result<_, RenderError> {
+            let last = passes.items().last().ok_or(RENDER_E_BACKEND)?;
+            let window = last.target.is_none();
+            let size = direct::size(last.frame_info);
+            if window {
+                let extent = self.context.extent;
+                if self.context.reconfigure
+                    || extent.width != size.width as u32
+                    || extent.height != size.height as u32
+                    || (replay.is_some() && self.drawable_size().map_err(FrameError::new)? != size)
+                {
+                    return Err(FrameError::window_retry("Vulkan drawable changed before acquisition").into());
+                }
             }
             let pixels = capture
                 .map(|out| -> Result<_> {
                     debug_assert!(out.fence.is_none());
-                    // Emulated capture reads the private RGBA image.
                     let bgra = self.context.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
                         && presentation_bgra(self.context.swapchain_format).ok_or("unsupported presentation capture")?;
                     let read = if bgra { out.read.blue_first() } else { out.read };
                     Ok(Rc::new(generic::readback::Readback::new(&self.context.core, read)?))
                 })
-                .transpose()?;
-            self.context.wait_for_frame_slot()?;
-            self.generic.collect()?;
-            self.generic.reserve_submission()?;
-            Ok(Some((self.context.acquire_frame()?, pixels)))
-        })();
-        let acquired = match setup {
-            Err(e) => return Issue::Rejected(e.into()),
-            Ok(value) => value,
-        };
-        for pass in &mut passes.items {
-            if let Err(e) = pass.compile(self, outputs) {
-                // A signalled acquire semaphore must never go back to Ready.
-                if acquired.is_some() {
-                    self.context.presentation = PresentationState::Unavailable;
+                .transpose()
+                .map_err(FrameError::new)?;
+            match &mut passes {
+                Passes::Ordered(list) => {
+                    for pass in &mut list.items {
+                        pass.compile(self, outputs)?;
+                    }
                 }
-                return Issue::Failed(e, self.completed_uploads());
+                Passes::Direct(pass) => {
+                    let replay = replay.expect("direct invocation");
+                    if !replay.is_empty() {
+                        pass.blocks = replay.lower(|block, charge| {
+                            Ok(self
+                                .prepare_pass_block(block, pass.target.as_ref(), &[])
+                                .map_err(FrameError::from)?
+                                .retain_replay(charge)?)
+                        })?;
+                    }
+                }
+                #[cfg(test)]
+                Passes::Fixture(_) => unreachable!(),
             }
-        }
-        let Some((acquired, pixels)) = acquired else {
-            let result = self
-                .offscreen
-                .as_mut()
-                .ok_or_else(|| String::from("missing offscreen session"))
-                .and_then(|out| out.render_batch(&self.generic, passes));
-            return match result {
-                Ok(()) => Issue::Submitted(self.completed_batch()),
-                Err(e) => Issue::Failed(FrameError::new(e).into(), self.completed_uploads()),
-            };
-        };
-        let mut last = passes.items.pop().expect("checked above");
-        let clear = [
-            Self::color_to_vk_clear(last.frame_info.clear()),
-            vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: last.frame_info.clear_depth(),
-                    stencil: 0,
-                },
-            },
-        ];
-        let fence = self.context.in_flight_fences[acquired.frame];
-        let proof = CompletionFence::slot(self.context.core.clone(), fence, Rc::downgrade(&generation), pixels.clone());
-        let default_pass = self.offscreen.as_ref().map_or(vk::RenderPass::null(), |o| o.render_pass);
-        let mut work = WindowWork {
-            capture: pixels,
-            batch: Some(Batch {
-                passes,
-                default_pass,
-                _generation: generation,
-            }),
-            submitted: false,
-        };
-        match self.context.draw_frame(acquired, clear, &mut last.blocks, &mut self.generic, &mut work) {
-            Ok(()) => Issue::Submitted(proof),
-            Err(e) => Issue::Failed(e.into(), work.submitted.then_some(proof)),
-        }
-    }
-    /// Synchronous offscreen and texture sessions already waited their fences.
-    fn completed_batch(&self) -> CompletionFence {
-        CompletionFence::slot(self.context.core.clone(), vk::Fence::null(), std::rc::Weak::new(), None)
-    }
-    /// Never infer completion if either synchronous session lost its proof.
-    fn completed_uploads(&self) -> Option<CompletionFence> {
-        (!self.generic.unusable() && !self.offscreen.as_ref().is_some_and(offscreen::Offscreen::unusable)).then(|| self.completed_batch())
-    }
-}
-impl VulkanRenderer {
-    /// Starts an ordered generic frame without acquiring presentation.
-    fn begin(&mut self, width: i32, height: i32, clr: [f32; 4]) -> Result<()> {
-        // Realization precedes acquisition; native command recording happens at finish.
-        self.width = width as u32;
-        self.height = height as u32;
-        self.clear_color = clr;
-        self.commands.clear();
-        self.generic.collect()?;
-
-        Ok(())
-    }
-
-    /// Submit the queued blocks to the selected Vulkan target.
-    fn finish(&mut self, target: FrameTarget) -> std::result::Result<Option<Rc<Image>>, FrameError> {
-        match target {
-            FrameTarget::Window { reobserve_extent } => self.finish_window(reobserve_extent).map(|_| None),
-            FrameTarget::Texture(output) => {
-                let result = self.offscreen.as_mut().ok_or("offscreen execution was not initialized")?.render(
-                    &self.generic,
-                    &output,
-                    Self::color_to_vk_clear(self.clear_color),
-                    self.width,
-                    self.height,
-                    &self.commands,
-                );
-                self.commands.clear();
-                result.map(|_| Some(output.image.clone())).map_err(FrameError::new)
+            for pass in passes.items() {
+                let signature = match &pass.target {
+                    None => self.context.signature(),
+                    Some(output) => output.state.signature(),
+                };
+                for block in &pass.blocks {
+                    self.generic.admit(block, signature).map_err(FrameError::new)?;
+                }
             }
-        }
-    }
-
-    /// Admits prepared blocks, retires prior uses and reserves completion storage before acquiring.
-    fn finish_window(&mut self, reobserve_extent: bool) -> std::result::Result<(), FrameError> {
-        let mut commands = std::mem::take(&mut self.commands);
-        let result = (|| {
-            self.ensure_usable()?;
-            for block in &commands {
-                self.generic.admit(block, self.context.signature())?;
-            }
-            let size = Size {
-                width: self.width as i32,
-                height: self.height as i32,
-            };
-            // COM has already selected the actual surface after callbacks. Acquisition
-            // and presentation still handle WSI invalidation after that observation.
-            if (reobserve_extent && self.context.surface.size()? != size)
-                || self.context.reconfigure
-                || self.context.extent.width != self.width
-                || self.context.extent.height != self.height
-            {
-                return Err(FrameError::window_retry("Vulkan drawable changed before acquisition"));
-            }
-            // Fence reuse is exclusive to the context. Collect the old owner after waiting for
-            // this slot and before acquiring or resetting its fence for a different submission.
-            self.context.wait_for_frame_slot()?;
-            self.generic.collect()?;
-            let retain = !commands.is_empty();
-            if retain {
-                self.generic.reserve_submission()?;
-            }
-            let acquired = self.context.acquire_frame()?;
-            let clear = [
-                Self::color_to_vk_clear(self.clear_color),
-                vk::ClearValue {
-                    depth_stencil: vk::ClearDepthStencilValue { depth: self.clear_depth, stencil: 0 },
-                },
-            ];
-            self.context
-                .draw_frame(acquired, clear, &mut commands, &mut self.generic, &mut WindowWork::default())?;
-            Ok(())
+            Ok((window, pixels))
         })();
-        // Reuse command storage only if no submission took ownership of it.
-        commands.clear();
-        self.commands = commands;
-        result
+        let uploads = self.generic.end_uploads();
+        let (window, capture) = match ready {
+            Ok(v) => v,
+            Err(e) => return Issue::Rejected(e),
+        };
+        let batch = Batch {
+            default_pass: self.offscreen.as_ref().map_or(vk::RenderPass::null(), |o| o.render_pass),
+            passes,
+            uploads,
+            capture,
+            generation: Rc::new(()),
+        };
+        let fence = self.context.graphics[frame].fence;
+        let mut proof = CompletionFence::slot(self.context.core.clone(), fence, Rc::downgrade(&batch.generation), batch.capture.clone());
+        let attempt = GraphicsAttempt(&mut self.context);
+        let context = &mut *attempt.0;
+        context.current_frame = frame;
+        let acquired = if window {
+            match context.acquire_frame() {
+                Ok(a) => Some(a),
+                Err(error) => return Issue::Rejected(error.into()),
+            }
+        } else {
+            None
+        };
+        let command = context.graphics[frame].command;
+        if let Err(message) = context.record_command_buffer(command, acquired.as_ref(), &self.generic, &batch) {
+            context.cancel_recording(command);
+            return Issue::Rejected(FrameError::new(message).into());
+        }
+        if let Err(message) = context.reset_slot(fence) {
+            context.cancel_recording(command);
+            return Issue::Rejected(FrameError::new(message).into());
+        }
+        // A failed real queue call may still have consumed any of these
+        // owners. Keep the slot occupied and deny all subsequent issue.
+        self.generic.slots[frame] = Some(generic::Submitted { fence, batch });
+        if let Err(message) = context.submit_slot(self.generic.queue, command, acquired.as_ref(), fence) {
+            context.presentation = PresentationState::Unavailable;
+            return Issue::Failed(FrameError::new(message).into(), None);
+        }
+        self.generic.slots[frame].as_mut().expect("installed above").batch.uploads.publish();
+        context.current_frame = (frame + 1) % SLOTS;
+        if let Some(acquired) = acquired {
+            let presented = context.present(acquired);
+            match context.presentation.finish(presented) {
+                Ok(PresentOutcome::Accepted) => {}
+                Ok(PresentOutcome::Rejected) => {
+                    return Issue::Failed(
+                        FrameError::new("Vulkan presentation rejected an out-of-date swapchain after submission").into(),
+                        Some(proof),
+                    );
+                }
+                Err(error) => return Issue::Failed(FrameError::new(error).into(), Some(proof)),
+            }
+        } else if delivery == Delivery::Synchronous {
+            // Wait on this generation alone. A wait error leaves the slot
+            // occupied, and the caller must withhold the unpublished image.
+            match crate::gpu::native::Fence::wait(&mut proof, u64::MAX) {
+                Ok(true) => self.generic.slots[frame] = None,
+                Ok(false) => return Issue::Failed(RENDER_E_BACKEND.into(), Some(proof)),
+                Err(error) => return Issue::Failed(FrameError::new(error).into(), Some(proof)),
+            }
+        }
+        Issue::Submitted(proof)
     }
 
     /// Ordinary immutable images share the generic initialized storage owner and retirement path.
@@ -849,10 +882,7 @@ impl VulkanRenderer {
     pub(crate) fn shutdown(&mut self) {
         self.context.presentation = PresentationState::Unavailable;
         self.generic.shutdown();
-        if let Some(offscreen) = self.offscreen.take() {
-            offscreen.release_after_idle();
-        }
-        self.commands.clear();
+        self.offscreen.take();
     }
 }
 impl Drop for VulkanRenderer {
@@ -870,98 +900,53 @@ impl Drop for VulkanRenderer {
 pub struct VulkanFrame<'a> {
     /// Direct snapshots awaiting explicit finish.
     replay: Replay<Backend>,
-    /// Keeps abandonment cleanup armed until explicit finish and retirement both return.
-    backend: Option<&'a mut VulkanRenderer>,
-    /// Explicit target is consumed exactly once; texture frames own no native acquisition.
-    target: Option<FrameTarget>,
+    /// Owns the only authority to submit or acquire a drawable.
+    backend: &'a mut VulkanRenderer,
+    /// Frame constants are local to the borrowed frame.
+    info: FrameInfo,
+    /// Absence selects the window at finish.
+    output: Option<Output>,
+    /// Only tests deliberately replay already-realized signatures.
+    #[cfg(test)]
+    native: Vec<PreparedBlock>,
 }
-
 impl VulkanFrame<'_> {
     /// Append a sealed logical snapshot without touching native objects.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> std::result::Result<(), FrameError> {
-        let backend = self.backend.as_deref().expect("active frame");
-        let target = match self.target.as_ref().expect("active frame") {
-            FrameTarget::Window { .. } => None,
-            FrameTarget::Texture(output) => Some(&output.target),
-        };
         self.replay.push(
-            &backend.context.core,
-            Size {
-                width: backend.width as i32,
-                height: backend.height as i32,
-            },
-            target,
+            &self.backend.context.core,
+            direct::size(self.info),
+            self.output.as_ref().map(|o| &o.state.target),
             block,
         )
     }
-
-    /// Feed an already compiled block only to signature and lifetime probes.
+    /// Supply a deliberately stale signature only in the native fixture.
     #[cfg(test)]
-    pub(crate) fn execute_block(&mut self, block: &PreparedBlock) {
-        self.backend
-            .as_mut()
-            .expect("an active Vulkan frame owns its backend")
-            .commands
-            .push(block.clone());
+    fn execute_block(&mut self, block: &PreparedBlock) {
+        self.native.push(block.clone());
     }
 }
 
 impl RendererFrame for VulkanFrame<'_> {
     type Image = Rc<Image>;
     fn finish(self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
-        self.finish_frame()
-    }
-}
-impl VulkanFrame<'_> {
-    /// Finish native work and return the first retirement failure on success or retry.
-    /// Drop remains armed until both steps return, including after the target is consumed.
-    pub(crate) fn finish_frame(mut self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
-        let target = self.target.take().expect("an active Vulkan frame owns its explicit target");
-        let backend = self.backend.as_deref_mut().expect("an active Vulkan frame owns its backend");
-        let result = (|| {
-            self.replay.check()?;
-            if !self.replay.is_empty() {
-                let output = match &target {
-                    FrameTarget::Texture(state) => Some(Output { state: state.clone() }),
-                    FrameTarget::Window { .. } => {
-                        if backend.drawable_size()?
-                            != (Size {
-                                width: backend.width as i32,
-                                height: backend.height as i32,
-                            })
-                        {
-                            return Err(FrameError::window_retry("Vulkan drawable changed before acquisition"));
-                        }
-                        None
-                    }
-                };
-                debug_assert!(backend.commands.is_empty());
-                backend.commands = self
-                    .replay
-                    .lower(|block, charge| Ok(backend.prepare_pass_block(block, output.as_ref(), &[])?.retain_replay(charge)?))?;
-            }
-            backend.finish(target)
-        })();
-        backend.commands.clear();
+        self.replay.check()?;
+        let image = self.output.as_ref().map(|output| output.state.image.clone());
+        let pass = Prepared::direct(
+            self.info,
+            self.output,
+            #[cfg(test)]
+            self.native,
+        );
+        let backend = self.backend;
+        let outcome = backend.submit_graphics(Passes::Direct(pass), &[], None, Delivery::Synchronous, Some(&self.replay));
         let retirement = backend.generic.collect().map_err(FrameError::new);
-        self.backend = None;
-        match result {
-            Err(error) if error.status() == neocogi_platform::render::abi::RENDER_E_WINDOW_RETRY => retirement.and(Err(error)),
-            result => result.and_then(|value| retirement.map(|()| value)),
+        match outcome {
+            Issue::Submitted(_) => retirement.map(|()| image),
+            Issue::Rejected(error) if error.status == neocogi_platform::render::abi::RENDER_E_WINDOW_RETRY => retirement.and(Err(error.into())),
+            Issue::Rejected(error) | Issue::Failed(error, _) => Err(error.into()),
         }
-    }
-}
-
-impl Drop for VulkanFrame<'_> {
-    fn drop(&mut self) {
-        let Some(backend) = self.backend.take() else { return };
-        // Dropping a never-finished frame leaves Ready. A panic after actual
-        // acquisition forbids reuse of the potentially signaled semaphore.
-        backend.context.abandon_acquired_frame();
-        self.target.take();
-        backend.commands.clear();
-        let _ = backend.generic.collect();
     }
 }
 
@@ -972,7 +957,14 @@ impl RendererBackend for VulkanRenderer {
 
     fn frame(&mut self, info: FrameInfo) -> std::result::Result<Self::Frame<'_>, FrameError> {
         self.prepare_window(direct::size(info)).map_err(FrameError::from)?;
-        self.window_frame(info, true)
+        Ok(VulkanFrame {
+            replay: Default::default(),
+            backend: self,
+            info,
+            output: None,
+            #[cfg(test)]
+            native: Vec::new(),
+        })
     }
 
     /// Constructs one private target aggregate. It can be consumed exactly once before publication.
@@ -1012,6 +1004,7 @@ impl RendererBackend for VulkanRenderer {
                 target: direct::identity::<Backend>(&self.context.core, &image),
                 image,
                 colors: None,
+                depth_regions: Vec::new(),
                 framebuffer,
             }),
         })
@@ -1026,11 +1019,13 @@ impl RendererBackend for VulkanRenderer {
         {
             return Err(FrameError::new("invalid Vulkan output or extent"));
         }
-        self.begin(size.width, size.height, info.clear()).map_err(FrameError::new)?;
         Ok(VulkanFrame {
-            replay: Replay::default(),
-            backend: Some(self),
-            target: Some(FrameTarget::Texture(output.state)),
+            replay: Default::default(),
+            backend: self,
+            info,
+            output: Some(output),
+            #[cfg(test)]
+            native: Vec::new(),
         })
     }
     /// Completion collection never acquires or clears a target.
@@ -1063,7 +1058,7 @@ pub struct Output {
 }
 impl Output {
     /// Register this unpublished output for its own fixture recording.
-    #[cfg(any(test, all(feature = "webgl", feature = "test-support")))]
+    #[cfg(test)]
     pub(crate) fn recording(&self, gpu: &mut crate::gpu::testing::TestDevice<Backend>) -> neocogi_com_sdk::ComArc<crate::gpu::abi::IRenderSurfaceAbi> {
         let size = <Backend as crate::gpu::native::NativeResources>::image_size(&self.state.image);
         gpu.output_surface(&self.state.target, size).unwrap()
@@ -1084,8 +1079,16 @@ struct OutputState {
     image: Rc<Image>,
     /// All locations for a sparse pass, including the first image.
     colors: Option<crate::gpu::blit::AttachmentSet<Image>>,
+    /// Preflight all regions before acquiring the drawable or writing mapped bytes.
+    depth_regions: Vec<vk::ImageBlit>,
 }
 impl OutputState {
+    /// One signature for compilation, admission and command encoding.
+    fn signature(&self) -> generic::Signature {
+        self.colors
+            .as_ref()
+            .map_or(generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None), generic::Signature::colors)
+    }
     /// Sparse framebuffers own their compatible native render pass.
     fn color_pass(&self) -> Result<vk::RenderPass> {
         self.framebuffer.pass.ok_or_else(|| "missing color pass".into())
@@ -1219,9 +1222,21 @@ impl Drop for VulkanBootstrap {
     }
 }
 
+/// Persistent command and synchronization objects for one graphics slot.
+/// The command pool owns the command. Null handles during bootstrap are
+/// safe to destroy if a later allocation fails.
+#[derive(Default)]
+struct GraphicsSlot {
+    /// Recorded only when the corresponding executor slot is vacant.
+    command: vk::CommandBuffer,
+    /// Covers this command's most recent queue use, independent of target.
+    fence: vk::Fence,
+    /// Only window submissions wait on an acquisition.
+    available: vk::Semaphore,
+}
+
+/// Owns the graphics slots and the current presentation generation.
 pub(in crate::gpu::backends::vulkan) struct VulkanContext {
-    // `VulkanContext` owns the actual Vulkan objects and implements the frame graph used by the
-    // example renderer: acquire -> upload/record -> submit -> present -> recreate on demand.
     /// Native image and output owners can outlive presentation.
     core: Rc<generic::Core>,
     device: ash::Device,
@@ -1239,13 +1254,11 @@ pub(in crate::gpu::backends::vulkan) struct VulkanContext {
     render_pass: vk::RenderPass,
     framebuffers: Vec<vk::Framebuffer>,
     command_pool: vk::CommandPool,
-    command_buffers: Vec<vk::CommandBuffer>,
-    image_available_semaphores: Vec<vk::Semaphore>,
+    /// Provisioned once, independent of swapchain generation.
+    graphics: [GraphicsSlot; SLOTS],
     /// One per swapchain image: a graphics fence cannot prove consumption by presentation.
     render_finished_semaphores: Vec<vk::Semaphore>,
-    in_flight_fences: Vec<vk::Fence>,
     current_frame: usize,
-    max_frames_in_flight: usize,
     /// Presentation readiness covers complete generations and acquired synchronization.
     presentation: PresentationState,
     /// An out-of-date generation is replaced as soon as a nonempty drawable is available.
@@ -1352,12 +1365,9 @@ impl VulkanContext {
             render_pass: vk::RenderPass::null(),
             framebuffers: Vec::new(),
             command_pool: vk::CommandPool::null(),
-            command_buffers: Vec::new(),
-            image_available_semaphores: Vec::new(),
+            graphics: Default::default(),
             render_finished_semaphores: Vec::new(),
-            in_flight_fences: Vec::new(),
             current_frame: 0,
-            max_frames_in_flight: 2,
             presentation: PresentationState::Ready,
             reconfigure: true,
             #[cfg(test)]
@@ -1374,7 +1384,7 @@ impl VulkanContext {
         if ctx.reconfigure {
             return Err("initial Vulkan drawable must be positive".into());
         }
-        ctx.create_sync_objects()?;
+        ctx.create_graphics_slots()?;
 
         Ok(ctx)
     }
@@ -1517,7 +1527,7 @@ impl VulkanContext {
             #[cfg(test)]
             self.rebuild_checkpoint(RebuildPoint::RenderPass)?;
             self.framebuffers = self.create_framebuffers()?;
-            self.allocate_command_buffers()?;
+
             #[cfg(test)]
             self.rebuild_checkpoint(RebuildPoint::Commands)?;
             Ok(())
@@ -1716,17 +1726,30 @@ impl VulkanContext {
         unsafe { self.device.create_command_pool(&pool_info, None) }.map_err(|err| format!("create_command_pool failed: {err:?}"))
     }
 
-    /// Each reusable graphics command buffer belongs to its waited frame-slot fence.
-    fn allocate_command_buffers(&mut self) -> Result<()> {
-        let alloc_info = vk::CommandBufferAllocateInfo::default()
+    /// Construction only. Each successful allocation immediately belongs
+    /// to the context, whose destructor handles partially initialized slots.
+    fn create_graphics_slots(&mut self) -> Result<()> {
+        let info = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(self.max_frames_in_flight as u32);
-        // Allocate replacement buffers before releasing the currently valid set.
-        let buffers = unsafe { self.device.allocate_command_buffers(&alloc_info) }.map_err(|err| format!("allocate_command_buffers failed: {err:?}"))?;
-        let previous = std::mem::replace(&mut self.command_buffers, buffers);
-        if !previous.is_empty() {
-            unsafe { self.device.free_command_buffers(self.command_pool, &previous) };
+            .command_buffer_count(SLOTS as u32);
+        // SAFETY: This graphics pool is live, exclusively borrowed and
+        // owns all returned commands including any unused on failure.
+        let commands = unsafe { self.device.allocate_command_buffers(&info) }.map_err(|e| self.core.failure("allocate graphics commands", e))?;
+        for (slot, command) in self.graphics.iter_mut().zip(commands) {
+            slot.command = command;
+            // SAFETY: The context has not yet escaped. Neither object can
+            // be in use until a slot is installed for submission.
+            unsafe {
+                slot.available = self
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+                    .map_err(|e| self.core.failure("create acquire semaphore", e))?;
+                slot.fence = self
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|e| self.core.failure("create graphics fence", e))?;
+            }
         }
         Ok(())
     }
@@ -1746,46 +1769,6 @@ impl VulkanContext {
         Ok(())
     }
 
-    /// Per-frame fences protect command buffers, acquire waits and transfer completion.
-    fn create_sync_objects(&mut self) -> Result<()> {
-        let semaphore_info = vk::SemaphoreCreateInfo::default();
-        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
-
-        // Build a complete replacement set under guards. A failure in any frame slot destroys all
-        // semaphores/fences created for earlier slots and preserves the installed set.
-        let mut image_available = Vec::with_capacity(self.max_frames_in_flight);
-        let mut fences = Vec::with_capacity(self.max_frames_in_flight);
-
-        for _ in 0..self.max_frames_in_flight {
-            unsafe {
-                let image_available_handle = self
-                    .device
-                    .create_semaphore(&semaphore_info, None)
-                    .map_err(|err| format!("create_semaphore failed: {err:?}"))?;
-                let image_available_guard = ResourceGuard::new(image_available_handle, |semaphore| self.device.destroy_semaphore(semaphore, None));
-                let fence_handle = self
-                    .device
-                    .create_fence(&fence_info, None)
-                    .map_err(|err| format!("create_fence failed: {err:?}"))?;
-                let fence_guard = ResourceGuard::new(fence_handle, |fence| self.device.destroy_fence(fence, None));
-
-                image_available.push(image_available_guard);
-                fences.push(fence_guard);
-            }
-        }
-
-        let image_available = image_available.into_iter().map(|guard| guard.into_inner()).collect();
-        let fences = fences.into_iter().map(|guard| guard.into_inner()).collect();
-        for semaphore in std::mem::replace(&mut self.image_available_semaphores, image_available) {
-            unsafe { self.device.destroy_semaphore(semaphore, None) };
-        }
-        for fence in std::mem::replace(&mut self.in_flight_fences, fences) {
-            unsafe { self.device.destroy_fence(fence, None) };
-        }
-
-        Ok(())
-    }
-
     /// Destroys resources that depend on the current swapchain and framebuffer set.
     fn cleanup_swapchain(&mut self) {
         unsafe {
@@ -1798,11 +1781,6 @@ impl VulkanContext {
                 self.device.destroy_framebuffer(framebuffer, None);
             }
             self.framebuffers.clear();
-
-            if !self.command_buffers.is_empty() {
-                self.device.free_command_buffers(self.command_pool, &self.command_buffers);
-                self.command_buffers.clear();
-            }
 
             for &view in &self.swapchain_image_views {
                 self.device.destroy_image_view(view, None);
@@ -1833,7 +1811,7 @@ impl VulkanContext {
         // post-acquire failure. The fatal policy makes this check finite instead of waiting on an
         // unsignaled fence that was reset but never submitted.
         self.presentation.ensure_ready()?;
-        let fence = self.in_flight_fences[self.current_frame];
+        let fence = self.graphics[self.current_frame].fence;
         // SAFETY: This context owns the live slot fence and has no outstanding acquisition.
         unsafe {
             self.device
@@ -1857,7 +1835,7 @@ impl VulkanContext {
         // SAFETY: The ready slot belongs to this generation and owns an unused acquire semaphore.
         match unsafe {
             self.swapchain_loader
-                .acquire_next_image(self.swapchain, u64::MAX, self.image_available_semaphores[frame], vk::Fence::null())
+                .acquire_next_image(self.swapchain, u64::MAX, self.graphics[frame].available, vk::Fence::null())
         } {
             Ok((image_index, suboptimal)) => {
                 // Publish the ownership transition only after Vulkan has returned a real image and
@@ -1880,76 +1858,54 @@ impl VulkanContext {
         Err(FrameError::window_retry("Vulkan swapchain changed during frame acquisition"))
     }
 
-    /// Executes one complete Vulkan frame from an acquired image through submit and present.
-    fn draw_frame(
-        &mut self,
-        acquired: AcquiredVulkanFrame,
-        clear_values: [vk::ClearValue; 2],
-        commands: &mut Vec<PreparedBlock>,
-        generic: &mut generic::Executor,
-        work: &mut WindowWork,
-    ) -> std::result::Result<(), FrameError> {
-        // Every exit after acquisition commits synchronization before reporting whether the
-        // frame was accepted. Uncertain native work permanently disables the presentation path.
-        let result = self.draw_acquired_frame(acquired, clear_values, commands, generic, work);
-        match self.presentation.finish(result)? {
-            PresentOutcome::Accepted => Ok(()),
-            PresentOutcome::Rejected => Err(FrameError::new("Vulkan presentation rejected an out-of-date swapchain after submission")),
+    /// No queue call occurred. A selected swapchain image and signalled
+    /// acquire semaphore cannot be reused after an abandoned recording.
+    fn cancel_recording(&mut self, command: vk::CommandBuffer) {
+        self.presentation.abandon();
+        // SAFETY: slot retirement and absence of submission prove the
+        // command is not pending. Reset before dropping its owners.
+        if unsafe { self.device.reset_command_buffer(command, vk::CommandBufferResetFlags::empty()) }.is_err() {
+            self.presentation = PresentationState::Unavailable;
         }
     }
 
-    /// Performs the fallible native work for one already-acquired swapchain image.
-    fn draw_acquired_frame(
-        &mut self,
-        acquired: AcquiredVulkanFrame,
-        clear_values: [vk::ClearValue; 2],
-        commands: &mut Vec<PreparedBlock>,
-        generic: &mut generic::Executor,
-        work: &mut WindowWork,
-    ) -> Result<PresentOutcome> {
-        if self.core.check().is_err() {
-            return Err("device is lost; VulkanContext is disabled".into());
-        }
-        // Finish has already checked all prepared blocks and acquired their matching image.
-        let AcquiredVulkanFrame { frame, image_index, suboptimal } = acquired;
-        debug_assert_eq!(frame, self.current_frame);
-        let fence = self.in_flight_fences[frame];
-
-        // UI drawing and custom rendering share one graphics command buffer per acquired image.
-        let command_buffer = self.command_buffers[frame];
-        self.record_command_buffer(command_buffer, image_index, clear_values, commands, generic, work)?;
-        let wait_semaphores = [self.image_available_semaphores[frame]];
-        // Include depth attachment work when reusing the acquired image's private depth backing.
-        let wait_stages = [vk::PipelineStageFlags::ALL_GRAPHICS];
-        let signal_semaphores = [self.render_finished_semaphores[image_index as usize]];
-
-        let submit_info = vk::SubmitInfo::default()
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
-            .command_buffers(std::slice::from_ref(&command_buffer))
-            .signal_semaphores(&signal_semaphores);
-        let submit_infos = [submit_info];
-
-        // SAFETY: Recording has completed on the waited slot. The acquired transaction owns
-        // its fence and semaphore until successful presentation or terminal failure.
-        let submit_result = unsafe {
-            // Keep the fence signaled throughout every fallible CPU recording and transfer-submit
-            // step. Reset it only when the graphics submission is fully assembled. If reset or
-            // queue submission fails, the outer acquired-frame transaction becomes fatal and no
-            // later frame can wait on or reuse this slot.
-            self.device.reset_fences(&[fence]).map_err(|err| self.handle_vk_error("reset_fences", err))?;
-            // Install native owners before the driver can observe this submission. An error
-            // leaves them retained under the terminal acquired-frame state until idle/teardown.
-            generic.submitted(fence, std::mem::take(commands), work.capture.take(), work.batch.take());
-            #[cfg(feature = "test-support")]
-            crate::gpu::testing::submitting();
-            self.device.queue_submit(generic.queue, &submit_infos, fence)
-        };
+    /// Reset only at the end of recording. Waiting for a fence always
+    /// requires an occupied slot, including after a failed reset.
+    fn reset_slot(&mut self, fence: vk::Fence) -> Result<()> {
+        // SAFETY: no previous generation still uses this slot.
+        unsafe { self.device.reset_fences(&[fence]) }.map_err(|e| self.handle_vk_error("reset_fences", e))?;
         #[cfg(test)]
-        let submit_result = surface_tests::submit_result(submit_result);
-        submit_result.map_err(|err| self.handle_vk_error("queue_submit", err))?;
+        surface_tests::slot_step(surface_tests::SlotStep::Reset)?;
+        Ok(())
+    }
 
-        work.submitted = true;
+    /// Exactly one graphics call. Window semaphores are never referenced
+    /// when recording only images. Each signal belongs to the image, so
+    /// the graphics fence cannot authorize premature present semaphore reuse.
+    fn submit_slot(&mut self, queue: vk::Queue, command: vk::CommandBuffer, acquired: Option<&AcquiredVulkanFrame>, fence: vk::Fence) -> Result<()> {
+        let submit = if let Some(a) = acquired {
+            vk::SubmitInfo::default()
+                .wait_semaphores(std::slice::from_ref(&self.graphics[a.frame].available))
+                .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
+                .signal_semaphores(std::slice::from_ref(&self.render_finished_semaphores[a.image_index as usize]))
+        } else {
+            vk::SubmitInfo::default()
+        }
+        .command_buffers(std::slice::from_ref(&command));
+        #[cfg(feature = "test-support")]
+        crate::gpu::testing::submitting();
+        // SAFETY: complete command with slot owners installed, matching queue
+        // family, reset fence and exclusively acquired binary semaphores.
+        let result = unsafe { self.device.queue_submit(queue, &[submit], fence) };
+        #[cfg(test)]
+        let result = surface_tests::submit_result(result);
+        result.map_err(|e| self.handle_vk_error("queue_submit", e))
+    }
+
+    /// Physical initialization is already committed. Never retry a submitted frame.
+    fn present(&mut self, acquired: AcquiredVulkanFrame) -> Result<PresentOutcome> {
+        let AcquiredVulkanFrame { image_index, suboptimal, .. } = acquired;
+        let signal_semaphores = [self.render_finished_semaphores[image_index as usize]];
         let swapchains = [self.swapchain];
         let image_indices = [image_index];
         let present_info = vk::PresentInfoKHR::default()
@@ -1972,92 +1928,107 @@ impl VulkanContext {
             self.recreate_swapchain()?;
         }
 
-        self.current_frame = (self.current_frame + 1) % self.max_frames_in_flight;
-
         Ok(outcome)
     }
 
-    /// Records the graphics command buffer by replaying queued UI and custom commands in order.
+    /// Encode all tentative copies and graphics in queue order. No acquired
+    /// image means every pass targets a private framebuffer.
     fn record_command_buffer(
-        &mut self,
+        &self,
         command_buffer: vk::CommandBuffer,
-        image_index: u32,
-        clear_values: [vk::ClearValue; 2],
-        commands: &[PreparedBlock],
+        acquired: Option<&AcquiredVulkanFrame>,
         generic: &generic::Executor,
-        work: &WindowWork,
+        work: &Batch,
     ) -> Result<()> {
-        // The caller retains the command owners during replay and moves them into the ledger
-        // only after this command buffer is ready to submit.
-        let begin_info = vk::CommandBufferBeginInfo::default();
+        #[cfg(test)]
+        surface_tests::slot_step(surface_tests::SlotStep::Begin)?;
+        // SAFETY: prior use retired. RESET_COMMAND_BUFFER permits implicit
+        // reset at begin even after the swapchain generation changed.
         unsafe {
             self.device
-                .begin_command_buffer(command_buffer, &begin_info)
-                .map_err(|err| format!("begin_command_buffer failed: {err:?}"))?;
+                .begin_command_buffer(
+                    command_buffer,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| self.core.failure("begin_command_buffer", e))?;
         }
+        #[cfg(test)]
+        surface_tests::slot_step(surface_tests::SlotStep::Record)?;
+        work.uploads.record(command_buffer)?;
+        let passes = work.passes.items();
+        let images = if acquired.is_some() { &passes[..passes.len() - 1] } else { passes };
+        offscreen::Offscreen::record_batch(&self.device, work.default_pass, command_buffer, generic, images)?;
+        if let Some(acquired) = acquired {
+            let image_index = acquired.image_index;
+            let last = passes.last().ok_or("empty window sequence")?;
+            let commands = &last.blocks;
+            let clear_values = [
+                VulkanRenderer::color_to_vk_clear(last.frame_info.clear()),
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: last.frame_info.clear_depth(),
+                        stencil: 0,
+                    },
+                },
+            ];
+            let render_pass_info = vk::RenderPassBeginInfo::default()
+                .render_pass(self.render_pass)
+                .framebuffer(self.framebuffers[image_index as usize])
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: self.extent,
+                })
+                .clear_values(&clear_values);
 
-        if let Some(batch) = &work.batch {
-            offscreen::Offscreen::record_batch(&self.device, batch.default_pass, command_buffer, generic, &batch.passes.items)?;
-        }
-
-        let render_pass_info = vk::RenderPassBeginInfo::default()
-            .render_pass(self.render_pass)
-            .framebuffer(self.framebuffers[image_index as usize])
-            .render_area(vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
-            })
-            .clear_values(&clear_values);
-
-        unsafe {
-            if let Some(pool) = commands.iter().find_map(PreparedBlock::query_pool) {
-                pool.reset(command_buffer);
+            unsafe {
+                if let Some(pool) = commands.iter().find_map(PreparedBlock::query_pool) {
+                    pool.reset(command_buffer);
+                }
+                self.device
+                    .cmd_begin_render_pass(command_buffer, &render_pass_info, vk::SubpassContents::INLINE);
             }
-            self.device
-                .cmd_begin_render_pass(command_buffer, &render_pass_info, vk::SubpassContents::INLINE);
-        }
 
-        let extent = crate::gpu::abi::Size {
-            width: self.extent.width as i32,
-            height: self.extent.height as i32,
-        };
-        for block in commands {
-            generic.record(command_buffer, block, extent, extent, self.signature())?;
-        }
-
-        unsafe {
-            self.device.cmd_end_render_pass(command_buffer);
-            if let Some(pool) = commands.iter().find_map(PreparedBlock::query_pool) {
-                pool.feedback.finish(command_buffer);
+            let extent = crate::gpu::abi::Size {
+                width: self.extent.width as i32,
+                height: self.extent.height as i32,
+            };
+            for block in commands {
+                generic.record(command_buffer, block, extent, extent, self.signature())?;
             }
-            if let Some(pixels) = &work.capture {
-                if self.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
-                    pixels.encode(command_buffer, self.swapchain_images[image_index as usize], true);
-                } else {
-                    let source = work
-                        .batch
-                        .as_ref()
-                        .and_then(|b| b.passes.items.last())
-                        .and_then(|p| p.target.as_ref())
-                        .ok_or("missing intermediate capture source")?;
-                    pixels.encode(command_buffer, source.state.image.native.raw, false);
+
+            unsafe {
+                self.device.cmd_end_render_pass(command_buffer);
+                if let Some(pool) = commands.iter().find_map(PreparedBlock::query_pool) {
+                    pool.feedback.finish(command_buffer);
+                }
+                if let Some(pixels) = &work.capture {
+                    if self.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                        pixels.encode(command_buffer, self.swapchain_images[image_index as usize], true);
+                    } else {
+                        let source = images.last().and_then(|p| p.target.as_ref()).ok_or("missing intermediate capture source")?;
+                        pixels.encode(command_buffer, source.state.image.native.raw, false);
+                    }
                 }
             }
-            if work.batch.is_some() {
-                // Supply the wait_gpu dependency in this graphics submit.
-                // Later queue work cannot pass the final writes or readback.
-                self.device.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
-                        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
-                    &[],
-                    &[],
-                );
-            }
+        }
+        // SAFETY: all passes are ended, and the command belongs to the
+        // selected slot. Establish a memory dependency for future work.
+        unsafe {
+            // Supply the wait_gpu dependency in this graphics submit.
+            // Later queue work cannot pass the final writes or readback.
+            self.device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)],
+                &[],
+                &[],
+            );
+            #[cfg(test)]
+            surface_tests::slot_step(surface_tests::SlotStep::End)?;
             self.device
                 .end_command_buffer(command_buffer)
                 .map_err(|err| format!("end_command_buffer failed: {err:?}"))?;
@@ -2126,12 +2097,6 @@ impl VulkanContext {
         self.surface.failure(op, err)
     }
 
-    /// Leave an unacquired frame alone. An abandoned acquisition disables further presentation.
-    fn abandon_acquired_frame(&mut self) {
-        // VulkanFrame's panic guard calls this before allowing another backend operation.
-        self.presentation.abandon();
-    }
-
     /// Returns whether native rendering must remain disabled for the rest of this context's life.
     fn is_unusable(&self) -> bool {
         // Actual device loss and an abandoned acquired-frame transaction are both permanent here;
@@ -2181,11 +2146,9 @@ impl Drop for VulkanContext {
             // Construction issues no queue work. Once installed, only the
             // renderer can submit and its shutdown has already waited for
             // every graphics and presentation queue before releasing fields.
-            for &fence in &self.in_flight_fences {
-                self.device.destroy_fence(fence, None);
-            }
-            for &semaphore in &self.image_available_semaphores {
-                self.device.destroy_semaphore(semaphore, None);
+            for slot in &self.graphics {
+                self.device.destroy_fence(slot.fence, None);
+                self.device.destroy_semaphore(slot.available, None);
             }
             self.cleanup_swapchain();
 
@@ -2201,7 +2164,6 @@ struct QueueFamilyIndices {
     graphics_family: u32,
     present_family: u32,
 }
-impl VulkanContext {}
 
 #[cfg(test)]
 mod tests {

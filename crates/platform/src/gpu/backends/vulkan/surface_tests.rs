@@ -29,6 +29,14 @@ pub(crate) struct WindowProbe {
     pub(crate) reject_present: bool,
     /// Reports a terminal presentation error after a real accepted submission.
     pub(crate) fail_present: bool,
+    /// The next attempt to cross this graphics boundary fails without queue issue.
+    slot_fault: Option<SlotStep>,
+    /// Exercise unwind isolation immediately after native begin succeeds.
+    panic_recording: bool,
+    /// Faults in slot order, after observing the real fence states.
+    observations: std::collections::VecDeque<vk::Result>,
+    /// Real graphics dispatches, including attempts with uncertain results.
+    graphics_submits: usize,
     /// Reports an uncertain submit error after a real accepted submission.
     pub(crate) fail_submit: bool,
     /// Arms one retirement poll error after the next real accepted presentation call.
@@ -119,10 +127,40 @@ pub(super) fn record_acquire() {
     });
 }
 
+/// Every selected boundary precedes graphics queue dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotStep {
+    /// The command buffer has not entered recording.
+    Begin,
+    /// Recording began but did not finish.
+    Record,
+    /// Commands were recorded but the buffer is not executable.
+    End,
+    /// The slot fence enters its reset step.
+    Reset,
+}
+
+/// Fail exactly once, preserving unrelated steps and the real Vulkan device.
+pub(super) fn slot_step(step: SlotStep) -> Result<()> {
+    WINDOW_PROBE.with_borrow_mut(|slot| {
+        if step == SlotStep::Record && slot.as_mut().is_some_and(|probe| std::mem::take(&mut probe.panic_recording)) {
+            panic!("injected panic during graphics recording");
+        }
+        if let Some(probe) = slot
+            && probe.slot_fault == Some(step)
+        {
+            probe.slot_fault = None;
+            return Err(format!("injected graphics slot {step:?}"));
+        }
+        Ok(())
+    })
+}
+
 /// Preserves actual native work while exercising failure propagation from queue submission.
 pub(super) fn submit_result(actual: std::result::Result<(), vk::Result>) -> std::result::Result<(), vk::Result> {
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let Some(probe) = slot else { return actual };
+        probe.graphics_submits += 1;
         if actual.is_ok() && std::mem::take(&mut probe.fail_submit) {
             probe.retirement_pending = std::mem::take(&mut probe.fail_retirement);
             Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
@@ -155,6 +193,9 @@ pub(super) fn fence_result(fence: vk::Fence, actual: std::result::Result<bool, v
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let Some(probe) = slot else { return actual };
         let signaled = actual?;
+        if let Some(error) = probe.observations.pop_front() {
+            return Err(error);
+        }
         let waited = probe.waited_slot == Some(fence);
         if waited && std::mem::take(&mut probe.fail_before_acquire) {
             assert!(signaled, "the selected slot has completed its real wait");
@@ -168,6 +209,68 @@ pub(super) fn fence_result(fence: vk::Fence, actual: std::result::Result<bool, v
             Ok(signaled && (!probe.defer_retirement || waited))
         }
     })
+}
+
+/// A known unsubmitted attempt has no queue owner. An offscreen slot
+/// can retry immediately. After acquisition the renderer must instead
+/// retire the signalled window semaphore without using it again.
+#[test]
+#[ignore = "requires an SDL native display and Vulkan surface"]
+fn pre_submit_slot_faults_release_outputs_and_quarantine_acquired_windows() {
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let size = Size { width: 2, height: 2 };
+    let info = |red| FrameInfo::try_new(Dimensioni::new(2, 2), color(red, 41, 73, 255)).unwrap();
+    for step in [SlotStep::Begin, SlotStep::Record, SlotStep::End, SlotStep::Reset] {
+        let _scope = WindowScope::start();
+        let window = video.window("Vulkan slot faults", 64, 64).vulkan().hidden().build().unwrap();
+        let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
+        let arm = || WINDOW_PROBE.with_borrow_mut(|slot| slot.as_mut().unwrap().slot_fault = Some(step));
+        let check = |error: FrameError, acquires, submits| {
+            assert_eq!(error.status(), crate::gpu::abi::RENDER_E_BACKEND);
+            assert!(error.to_string().contains(&format!("injected graphics slot {step:?}")), "{error}");
+            WINDOW_PROBE.with_borrow(|slot| {
+                let probe = slot.as_ref().unwrap();
+                assert_eq!(probe.slot_fault, None);
+                assert_eq!((probe.acquires, probe.graphics_submits), (acquires, submits));
+            });
+        };
+        // Exercise each slot without a wait, readback or maintenance call
+        // between failure and retry. No dropped output can survive failure.
+        let mut images = Vec::new();
+        for trial in 0..2 {
+            let output = renderer.create_render_texture(size).unwrap();
+            let image = Rc::downgrade(&output.state.image);
+            arm();
+            let error = renderer.texture_frame(info(221), output).unwrap().finish().err().unwrap();
+            check(error, 0, images.len());
+            assert!(image.upgrade().is_none());
+            assert_eq!(renderer.context.presentation, PresentationState::Ready);
+            assert_eq!(renderer.context.current_frame, trial);
+            let red = 17 + trial as u8;
+            let retry = renderer.create_render_texture(size).unwrap();
+            let image = renderer.texture_frame(info(red), retry).unwrap().finish().unwrap().unwrap();
+            images.push((image, red));
+        }
+        let submitted = images.len();
+        for (image, red) in images {
+            assert_eq!(pixels(&renderer, &image), [red, 41, 73, 255].repeat(4));
+        }
+
+        let extent = renderer.drawable_size().unwrap();
+        let frame = FrameInfo::try_new(Dimensioni::new(extent.width, extent.height), color(0, 0, 0, 255)).unwrap();
+        arm();
+        let error = renderer.frame(frame).unwrap().finish().err().unwrap();
+        check(error, 1, submitted);
+        assert_eq!(renderer.context.presentation, PresentationState::Unavailable);
+        assert!(renderer.frame(frame).is_err());
+        assert!(renderer.create_render_texture(size).is_err());
+        WINDOW_PROBE.with_borrow(|slot| {
+            let probe = slot.as_ref().unwrap();
+            assert_eq!((probe.acquires, probe.graphics_submits), (1, submitted));
+        });
+    }
 }
 
 /// The public Rust frame returns the first post-submit failure and can submit the next frame.
@@ -261,7 +364,7 @@ fn window_slots_retire_before_acquire_and_keep_uncertain_submit_owners() {
     submit(&mut renderer, &first).unwrap();
     assert_eq!(first.owners(), 2);
     // Rotate through other slots without completing the first through a nonblocking observation.
-    for _ in 1..renderer.context.max_frames_in_flight {
+    for _ in 1..SLOTS {
         renderer.frame(info).unwrap().finish().unwrap();
     }
     assert_eq!(renderer.context.current_frame, first_slot);
@@ -925,4 +1028,148 @@ fn explicit_presentation_skips_unrepresentable_formats() {
         VulkanContext::choose_surface_format(&[unknown, known]).unwrap().format.as_raw(),
         known.format.as_raw()
     );
+}
+
+/// One graphics ring covers every target. An abandoned receipt cannot
+/// make a slot available, and a late receipt never waits on the next use.
+#[test]
+#[ignore = "requires a native Vulkan surface"]
+fn offscreen_pressure_preserves_both_graphics_slots_before_window_admission() {
+    use crate::gpu::native::Fence;
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let _scope = WindowScope::start();
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let window = video.window("Shared graphics slots", 64, 64).vulkan().hidden().build().unwrap();
+    let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
+    let account = crate::gpu::budget::Account::new(Default::default()).unwrap();
+    let size = Size { width: 2, height: 2 };
+    let frame = |width, height| FrameInfo::try_new(Dimensioni::new(width, height), color(123, 45, 67, 255)).unwrap();
+    let submit = |r: &mut VulkanRenderer, window, delivery| {
+        let mut list = ChargedList::new(&account, 2).unwrap();
+        let output = r.create_render_texture(size).unwrap();
+        let image = Rc::downgrade(&output.state.image);
+        list.items.push(Prepared::direct(frame(2, 2), Some(output), Vec::new()));
+        if window {
+            let extent = r.drawable_size().unwrap();
+            r.prepare_window(extent).unwrap();
+            list.items.push(Prepared::direct(frame(extent.width, extent.height), None, Vec::new()));
+        }
+        (image, r.render_batch(list, &[], None, delivery))
+    };
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = true);
+    let (a, Issue::Submitted(mut old)) = submit(&mut renderer, false, Delivery::Receipt) else {
+        panic!("first slot")
+    };
+    let (b, Issue::Submitted(dropped)) = submit(&mut renderer, false, Delivery::Receipt) else {
+        panic!("second slot")
+    };
+    drop(dropped);
+    for window in [false, true] {
+        let (c, Issue::Rejected(error)) = submit(&mut renderer, window, Delivery::Receipt) else {
+            panic!("slot admission")
+        };
+        assert_eq!(error.status, RENDER_E_BUSY);
+        assert!(c.upgrade().is_none());
+    }
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().fail_before_acquire = true);
+    let (_, Issue::Rejected(error)) = submit(&mut renderer, true, Delivery::Synchronous) else {
+        panic!("wait failure")
+    };
+    assert!(error.to_string().contains("observe graphics completion"));
+    assert!(a.upgrade().is_some() && b.upgrade().is_some());
+    WINDOW_PROBE.with_borrow(|p| {
+        let p = p.as_ref().unwrap();
+        assert_eq!((p.graphics_submits, p.acquires), (2, 0));
+    });
+    let (_, Issue::Submitted(_)) = submit(&mut renderer, true, Delivery::Synchronous) else {
+        panic!("retry after observation")
+    };
+    assert!(a.upgrade().is_none() && b.upgrade().is_some());
+    assert!(old.wait(0).unwrap());
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = false);
+    renderer.context.core.wait_idle();
+    renderer.maintain().unwrap();
+    assert!(b.upgrade().is_none());
+    assert_eq!(account.pending_bytes(), 0);
+    WINDOW_PROBE.with_borrow(|p| {
+        let p = p.as_ref().unwrap();
+        assert_eq!((p.graphics_submits, p.acquires), (3, 1));
+    });
+}
+
+/// A caught unwind can leave the primary command buffer recording even
+/// without a window acquisition. Neither kind of target can reuse it.
+#[test]
+#[ignore = "requires a native Vulkan surface"]
+fn recording_unwind_disables_all_graphics() {
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let _scope = WindowScope::start();
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let window = video.window("Recording unwind", 64, 64).vulkan().hidden().build().unwrap();
+    for onscreen in [false, true] {
+        let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
+        let extent = renderer.drawable_size().unwrap();
+        let info = FrameInfo::try_new(Dimensioni::new(extent.width, extent.height), color(0, 0, 0, 255)).unwrap();
+        let first = renderer.create_render_texture(extent).unwrap();
+        let second = renderer.create_render_texture(extent).unwrap();
+        let frame = if onscreen {
+            renderer.frame(info)
+        } else {
+            renderer.texture_frame(info, first)
+        }
+        .unwrap();
+        WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().panic_recording = true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = frame.finish();
+        }));
+        assert!(result.is_err());
+        assert_eq!(renderer.context.presentation, PresentationState::Unavailable);
+        assert!(renderer.frame(info).is_err());
+        assert!(renderer.texture_frame(info, second).is_err());
+        WINDOW_PROBE.with_borrow(|p| {
+            let p = p.as_ref().unwrap();
+            assert!(!p.panic_recording);
+            assert_eq!((p.graphics_submits, p.acquires), (0, usize::from(onscreen)));
+        });
+    }
+}
+
+/// A later loss is terminal even if the first slot had a recoverable
+/// observation error. All native owners remain pinned through shutdown.
+#[test]
+#[ignore = "requires a native Vulkan surface"]
+fn earlier_observation_error_does_not_mask_device_loss() {
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let _scope = WindowScope::start();
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let window = video.window("Two observation errors", 64, 64).vulkan().hidden().build().unwrap();
+    let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
+    let account = crate::gpu::budget::Account::new(Default::default()).unwrap();
+    WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = true);
+    let mut images = Vec::new();
+    let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(0, 0, 0, 255)).unwrap();
+    for _ in 0..SLOTS {
+        let mut list = ChargedList::new(&account, 1).unwrap();
+        let output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
+        images.push(Rc::downgrade(&output.state.image));
+        list.items.push(Prepared::direct(info, Some(output), Vec::new()));
+        assert!(matches!(renderer.render_batch(list, &[], None, Delivery::Receipt), Issue::Submitted(_)));
+    }
+    WINDOW_PROBE.with_borrow_mut(|p| {
+        p.as_mut()
+            .unwrap()
+            .observations
+            .extend([vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_DEVICE_LOST]);
+    });
+    let error = renderer.generic.collect().unwrap_err();
+    assert!(error.contains("ERROR_OUT_OF_HOST_MEMORY"), "{error}");
+    assert!(renderer.context.core.check().is_err());
+    assert!(renderer.select_slot(Delivery::Receipt).is_err());
+    assert!(images.iter().all(|i| i.upgrade().is_some()));
+    renderer.shutdown();
+    assert!(images.iter().all(|i| i.upgrade().is_none()));
+    assert_eq!(account.pending_bytes(), 0);
 }

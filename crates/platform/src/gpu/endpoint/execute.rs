@@ -281,6 +281,21 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// Unissued native boundary for one direct frame. No foreign stream or
+    /// query registration is involved. Test fixtures can supply stale inputs.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn direct(frame_info: FrameInfo, target: Option<Output>, #[cfg(test)] blocks: Vec<PreparedBlock>) -> Self {
+        Self {
+            frame_info,
+            target,
+            #[cfg(test)]
+            blocks,
+            #[cfg(not(test))]
+            blocks: Vec::new(),
+            pending: Vec::new(),
+            bindings: Vec::new(),
+        }
+    }
     /// Reserve the complete native command list before queue initialization.
     #[cfg(feature = "wgpu")]
     pub(crate) fn block_count(&self) -> usize {
@@ -290,8 +305,10 @@ impl Prepared {
     /// against this invocation. The ABI stream is already out of scope.
     pub(crate) fn compile(&mut self, driver: &mut Renderer, outputs: &[PassImages<<Backend as NativeResources>::Image>]) -> Result<(), RenderError> {
         for block in self.pending.drain(..) {
-            self.blocks
-                .push(driver.prepare_pass_block(&block, self.target.as_ref(), outputs).map_err(FrameError::new)?);
+            let prepared = driver.prepare_pass_block(&block, self.target.as_ref(), outputs);
+            #[cfg(not(feature = "vulkan"))]
+            let prepared = prepared.map_err(FrameError::new);
+            self.blocks.push(prepared?);
         }
         for binding in self.bindings.drain(..) {
             self.blocks[binding.block].bind_queries(binding)?;
@@ -487,13 +504,14 @@ impl Driver<Backend> for Renderer {
     }
     fn issue_batch(
         &mut self,
+        #[cfg(feature = "vulkan")] delivery: crate::gpu::backends::vulkan::Delivery,
         passes: batch::ChargedList<Self::Prepared>,
         outputs: &[PassImages<<Backend as NativeResources>::Image>],
         mut capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> batch::Issue<Self::Fence> {
         #[cfg(feature = "vulkan")]
-        return self.render_batch(passes, outputs, capture.take());
+        return self.render_batch(passes, outputs, capture.take(), delivery);
         #[cfg(feature = "wgpu")]
         return self.render_batch(passes.items, outputs, capture.take());
         #[cfg(any(feature = "glow", feature = "webgl"))]

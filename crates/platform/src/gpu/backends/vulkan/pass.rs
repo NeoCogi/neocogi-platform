@@ -130,9 +130,9 @@ pub(super) fn with_loads(
         vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
             .dst_subpass(0)
-            .src_stage_mask(stages)
+            .src_stage_mask(stages | vk::PipelineStageFlags::TRANSFER)
             .dst_stage_mask(stages)
-            .src_access_mask(writes)
+            .src_access_mask(writes | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(writes | vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ),
     ];
     if color_final == vk::ImageLayout::TRANSFER_SRC_OPTIMAL || depth_final == Some(vk::ImageLayout::TRANSFER_SRC_OPTIMAL) {
@@ -152,8 +152,8 @@ pub(super) fn with_loads(
                 .dst_subpass(vk::SUBPASS_EXTERNAL)
                 .src_stage_mask(stages)
                 .src_access_mask(writes)
-                .dst_stage_mask(vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                .dst_stage_mask(vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ),
         );
     }
     let subpasses = [subpass];

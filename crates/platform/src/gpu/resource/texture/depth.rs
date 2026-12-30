@@ -61,7 +61,7 @@ pub(crate) struct PlaneOffsets {
     /// A second copy is required for combined formats only.
     pub(crate) stencil: Option<u64>,
     /// One past the last byte actually transferred.
-    pub(super) end: u64,
+    pub(crate) end: u64,
 }
 
 /// Select aligned aspect offsets from validated level footprints.

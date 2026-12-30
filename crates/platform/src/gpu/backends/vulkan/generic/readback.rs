@@ -18,7 +18,8 @@ impl Readback {
     /// Called before the window is acquired or any command is recorded.
     pub(in crate::gpu::backends::vulkan) fn new(core: &Rc<Core>, read: PixelRead) -> Result<Self, String> {
         core.check()?;
-        let buffer = Allocation::new(core, read.packed_len(), None, vk::BufferUsageFlags::TRANSFER_DST)?;
+        // The image copy fills every exposed byte before resolution.
+        let buffer = Allocation::reserve(core, read.packed_len(), vk::BufferUsageFlags::TRANSFER_DST)?;
         Ok(Self { read, buffer, recording: None })
     }
 
@@ -60,7 +61,12 @@ impl Readback {
         let (layout, previous, next, access) = if window {
             (Layout::PRESENT_SRC_KHR, Stage::empty(), Stage::BOTTOM_OF_PIPE, Access::empty())
         } else {
-            (Layout::SHADER_READ_ONLY_OPTIMAL, shaders, shaders, Access::SHADER_READ)
+            (
+                Layout::SHADER_READ_ONLY_OPTIMAL,
+                shaders,
+                shaders | Stage::TRANSFER,
+                Access::SHADER_READ | Access::TRANSFER_READ,
+            )
         };
         // SAFETY: both sources have one color aspect, one mip, and one
         // layer. The checked rectangle fits the preallocated staging range.
@@ -68,7 +74,7 @@ impl Readback {
         unsafe {
             device.cmd_pipeline_barrier(
                 command,
-                previous | Stage::COLOR_ATTACHMENT_OUTPUT,
+                previous | Stage::COLOR_ATTACHMENT_OUTPUT | Stage::TRANSFER,
                 Stage::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -76,7 +82,7 @@ impl Readback {
                 &[barrier(
                     layout,
                     Layout::TRANSFER_SRC_OPTIMAL,
-                    access | Access::COLOR_ATTACHMENT_WRITE,
+                    access | Access::COLOR_ATTACHMENT_WRITE | Access::TRANSFER_WRITE,
                     Access::TRANSFER_READ,
                 )],
             );
@@ -137,17 +143,12 @@ impl Readback {
 
     /// Copy only initialized pixels after host visibility and completion.
     pub(in crate::gpu::backends::vulkan) fn resolve(&self, dst: &mut [u8]) -> Result<(), String> {
-        let core = self.buffer.core();
+        self.buffer.invalidate("invalidate pixel copy")?;
         let memory = &self.buffer.memory;
         // SAFETY: the fence completed the transfer and host barrier. The
         // entire allocation is mapped and dedicated to this read. Invalidate
         // whole memory for atom alignment and expose only the copied bytes.
         unsafe {
-            if !self.buffer.coherent {
-                core.device
-                    .invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(memory.memory.raw).size(vk::WHOLE_SIZE)])
-                    .map_err(|e| core.failure("invalidate pixel copy", e))?;
-            }
             let bytes = std::slice::from_raw_parts(memory.pointer.as_ptr(), self.read.packed_len());
             self.read.pack(bytes, self.read.row, dst)
         }

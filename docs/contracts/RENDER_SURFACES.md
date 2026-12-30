@@ -342,12 +342,13 @@ Glow/WebGL use framebuffer-backed RGBA8 textures. WGPU uses color-only RGBA8
 attachments and the generic executor, completing error scopes before publication.
 Window passes retain their own format and depth attachment.
 
-Vulkan uses a color-only RGBA8 render pass, framebuffer, command pool, command
-buffer and completion fence with the same generic executor as window work.
-Completed pixels transition to shader-readable layout. Publication currently
-waits on the CPU; native acquisition/presentation semaphores do not participate.
-Submitted owners are installed before submission and retained if submission or
-waiting leaves completion uncertain. Abandoning an unsubmitted frame is recoverable.
+Vulkan uses an RGBA8 render pass and a framebuffer for each ordinary
+image output. Windows, image targets and mixed batches share the same
+two graphics slots. Image-only batches use no window semaphore. A
+synchronous image call waits for its own submission before exporting
+shader-readable pixels. A receipt can instead leave that slot in flight.
+A failed wait preserves the submitted owners and the previous export.
+Abandoning an unsubmitted image frame releases the candidate immediately.
 
 ## Native image ownership
 

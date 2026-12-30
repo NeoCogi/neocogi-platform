@@ -532,6 +532,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
         };
         let issued = self.driver.issue_batch(
+            #[cfg(feature = "vulkan")]
+            crate::gpu::backends::vulkan::Delivery::Receipt,
             passes,
             &outputs.items,
             capture.as_mut(),

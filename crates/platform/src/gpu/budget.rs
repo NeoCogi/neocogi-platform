@@ -6,9 +6,11 @@ use std::{cell::Cell, rc::Rc};
 use crate::gpu::backends::glow::NativeRows;
 #[cfg(feature = "wgpu")]
 use crate::gpu::backends::wgpu::NativeRows;
+#[cfg(feature = "vulkan")]
+use crate::gpu::backends::vulkan::NativeRows;
 
 /// Only cleared CPU arrays can live here. There is no callback into a renderer.
-#[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+#[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
 struct IdleRows {
     /// Physical capacity is reclaimable independently of live command bytes.
     bytes: u64,
@@ -35,10 +37,10 @@ pub(crate) struct Account {
     /// Copied command/state storage retained by recording or sealed blocks.
     pending: Cell<u64>,
     /// Only the public account caches arrays. Private blits have independent limits.
-    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     idle: Option<std::cell::RefCell<[Option<IdleRows>; 2]>>,
     /// Fast path when ordinary pending growth needs no eviction.
-    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     idle_bytes: Cell<u64>,
     /// Live view handles, including those whose sessions have expired.
     views: Cell<u32>,
@@ -100,9 +102,9 @@ impl Account {
             queries: Cell::new(0),
             feedback: Cell::new(0),
             pending: Cell::new(0),
-            #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+            #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
             idle: _cache.then(|| std::cell::RefCell::new([None, None])),
-            #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+            #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
             idle_bytes: Cell::new(0),
             views: Cell::new(0),
         }))
@@ -238,7 +240,7 @@ impl Account {
     }
 
     /// Discard optional CPU storage before any new pending admission.
-    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     fn trim_idle(&self, next: u64) {
         let free = self.limits.pending_bytes - next;
         if self.idle_bytes.get() <= free {
@@ -256,7 +258,7 @@ impl Account {
     }
 
     /// Reclaimable native CPU bytes are tracked separately from live commands.
-    #[cfg(all(test, any(feature = "glow", feature = "webgl", feature = "wgpu")))]
+    #[cfg(all(test, any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan")))]
     pub(crate) fn idle_bytes(&self) -> u64 {
         self.idle_bytes.get()
     }
@@ -270,7 +272,7 @@ impl Account {
             .checked_add(count)
             .filter(|n| *n <= self.limits.pending_bytes)
             .ok_or(NC_E_OUT_OF_RANGE)?;
-        #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+        #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
         self.trim_idle(next);
         self.pending.set(next);
         Ok(PendingCharge {
@@ -410,7 +412,7 @@ impl PendingCharge {
     }
     /// Check out only an exact physical capacity. A larger cached trace must
     /// never make a smaller request more expensive than cold allocation.
-    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     pub(crate) fn native_rows(&self, bytes: usize, fits: impl Fn(&NativeRows) -> bool) -> Result<(NativeRows, Self), NcStatus> {
         let account = &self._allocation.account;
         let cached = account.idle.as_ref().and_then(|cache| {
@@ -431,7 +433,7 @@ impl PendingCharge {
 
     /// Only a proven completed, unique and empty allocation may become idle.
     /// Returning it removes the live charge, including its array headers.
-    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     pub(crate) fn park_native(self, rows: NativeRows) {
         if !rows.is_empty() || Rc::strong_count(&self._allocation) != 1 {
             return;
@@ -466,7 +468,7 @@ impl PendingCharge {
             .checked_add(bytes as u64)
             .filter(|n| *n <= account.limits.pending_bytes)
             .ok_or(NC_E_OUT_OF_RANGE)?;
-        #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+        #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
         account.trim_idle(next);
         account.pending.set(next);
         allocation.count = bytes as u64;
@@ -517,7 +519,7 @@ impl Drop for TransferCharge {
 
 /// Active and idle command-array storage use one ceiling. A cold admission
 /// must still fit after unrelated warm traces, even while another use is live.
-#[cfg(all(test, any(feature = "glow", feature = "webgl", feature = "wgpu")))]
+#[cfg(all(test, any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan")))]
 #[test]
 fn idle_rows_yield_to_fresh_and_growing_pending_work() {
     let bytes = size_of::<NativeRows>();

@@ -1,10 +1,8 @@
 //! Headless direct-Vulkan acceptance uses real COM recording, native passes and readback.
 use super::*;
 use crate::gpu::backends::vulkan::sampled;
-use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
-use crate::gpu::{
-    source::{Bytes, PipelineDesc},
-};
+use crate::gpu::source::{Bytes, PipelineDesc};
+use neocogi_com_sdk::{ComArc, ComBox, NcCopyFromBufferOffset};
 
 type Fixture = crate::gpu::testing::TestDevice<Backend>;
 
@@ -74,7 +72,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         };
         assert!(error.contains("complete graphics image upload"));
         assert!(executor.unusable());
-        assert_eq!(executor.transfers.len(), 1);
+        assert!(executor.transfer.is_some());
         drop((image, source));
         assert_eq!(gpu.live_bytes().unwrap(), 4);
         assert_eq!(core.memory_count.get(), baseline + 2);
@@ -84,11 +82,11 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
                 .is_err()
         );
         executor.collect().unwrap();
-        assert_eq!(executor.transfers.len(), 1);
+        assert!(executor.transfer.is_some());
         assert_eq!(target.read(&target.pixels), previous);
         // The real queue is healthy: bounded native wait proves completion, then
         // normal executor teardown performs its production idle-before-release path.
-        unsafe { core.device.wait_for_fences(&[executor.transfers[0].fence], true, 5_000_000_000) }.unwrap();
+        unsafe { core.device.wait_for_fences(&[executor.transfer.as_ref().unwrap().fence], true, 5_000_000_000) }.unwrap();
         drop(executor);
         assert_eq!(gpu.live_bytes().unwrap(), 0);
         assert_eq!(core.memory_count.get(), baseline);
@@ -288,7 +286,7 @@ impl Target {
         unsafe {
             self.core.device.wait_for_fences(&[self.fence], true, u64::MAX).unwrap();
             executor.collect().unwrap();
-            executor.reserve_submission().unwrap();
+            assert!(executor.slots[0].is_none());
             self.core.device.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty()).unwrap();
             self.core
                 .device
@@ -351,7 +349,10 @@ impl Target {
             );
             self.core.device.end_command_buffer(self.command).unwrap();
             self.core.device.reset_fences(&[self.fence]).unwrap();
-            executor.submitted(self.fence, blocks, None, None);
+            executor.slots[0] = Some(Submitted {
+                fence: self.fence,
+                batch: super::super::Batch::fixture(blocks),
+            });
             self.core
                 .device
                 .queue_submit(executor.queue, &[vk::SubmitInfo::default().command_buffers(&[self.command])], self.fence)
@@ -701,7 +702,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         )
         .into_result()
         .unwrap();
-    use neocogi_platform::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
+    use neocogi_platform::render::geometry::{GpuGeometryDesc, GpuIndexData, GpuIndexDesc, GpuVertexStream, create_geometry};
     let vertices = {
         let page = gpu.current_buffer_page(vertices.as_com_ref()).into_result().unwrap();
         drop(vertices);
@@ -1019,7 +1020,7 @@ fn import_native_image(gpu: &mut Fixture, executor: &mut Executor, pixel: ComBox
 fn private_output_uses_production_pass_upload_and_completion_paths() {
     let core = core();
     let mut executor = Executor::new(core.clone()).unwrap();
-    let mut output_session = crate::gpu::backends::vulkan::offscreen::Offscreen::new(&core).unwrap();
+    let output_session = crate::gpu::backends::vulkan::offscreen::Offscreen::new(&core).unwrap();
     let size = Size { width: 2, height: 2 };
     let native = super::Image::allocate(
         &core,
@@ -1044,6 +1045,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
     .unwrap();
     let image = executor.own_image(native.clone(), size, None);
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
+        depth_regions: Vec::new(),
         target: crate::gpu::direct::identity::<crate::gpu::backends::vulkan::Backend>(&core, &image),
         colors: None,
         image,
@@ -1065,8 +1067,19 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         )
         .unwrap();
     drop(owner);
-    output_session
-        .render(
+    // Use the same command recording as production with the test target's
+    // command and fence. No separate offscreen session exists.
+    let harness = Target::new(core.clone(), 2, 2);
+    // SAFETY: Fresh fixture command, matching pass/target and live owners
+    // remain in scope through the successful wait on this single submit.
+    unsafe {
+        core.device
+            .begin_command_buffer(harness.command, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        super::super::offscreen::Offscreen::record(
+            &core.device,
+            output_session.render_pass,
+            harness.command,
             &executor,
             &output,
             vk::ClearValue {
@@ -1074,10 +1087,16 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
             },
             2,
             2,
-            &[prepared],
+            &[prepared.clone()],
         )
         .unwrap();
-    assert!(!output_session.unusable());
+        core.device.end_command_buffer(harness.command).unwrap();
+        core.device.reset_fences(&[harness.fence]).unwrap();
+        core.device
+            .queue_submit(executor.queue, &[vk::SubmitInfo::default().command_buffers(&[harness.command])], harness.fence)
+            .unwrap();
+        core.device.wait_for_fences(&[harness.fence], true, u64::MAX).unwrap();
+    }
     assert_eq!(readback(&executor, &native, size), colors);
     core.wait_idle();
     drop(output);
@@ -1190,9 +1209,12 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         let second = executor.prepare(&snapshot, output.render_pass, offscreen).unwrap();
         let repeated = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
         let native = |block: &PreparedBlock| {
-            let PreparedCommand::Draw(draw) = &block.0.commands[0] else { panic!("draw") };
-            assert!(draw._uniforms.is_empty());
-            assert!(draw._textures[0].view.is_none(), "identity mapping must reuse the full view");
+            let PreparedCommand::Draw(draw) = &block.0.rows.commands[0] else {
+                panic!("draw")
+            };
+            let [_, textures, uniforms] = draw.bindings.ranges();
+            assert!(uniforms.is_empty());
+            assert!(block.0.rows.textures[textures][0].view.is_none(), "identity mapping must reuse the full view");
             draw.pipeline.clone()
         };
         assert!(Rc::ptr_eq(&native(&first), &native(&repeated)));
@@ -1279,6 +1301,11 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let first = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     let handle = first.0._pool.as_ref().unwrap().raw;
+    let columns = |block: &PreparedBlock| {
+        let rows = &block.0.rows;
+        (rows.commands.as_ptr(), rows.textures.as_ptr(), rows.groups.as_ptr(), rows.layouts.as_ptr())
+    };
+    let original = columns(&first);
     let retained = first.clone();
     target.render_color(&mut executor, vec![first], Size { width: 8, height: 8 }, [0., 0., 0., 1.]);
     let expected = target.read(&target.pixels);
@@ -1290,11 +1317,17 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     );
     let second = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     assert_ne!(second.0._pool.as_ref().unwrap().raw, handle);
+    let outstanding = columns(&second);
+    assert_ne!(original.0, outstanding.0);
+    assert_ne!(original.1, outstanding.1);
+    assert_ne!(original.2, outstanding.2);
+    assert_ne!(original.3, outstanding.3);
     drop(retained);
     executor.collect().unwrap();
     assert_eq!(executor.pools.cached.iter().filter(|pool| Rc::strong_count(pool) == 1).count(), 1);
     let reused = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     assert_eq!(reused.0._pool.as_ref().unwrap().raw, handle);
+    assert_eq!(columns(&reused), original);
     target.render_color(&mut executor, vec![reused], Size { width: 8, height: 8 }, [0., 0., 0., 1.]);
     assert_eq!(target.read(&target.pixels), expected);
     drop((second, snapshot, owner));
@@ -1303,6 +1336,82 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     assert_eq!(gpu.live_bytes().unwrap(), 0);
     assert!(executor.pools.sets <= IDLE_DESCRIPTOR_SETS);
     assert_eq!(executor.pools.cached.len(), 2);
+}
+
+/// More sets than the idle pool budget remain legal. Consecutive draws
+/// use separate ranges even across an intervening clear and a clip change.
+#[test]
+#[ignore = "requires a native Vulkan device"]
+fn large_descriptor_batch_checks_rows_before_pool_creation_and_replays_every_range() {
+    let core = core();
+    let mut executor = Executor::new(core.clone()).unwrap();
+    let mut target = Target::new(core.clone(), 8, 8);
+    let mut gpu = Fixture::new(core).unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let pipeline = pipeline(&mut gpu, &surface, 15);
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
+    let mut view = gpu
+        .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
+        .into_result()
+        .unwrap();
+    gpu.clear_depth(view.as_com_mut(), 1.).into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let pages = values(&mut gpu, &mut view, [1., 0., 0., 1.], 0.25);
+    let draws = IDLE_DESCRIPTOR_SETS as usize / 4 + 1;
+    for _ in 1..draws {
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    }
+    drop(pages);
+    gpu.push_clip(view.as_com_mut(), Rect { x: 4, y: 0, width: 4, height: 8 })
+        .into_result()
+        .unwrap();
+    gpu.clear_depth(view.as_com_mut(), 1.).into_result().unwrap();
+    let pages = values(&mut gpu, &mut view, [0., 1., 0., 1.], 0.75);
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    drop(pages);
+    gpu.pop(view.as_com_mut()).into_result().unwrap();
+    gpu.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let account = gpu.account().unwrap();
+    let (counts, capacity) = NativeRows::counts(&snapshot).unwrap();
+    assert_eq!(counts, [draws + 2, 0, 0, 2 * draws, draws, draws]);
+    assert_eq!(capacity.sets as usize, 4 * draws);
+    let bytes = NativeRows::bytes(counts).unwrap() as u64;
+    let baseline = account.pending_bytes();
+    let pressure = account.pending((account.limits.pending_bytes - baseline - bytes + 1) as usize).unwrap();
+    let error = executor.prepare_checked(&snapshot, target.pass, target.signature, &[]).err().unwrap();
+    assert_eq!(error.status, neocogi_com_sdk::NC_E_OUT_OF_RANGE);
+    assert_eq!(account.pending_bytes(), account.limits.pending_bytes - bytes + 1);
+    assert!(executor.pools.cached.is_empty());
+    drop(pressure);
+    let prepared = executor.prepare_checked(&snapshot, target.pass, target.signature, &[]).unwrap();
+    assert_eq!(account.pending_bytes(), baseline + bytes);
+    let rows = &prepared.0.rows;
+    assert_eq!(rows.capacities(), counts);
+    assert_eq!(rows.groups.len(), draws);
+    assert!(rows.layouts.is_empty());
+    assert!(rows.groups.as_flattened().iter().all(|set| *set != vk::DescriptorSet::null()));
+    assert_eq!(prepared.0._pool.as_ref().unwrap().capacity.sets, capacity.sets);
+    assert!(executor.pools.cached.is_empty());
+    let mut next = 0;
+    for command in &rows.commands {
+        if let PreparedCommand::Draw(draw) = command {
+            assert_eq!(draw.group, next);
+            assert_eq!(draw.bindings.ranges(), [0..0, 0..0, 2 * next..2 * next + 2]);
+            next += 1;
+        }
+    }
+    assert_eq!(next, draws);
+    target.render(&mut executor, vec![prepared], Size { width: 8, height: 8 });
+    let pixels = target.read(&target.pixels);
+    assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&pixels[28..32], &[0, 255, 0, 255]);
+    executor.collect().unwrap();
+    assert_eq!(account.pending_bytes(), baseline);
+    assert_eq!(account.idle_bytes(), bytes);
 }
 
 /// Descriptor caches bound both opaque native pool count and total declared set capacity.
@@ -1433,18 +1542,106 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             assert!(source.native.idle());
             assert_eq!(core.live_allocations(), 3);
         }
-        let native = source
-            .native(&mut Preparation {
+        if fill == 1 || fill == 2 {
+            // The first attempt aborts before any native write. The second records
+            // the complete list but loses its acquisition before submission.
+            let allocations = core.live_allocations();
+            let buffer_dirty = source.plan_native().unwrap().1;
+            let (prior, image_dirty) = pixels.plan_native().unwrap();
+            let first = prior.is_none();
+            drop(prior);
+            executor.upload_state = Default::default();
+            // A caught panic after indexing a live version must not let
+            // the next preparation reuse its position in a discarded list.
+            let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                executor.begin_uploads();
+                let mut prep = Preparation {
+                    executor: &mut executor,
+                    pass: vk::RenderPass::null(),
+                };
+                let _ = prep.linear(&source).unwrap();
+                panic!("interrupted preparation");
+            }));
+            assert!(aborted.is_err() && !executor.upload_indices.is_empty());
+            executor.begin_uploads();
+            assert!(executor.upload_indices.is_empty());
+            let mut prep = Preparation {
                 executor: &mut executor,
                 pass: vk::RenderPass::null(),
-            })
-            .unwrap();
-        let texture = pixels
-            .native(&mut Preparation {
-                executor: &mut executor,
-                pass: vk::RenderPass::null(),
-            })
-            .unwrap();
+            };
+            let sampled = crate::gpu::command::SampleSource::Texture(pixels.clone());
+            let linear = prep.linear(&source).unwrap();
+            let texture = prep.sampled(&sampled, &[]).unwrap();
+            assert!(Rc::ptr_eq(&linear, &prep.linear(&source).unwrap()));
+            assert!(Rc::ptr_eq(&texture, &prep.sampled(&sampled, &[]).unwrap()));
+            let planned = executor.end_uploads();
+            assert!(executor.transfer.is_none());
+            assert!(!executor.upload_state.attempted());
+            if fill == 2 {
+                assert!(!first && image_dirty && buffer_dirty);
+                // SAFETY: The previous synchronous transfer is complete. No
+                // recorded or pending operation can access these mappings yet.
+                unsafe {
+                    assert_eq!(*texture.upload.as_ref().unwrap().memory.pointer.as_ptr().add(64), 1);
+                    assert_eq!(*linear.allocation.memory.pointer.as_ptr(), 1);
+                    let cmd = core
+                        .device
+                        .allocate_command_buffers(
+                            &vk::CommandBufferAllocateInfo::default()
+                                .command_pool(executor.uploads)
+                                .level(vk::CommandBufferLevel::PRIMARY)
+                                .command_buffer_count(1),
+                        )
+                        .unwrap()[0];
+                    core.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+                    planned.record(cmd).unwrap();
+                    core.device.end_command_buffer(cmd).unwrap();
+                    core.device.free_command_buffers(executor.uploads, &[cmd]);
+                }
+            }
+            drop((planned, linear, texture));
+            assert_eq!(source.plan_native().unwrap().1, buffer_dirty);
+            let (existing, dirty) = pixels.plan_native().unwrap();
+            assert_eq!((existing.is_none(), dirty), (first, image_dirty));
+            drop(existing);
+            assert_eq!(core.live_allocations(), allocations);
+        }
+        executor.upload_state = Default::default();
+        executor.begin_uploads();
+        let mut prep = Preparation {
+            executor: &mut executor,
+            pass: vk::RenderPass::null(),
+        };
+        let native = prep.linear(&source).unwrap();
+        let texture = prep.sampled(&crate::gpu::command::SampleSource::Texture(pixels.clone()), &[]).unwrap();
+        let mut accepted = executor.end_uploads();
+        // SAFETY: Every mapping, allocation and recorded owner belongs to
+        // this queue and stays in scope until the independent fence signals.
+        unsafe {
+            let cmd = core
+                .device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(executor.uploads)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .unwrap()[0];
+            let fence = core.device.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+            core.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+            accepted.record(cmd).unwrap();
+            core.device.end_command_buffer(cmd).unwrap();
+            assert!(!executor.upload_state.attempted());
+            core.device
+                .queue_submit(executor.queue, &[vk::SubmitInfo::default().command_buffers(&[cmd])], fence)
+                .unwrap();
+            accepted.publish();
+            core.device.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+            core.device.free_command_buffers(executor.uploads, &[cmd]);
+            core.device.destroy_fence(fence, None);
+        }
+        drop(accepted);
+        assert!(!source.plan_native().unwrap().1 && !pixels.plan_native().unwrap().1);
         let upload = texture.upload.as_ref().unwrap();
         let current = (native.allocation.raw, texture.native.raw, upload.raw);
         assert_eq!(*handles.get_or_insert(current), current);
@@ -1520,7 +1717,7 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
                 })
                 .is_err()
         );
-        assert_eq!(executor.transfers.len(), 1);
+        assert!(executor.transfer.is_some());
         let mut compatible = Executor::new(core.clone()).unwrap();
         assert!(
             changed

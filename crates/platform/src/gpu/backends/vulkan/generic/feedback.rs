@@ -113,11 +113,10 @@ impl Buffers {
             let dispatch = core.feedback.as_ref().ok_or("transform feedback extension unavailable")?;
             slots.try_reserve_exact(batch.slots.len()).map_err(|e| e.to_string())?;
             for slot in &batch.slots {
-                slots.push(Allocation::new(
+                slots.push(Allocation::reserve(
                     &core,
                     slot.capacity as usize,
-                    None,
-                    vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT,
+                    vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST,
                 )?);
             }
             if dispatch.queries {
@@ -132,6 +131,28 @@ impl Buffers {
     }
     /// SAFETY: the graphics command buffer is recording outside a pass.
     pub(in crate::gpu::backends::vulkan) unsafe fn reset(&self, command: vk::CommandBuffer) {
+        if !self.slots.is_empty() {
+            // SAFETY: Each dedicated buffer has TRANSFER_DST usage and a
+            // four-byte-aligned size. Preserve initialized fallback contents
+            // even where stream counters are unavailable. Delay the first
+            // write until command execution, after complete preflight.
+            unsafe {
+                for buffer in &self.slots {
+                    self.core.device.cmd_fill_buffer(command, buffer.raw, 0, buffer.size, 0);
+                }
+                self.core.device.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT)],
+                    &[],
+                    &[],
+                );
+            }
+        }
         if let Some(pool) = self.counters {
             // SAFETY: the caller guarantees recording state, the pool is new.
             unsafe {
@@ -175,13 +196,13 @@ impl Buffers {
             return;
         }
         let barrier = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT)
+            .src_access_mask(vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::HOST_READ);
         // SAFETY: all writes are on this queue and the device enables Xfb.
         unsafe {
             self.core.device.cmd_pipeline_barrier(
                 command,
-                vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT,
+                vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
                 &[barrier],
@@ -216,16 +237,11 @@ impl Buffers {
         }
         for (output, buffer) in outputs.iter_mut().zip(&self.slots) {
             let dst = &mut Rc::get_mut(&mut output.data).ok_or("feedback result already shared")?.bytes;
+            buffer.invalidate("invalidate transform feedback")?;
             let memory = &buffer.memory;
             // SAFETY: a dedicated whole mapping, visible after the host
             // barrier and fence. The validated prefix fits this allocation.
             unsafe {
-                if !buffer.coherent {
-                    self.core
-                        .device
-                        .invalidate_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(memory.memory.raw).size(vk::WHOLE_SIZE)])
-                        .map_err(|e| self.core.failure("invalidate transform feedback", e))?;
-                }
                 let len = dst.len();
                 dst.copy_from_slice(std::slice::from_raw_parts(memory.pointer.as_ptr(), len));
             }

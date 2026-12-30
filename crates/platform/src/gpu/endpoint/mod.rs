@@ -144,6 +144,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Execute all prepared operations under one completion proof.
     fn issue_batch(
         &mut self,
+        #[cfg(feature = "vulkan")] delivery: crate::gpu::backends::vulkan::Delivery,
         passes: batch::ChargedList<Self::Prepared>,
         outputs: &[PassImages<B::Image>],
         capture: Option<&mut WindowCapture<Self::Fence>>,
@@ -377,6 +378,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 None
             };
             match self.driver.issue_batch(
+                #[cfg(feature = "vulkan")]
+                crate::gpu::backends::vulkan::Delivery::Synchronous,
                 passes,
                 &[],
                 None,

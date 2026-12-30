@@ -1305,8 +1305,12 @@ A stale window at add returns `RENDER_E_WINDOW_RETRY` before any draw.
 A stale window at submit rejects the whole list. Only a device size or
 acquisition check can produce this retry. A stream returning the same
 code yields `RENDER_E_STATE`. Vulkan records the ordered passes into
-one command buffer, with a generation-specific proof for a window slot.
-An offscreen-only Vulkan batch uses the synchronous offscreen session.
+one command buffer with a generation-specific proof for one of two
+graphics slots. An offscreen-only submission skips acquire and present.
+A receipt call can return `RENDER_E_BUSY` before submission if both
+slots are occupied. A synchronous call can wait for the oldest slot.
+Only the synchronous image convenience waits for its own new graphics
+submission before publishing the image.
 wgpu submits staging copies and the encoded passes together and tracks
 the returned queue index. GLES and WebGL replay in order and retain the
 work through graphics completion. Once immediate rendering has begun,
@@ -2641,18 +2645,34 @@ misses, terminal failure and shutdown release unused pools. Image format/usage, 
 limits are checked before native creation. Native preparation errors remain
 fallible rather than invalid Vulkan calls.
 
-Vulkan command buffers belong to waited frame-slot fences. Presentation wait
-semaphores belong to swapchain images; reacquisition orders their reuse, because
+Each Vulkan graphics slot has a persistent command buffer, fence and
+acquire semaphore. Its current use owns all recorded draws, attachment
+images, staging, capture and descriptor allocations. Four descriptor
+sets per draw are allocated in one call per block, in painter order.
+Planning deduplicates uploads by exact source revision. Mapped writes
+and copy commands follow admission of the entire batch. Publication
+of physical initialization follows successful graphics submission,
+even if presentation then fails. Public results still require success.
+
+An unsubmitted recording has no fence to wait on. Discard its commands
+before releasing provisional owners. Failure after acquiring an image
+disables further use of that generation. A queue call with an uncertain
+outcome keeps the slot occupied until completion or terminal shutdown.
+A receipt references the generation it observed. Once that generation
+has retired, an old receipt cannot wait on a new use of the fence.
+
+Presentation wait semaphores belong to swapchain images.
+Reacquisition orders their reuse because
 a graphics fence alone does not prove presentation consumed its semaphore.
 See the [Khronos synchronization guidance](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html).
 This backend retains the conventional device-idle swapchain teardown used by
 unextended Vulkan; it does not enable presentation-completion fences from
 `VK_EXT_swapchain_maintenance1`.
 
-Preparation uploads have their own completion lifetime, including after native
-preparation failure or abandoned target acquisition. WGPU flushes initialization
-on the existing queue and retains typed buffer/image/uniform owners and command
-receipts until upload completion is observed. Explicit scoped buffer creation and
+Standalone initialization and transfers have independent completion
+lifetimes. In a render operation, Vulkan and wgpu defer initialization
+until the dependent graphics submission. The executor retains native
+buffer, image and uniform owners until it observes completion. Explicit scoped buffer creation and
 checked mapped writes return native allocation errors without mapped-helper panics.
 Every WGPU error scope is popped, including failures after capturing imported
 ordinary-image initialization. Each candidate's scopes finish before its native
@@ -2687,7 +2707,7 @@ bytes for retry. Repeated uses within the plan share one write. Up to 16
 weak cache entries per source can find still-live private ranges across plans.
 This lookup never caps the number of distinct bindings or pins idle storage.
 
-GL and wgpu store prepared commands and their vertex, texture and
+GLES, WebGL, Vulkan and wgpu store prepared commands and their vertex, texture and
 uniform bindings in flat arrays per occurrence. GL includes per-stage
 metadata. wgpu creates each nonempty bind group for its exact resources
 and shares only empty groups on the pipeline. All owners release before
@@ -2874,5 +2894,4 @@ Destructor-only cleanup attempts retirement without emitting a new error.
 Explicit Vulkan frame finish observes submitted fences after releasing frame-local
 references and returns the first retirement failure using the same precedence.
 The immediate Rust frame and synchronous COM convenience paths both
-report that observation. Ordered receipt APIs use the submitted fence. Dropping
-or unwinding a frame still attempts cleanup without producing a new result.
+report that observation. Ordered receipt APIs use the submitted fence. Dropping a frame before finish releases unissued work without acquiring an image.

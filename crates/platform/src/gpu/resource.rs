@@ -968,10 +968,17 @@ impl<B: NativeResources> BufferVersion<B> {
     }
 
     /// A plan may retain a dirty backing only after checking exclusivity.
-    #[cfg(any(feature = "glow", feature = "webgl"))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
     pub(crate) fn plan_native(&self) -> Result<(Option<Rc<B::Buffer>>, bool), String> {
         let dirty = self.dirty.get().is_some();
         Ok((self.native.inspect(dirty)?, dirty))
+    }
+
+    /// Publish the exact initialization only at known queue acceptance.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn commit_planned(&self, native: &Rc<B::Buffer>) {
+        self.native.commit_planned(native);
+        self.dirty.set(None);
     }
 
     /// Keep a failed upload dirty. Only the exact successful write can publish.
@@ -999,10 +1006,17 @@ impl<B: NativeResources> BufferVersion<B> {
 }
 impl<B: NativeResources> TextureVersion<B> {
     /// A plan may retain a dirty backing only after checking exclusivity.
-    #[cfg(any(feature = "glow", feature = "webgl"))]
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
     pub(crate) fn plan_native(&self) -> Result<(Option<Rc<B::Image>>, bool), String> {
         let dirty = self.dirty.get();
         Ok((self.native.inspect(dirty)?, dirty))
+    }
+
+    /// Publish the exact initialization only at known queue acceptance.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn commit_planned(&self, native: &Rc<B::Image>) {
+        self.native.commit_planned(native);
+        self.dirty.set(false);
     }
 
     /// Keep a failed upload dirty. Only the exact successful write can publish.

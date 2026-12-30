@@ -284,6 +284,18 @@ impl<T, C: Default> NativeSlot<T, C> {
         Ok(())
     }
 
+    /// Vulkan owns every planned source exclusively between the last
+    /// callback and this known submission. Commit without allocating or
+    /// displacing an owner of the preceding generation.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn commit_planned(&self, native: &Rc<T>) {
+        let mut state = self.state.borrow_mut();
+        match &*state {
+            State::Unprepared => *state = State::Ready(native.clone(), C::default()),
+            State::Ready(current, _) => debug_assert!(Rc::ptr_eq(current, native)),
+        }
+    }
+
     /// Publication follows a successful upload and revalidates the exact backing.
     #[cfg(any(feature = "glow", feature = "webgl"))]
     pub(crate) fn publish(&self, native: &Rc<T>) -> Result<(), String> {

@@ -1,146 +1,25 @@
-//! Color-only image output shares the common executor and owns its submission lifetime.
+//! Offscreen render passes. The ordinary graphics slots own command
+//! storage and completion, including work with no window destination.
 use super::*;
 
-/// Only completed command storage may be reused; uncertainty is terminal until native teardown.
-#[derive(Clone, Copy)]
-enum Submission {
-    /// No submission references this session's command buffer.
-    Ready,
-    /// Submitted work has not yet produced an observed completion fence.
-    Submitted,
-    /// Submit/wait failure keeps every pending owner and forbids reuse.
-    Failed,
-}
-
-/// Independent host output execution, with no UI pipeline, atlas or vertex representation.
+/// Only the default single-color pass is shared by these destinations.
 pub(super) struct Offscreen {
-    /// Cache-free native device ownership outlives all commands and attachment handles.
+    /// Physical owner survives until the pass is destroyed.
     core: Rc<generic::Core>,
-    /// RGBA8 attachment contract is compatible with generic color-only pipelines.
+    /// Compatible with RGBA8 framebuffers and no depth attachment.
     pub(super) render_pass: vk::RenderPass,
-    /// Resettable command storage is independent of all presentation frame slots.
-    command_pool: vk::CommandPool,
-    /// Only Ready permits resetting this command buffer.
-    command_buffer: vk::CommandBuffer,
-    /// Completion observation precedes reuse and pending resource retirement.
-    fence: vk::Fence,
-    /// Legal transitions: Ready -> Submitted -> Ready; any submit/wait error -> Failed.
-    submission: Submission,
-    /// Native descriptor/backing/accounting owners survive a failed completion observation.
-    pending: Vec<PreparedBlock>,
-    /// All explicit passes, including clear-only destinations.
-    batch: Option<crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>>,
-    /// Exact attachment aggregate survives uncertain use, including an empty clear-only frame.
-    attachment: Option<Rc<OutputState>>,
 }
 impl Offscreen {
-    /// Construct all output submission handles transactionally, without creating UI shader state.
+    /// Building an image target does not create a command pool or fence.
     pub(super) fn new(core: &Rc<generic::Core>) -> Result<Self> {
-        let device = &core.device;
-        let render_pass = ResourceGuard::new(
-            pass::create(
-                device,
-                generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                None,
-            )?,
-            // SAFETY: This unpublished pass has no submitted users and belongs to this device.
-            |pass| unsafe { device.destroy_render_pass(pass, None) },
-        );
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(core.family)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        let command_pool = ResourceGuard::new(
-            // SAFETY: The live Core owns this device and its selected graphics queue family.
-            unsafe { device.create_command_pool(&pool_info, None) }.map_err(|e| format!("offscreen command pool: {e:?}"))?,
-            // SAFETY: Construction has not submitted any command allocated from this pool.
-            |pool| unsafe { device.destroy_command_pool(pool, None) },
-        );
-        let allocation = vk::CommandBufferAllocateInfo::default()
-            .command_pool(*command_pool.get())
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: The pool is live on this device and the initialized request allocates one buffer.
-        let command_buffer = unsafe { device.allocate_command_buffers(&allocation) }.map_err(|e| format!("offscreen command buffer: {e:?}"))?[0];
-        let fence = ResourceGuard::new(
-            // SAFETY: The Core owns a live device; the initialized default creates an unsignaled fence.
-            unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("offscreen fence: {e:?}"))?,
-            // SAFETY: This construction guard never submitted work referencing the fence.
-            |fence| unsafe { device.destroy_fence(fence, None) },
-        );
-        Ok(Self {
-            core: core.clone(),
-            render_pass: render_pass.into_inner(),
-            command_pool: command_pool.into_inner(),
-            command_buffer,
-            fence: fence.into_inner(),
-            submission: Submission::Ready,
-            pending: Vec::new(),
-            batch: None,
-            attachment: None,
-        })
-    }
-
-    /// Consume only after the execution owner's final wait. A standalone
-    /// session still has its own drop guard if it has uncertain work.
-    pub(super) fn release_after_idle(mut self) {
-        self.submission = Submission::Ready;
-    }
-
-    /// Uncertain native completion permanently disables this output session.
-    pub(super) fn unusable(&self) -> bool {
-        !matches!(self.submission, Submission::Ready)
-    }
-
-    /// Validate and record only realized blocks, then retain native owners before queue submission.
-    pub(super) fn render(
-        &mut self,
-        executor: &generic::Executor,
-        output: &Rc<OutputState>,
-        clear: vk::ClearValue,
-        width: u32,
-        height: u32,
-        blocks: &[PreparedBlock],
-    ) -> Result<()> {
-        if self.unusable() || executor.unusable() {
-            return Err("offscreen Vulkan submission is unavailable after an unfinished frame".into());
-        }
-        let mut pending = Vec::new();
-        pending.try_reserve_exact(blocks.len()).map_err(|error| error.to_string())?;
-        pending.extend(blocks.iter().cloned());
-        self.begin()?;
-        Self::record(
-            &self.core.device,
-            self.render_pass,
-            self.command_buffer,
-            executor,
-            output,
-            clear,
-            width,
-            height,
-            blocks,
+        let render_pass = pass::create(
+            &core.device,
+            generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            None,
         )?;
-        self.pending = pending;
-        self.attachment = Some(output.clone());
-        self.submit(executor.queue)
+        Ok(Self { core: core.clone(), render_pass })
     }
-
-    /// Record offscreen-only batches into the existing synchronous command
-    /// session. Retain every intermediate owner across an uncertain submit.
-    pub(super) fn render_batch(
-        &mut self,
-        executor: &generic::Executor,
-        passes: crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>,
-    ) -> Result<()> {
-        if executor.unusable() {
-            return Err("closed Vulkan executor".into());
-        }
-        self.begin()?;
-        Self::record_batch(&self.core.device, self.render_pass, self.command_buffer, executor, &passes.items)?;
-        self.batch = Some(passes);
-        self.submit(executor.queue)
-    }
-
     /// The same recording works as the prefix of a swapchain command buffer.
     pub(super) fn record_batch(
         device: &ash::Device,
@@ -168,7 +47,7 @@ impl Offscreen {
     }
     /// Source image transitions, render and query resolution form one unit.
     #[allow(clippy::too_many_arguments)]
-    fn record(
+    pub(super) fn record(
         device: &ash::Device,
         default_pass: vk::RenderPass,
         command: vk::CommandBuffer,
@@ -179,8 +58,7 @@ impl Offscreen {
         height: u32,
         blocks: &[PreparedBlock],
     ) -> Result<()> {
-        let signature = generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None);
-        let signature = output.colors.as_ref().map_or(signature, generic::Signature::colors);
+        let signature = output.signature();
         let mut clears = [clear; 5];
         if let Some(colors) = &output.colors {
             // Clear values are indexed by dense framebuffer attachment, not
@@ -200,16 +78,11 @@ impl Offscreen {
                 };
             }
         }
-        for block in blocks {
-            executor.admit(block, signature)?;
-        }
         let blit = output
             .colors
             .as_ref()
             .and_then(|set| set.depth.as_ref())
-            .and_then(|depth| depth.init.region.as_ref().map(|transfer| (depth, transfer)))
-            .map(|(depth, transfer)| depth_regions(depth, transfer).map(|regions| (depth, transfer, regions)))
-            .transpose()?;
+            .and_then(|depth| depth.init.region.as_ref().map(|transfer| (depth, transfer)));
         let framebuffer = output.framebuffer();
         let size = <Backend as crate::gpu::native::NativeResources>::image_size(&output.image);
         let extent = vk::Extent2D {
@@ -281,90 +154,17 @@ impl Offscreen {
             if let Some(pool) = blocks.iter().find_map(PreparedBlock::query_pool) {
                 pool.feedback.finish(command);
             }
-            if let Some((depth, transfer, regions)) = blit {
-                blit_depth(device, command, depth, transfer, &regions);
+            if let Some((depth, transfer)) = blit {
+                blit_depth(device, command, depth, transfer, &output.depth_regions);
             }
         }
         Ok(())
-    }
-    /// No caller can reuse outstanding offscreen command storage.
-    fn begin(&self) -> Result<()> {
-        if self.unusable() {
-            return Err("unfinished offscreen submission".into());
-        }
-        let device = &self.core.device;
-        // SAFETY: Ready proves no GPU access to this command storage. All handles belong to
-        // the retained Core; output/framebuffer and realized blocks outlive recording/submission.
-        unsafe {
-            device
-                .reset_command_buffer(self.command_buffer, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset offscreen commands: {e:?}"))?;
-            device
-                .begin_command_buffer(
-                    self.command_buffer,
-                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| format!("begin offscreen commands: {e:?}"))?;
-        }
-        Ok(())
-    }
-    /// End a fully recorded list. Failed submit or wait keeps the owners.
-    fn submit(&mut self, queue: vk::Queue) -> Result<()> {
-        let device = &self.core.device;
-        // SAFETY: begin succeeded and all passes were closed.
-        unsafe {
-            device
-                .end_command_buffer(self.command_buffer)
-                .map_err(|e| format!("end offscreen commands: {e:?}"))?;
-            device.reset_fences(&[self.fence]).map_err(|e| format!("reset offscreen fence: {e:?}"))?;
-        }
-        let command_buffers = [self.command_buffer];
-        let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
-        #[cfg(feature = "test-support")]
-        crate::gpu::testing::submitting();
-        // Ownership is installed before submit: even a failed native call cannot release resources
-        // whose execution status is uncertain. Failed sessions can retire only after idle or loss.
-        // SAFETY: Command recording ended successfully; the reset fence and all referenced
-        // native allocations are retained by this session before submission begins.
-        match unsafe { device.queue_submit(queue, &[submit], self.fence) } {
-            Ok(()) => self.submission = Submission::Submitted,
-            Err(e) => {
-                self.submission = Submission::Failed;
-                return Err(self.core.failure("submit offscreen commands", e));
-            }
-        }
-        // SAFETY: The live owned fence is attached to the successful submission above.
-        match unsafe { device.wait_for_fences(&[self.fence], true, u64::MAX) } {
-            Ok(()) => {
-                self.submission = Submission::Ready;
-                self.pending.clear();
-                self.batch.take();
-                self.attachment.take();
-                Ok(())
-            }
-            Err(e) => {
-                self.submission = Submission::Failed;
-                Err(self.core.failure("wait offscreen commands", e))
-            }
-        }
     }
 }
 impl Drop for Offscreen {
-    /// Uncertain work must complete (or lose the device) before releasing command references.
     fn drop(&mut self) {
-        if self.unusable() {
-            self.core.wait_idle();
-        }
-        self.pending.clear();
-        self.batch.take();
-        self.attachment.take();
-        // SAFETY: Successful completion or idle/device loss ends all pending use; Core remains
-        // alive until after these handles are destroyed and owns their exact native device.
-        unsafe {
-            self.core.device.destroy_fence(self.fence, None);
-            self.core.device.destroy_command_pool(self.command_pool, None);
-            self.core.device.destroy_render_pass(self.render_pass, None);
-        }
+        // SAFETY: renderer shutdown settles both graphics slots first.
+        unsafe { self.core.device.destroy_render_pass(self.render_pass, None) }
     }
 }
 
@@ -375,7 +175,7 @@ impl Drop for Offscreen {
 /// The destination is unpublished. All inputs are in shader-read layout
 /// and retained by the submitted OutputState. Bounds were checked at issue.
 unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &Image, previous: &Image, size: vk::Extent2D, aspect: vk::ImageAspectFlags) {
-    use vk::{PipelineStageFlags as Stage, AccessFlags as Access, ImageLayout as Layout};
+    use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
     let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
     let transition = |image, old, new, before, after| {
         vk::ImageMemoryBarrier::default()
@@ -417,11 +217,17 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
     let to = Layout::TRANSFER_DST_OPTIMAL;
     let before = [
         transition(dst, Layout::UNDEFINED, to, Access::empty(), Access::TRANSFER_WRITE),
-        transition(src, read, from, Access::SHADER_READ | Access::TRANSFER_WRITE | writes, Access::TRANSFER_READ),
+        transition(
+            src,
+            read,
+            from,
+            Access::SHADER_READ | Access::TRANSFER_READ | Access::TRANSFER_WRITE | writes,
+            Access::TRANSFER_READ,
+        ),
     ];
     let after = [
         transition(dst, to, target, Access::TRANSFER_WRITE, reads | writes),
-        transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ),
+        transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ | Access::TRANSFER_READ),
     ];
     // SAFETY: All operations use one queue. The matching images are
     // distinct, retained by OutputState and cover the same full extent.
@@ -434,7 +240,7 @@ unsafe fn initialize(device: &ash::Device, command: vk::CommandBuffer, image: &I
 
 /// Convert each bounded rectangle before beginning native recording.
 /// Source endpoints encode both flips. All tiles refer to the same plane.
-fn depth_regions(depth: &crate::gpu::blit::DepthTarget<Image>, transfer: &crate::gpu::blit::DepthBlit<Image>) -> Result<Vec<vk::ImageBlit>> {
+pub(super) fn depth_regions(depth: &crate::gpu::blit::DepthTarget<Image>, transfer: &crate::gpu::blit::DepthBlit<Image>) -> Result<Vec<vk::ImageBlit>> {
     let mut result = Vec::new();
     let tiles = transfer.regions();
     result.try_reserve_exact(tiles.len()).map_err(|e| e.to_string())?;
@@ -453,6 +259,9 @@ fn depth_regions(depth: &crate::gpu::blit::DepthTarget<Image>, transfer: &crate:
                 .src_offsets(edges(x.src, y.src))
                 .dst_offsets(edges(x.dst, y.dst)),
         );
+    }
+    if result.is_empty() {
+        return Err("empty Vulkan depth blit".into());
     }
     Ok(result)
 }
@@ -491,14 +300,14 @@ unsafe fn blit_depth(
     let from = Layout::TRANSFER_SRC_OPTIMAL;
     let to = Layout::TRANSFER_DST_OPTIMAL;
     let stages = Stage::VERTEX_SHADER | Stage::FRAGMENT_SHADER | Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS | Stage::TRANSFER;
-    let prior = Access::SHADER_READ | Access::TRANSFER_WRITE | Access::DEPTH_STENCIL_ATTACHMENT_WRITE;
+    let prior = Access::SHADER_READ | Access::TRANSFER_READ | Access::TRANSFER_WRITE | Access::DEPTH_STENCIL_ATTACHMENT_WRITE;
     let before = [
         transition(src, read, from, prior, Access::TRANSFER_READ),
         transition(dst, read, to, prior, Access::TRANSFER_WRITE),
     ];
     let after = [
-        transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ),
-        transition(dst, to, read, Access::TRANSFER_WRITE, Access::SHADER_READ),
+        transition(src, from, read, Access::TRANSFER_READ, Access::SHADER_READ | Access::TRANSFER_READ),
+        transition(dst, to, read, Access::TRANSFER_WRITE, Access::SHADER_READ | Access::TRANSFER_READ),
     ];
     // SAFETY: the physical device supports BLIT_SRC and BLIT_DST for
     // this exact format, and both coordinate ranges were checked.

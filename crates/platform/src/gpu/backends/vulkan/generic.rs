@@ -4,10 +4,14 @@ use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use ash::{Entry, vk};
 pub(super) mod feedback;
 pub(super) mod readback;
+mod rows;
 mod stencil;
-use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, resource::BackingCharge, native::NativeResources, scope::physical_rect};
+pub(crate) use rows::NativeRows;
+mod uploads;
 use crate::gpu::resource_guard::ResourceGuard;
-use std::{cell::Cell, ptr::NonNull, ffi::CString, rc::Rc};
+use crate::gpu::{abi::*, budget::PendingCharge, command::DrawRange, native::NativeResources, resource::BackingCharge, scope::physical_rect};
+use std::{cell::Cell, ffi::CString, ptr::NonNull, rc::Rc};
+pub(super) use uploads::Uploads;
 
 /// Exact native storage for a canonical color payload.
 pub(super) fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
@@ -178,7 +182,7 @@ impl ImageShape {
     /// A cube is a 2D image with six layers and an explicit creation flag.
     fn layout(dimension: GpuTextureDimension) -> (vk::ImageType, vk::ImageViewType, vk::ImageCreateFlags) {
         use GpuTextureDimension as D;
-        use vk::{ImageType as Image, ImageViewType as View, ImageCreateFlags as Flags};
+        use vk::{ImageCreateFlags as Flags, ImageType as Image, ImageViewType as View};
         match dimension {
             D::Cube => (Image::TYPE_2D, View::CUBE, Flags::CUBE_COMPATIBLE),
             D::D2Array => (Image::TYPE_2D, View::TYPE_2D_ARRAY, Flags::empty()),
@@ -743,10 +747,17 @@ impl Allocation {
 
     /// Creates and maps host-visible storage before its first immutable initialization.
     fn new(core: &Rc<Core>, len: usize, bytes: Option<&[u8]>, usage: vk::BufferUsageFlags) -> Result<Self, String> {
-        let size = Self::padded_size(len)?;
         if bytes.is_some_and(|bytes| bytes.len() != len) {
             return Err("native buffer extent mismatch".into());
         }
+        let mut value = Self::reserve(core, len, usage)?;
+        value.initialize(len, bytes)?;
+        Ok(value)
+    }
+
+    /// Map a dedicated allocation without touching its contents until recording.
+    fn reserve(core: &Rc<Core>, len: usize, usage: vk::BufferUsageFlags) -> Result<Self, String> {
+        let size = Self::padded_size(len)?;
         let device = &core.device;
         // SAFETY: All descriptors reference call-local initialized values; guards own failures.
         unsafe {
@@ -770,15 +781,13 @@ impl Allocation {
                 .bind_buffer_memory(*raw.get(), memory.raw, 0)
                 .map_err(|error| core.failure("bind graphics buffer", error))?;
             let memory = MappedMemory::new(memory)?;
-            let mut value = Self {
+            Ok(Self {
                 raw: raw.into_inner(),
                 memory,
                 size,
                 capacity: size,
                 coherent: core.memory.memory_types[kind as usize].property_flags.contains(coherent),
-            };
-            value.initialize(len, bytes)?;
-            Ok(value)
+            })
         }
     }
 
@@ -824,6 +833,26 @@ impl Allocation {
         self.flush()
     }
 
+    /// No noncoherent atom is shared by independent results. Mapping a
+    /// separate memory object for each buffer lets the final atom end exactly
+    /// at its allocation boundary, including a four-byte transfer.
+    fn whole_mapping(memory: vk::DeviceMemory) -> vk::MappedMemoryRange<'static> {
+        vk::MappedMemoryRange::default().memory(memory).offset(0).size(vk::WHOLE_SIZE)
+    }
+    /// Called only after observing completion of the GPU-to-host barrier.
+    fn invalidate(&self, operation: &str) -> Result<(), String> {
+        if !self.coherent {
+            // SAFETY: The dedicated allocation is mapped in its entirety.
+            unsafe {
+                self.core()
+                    .device
+                    .invalidate_mapped_memory_ranges(&[Self::whole_mapping(self.memory.memory.raw)])
+                    .map_err(|error| self.core().failure(operation, error))?;
+            }
+        }
+        Ok(())
+    }
+
     /// The entire allocation is mapped. Flushing it satisfies the device's
     /// non-coherent atom alignment even for a single-byte change.
     fn flush(&self) -> Result<(), String> {
@@ -832,7 +861,7 @@ impl Allocation {
             unsafe {
                 self.core()
                     .device
-                    .flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory.memory.raw).offset(0).size(vk::WHOLE_SIZE)])
+                    .flush_mapped_memory_ranges(&[Self::whole_mapping(self.memory.memory.raw)])
                     .map_err(|error| self.core().failure("flush graphics buffer", error))?;
             }
         }
@@ -1241,8 +1270,10 @@ struct PreparedData {
     core: Rc<Core>,
     /// Reject incompatible attachment changes before emitting native target commands.
     signature: Signature,
-    /// Ordered native primitive and regional clear operations.
-    commands: Vec<PreparedCommand>,
+    /// Contiguous command and binding storage owned by this occurrence.
+    rows: NativeRows,
+    /// Taken when parking the empty columns after the last use retires.
+    storage: Option<PendingCharge>,
     /// Descriptor storage is reclaimed only after the same submission completes.
     _pool: Option<Rc<PoolAllocation>>,
     /// Device-free logical recording capacity remains charged through actual native use.
@@ -1290,16 +1321,12 @@ impl Drop for SampledBinding {
 struct PreparedDraw {
     /// Native pipeline and immutable shader/layout dependencies.
     pipeline: Rc<Pipeline>,
-    /// Stream slot, native buffer and checked byte base.
-    vertices: Vec<(u32, Rc<Buffer>, u64)>,
+    /// Checked ranges into this occurrence's three binding columns.
+    bindings: crate::gpu::command::BindingRanges,
     /// Whole geometry index allocation and its physical element format.
     index: Option<(Rc<Buffer>, vk::IndexType)>,
-    /// Four native sets allocated from the containing block pool.
-    groups: Vec<vk::DescriptorSet>,
-    /// Actual image/sampler accounting stays alive behind sampled descriptors.
-    _textures: Vec<SampledBinding>,
-    /// Copied uniform payload accounting stays alive behind buffer descriptors.
-    _uniforms: Vec<(u32, u32, Rc<Buffer>, u64, u64)>,
+    /// Index of the four descriptor sets bound together for this draw.
+    group: usize,
     /// Checked primitive/instance ranges.
     range: DrawRange,
     /// Host-bounded mapping and independent raster clip.
@@ -1307,27 +1334,16 @@ struct PreparedDraw {
     /// Effective root-bounded raster writes.
     clip: Rect,
 }
-/// A host-owned fence may be reused only after its native submission has completed.
-struct Submitted {
-    /// Context-owned fence outlives the executor's completion collection.
-    fence: vk::Fence,
-    /// Exact device-free native snapshots referenced by that submission.
-    _blocks: Vec<PreparedBlock>,
-    /// Retain the capture even on a rejected submission or presentation,
-    /// when the caller receives no completion proof.
-    _capture: Option<Rc<readback::Readback>>,
-    /// Every prefix attachment and draw shares the window slot lifetime.
-    _batch: Option<super::Batch>,
+/// One occupied slot, installed immediately before the native queue call.
+/// The slot index selects one persistent command, fence and acquire semaphore.
+/// Only positive completion can turn an occupied slot back into None.
+pub(super) struct Submitted {
+    /// The corresponding persistent fence in VulkanContext.
+    pub(super) fence: vk::Fence,
+    /// All native uses, pending uploads and capture owners of this invocation.
+    pub(super) batch: super::Batch,
 }
 
-/// Upload failure after submission prevents further native frame work on this executor.
-#[derive(Clone, Copy)]
-enum Health {
-    /// Resource preparation and frame recording may proceed.
-    Active,
-    /// Submission/completion failed; pending owners remain until proven idle or device loss.
-    Failed,
-}
 /// One deterministic observation failure at the real upload submission boundary.
 /// Native work is valid and submitted normally; only its reported status is replaced.
 #[cfg(test)]
@@ -1358,7 +1374,8 @@ struct Transfer {
     _published: Option<Rc<Texture>>,
     /// Generic allocations retain accounting; ordinary native images have no application charge.
     _receipt: Option<BackingCharge>,
-    /// Original block capacity follows a failed preparatory upload through uncertain completion.
+    /// Only isolated native tests lower without a graphics upload plan.
+    #[cfg(test)]
     _capacity: Option<PendingCharge>,
 }
 impl Drop for Transfer {
@@ -1388,15 +1405,19 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
     /// through completion, including an uncertain submit with no public proof.
     pub(super) proofs: Rc<super::completion::Pending>,
     /// Native completion retains private backing/receipts without retaining application registrations.
-    submitted: Vec<Submitted>,
+    pub(super) slots: [Option<Submitted>; super::SLOTS],
     /// Descriptor capacity follows the same final-owner and completion boundary as buffers.
     pools: DescriptorPools,
     /// Bounded compatible passes for partial stencil replacement.
     stencil: Vec<(Signature, Rc<stencil::Pipeline>)>,
-    /// Usually empty because initialization waits before returning; errors retain uncertain use.
-    transfers: Vec<Transfer>,
-    /// A native submit/wait failure is not a panel-local recoverable recording error.
-    health: Health,
+    /// Initialization waits before returning. One unresolved call closes
+    /// admission, so no second standalone upload can ever overlap this one.
+    transfer: Option<Transfer>,
+    /// Present during preparation of every command in one complete graphics submission.
+    planned: Option<Uploads>,
+    /// Reusable preparation scratch. Each live version has a distinct
+    /// address and the caller knows which typed column its index selects.
+    upload_indices: std::collections::HashMap<usize, usize>,
     /// Test-only status substitution, consumed once after installing all completion owners.
     #[cfg(test)]
     upload_failure: Option<UploadFailure>,
@@ -1423,11 +1444,12 @@ impl Executor {
             queue,
             closed: false,
             proofs: Default::default(),
-            submitted: Vec::new(),
+            slots: [const { None }; super::SLOTS],
             pools: DescriptorPools::default(),
             stencil: Default::default(),
-            transfers: Vec::new(),
-            health: Health::Active,
+            transfer: None,
+            planned: None,
+            upload_indices: Default::default(),
             #[cfg(test)]
             upload_failure: None,
         })
@@ -1436,35 +1458,46 @@ impl Executor {
     /// Release only native owners with an observed completion.
     pub(in crate::gpu::backends::vulkan) fn collect(&mut self) -> Result<(), String> {
         let mut failure = None;
-        self.submitted.retain(|entry| {
-            // SAFETY: Each submitted record refers to this context's live slot fence.
+        // A failed observation must not detach either generation. This
+        // also prevents a partial admission on two occupied slots.
+        let mut completed = [false; super::SLOTS];
+        for (index, slot) in self.slots.iter().enumerate() {
+            let Some(entry) = slot else { continue };
+            // SAFETY: The context owns the live fence for this occupied slot.
             let status = unsafe { self.core.device.get_fence_status(entry.fence) };
             #[cfg(test)]
             let status = super::surface_tests::fence_result(entry.fence, status);
             match status {
-                Ok(true) => false,
-                Ok(false) => true,
+                Ok(ready) => completed[index] = ready,
                 Err(error) => {
-                    failure.get_or_insert(error);
-                    true
+                    failure.get_or_insert(self.core.failure("observe graphics completion", error));
                 }
             }
-        });
+        }
+        if failure.is_none() {
+            for (slot, ready) in self.slots.iter_mut().zip(completed) {
+                if ready {
+                    *slot = None;
+                }
+            }
+        }
         super::completion::Independent::collect(&self.proofs, None);
         if self.unusable() {
             self.pools.clear();
         }
         match failure {
-            Some(error) => Err(self.core.failure("observe graphics completion", error)),
+            Some(message) => Err(message),
             None => self.core.check(),
         }
     }
 
     /// Realizes immutable native snapshots against a compatible host-selected render pass.
+    #[cfg(test)]
     pub(in crate::gpu::backends::vulkan) fn prepare(&mut self, block: &Block, pass: vk::RenderPass, signature: Signature) -> Result<PreparedBlock, String> {
         self.prepare_inputs(block, pass, signature, &[])
     }
     /// Resolve each dependency against this invocation before lowering the draw.
+    #[cfg(test)]
     pub(in crate::gpu::backends::vulkan) fn prepare_inputs(
         &mut self,
         block: &Block,
@@ -1472,79 +1505,73 @@ impl Executor {
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
     ) -> Result<PreparedBlock, String> {
-        block.admit_on(&self.core).map_err(|error| error.to_string())?;
-        let first = self.transfers.len();
-        let result = self.prepare_inner(block, pass, signature, outputs);
-        if result.is_err() {
-            for transfer in &mut self.transfers[first..] {
-                transfer._capacity = Some(block.retain_capacity());
-            }
+        let idle = self.transfer.is_none();
+        let result = self.prepare_checked(block, pass, signature, outputs).map_err(|error| error.to_string());
+        if idle && let Some(upload) = &mut self.transfer {
+            upload._capacity = Some(block.retain_capacity());
         }
         result
     }
-    /// Converts authenticated CPU captures, publishing no partial prepared block on failure.
-    fn prepare_inner(
+
+    /// Preserve quota and allocation failures through the driver boundary.
+    pub(super) fn prepare_checked(
         &mut self,
         block: &Block,
         pass: vk::RenderPass,
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
-    ) -> Result<PreparedBlock, String> {
+    ) -> Result<PreparedBlock, RenderError> {
+        block.admit_on(&self.core)?;
+        let backend = |message: String| RenderError::new(RENDER_E_BACKEND, message);
         if self.unusable() {
-            return Err("Vulkan graphics executor is unavailable after a native submission failure".into());
+            return Err(backend("Vulkan graphics executor is unavailable after a native submission failure".into()));
         }
-        self.collect()?;
-        let pool = self.pool(block)?;
-        let mut commands = Vec::new();
-        commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
+        if self.planned.is_none() {
+            self.collect().map_err(backend)?;
+        }
+        let (counts, capacity) = NativeRows::counts(block)?;
+        let source = block.retain_capacity();
+        let (storage, mut rows) = NativeRows::reserve(&source, counts)?;
+        let pool = self.pool(capacity).map_err(backend)?;
         for (position, command) in block.commands().iter().enumerate() {
-            commands.push(match command {
-                Command::Draw(_) => PreparedCommand::Draw(self.draw(
-                    &block.draw_at(position).ok_or("invalid draw ranges")?,
-                    pass,
-                    signature,
-                    pool.as_ref().ok_or("missing graphics descriptor pool")?,
-                    outputs,
-                )?),
+            let prepared = match command {
+                Command::Draw(_) => PreparedCommand::Draw(
+                    self.draw(&block.draw_at(position).ok_or(RENDER_E_STATE)?, pass, signature, &mut rows, outputs)
+                        .map_err(backend)?,
+                ),
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
-                Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(self.stencil_pipeline(signature, pass)?, *value, *mask, *clip),
+                Command::ClearStencil { value, mask, clip, .. } => {
+                    PreparedCommand::Stencil(self.stencil_pipeline(signature, pass).map_err(backend)?, *value, *mask, *clip)
+                }
                 Command::ClearDepth { depth, clip, .. } => {
                     if signature.depth.is_none() {
-                        return Err("depth commands require a host depth attachment".into());
+                        return Err(backend("depth commands require a host depth attachment".into()));
                     }
                     PreparedCommand::Depth(*depth, *clip)
                 }
-            });
+            };
+            rows.commands.push(prepared);
+        }
+        if let Some(pool) = &pool {
+            rows.descriptors(&self.core, pool).map_err(backend)?;
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
             queries: None,
             core: self.core.clone(),
             signature,
-            commands,
+            rows,
+            storage: Some(storage),
             _pool: pool,
             _replay: None,
-            _capacity: block.retain_capacity(),
+            _capacity: source,
         })))
     }
 
     /// Descriptor storage is sized from exact consumed bindings, never caller-claimed counts.
-    fn pool(&mut self, block: &Block) -> Result<Option<Rc<PoolAllocation>>, String> {
-        let mut draws = 0u32;
-        let mut uniforms = 0u32;
-        let mut images = 0u32;
-        for draw in block.draws() {
-            draws = draws.checked_add(1).ok_or("descriptor draw count overflow")?;
-            uniforms = uniforms.checked_add(draw.uniforms.len() as u32).ok_or("uniform descriptor count overflow")?;
-            images = images.checked_add(draw.textures.len() as u32).ok_or("image descriptor count overflow")?;
-        }
-        if draws == 0 {
+    fn pool(&mut self, capacity: PoolCapacity) -> Result<Option<Rc<PoolAllocation>>, String> {
+        if capacity.sets == 0 {
             return Ok(None);
         }
-        let capacity = PoolCapacity {
-            sets: draws.checked_mul(4).ok_or("descriptor set count overflow")?,
-            uniforms,
-            images,
-        };
         if let Some(pool) = self.pools.take(capacity) {
             // SAFETY: Final prepared/completion ownership ended before the pool entered idle.
             // Reset invalidates only dead set handles and precedes all new descriptor writes.
@@ -1554,20 +1581,23 @@ impl Executor {
         }
         // Do not retain idle driver capacity while requesting a pool it cannot serve.
         self.pools.evict_idle();
-        let mut sizes = Vec::new();
+        let mut sizes = [vk::DescriptorPoolSize::default(); 3];
+        let mut used = 0;
         for (kind, count) in [
-            (vk::DescriptorType::UNIFORM_BUFFER, uniforms),
-            (vk::DescriptorType::SAMPLED_IMAGE, images),
-            (vk::DescriptorType::SAMPLER, images),
+            (vk::DescriptorType::UNIFORM_BUFFER, capacity.uniforms),
+            (vk::DescriptorType::SAMPLED_IMAGE, capacity.images),
+            (vk::DescriptorType::SAMPLER, capacity.images),
         ] {
             if count > 0 {
-                sizes.push(vk::DescriptorPoolSize { ty: kind, descriptor_count: count });
+                sizes[used] = vk::DescriptorPoolSize { ty: kind, descriptor_count: count };
+                used += 1;
             }
         }
         let raw = unsafe {
-            self.core
-                .device
-                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(capacity.sets).pool_sizes(&sizes), None)
+            self.core.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default().max_sets(capacity.sets).pool_sizes(&sizes[..used]),
+                None,
+            )
         }
         .map_err(|error| self.core.failure("create graphics descriptor pool", error))?;
         Ok(Some(self.pools.put(Rc::new(PoolAllocation { core: self.core.clone(), raw, capacity }))))
@@ -1579,20 +1609,24 @@ impl Executor {
         draw: &Draw<'_>,
         pass: vk::RenderPass,
         signature: Signature,
-        pool: &PoolAllocation,
+        rows: &mut NativeRows,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
     ) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self, pass };
         let pipeline = draw.pipeline.native(signature, &mut preparation)?;
-        let mut vertices = Vec::new();
+        let bindings = crate::gpu::command::BindingRanges::new(
+            [rows.vertices.len(), rows.textures.len(), rows.uniforms.len()],
+            [draw.vertex_buffers.len(), draw.textures.len(), draw.uniforms.len()],
+        )
+        .map_err(|error| error.to_string())?;
         for binding in draw.vertex_buffers {
-            vertices.push((binding.slot, binding.buffer.native(&mut preparation)?, binding.offset));
+            rows.vertices.push((binding.slot, preparation.linear(&binding.buffer)?, binding.offset));
         }
         let index = draw
             .index
             .as_ref()
             .map(|binding| {
-                binding.buffer.native(&mut preparation).map(|buffer| {
+                preparation.linear(&binding.buffer).map(|buffer| {
                     (
                         buffer,
                         if binding.format == IndexFormat::U16 {
@@ -1604,11 +1638,10 @@ impl Executor {
                 })
             })
             .transpose()?;
-        let mut textures = Vec::new();
         for binding in draw.textures {
-            let texture = binding.texture.native(&mut preparation, outputs)?;
+            let texture = preparation.sampled(&binding.texture, outputs)?;
             let sampler = binding.sampler.native(&mut preparation)?;
-            textures.push(SampledBinding {
+            rows.textures.push(SampledBinding {
                 group: texture_group(binding.stage),
                 slot: binding.slot,
                 view: texture
@@ -1619,67 +1652,22 @@ impl Executor {
                 _charge: binding.texture.receipt(),
             });
         }
-        let mut uniforms = Vec::new();
         for binding in draw.uniforms {
-            uniforms.push((
+            rows.uniforms.push((
                 uniform_group(binding.stage),
                 binding.slot,
-                binding.data.native(&mut preparation)?,
+                preparation.linear(&binding.data.buffer)?,
                 binding.data.offset(),
                 binding.data.byte_len(),
             ));
         }
-        let groups = unsafe {
-            self.core
-                .device
-                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool.raw).set_layouts(&pipeline.groups))
-        }
-        .map_err(|error| self.core.failure("allocate graphics descriptor sets", error))?;
-        // Descriptor arrays remain live for the synchronous update call. The prepared draw keeps
-        // every referenced resource owner; Vulkan descriptor sets do not retain logical receipts.
-        for pair in &textures {
-            let SampledBinding { group, slot, sampler, .. } = pair;
-            let view = pair.view.unwrap_or(pair.texture.native.view);
-            let image = [vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let sampled = [vk::DescriptorImageInfo::default().sampler(sampler.native.raw)];
-            let writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(groups[*group as usize])
-                    .dst_binding(slot * 2)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&image),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(groups[*group as usize])
-                    .dst_binding(slot * 2 + 1)
-                    .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&sampled),
-            ];
-            unsafe {
-                self.core.device.update_descriptor_sets(&writes, &[]);
-            }
-        }
-        for (group, slot, uniform, offset, len) in &uniforms {
-            let buffer = [vk::DescriptorBufferInfo::default().buffer(uniform.allocation.raw).offset(*offset).range(*len)];
-            unsafe {
-                self.core.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(groups[*group as usize])
-                        .dst_binding(*slot)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                        .buffer_info(&buffer)],
-                    &[],
-                );
-            }
-        }
+        let group = rows.layouts.len();
+        rows.layouts.push(pipeline.groups);
         Ok(PreparedDraw {
             pipeline,
-            vertices,
+            bindings,
             index,
-            groups,
-            _textures: textures,
-            _uniforms: uniforms,
+            group,
             range: draw.range,
             viewport: draw.viewport,
             clip: draw.clip,
@@ -1691,9 +1679,9 @@ impl Executor {
         source.native.realize(|| self.buffer(source)).map(drop)
     }
 
-    /// Host-visible initialization has no queued transfer, while its opaque receipt follows storage.
-    fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
-        let usage = match source.role() {
+    /// Preserve copy, capture and vertex roles when reserving uninitialized storage.
+    fn buffer_usage(source: &BufferVersion) -> vk::BufferUsageFlags {
+        match source.role() {
             LinearRole::Index => vk::BufferUsageFlags::INDEX_BUFFER,
             LinearRole::Readback => vk::BufferUsageFlags::TRANSFER_DST,
             LinearRole::Buffer(mask) => {
@@ -1714,17 +1702,15 @@ impl Executor {
                 }
                 flags
             }
-        };
-        let allocation = self.buffer_allocation(source.bytes().len(), Some(source.bytes().as_slice()), usage)?;
+        }
+    }
+    /// Host-visible initialization has no queued transfer, while its opaque receipt follows storage.
+    fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
+        let usage = Self::buffer_usage(source);
+        let allocation = Allocation::new(&self.core, source.bytes().len(), Some(source.bytes().as_slice()), usage)?;
         Ok(Rc::new(Buffer { allocation, _charge: source.receipt() }))
     }
-    /// Reuses only exclusive last-owner storage. A miss releases idle capacity before allocation
-    /// so the cache cannot manufacture a device-allocation-count failure for an otherwise valid request.
-    fn buffer_allocation(&mut self, len: usize, bytes: Option<&[u8]>, usage: vk::BufferUsageFlags) -> Result<Allocation, String> {
-        Allocation::new(&self.core, len, bytes, usage)
-    }
-
-    /// The native sampler holds its exact physical count until final destruction.
+    /// Create the sampler for the requested filtering and mip range.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
         let desc = source.desc();
         let [min_lod, max_lod] = source.lod_bounds();
@@ -1882,15 +1868,7 @@ impl Executor {
         self.collect()?;
         let core = self.core.clone();
         let device = &core.device;
-        let (aspect, transition) = image_aspects(desc.format);
-        let levels = crate::gpu::resource::planes(desc)
-            .map_err(|e| e.to_string())?
-            .map(|(level, p)| (level, p.first, p.stencil));
-        let layers = ImageShape::from_desc(desc).layers;
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(transition)
-            .level_count(desc.mip_count)
-            .layer_count(layers);
+        let copy = uploads::ImageCopy::new(desc, initialized, staging.capacity as usize)?;
         let command = unsafe {
             device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
@@ -1913,85 +1891,15 @@ impl Executor {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|error| core.failure("begin image upload", error))?;
-            let transition = |old, new, src, dst| {
-                vk::ImageMemoryBarrier::default()
-                    .old_layout(old)
-                    .new_layout(new)
-                    .src_access_mask(src)
-                    .dst_access_mask(dst)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(native.raw)
-                    .subresource_range(range)
-            };
-            device.cmd_pipeline_barrier(
-                *command.get(),
-                if initialized {
-                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER
-                } else {
-                    vk::PipelineStageFlags::TOP_OF_PIPE
-                },
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[transition(
-                    if initialized {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    },
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    if initialized {
-                        vk::AccessFlags::SHADER_READ
-                    } else {
-                        vk::AccessFlags::empty()
-                    },
-                    vk::AccessFlags::TRANSFER_WRITE,
-                )],
-            );
-            // SAFETY: The staging allocation uses these exact offsets.
-            // Color regions start on a whole texel or block. Depth and
-            // stencil transfers each start on a four-byte boundary and
-            // specify exactly one aspect of the transitioned image.
-            for (mip, (level, first, stencil)) in levels.enumerate() {
-                let [width, height, slices] = level.extent;
-                let depth = if desc.dimension == GpuTextureDimension::D3 { slices } else { 1 };
-                for (offset, plane) in std::iter::once((first, aspect)).chain(stencil.map(|offset| (offset, vk::ImageAspectFlags::STENCIL))) {
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(offset)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(plane)
-                                .mip_level(mip as u32)
-                                .layer_count(layers),
-                        )
-                        .image_extent(vk::Extent3D { width, height, depth });
-                    device.cmd_copy_buffer_to_image(*command.get(), staging.raw, native.raw, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-                }
-            }
-            device.cmd_pipeline_barrier(
-                *command.get(),
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[transition(
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::SHADER_READ,
-                )],
-            );
+            copy.record(*command.get(), &staging, &native);
             device
                 .end_command_buffer(*command.get())
                 .map_err(|error| core.failure("end image upload", error))?;
         }
-        self.transfers.try_reserve(1).map_err(|error| error.to_string())?;
+        debug_assert!(self.transfer.is_none());
         let command = command.into_inner();
         let fence = fence.into_inner();
-        self.transfers.push(Transfer {
+        self.transfer = Some(Transfer {
             core: core.clone(),
             pool,
             command,
@@ -2000,6 +1908,7 @@ impl Executor {
             _image: native.clone(),
             _published: published,
             _receipt: receipt,
+            #[cfg(test)]
             _capacity: None,
         });
         #[cfg(feature = "test-support")]
@@ -2026,16 +1935,15 @@ impl Executor {
             unsafe { device.wait_for_fences(&[fence], true, u64::MAX) }
         });
         if let Err(error) = completion {
-            self.health = Health::Failed;
             return Err(self.core.failure("complete graphics image upload", error));
         }
-        self.transfers.pop();
+        self.transfer = None;
         Ok(())
     }
 
     /// Host acquisition must also reject a failed executor, including frames without recorded blocks.
     pub(in crate::gpu::backends::vulkan) fn unusable(&self) -> bool {
-        matches!(self.health, Health::Failed) || self.core.lost.get()
+        self.closed || self.transfer.is_some() || self.core.lost.get()
     }
 }
 
@@ -2294,7 +2202,7 @@ impl Executor {
     ) -> Result<(), String> {
         self.admit(block, signature)?;
         let device = &self.core.device;
-        for (_position, operation) in block.0.commands.iter().enumerate() {
+        for (_position, operation) in block.0.rows.commands.iter().enumerate() {
             let clip = match operation {
                 PreparedCommand::Draw(draw) => draw.clip,
                 PreparedCommand::Color(_, clip) | PreparedCommand::Depth(_, clip) => *clip,
@@ -2363,8 +2271,16 @@ impl Executor {
                             }],
                         );
                         device.cmd_set_scissor(command, 0, &[region]);
-                        device.cmd_bind_descriptor_sets(command, vk::PipelineBindPoint::GRAPHICS, draw.pipeline.layout, 0, &draw.groups, &[]);
-                        for (slot, buffer, offset) in &draw.vertices {
+                        device.cmd_bind_descriptor_sets(
+                            command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            draw.pipeline.layout,
+                            0,
+                            &block.0.rows.groups[draw.group],
+                            &[],
+                        );
+                        let [vertices, _, _] = draw.bindings.ranges();
+                        for (slot, buffer, offset) in &block.0.rows.vertices[vertices] {
                             device.cmd_bind_vertex_buffers(command, *slot, &[buffer.allocation.raw], &[*offset]);
                         }
                         let query = block.0.queries.as_ref().and_then(|q| q.slots.index(_position).map(|slot| (q.pool.raw, slot)));
@@ -2400,38 +2316,6 @@ impl Executor {
         Ok(())
     }
 
-    /// Reserves a submission entry for a nonempty batch before acquiring a swapchain image.
-    pub(in crate::gpu::backends::vulkan) fn reserve_submission(&mut self) -> Result<(), String> {
-        if self.unusable() {
-            return Err("Vulkan graphics executor is unavailable".into());
-        }
-        self.submitted.try_reserve(1).map_err(|error| error.to_string())
-    }
-
-    /// Moves the recorded owners into previously reserved storage before native submission.
-    /// The caller has retired any earlier entry for this same context-owned fence.
-    pub(in crate::gpu::backends::vulkan) fn submitted(
-        &mut self,
-        fence: vk::Fence,
-        blocks: Vec<PreparedBlock>,
-        capture: Option<Rc<readback::Readback>>,
-        batch: Option<super::Batch>,
-    ) {
-        let retain = !blocks.is_empty() || batch.is_some();
-        let retain = retain || capture.is_some();
-        if retain {
-            debug_assert!(self.submitted.len() < self.submitted.capacity());
-            debug_assert!(self.submitted.iter().all(|entry| entry.fence != fence));
-            self.submitted.push(Submitted {
-                fence,
-                _blocks: blocks,
-                _capture: capture,
-                _batch: batch,
-            });
-        }
-    }
-}
-impl Executor {
     /// Called before the renderer drops any resources, and independently
     /// by headless executors. Idempotence is per execution owner, never per
     /// physical device, so a later executor must make its own observation.
@@ -2439,12 +2323,11 @@ impl Executor {
         if self.closed {
             return;
         }
-        self.health = Health::Failed;
         self.core.wait_idle();
         self.closed = true;
-        self.submitted.clear();
+        self.slots.fill_with(|| None);
         self.proofs.borrow_mut().clear();
-        self.transfers.clear();
+        self.transfer = None;
         self.pools.clear();
         self.stencil.clear();
     }

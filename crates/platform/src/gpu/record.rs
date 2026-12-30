@@ -58,7 +58,7 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
     }
 
     /// Exact initialized column lengths for precharged native lowering.
-    #[cfg(feature = "wgpu")]
+    #[cfg(any(feature = "wgpu", feature = "vulkan"))]
     pub(crate) fn binding_counts(&self) -> [usize; 3] {
         self.bindings.lengths()
     }

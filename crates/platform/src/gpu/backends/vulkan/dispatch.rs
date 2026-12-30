@@ -135,6 +135,7 @@ device_commands! {
     cmd_draw: PFN_vkCmdDraw,
     cmd_draw_indexed: PFN_vkCmdDrawIndexed,
     cmd_copy_buffer_to_image: PFN_vkCmdCopyBufferToImage,
+    cmd_fill_buffer: PFN_vkCmdFillBuffer,
     cmd_copy_image: PFN_vkCmdCopyImage,
     cmd_blit_image: PFN_vkCmdBlitImage,
     cmd_copy_image_to_buffer: PFN_vkCmdCopyImageToBuffer,
@@ -272,7 +273,9 @@ mod tests {
                 field.push(ch.to_ascii_lowercase());
             }
             // ash has convenience length queries backed by the same PFN.
-            if source.contains(&format!(".{field}(")) || source.contains(&format!(".{field}_len(")) {
+            // The descriptor allocator calls the loaded PFN directly so
+            // the driver writes into precharged set rows without a new Vec.
+            if source.contains(&format!(".{field}(")) || source.contains(&format!(".{field}_len(")) || source.contains(&format!(".fp_v1_0().{field})(")) {
                 required.insert((field, name.to_owned()));
             }
             ptr::null()
