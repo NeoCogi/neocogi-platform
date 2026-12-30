@@ -1,13 +1,9 @@
-//! Owned native realizations and one driver-local retirement/completion path for GL and WebGL.
+//! Owned native realizations and fence-based completion for GL and WebGL.
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use glow::HasContext;
 use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, native::NativeResources, resource::BackingCharge, scope::physical_rect};
-use std::{
-    ops::Deref,
-    rc::Rc,
-    sync::mpsc::{self, Sender, Receiver, SendError},
-};
-use super::{Core, Image, ImageAllocation, OutputState};
+use std::rc::Rc;
+use super::{Core, Image, OutputState};
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
 type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
@@ -257,6 +253,17 @@ pub struct Preparation<'a> {
     /// The existing driver owns queues and completion tracking, not the shared physical core.
     executor: &'a mut Executor,
 }
+impl crate::gpu::native::physical::Device for Core {
+    fn storage_available(&self) -> Result<(), String> {
+        self.current()
+    }
+}
+impl crate::gpu::native::physical::Image<Core> for Image {
+    fn belongs_to(&self, core: &Rc<Core>) -> bool {
+        Rc::ptr_eq(&self.core, core)
+    }
+}
+
 impl NativeResources for Backend {
     fn render_extent(core: &Self::Core) -> [u32; 2] {
         core.render_extent
@@ -297,18 +304,12 @@ impl NativeResources for Backend {
     fn transform_feedback(core: &Core) -> bool {
         core.feedback
     }
-    fn storage_available(core: &Core) -> Result<(), String> {
-        core.current()
-    }
     fn core<'a>(preparation: &'a Preparation<'_>) -> &'a Rc<Core> {
         &preparation.executor.core
     }
     fn check(preparation: &mut Preparation<'_>) -> Result<(), String> {
         preparation.executor.core.current()?;
         preparation.executor.check()
-    }
-    fn image_core(image: &Image) -> &Rc<Core> {
-        &image.core
     }
     fn image_format(image: &Image) -> GpuTextureFormat {
         image.format
@@ -407,98 +408,48 @@ impl NativeResources for Backend {
     }
 }
 
-/// Owned packets contain no sender, driver, Domain, source version or public COM resource.
-pub(in crate::gpu::backends::glow) enum Retirement {
-    /// Vertex/index/uniform allocation and its opaque receipt.
-    Buffer(BufferAllocation),
-    /// Immutable sampling state.
-    Sampler(SamplerAllocation),
-    /// Linked program and source/dependency receipts only.
-    Program(ProgramAllocation),
-    /// Shared raw pixels, also retained independently by attachments when needed.
-    Image(Rc<ImageAllocation>),
-    /// Raw framebuffer plus sender-free image allocation lifetime.
-    Framebuffer(super::FramebufferAllocation),
+/// One vertex, index or uniform store. The charge follows every issued use.
+pub struct Buffer {
+    /// Owns the exact physical generation needed by the destructor.
+    core: Rc<Core>,
+    /// Buffer name in that generation.
+    raw: glow::Buffer,
+    /// Refund only after deleting or abandoning the storage.
+    _charge: BackingCharge,
 }
-/// Driver-only retirement observes owned payloads without looking them up or reusing them.
-fn discard(retired: Retirement) {
-    match retired {
-        Retirement::Buffer(value) => drop(value),
-        Retirement::Sampler(value) => drop(value),
-        Retirement::Program(value) => drop(value),
-        Retirement::Image(value) => drop(value),
-        Retirement::Framebuffer(value) => drop(value),
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.core.for_drop() {
+            // SAFETY: the last owner selected the original generation.
+            unsafe { self.core.dispatch().delete_buffer(self.raw) };
+        }
     }
 }
-/// Concrete shared storage uses one destruction rule for vertex/index buffers and uniform payloads.
-macro_rules! allocation {
-    ($backing:ident,$allocation:ident,$handle:ty,$delete:ident,$variant:ident) => {
-        /// Self-contained actual native allocation with narrow lifetime and accounting only.
-        pub struct $allocation {
-            /// Actual owning context, independent of driver/queue lifetime.
-            core: Rc<Core>,
-            /// One native name, deleted exactly once after all actual uses have ended.
-            raw: $handle,
-            /// Reserved bytes/capacity are refunded after native destruction.
-            _charge: BackingCharge,
-        }
-        impl Drop for $allocation {
-            fn drop(&mut self) {
-                if self.core.for_drop() {
-                    // SAFETY: Physical context was selected and the last actual native owner is releasing.
-                    unsafe { self.core.dispatch().$delete(self.raw) };
-                }
-            }
-        }
-        /// Notifying wrapper shared by immutable versions and actual native work.
-        pub struct $backing {
-            /// Only final Drop takes/moves allocation ownership into the message.
-            allocation: Option<$allocation>,
-            /// Producers stay outside allocation packets and hardware core.
-            retired: Sender<Retirement>,
-        }
-        impl Deref for $backing {
-            type Target = $allocation;
-            fn deref(&self) -> &$allocation {
-                self.allocation.as_ref().expect("live native backing")
-            }
-        }
-        impl Drop for $backing {
-            fn drop(&mut self) {
-                if let Some(allocation) = self.allocation.take()
-                    && let Err(SendError(retired)) = self.retired.send(Retirement::$variant(allocation))
-                {
-                    discard(retired);
-                }
-            }
-        }
-    };
+/// Sampling state shared by prepared draws and their submitted work.
+pub struct Sampler {
+    /// Owns the exact physical generation needed by the destructor.
+    core: Rc<Core>,
+    /// Immutable sampler name in that generation.
+    raw: glow::Sampler,
+    /// Refund only after deleting or abandoning the sampler.
+    _charge: BackingCharge,
 }
-allocation!(Buffer, BufferAllocation, glow::Buffer, delete_buffer, Buffer);
-allocation!(Sampler, SamplerAllocation, glow::Sampler, delete_sampler, Sampler);
-/// Linked program packet cannot retain its parent pipeline or any shader version.
-pub struct ProgramAllocation {
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if self.core.for_drop() {
+            // SAFETY: the last owner selected the original generation.
+            unsafe { self.core.dispatch().delete_sampler(self.raw) };
+        }
+    }
+}
+/// Linked program with its native layout and immutable execution metadata.
+pub struct Pipeline {
     /// Program's physical context lifetime.
     core: Rc<Core>,
     /// Exactly one successfully linked native program.
     raw: glow::Program,
     /// Definition and both shader reservations, with no source-owner back-edge.
     _charges: [BackingCharge; 3],
-}
-impl Drop for ProgramAllocation {
-    fn drop(&mut self) {
-        if self.core.for_drop() {
-            // SAFETY: This program's actual physical context is current and all native users ended.
-            unsafe { self.core.dispatch().delete_program(self.raw) };
-        }
-    }
-}
-/// Native target variant retains immutable execution metadata, not its logical parent.
-pub struct Pipeline {
-    /// Moved to retirement only by final backing destruction.
-    allocation: Option<ProgramAllocation>,
-    /// Notification belongs to the backing, never the packet or context owner.
-    retired: Sender<Retirement>,
     /// Exact fixed state needed by replay after the source version expires.
     info: GpuPipelineInfo,
     /// Checked attributes copied once at successful variant construction.
@@ -513,18 +464,11 @@ pub struct Pipeline {
     /// remove entire rows of unused slots, including all level guards.
     metadata: Vec<(GpuShaderStage, [Option<glow::UniformLocation>; 8])>,
 }
-impl Deref for Pipeline {
-    type Target = ProgramAllocation;
-    fn deref(&self) -> &ProgramAllocation {
-        self.allocation.as_ref().expect("live native program")
-    }
-}
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        if let Some(allocation) = self.allocation.take()
-            && let Err(SendError(retired)) = self.retired.send(Retirement::Program(allocation))
-        {
-            discard(retired);
+        if self.core.for_drop() {
+            // SAFETY: the last owner selected the original generation.
+            unsafe { self.core.dispatch().delete_program(self.raw) };
         }
     }
 }
@@ -576,8 +520,8 @@ struct PreparedData {
 }
 /// Real fence ownership covers draws, initialization and output attachments independently.
 struct Submitted {
-    /// Fence created on this same context; successful observation releases the complete batch.
-    fence: glow::Fence,
+    /// None marks a completed sync until the separate owner-release phase.
+    fence: Option<glow::Fence>,
     /// Actual native resources for every issued draw.
     _blocks: Vec<PreparedBlock>,
     /// Actual unpublished/native initialization owners, not CPU sources.
@@ -626,22 +570,21 @@ enum PreparedCommand {
     /// Low eight bits of the value and write mask.
     Stencil(u8, u8, Rect),
 }
-/// Existing driver owns work and retirement endpoints; no global resource realization maps remain.
+/// Driver owns pending and submitted uses independently of logical resources.
 pub(in crate::gpu::backends::glow) struct Executor {
     /// Set at an actual upload or queue call. The exclusive transfer entry
     /// resets this before each operation and consumes it even on failure.
     pub(super) upload_state: crate::gpu::native::IssueState,
     /// Dispatch selected through the actual physical owner.
     gl: Rc<glow::Context>,
-    /// Hardware-only shared lifetime, with neither channel endpoint nor submitted work.
+    /// Physical generation retained by each native allocation.
     core: Rc<Core>,
+    /// The endpoint can synchronize before releasing its private fences.
+    /// Dropping this executor after that call must not wait a second time.
+    closed: bool,
     /// Only an executing frame may retain attribute references. Closed
     /// before any pending block can retire, including on forgotten frames.
     active_array: Option<glow::VertexArray>,
-    /// Supplies clones only when concrete native backings are realized.
-    retired_tx: Sender<Retirement>,
-    /// Sole receiver for this existing driver state.
-    retired_rx: Receiver<Retirement>,
     /// Actual issued immediate draw owners survive frame abandonment.
     pending: Vec<PreparedBlock>,
     /// Initialization is tracked even without an acquired rendering target.
@@ -656,17 +599,15 @@ pub(in crate::gpu::backends::glow) struct Executor {
     upload_capacity: Vec<PendingCharge>,
 }
 impl Executor {
-    /// Creates only driver-private state and transport; resources remain lazy object-owned realizations.
+    /// Resources remain lazy and object-owned.
     pub(in crate::gpu::backends::glow) fn new(core: Rc<Core>) -> Self {
         let gl = core.dispatch().clone();
-        let (retired_tx, retired_rx) = mpsc::channel();
         Self {
             gl,
             core,
+            closed: false,
             active_array: None,
             upload_state: Default::default(),
-            retired_tx,
-            retired_rx,
             pending: Vec::new(),
             uploads: Vec::new(),
             pending_targets: Vec::new(),
@@ -681,22 +622,11 @@ impl Executor {
         self.active_array
     }
 
-    /// Only concrete native creation receives a producer clone.
-    pub(in crate::gpu::backends::glow) fn sender(&self) -> Sender<Retirement> {
-        self.retired_tx.clone()
-    }
-    /// Drops safe owned packets; a failed poll never prevents unrelated retirement maintenance.
-    pub(super) fn drain(&self) -> bool {
-        let mut released = false;
-        while let Ok(retired) = self.retired_rx.try_recv() {
-            discard(retired);
-            released = true;
-        }
-        released
-    }
-    /// Collection has closed the previous frame and selected this context.
+    /// Collection and target replacement may both have released owners.
+    /// Select again after those boundaries before starting a new frame.
     pub(super) fn begin_array(&mut self) -> Result<(), String> {
         debug_assert!(self.active_array.is_none());
+        self.core.current()?;
         // SAFETY: The current context owns this new name until close_array.
         self.active_array = Some(unsafe { self.gl.create_vertex_array()? });
         self.check()
@@ -718,12 +648,15 @@ impl Executor {
         Ok(())
     }
 
-    /// Close forgotten or abandoned frames too. Always poll and drain,
+    /// Close forgotten or abandoned frames too. Always service issued work,
     /// reporting the first error even if several stages fail.
     pub(in crate::gpu::backends::glow) fn maintain(&mut self) -> Result<(), String> {
         let closed = self.close_array();
-        let completion = if self.batching { self.check() } else { self.poll() };
-        self.drain();
+        let completion = if self.batching {
+            self.core.current().and_then(|()| self.check())
+        } else {
+            self.poll()
+        };
         // Deletion can itself fail context selection after a successful poll.
         closed.and(completion).and_then(|()| self.core.ensure_live())
     }
@@ -741,33 +674,33 @@ impl Executor {
         let diagnostic = self.check();
         #[cfg(target_arch = "wasm32")]
         let diagnostic = diagnostic.and(self.core.current());
-        completion.and(diagnostic)
+        // Releasing a completed owner's last reference can run a foreign
+        // selection callback, including one that closes this generation.
+        // Finish every wait, deletion and diagnostic before that boundary.
+        self.submitted.retain(|batch| batch.fence.is_some());
+        completion.and(diagnostic).and(self.core.ensure_live())
     }
-    /// Keeps pending and uncertain batches owned through later collection or teardown.
+    /// Leave uncertain batches owned for a later poll or teardown.
     fn poll_submitted(&mut self) -> Result<(), String> {
-        let mut failure = false;
-        self.submitted.retain(|batch| {
-            // SAFETY: The matching live context owns every fence; a zero timeout only observes.
-            let status = unsafe { self.gl.client_wait_sync(batch.fence, 0, 0) };
+        for batch in &mut self.submitted {
+            self.core.ensure_live()?;
+            let Some(fence) = batch.fence else { continue };
+            // SAFETY: the selected generation owns every fence. A zero timeout only observes.
+            let status = unsafe { self.gl.client_wait_sync(fence, 0, 0) };
             #[cfg(all(test, not(target_arch = "wasm32")))]
             let status = super::tests::wait_result(status);
             match status {
                 glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {
-                    unsafe { self.gl.delete_sync(batch.fence) };
-                    false
+                    self.core.ensure_live()?;
+                    // SAFETY: this sync has signalled and has exactly one owner.
+                    unsafe { self.gl.delete_sync(fence) };
+                    batch.fence = None;
                 }
-                glow::TIMEOUT_EXPIRED => true,
-                _ => {
-                    failure = true;
-                    true
-                }
+                glow::TIMEOUT_EXPIRED => {}
+                _ => return Err("failed to observe graphics completion".into()),
             }
-        });
-        if failure {
-            Err("failed to observe graphics completion".into())
-        } else {
-            Ok(())
         }
+        Ok(())
     }
     /// Seals all issued immediate work; failed allocation/fence creation leaves its owners installed.
     pub(in crate::gpu::backends::glow) fn complete(&mut self) -> Result<(), String> {
@@ -780,7 +713,7 @@ impl Executor {
         let fence = unsafe { self.gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)? };
         unsafe { self.gl.flush() };
         self.submitted.push(Submitted {
-            fence,
+            fence: Some(fence),
             _blocks: std::mem::take(&mut self.pending),
             _uploads: std::mem::take(&mut self.uploads),
             _targets: std::mem::take(&mut self.pending_targets),
@@ -794,7 +727,7 @@ impl Executor {
         self.pending_targets.push(output);
         Ok(())
     }
-    /// Complete immutable block realization precedes target acquisition and has no foreign callbacks.
+    /// Realize the complete immutable block before acquiring the target.
     pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
         self.prepare_inputs(block, offscreen, &[])
     }
@@ -827,6 +760,9 @@ impl Executor {
                 Command::Draw(_) => PreparedCommand::Draw(self.prepare_draw(&block.draw_at(position).ok_or("invalid draw ranges")?, offscreen, outputs)?),
             });
         }
+        // A clear-only block has no realization call to restore selection
+        // after collection. Never inspect a different context's errors.
+        self.core.current()?;
         self.check()?;
         Ok(PreparedBlock {
             data: Rc::new(PreparedData {
@@ -926,6 +862,8 @@ impl Executor {
                 .executor
                 .allocate_buffer(Some(data.bytes()), glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len, charge)
         })?;
+        // Evicting a different range can destroy its GL allocation.
+        preparation.executor.core.current()?;
         Ok((private, 0, len))
     }
 
@@ -954,12 +892,9 @@ impl Executor {
         // SAFETY: The checked owning preparation core is current.
         unsafe {
             let value = Rc::new(Buffer {
-                allocation: Some(BufferAllocation {
-                    core: self.core.clone(),
-                    raw: self.gl.create_buffer()?,
-                    _charge: charge,
-                }),
-                retired: self.sender(),
+                core: self.core.clone(),
+                raw: self.gl.create_buffer()?,
+                _charge: charge,
             });
             if bytes.is_some() {
                 self.uploads.push(Upload::Buffer { _resource: value.clone() });
@@ -991,12 +926,9 @@ impl Executor {
         // SAFETY: Portable descriptor enums were admitted and this preparation core is current.
         unsafe {
             let value = Rc::new(Sampler {
-                allocation: Some(SamplerAllocation {
-                    core: self.core.clone(),
-                    raw: self.gl.create_sampler()?,
-                    _charge: source.receipt(),
-                }),
-                retired: self.sender(),
+                core: self.core.clone(),
+                raw: self.gl.create_sampler()?,
+                _charge: source.receipt(),
             });
             let desc = source.desc();
             #[cfg(target_arch = "wasm32")]
@@ -1102,15 +1034,12 @@ impl Executor {
         // SAFETY: Extent/data admitted, real context selected; ownership installed before initialization.
         unsafe {
             let image = Rc::new(Image {
-                allocation: Rc::new(ImageAllocation {
-                    core: self.core.clone(),
-                    target,
-                    raw: self.gl.create_texture()?,
-                    format: desc.format,
-                    size,
-                    _charge: charge,
-                }),
-                retired: self.sender(),
+                core: self.core.clone(),
+                target,
+                raw: self.gl.create_texture()?,
+                format: desc.format,
+                size,
+                _charge: charge,
             });
             if initialize {
                 self.uploads.push(Upload::Image { _image: image.clone(), _receipt: None });
@@ -1207,16 +1136,13 @@ impl Executor {
         } else {
             raster()?
         };
-        let raw = super::create_program(&self.gl, &vertex, &fragment, capture.as_ref()).map_err(|error| error.to_string())?;
+        let raw = super::create_program(&self.core, &vertex, &fragment, capture.as_ref()).map_err(|error| error.to_string())?;
         // SAFETY: The linked program belongs to this checked current context and exact reflected stages.
         let target_height = height_name.and_then(|name| unsafe { self.gl.get_uniform_location(raw, &name) });
         let value = Rc::new(Pipeline {
-            allocation: Some(ProgramAllocation {
-                core: self.core.clone(),
-                raw,
-                _charges: source.receipts(),
-            }),
-            retired: self.sender(),
+            core: self.core.clone(),
+            raw,
+            _charges: source.receipts(),
             info,
             attributes,
             constants,
@@ -1234,37 +1160,46 @@ impl Executor {
                 })
                 .collect(),
         });
-        unsafe {
-            self.gl.use_program(Some(raw));
-            for shader in [source.vertex().artifact(), source.fragment().artifact()] {
-                for uniform in &shader.uniforms {
-                    if let Some(index) = self
-                        .gl
-                        .get_uniform_block_index(raw, uniform.gl_block.as_deref().ok_or("GL uniform lacks its native name")?)
-                    {
-                        self.gl.uniform_block_binding(raw, index, block_unit(shader.stage, uniform.slot));
+        // SAFETY: reflection and every name refer to this linked program
+        // on the current context. Unbind even on an incomplete artifact.
+        let configured = (|| -> Result<(), String> {
+            unsafe {
+                self.gl.use_program(Some(raw));
+                for shader in [source.vertex().artifact(), source.fragment().artifact()] {
+                    for uniform in &shader.uniforms {
+                        if let Some(index) = self
+                            .gl
+                            .get_uniform_block_index(raw, uniform.gl_block.as_deref().ok_or("GL uniform lacks its native name")?)
+                        {
+                            self.gl.uniform_block_binding(raw, index, block_unit(shader.stage, uniform.slot));
+                        }
                     }
-                }
-                for texture in &shader.textures {
-                    for slot in texture.slots() {
-                        let member;
-                        let name = if slot == texture.info.slot {
-                            texture.gl_name.as_deref().ok_or("GL sampler lacks its native name")?
-                        } else {
-                            member = crate::render::shader::SampledTexture::glsl_name(shader.stage, slot);
-                            &member
-                        };
-                        // Native linkers may remove any subset. Bind each
-                        // surviving uniform at its own original slot.
-                        if let Some(location) = self.gl.get_uniform_location(raw, name) {
-                            self.gl.uniform_1_i32(Some(&location), texture_unit(shader.stage, slot) as i32);
+                    for texture in &shader.textures {
+                        for slot in texture.slots() {
+                            let member;
+                            let name = if slot == texture.info.slot {
+                                texture.gl_name.as_deref().ok_or("GL sampler lacks its native name")?
+                            } else {
+                                member = crate::render::shader::SampledTexture::glsl_name(shader.stage, slot);
+                                &member
+                            };
+                            // Native linkers may remove any subset. Bind each
+                            // surviving uniform at its own original slot.
+                            if let Some(location) = self.gl.get_uniform_location(raw, name) {
+                                self.gl.uniform_1_i32(Some(&location), texture_unit(shader.stage, slot) as i32);
+                            }
                         }
                     }
                 }
             }
-            self.gl.use_program(None);
-        }
-        self.check()?;
+            Ok(())
+        })();
+        let cleanup = self.core.ensure_live().and_then(|()| {
+            // SAFETY: no provider callback crosses the binding scope.
+            unsafe { self.gl.use_program(None) };
+            self.check()
+        });
+        configured.and(cleanup)?;
         Ok(value)
     }
     /// Reports native errors before publication; terminal context loss invalidates all old handles.
@@ -1284,14 +1219,17 @@ impl Executor {
         // fallible work inside commands so cleanup also covers partial draws.
         unsafe { self.gl.bind_vertex_array(Some(array)) };
         let result = self.commands(block, logical, physical, offscreen);
-        // SAFETY: No command changes the VAO. Clear its index binding first.
-        unsafe {
-            self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
-            self.gl.bind_vertex_array(None);
-            self.gl.bind_buffer(glow::ARRAY_BUFFER, None);
-            self.gl.use_program(None);
-        }
-        result.and(self.check())
+        let cleanup = self.core.ensure_live().and_then(|()| {
+            // SAFETY: no command changes the VAO. Clear its index binding first.
+            unsafe {
+                self.gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None);
+                self.gl.bind_vertex_array(None);
+                self.gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                self.gl.use_program(None);
+            }
+            self.check()
+        });
+        result.and(cleanup)
     }
 
     /// Issue the commands under the active frame VAO in painter order.
@@ -1558,15 +1496,36 @@ impl Executor {
 }
 
 impl Drop for Executor {
-    /// Settle actual work before dropping tracked owners and disconnecting the receiver.
+    /// Also handle partially constructed and directly owned renderers.
     fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl Executor {
+    /// Only the native host waits. WebGL retains issued uses internally
+    /// and does not promise another browser task after this release.
+    pub(super) fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
         let _ = self.close_array();
         if self.core.for_drop() {
-            // SAFETY: Owning context selected; finish precedes every final issued-work owner release.
-            unsafe {
-                self.gl.finish();
-                for batch in self.submitted.drain(..) {
-                    self.gl.delete_sync(batch.fence);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                // SAFETY: synchronize on the issuing context before releasing
+                // possibly submitted work, including failed fence creation.
+                unsafe { self.gl.finish() };
+                let _ = self.core.check_error("finish native GL work");
+            }
+            // Never release a batch while another sync still needs dispatch.
+            for batch in &self.submitted {
+                if self.core.ensure_live().is_err() {
+                    break;
+                }
+                if let Some(fence) = batch.fence {
+                    // SAFETY: the selected live context owns this sync.
+                    unsafe { self.gl.delete_sync(fence) };
                 }
             }
         }
@@ -1575,7 +1534,6 @@ impl Drop for Executor {
         self.pending_targets.clear();
         self.submitted.clear();
         self.upload_capacity.clear();
-        self.drain();
     }
 }
 

@@ -15,6 +15,8 @@ pub(crate) struct WaitOverride;
 struct WaitObservation {
     /// Replaces exactly the first result and leaves the GL error channel untouched.
     first: u32,
+    /// Hold every sync through a fixture's setup, even on a fast driver.
+    hold: bool,
     /// Counts both the substituted observation and any subsequent genuine polls.
     count: usize,
 }
@@ -27,8 +29,31 @@ thread_local! {
 impl WaitOverride {
     /// Arms replacement only for the following wait, after any earlier maintenance.
     pub(crate) fn first(status: u32) -> Self {
-        assert!(WAIT_OBSERVATION.replace(Some(WaitObservation { first: status, count: 0 })).is_none());
+        assert!(
+            WAIT_OBSERVATION
+                .replace(Some(WaitObservation { first: status, hold: false, count: 0 }))
+                .is_none()
+        );
         Self
+    }
+
+    /// Queue several batches before allowing even the first to retire.
+    pub(crate) fn pending() -> Self {
+        assert!(
+            WAIT_OBSERVATION
+                .replace(Some(WaitObservation {
+                    first: glow::TIMEOUT_EXPIRED,
+                    hold: true,
+                    count: 0,
+                }))
+                .is_none()
+        );
+        Self
+    }
+
+    /// Provider-side observation before failing a destructor selection.
+    pub(crate) fn active_calls() -> usize {
+        WAIT_OBSERVATION.get().map_or(0, |wait| wait.count)
     }
 
     /// Confirms how many observations actually ran while the scope was active.
@@ -49,7 +74,11 @@ pub(super) fn wait_result(actual: u32) -> u32 {
     let Some(mut observation) = WAIT_OBSERVATION.get() else { return actual };
     observation.count += 1;
     WAIT_OBSERVATION.set(Some(observation));
-    if observation.count == 1 { observation.first } else { actual }
+    if observation.hold || observation.count == 1 {
+        observation.first
+    } else {
+        actual
+    }
 }
 
 /// Owns application-side objects used to leave deliberately hostile persistent GL state.
@@ -573,13 +602,15 @@ fn shader_handoff_adapts_varied_glsl_and_culling() {
     let window = video.window("shader handoff", 8, 8).opengl().hidden().build().unwrap();
     let _context = window.gl_create_context().unwrap();
     // SAFETY: SDL owns the current live context throughout every program/VAO operation.
-    let gl = unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) };
+    let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
+    // SAFETY: this dispatch targets the transferred SDL context.
+    let core = unsafe { Core::from_sdl(gl.clone(), window, _context) }.unwrap();
     let vertex = "#version 300 es\nvoid main();\nvoid /* entry */ main(void){ highp vec2 p[3]=vec2[3](vec2(-.8,-.8),vec2(.8,-.8),vec2(0.,.8)); gl_Position=vec4(p[gl_VertexID],.25,1.); gl_Position=vec4(gl_Position.x,-gl_Position.y,2.*gl_Position.z-gl_Position.w,gl_Position.w); }";
     let fragment = "#version 300 es\n#if 0\nprecision highp float;\n#endif\nlayout(location=0) out highp vec4 color;\nvoid main(){ color=vec4(gl_FragCoord.y / 8.,0.,0.,1.); }";
     for offscreen in [false, true] {
         let vertex = shader_adapter::vertex(vertex, offscreen).unwrap();
         let (fragment, height) = shader_adapter::fragment(fragment, offscreen).unwrap();
-        let program = create_program(&gl, &vertex, &fragment, None).unwrap();
+        let program = create_program(&core, &vertex, &fragment, None).unwrap();
         // SAFETY: linked program and VAO are created in this current context;
         // no caller data pointer is used by the procedural draw.
         unsafe {
@@ -681,15 +712,59 @@ fn owned_outputs_retire_attachments_without_rewriting_shared_images() {
     renderer.incomplete_output = true;
     assert!(renderer.create_render_texture(size).is_err());
     let retry = renderer.create_render_texture(size).unwrap();
+    let unused = retry.state.framebuffer();
     drop(retry);
+    // SAFETY: the unused target has no submitted owners. Last release
+    // deletes its actual framebuffer directly on this current context.
+    unsafe { assert!(!gl.is_framebuffer(unused)) };
     renderer.maintain().unwrap();
     assert_eq!(read_image(&gl, &image, 2, 2), actual);
     let raw = image.raw;
     drop(image);
-    renderer.maintain().unwrap();
+    // SAFETY: the remaining renderer still owns the selected context.
+    // No maintenance call is needed to release this idle image.
     unsafe {
         assert!(!gl.is_texture(raw));
         assert_eq!(gl.get_error(), glow::NO_ERROR);
+    }
+}
+
+/// Each directly owned result separately keeps the physical context alive
+/// after the renderer has shut down. The last owner releases it immediately.
+#[test]
+#[ignore = "requires native GL ES3"]
+fn direct_owners_outlive_renderer_independently() {
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    video.gl_attr().set_context_profile(sdl2::video::GLProfile::GLES);
+    video.gl_attr().set_context_version(3, 0);
+    for kind in 0..3 {
+        let window = video.window("late result", 8, 8).opengl().hidden().build().unwrap();
+        let context = window.gl_create_context().unwrap();
+        // SAFETY: this dispatch was loaded for the unique SDL context
+        // transferred into the core on the same thread.
+        let gl = Rc::new(unsafe { glow::Context::from_loader_function(|name| video.gl_get_proc_address(name).cast()) });
+        let core = unsafe { Core::from_sdl(gl, window, context) }.unwrap();
+        let weak = Rc::downgrade(&core);
+        let mut renderer = GLRenderer::new(core, 8, 8).unwrap();
+        let size = Size { width: 2, height: 2 };
+        let (image, output) = match kind {
+            0 => {
+                let original = renderer.create_texture(size, None).unwrap();
+                (Some(original.clone()), None)
+            }
+            1 => {
+                let output = renderer.create_render_texture(size).unwrap();
+                let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(4, 5, 6, 255)).unwrap();
+                (renderer.texture_frame(info, output).unwrap().finish().unwrap(), None)
+            }
+            _ => (None, Some(renderer.create_render_texture(size).unwrap())),
+        };
+        drop(renderer);
+        assert!(weak.upgrade().is_some());
+        drop((image, output));
+        assert!(weak.upgrade().is_none());
     }
 }
 

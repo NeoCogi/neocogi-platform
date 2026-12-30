@@ -964,6 +964,32 @@ export function watch_mount(run, check) {
         Element.prototype.remove = remove;
     }
 }
+// Enter the owner synchronously while the observer is inside a JS property
+// getter. Use an instance override so other canvases are never affected.
+export function close_during_extent(canvas, lose, close, read) {
+    const gl = canvas.getContext("webgl2");
+    const width = gl.drawingBufferWidth;
+    let calls = 0;
+    const original = Object.getOwnPropertyDescriptor(gl, "drawingBufferWidth");
+    const finish = Object.getOwnPropertyDescriptor(gl, "finish");
+    try {
+        gl.finish = () => { throw new Error("WebGL shutdown must not block"); };
+        Object.defineProperty(gl, "drawingBufferWidth", {configurable: true, get() {
+            delete gl.drawingBufferWidth;
+            calls++;
+            if (lose) lose_test_context(gl);
+            close();
+            return width;
+        }});
+        read();
+        if (calls !== 1) throw new Error("expected one synchronous extent callback");
+    } finally {
+        delete gl.drawingBufferWidth;
+        delete gl.finish;
+        if (original) Object.defineProperty(gl, "drawingBufferWidth", original);
+        if (finish) Object.defineProperty(gl, "finish", finish);
+    }
+}
 export function lose_test_context(context) {
     const extension = context.getExtension("WEBGL_lose_context");
     if (!extension) throw new Error("WebGL loss extension unavailable");
@@ -1099,6 +1125,9 @@ extern "C" {
     fn failed_mount(run: &js_sys::Function, fail_append: bool) -> HtmlCanvasElement;
     /// Try a second graphics attachment on either side of the driver's lifetime.
     fn watch_mount(run: &js_sys::Function, check: &js_sys::Function);
+    /// Release the owner while reading its extent, optionally losing the
+    /// original generation before invoking the nested destructor.
+    fn close_during_extent(canvas: &HtmlCanvasElement, lose: bool, close: &js_sys::Function, read: &js_sys::Function);
     /// Triggers actual WebGL context loss after an image has reached its prepared state.
     fn lose_test_context(context: &web_sys::WebGl2RenderingContext);
     /// Completes native loss and restoration on separate browser tasks.
@@ -1514,6 +1543,24 @@ fn canvas_creation_failures() {
     drop(retry.take_window().into_result().unwrap());
 }
 
+/// Closing inside a drawing-buffer getter revokes the observer, including
+/// when nested shutdown latches loss on this very same physical binding.
+fn extent_close_reentry() {
+    for lose in [false, true] {
+        let window = PlatformObject::new().window("close inside size", Size { width: 8, height: 8 }).unwrap();
+        let canvas = window.window.clone();
+        let extent = window.device.extent().into_result().unwrap();
+        let mut owner = Some(window);
+        let close = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || drop(owner.take().expect("one close")));
+        let read = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || {
+            assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
+        });
+        close_during_extent(&canvas, lose, close.as_ref().unchecked_ref(), read.as_ref().unchecked_ref());
+        assert!(!canvas.is_connected());
+        drop(crate::platform::window::target(&canvas).unwrap());
+    }
+}
+
 /// Runs WebGL target/ownership checks and DOM composition, paste, keyboard, wheel, pointer and teardown assertions.
 pub async fn run_platform_input_tests() {
     std::panic::set_hook(Box::new(|info| record_panic(&info.to_string())));
@@ -1529,6 +1576,7 @@ pub async fn run_platform_input_tests() {
         assert_eq!(map_key(native), expected);
     }
     canvas_creation_failures();
+    extent_close_reentry();
     // The reservation covers mount and removal even before or after driver ownership.
     let calls = std::rc::Rc::new(Cell::new(0));
     let seen = calls.clone();

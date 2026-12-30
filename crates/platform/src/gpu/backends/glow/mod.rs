@@ -39,12 +39,7 @@ mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
 pub use generic::{Backend, PreparedBlock};
-use std::{
-    io,
-    ops::Deref,
-    rc::Rc,
-    sync::mpsc::{Sender, SendError},
-};
+use std::{io, rc::Rc};
 use glow::*;
 use neocogi_platform::render::{prelude::*, abi::Size};
 use crate::gpu::resource::BackingCharge;
@@ -57,8 +52,9 @@ pub(crate) use tests::{WaitOverride, read_image};
 /// One bounded read-only chunk shared by allocation-only storage initialization.
 static ZERO_BYTES: [u8; 64 * 1024] = [0; 64 * 1024];
 
-/// Self-contained owned pixels. Queued retirement never carries a sender or source version.
-pub struct ImageAllocation {
+/// Last native owner of initialized pixels. Completion records and targets
+/// retain this same allocation independently of the renderer.
+pub struct Image {
     /// Actual compatible physical context lifetime.
     core: Rc<Core>,
     /// Keep the host's canonical format with the immutable native storage.
@@ -72,7 +68,7 @@ pub struct ImageAllocation {
     /// Generic storage charge; ordinary images/import-use receipts have distinct owners.
     _charge: Option<BackingCharge>,
 }
-impl Drop for ImageAllocation {
+impl Drop for Image {
     fn drop(&mut self) {
         if self.core.for_drop() {
             // SAFETY: The actual owning physical context was selected before native destruction.
@@ -80,39 +76,13 @@ impl Drop for ImageAllocation {
         }
     }
 }
-/// Shared initialized native image backing; last wrapper release signals the existing driver.
-/// An unpublished output keeps this private until successful frame completion.
-pub struct Image {
-    /// Output attachments may retain this sender-free allocation independently of sampling wrappers.
-    allocation: Rc<ImageAllocation>,
-    /// Only the notifying wrapper retains a producer; the core and payload never do.
-    retired: Sender<generic::Retirement>,
-}
-impl Deref for Image {
-    type Target = ImageAllocation;
-    fn deref(&self) -> &ImageAllocation {
-        &self.allocation
-    }
-}
-impl Drop for Image {
-    fn drop(&mut self) {
-        if let Err(SendError(retired)) = self.retired.send(generic::Retirement::Image(self.allocation.clone())) {
-            drop(retired);
-        }
-    }
-}
-/// Owned attachment packet; it retains only raw allocation lifetime, never a notifying image wrapper.
+/// An output drops this attachment before its images. A temporary
+/// readback FBO instead borrows the image throughout its local scope.
 pub(in crate::gpu::backends::glow) struct FramebufferAllocation {
     /// Parent context selected for this framebuffer's destruction.
     core: Rc<Core>,
     /// One framebuffer name, no public target-selector API.
     raw: Framebuffer,
-    /// Pixels outlive attachment destruction even when sampling/retirement owners overlap.
-    _image: Rc<ImageAllocation>,
-    /// Additional raw image owners outlive deletion of a sparse framebuffer.
-    _colors: crate::gpu::blit::Images<ImageAllocation>,
-    /// Keep the raw depth allocation until its FBO is destroyed.
-    _depth: Option<Rc<ImageAllocation>>,
     /// Optional renderbuffers and their separate draw framebuffer.
     multisample: Option<Box<multisample::Raster>>,
 }
@@ -126,26 +96,24 @@ impl Drop for FramebufferAllocation {
 }
 /// Internal shared target lifetime retained by immediate/submitted work, including clear-only frames.
 struct OutputState {
-    /// Immutable image can be published only by successful frame finish.
-    image: Rc<Image>,
+    /// Field order releases every framebuffer before its attached images.
+    allocation: FramebufferAllocation,
     /// Sparse outputs and the individual read framebuffers for Load.
     colors: Option<MultiColor>,
-    /// Taken exactly once by final target destruction; packet owns real allocation dependencies.
-    allocation: Option<FramebufferAllocation>,
-    /// Notifier remains outside the actual owned attachment packet.
-    retired: Sender<generic::Retirement>,
+    /// Immutable image can be published only by successful frame finish.
+    image: Rc<Image>,
 }
 /// GLES blits to every enabled draw buffer. Per-slot preservation therefore
 /// uses a separate source FBO and temporarily enables exactly one destination.
 struct MultiColor {
-    /// The pass retains the old and new image owners until retirement.
-    set: crate::gpu::blit::AttachmentSet<Image>,
     /// Only slots with Load allocate a read framebuffer.
     reads: crate::gpu::blit::Colors<FramebufferAllocation>,
     /// The depth source has no color read buffer.
     depth_read: Option<FramebufferAllocation>,
     /// Independent source for a regional transfer after preserving the destination.
     region_read: Option<FramebufferAllocation>,
+    /// Old and new images outlive all read and draw framebuffer names.
+    set: crate::gpu::blit::AttachmentSet<Image>,
 }
 
 /// GL draw-buffer index i must name COLOR_ATTACHMENTi or NONE.
@@ -160,32 +128,9 @@ fn draw_buffers(mask: u8) -> [u32; 4] {
 }
 
 impl OutputState {
-    /// An active shared target always owns its attachment; only final Drop can take it.
+    /// Draw into the multisample raster when one was requested.
     fn framebuffer(&self) -> Framebuffer {
-        let allocation = self.allocation.as_ref().expect("live output attachment");
-        if let Some(raster) = &allocation.multisample {
-            return raster.raw;
-        }
-        allocation.raw
-    }
-}
-impl Drop for OutputState {
-    fn drop(&mut self) {
-        for read in self
-            .colors
-            .take()
-            .into_iter()
-            .flat_map(|colors| colors.reads.into_iter().flatten().chain(colors.depth_read).chain(colors.region_read))
-        {
-            if let Err(SendError(packet)) = self.retired.send(generic::Retirement::Framebuffer(read)) {
-                drop(packet);
-            }
-        }
-        if let Some(allocation) = self.allocation.take()
-            && let Err(SendError(retired)) = self.retired.send(generic::Retirement::Framebuffer(allocation))
-        {
-            drop(retired);
-        }
+        self.allocation.multisample.as_ref().map_or(self.allocation.raw, |raster| raster.raw)
     }
 }
 /// Single-use unpublished destination. Consuming it prevents rewriting an already returned image.
@@ -219,9 +164,6 @@ impl Output {
             let read = FramebufferAllocation {
                 core: core.clone(),
                 raw: gl.create_framebuffer().map_err(FrameError::new)?,
-                _image: previous.allocation.clone(),
-                _colors: Default::default(),
-                _depth: None,
                 multisample: None,
             };
             let restore = bindings::Framebuffer::Read.save(&core).map_err(FrameError::new)?;
@@ -270,10 +212,10 @@ pub struct GLRenderer {
     /// Test admission ordering before the private blit cache takes any charges.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_retirement: bool,
-    /// Exclusive current target; only this native implementation constructs it.
-    target: DrawTarget,
-    /// Prepared/completed work plus the one retirement receiver belong to this existing driver.
+    /// Settle issued work before releasing a forgotten frame's target.
     generic: generic::Executor,
+    /// Exclusive current target retained until the executor shuts down.
+    target: DrawTarget,
 }
 impl GLRenderer {
     /// Check the presentation target before any immediate draw, preserving
@@ -352,7 +294,8 @@ impl GLRenderer {
         }
     }
     /// Shares hardware lifetime without rendering/submission or input authority.
-    pub fn core(&self) -> Rc<Core> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn core(&self) -> Rc<Core> {
         self.core.clone()
     }
     /// Borrow the physical owner without adding a second core to the device.
@@ -360,7 +303,7 @@ impl GLRenderer {
         &self.core
     }
     /// Native supported entries reselect the physical context after foreign activity or late drops.
-    pub fn make_current(&self) -> Result<(), String> {
+    pub(crate) fn make_current(&self) -> Result<(), String> {
         self.core.current()
     }
     /// Query the default framebuffer rather than any previously bound FBO.
@@ -425,14 +368,17 @@ impl GLRenderer {
     pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
         self.generic.prepare(block, offscreen)
     }
-    /// Destroy only packets whose final native owner has gone away.
+    /// Synchronize before the device drops its standalone work and tables.
+    /// The remaining native owners need only the physical deletion binding.
+    pub(crate) fn shutdown(&mut self) {
+        self.generic.shutdown();
+        self.target = DrawTarget::Window;
+    }
+
+    /// Final native owners delete directly. Propagate terminal selection
+    /// failures even when logical reclamation issued no new GL operations.
     pub(crate) fn drain_released(&mut self) -> Result<bool, String> {
-        let released = self.generic.drain();
-        if released {
-            // Destructors cannot return the provider's selection failure.
-            self.core.ensure_live()?;
-        }
-        Ok(released)
+        self.core.ensure_live().map(|()| false)
     }
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
@@ -481,10 +427,7 @@ impl GLRenderer {
             // SAFETY: allocation selected the owning context. The local guard
             // releases the new name on every subsequent error.
             raw: unsafe { self.gl.create_framebuffer()? },
-            _image: image.allocation.clone(),
             multisample,
-            _depth: set.depth.as_ref().map(|d| d.image.allocation.clone()),
-            _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.allocation.clone())),
         };
         let restore = bindings::Framebuffer::Draw.save(&self.core)?;
         // SAFETY: All images share this context and dimensions. Attachment
@@ -521,8 +464,7 @@ impl GLRenderer {
             state: Rc::new(OutputState {
                 image,
                 colors: Some(MultiColor { set, reads, depth_read, region_read }),
-                allocation: Some(allocation),
-                retired: self.generic.sender(),
+                allocation,
             }),
         })
     }
@@ -800,6 +742,7 @@ impl RendererBackend for GLRenderer {
             gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
             let status = gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER);
             restore();
+            core.check_error("attach output image").map_err(TextureError::backend)?;
             if status != glow::FRAMEBUFFER_COMPLETE {
                 return Err(TextureError::backend(format!("incomplete output framebuffer: 0x{status:04x}")));
             }
@@ -808,16 +751,12 @@ impl RendererBackend for GLRenderer {
         Ok(Output {
             state: Rc::new(OutputState {
                 colors: None,
-                allocation: Some(FramebufferAllocation {
+                allocation: FramebufferAllocation {
                     core,
                     raw: framebuffer,
-                    _image: image.allocation.clone(),
-                    _colors: Default::default(),
-                    _depth: None,
                     multisample: None,
-                }),
+                },
                 image,
-                retired: self.generic.sender(),
             }),
         })
     }
@@ -861,23 +800,25 @@ impl RendererBackend for GLRenderer {
                 neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
             }
         }
-        // Independent image admission can reclaim idle packets before allocating new native storage.
+        // Observe completed uploads before admitting another image.
         self.generic.maintain().map_err(TextureError::backend)?;
         self.generic.create_image(size, glow::RGBA8, pixels, None, true).map_err(TextureError::backend)
     }
 }
 
 /// Compiles and links a GL program from vertex/fragment shader sources.
-fn create_program(
-    gl: &glow::Context,
-    vertex_shader_source: &str,
-    fragment_shader_source: &str,
-    capture: Option<&feedback::Varyings>,
-) -> Result<Program, io::Error> {
+fn create_program(core: &Core, vertex_shader_source: &str, fragment_shader_source: &str, capture: Option<&feedback::Varyings>) -> Result<Program, io::Error> {
+    let gl = core.dispatch();
+    // SAFETY: creation begins on the selected generation. A guard can
+    // run after another guard or terminal failure, so it selects again.
     unsafe {
         // Program and shader guards cover allocation errors, compile/link errors, and unwinding.
         // Handles leave these guards only after a successful link.
-        let program = ResourceGuard::new(gl.create_program().map_err(io::Error::other)?, |program| gl.delete_program(program));
+        let program = ResourceGuard::new(gl.create_program().map_err(io::Error::other)?, |program| {
+            if core.for_drop() {
+                gl.delete_program(program);
+            }
+        });
 
         let shader_sources = [(glow::VERTEX_SHADER, vertex_shader_source), (glow::FRAGMENT_SHADER, fragment_shader_source)];
 
@@ -885,10 +826,15 @@ fn create_program(
 
         // Compile both stages first so we can bail out with a useful shader log if needed.
         for (shader_type, shader_source) in shader_sources.iter() {
-            let shader = ResourceGuard::new(gl.create_shader(*shader_type).map_err(io::Error::other)?, |shader| gl.delete_shader(shader));
+            let shader = ResourceGuard::new(gl.create_shader(*shader_type).map_err(io::Error::other)?, |shader| {
+                if core.for_drop() {
+                    gl.delete_shader(shader);
+                }
+            });
             gl.shader_source(*shader.get(), shader_source);
             gl.compile_shader(*shader.get());
             if !gl.get_shader_compile_status(*shader.get()) {
+                core.check_error("compile shader").map_err(io::Error::other)?;
                 return Err(io::Error::other(gl.get_shader_info_log(*shader.get())));
             }
             gl.attach_shader(*program.get(), *shader.get());
@@ -901,6 +847,7 @@ fn create_program(
         }
         gl.link_program(*program.get());
         if !gl.get_program_link_status(*program.get()) {
+            core.check_error("link program").map_err(io::Error::other)?;
             return Err(io::Error::other(gl.get_program_info_log(*program.get())));
         }
 
@@ -908,11 +855,13 @@ fn create_program(
             link.verify(gl, *program.get())?;
         }
         for shader in shaders {
+            core.ensure_live().map_err(io::Error::other)?;
             let shader = shader.into_inner();
             gl.detach_shader(*program.get(), shader);
             gl.delete_shader(shader);
         }
 
+        core.check_error("link program").map_err(io::Error::other)?;
         Ok(program.into_inner())
     }
 }

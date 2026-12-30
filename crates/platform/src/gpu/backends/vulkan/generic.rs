@@ -195,6 +195,17 @@ impl ImageShape {
     }
 }
 
+impl crate::gpu::native::physical::Device for Core {
+    fn storage_available(&self) -> Result<(), String> {
+        self.check()
+    }
+}
+impl crate::gpu::native::physical::Image<Core> for Texture {
+    fn belongs_to(&self, core: &Rc<Core>) -> bool {
+        Rc::ptr_eq(&self.native.core, core)
+    }
+}
+
 impl NativeResources for Backend {
     fn render_extent(core: &Self::Core) -> [u32; 2] {
         Self::attachment_limits(core, GpuTextureFormat::Rgba8Unorm).map_or([0; 2], |color| color.extent)
@@ -372,9 +383,6 @@ impl NativeResources for Backend {
     fn transform_feedback(core: &Core) -> bool {
         core.feedback.is_some()
     }
-    fn storage_available(core: &Core) -> Result<(), String> {
-        core.check()
-    }
     fn core<'a>(preparation: &'a Preparation<'_>) -> &'a Rc<Core> {
         &preparation.executor.core
     }
@@ -384,9 +392,6 @@ impl NativeResources for Backend {
         } else {
             preparation.executor.core.check()
         }
-    }
-    fn image_core(image: &Texture) -> &Rc<Core> {
-        &image.native.core
     }
     fn image_format(image: &Texture) -> GpuTextureFormat {
         image.format

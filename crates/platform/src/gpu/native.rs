@@ -62,9 +62,31 @@ impl AttachmentLimits {
     }
 }
 
-/// Statically selected native resource family. No backend type or Rust callback crosses COM.
-/// Implementors keep hardware lifetime in Core, completion/channel state in the existing driver,
-/// and retain only native owners plus opaque receipts in submitted work and retirement packets.
+/// A retained image can be compared with a driver without handing out a
+/// physical context or allowing the holder to make it current.
+pub(crate) mod physical {
+    /// Reject terminal device loss before CPU transfers.
+    pub trait Device {
+        /// On GL this also selects the exact backing context.
+        fn storage_available(&self) -> Result<(), String>;
+    }
+    /// Check the physical owner independently from public metadata.
+    pub trait Image<C> {
+        /// Compare lifetime owners without exposing the image's core.
+        fn belongs_to(&self, core: &std::rc::Rc<C>) -> bool;
+    }
+}
+
+/// Statically selected native resource family. Only the driver executes work.
+///
+/// A retained image must not reopen execution through a generic bound.
+///
+/// ```compile_fail,E0599
+/// use neocogi_platform::gpu::native::NativeResources;
+/// fn select<B: NativeResources>(image: &B::Image) -> Result<(), String> {
+///     B::storage_available(B::image_core(image))
+/// }
+/// ```
 pub trait NativeResources: Sized + 'static {
     /// True when the first vertex supplies flat list attributes. The public
     /// contract uses the last vertex of each ES primitive.
@@ -141,11 +163,11 @@ pub trait NativeResources: Sized + 'static {
     }
 
     /// Hardware/context lifetime only; no renderer, resource map, channel endpoint or submitted work.
-    type Core: 'static;
+    type Core: physical::Device + 'static;
     /// Initialized native vertex/index allocation, independent of its source version.
     type Buffer: 'static;
     /// Shared initialized native image, with no public COM owner or source-version back-reference.
-    type Image: 'static;
+    type Image: physical::Image<Self::Core> + 'static;
     /// Immutable native sampling state and its lifetime/accounting owners.
     type Sampler: 'static;
     /// Linked target-compatible native pipeline; never owns its parent version.
@@ -160,14 +182,10 @@ pub trait NativeResources: Sized + 'static {
     /// Immutable device format selected before foreign compilation; no callback may change it.
     fn shader_target(core: &Self::Core) -> crate::render::shader::ShaderTarget;
 
-    /// Rejects terminal physical-device/context loss before CPU transfers.
-    fn storage_available(core: &Self::Core) -> Result<(), String>;
     /// Actual native core selected by this exclusive preparation transaction.
     fn core<'a>(preparation: &'a Self::Preparation<'_>) -> &'a Rc<Self::Core>;
     /// Checks authoritative native health before either creation or Ready reuse.
     fn check(preparation: &mut Self::Preparation<'_>) -> Result<(), String>;
-    /// The image's actual allocation owner; a caller-supplied token cannot substitute for it.
-    fn image_core(image: &Self::Image) -> &Rc<Self::Core>;
     /// Immutable dimensions of that same admitted native allocation.
     fn image_size(image: &Self::Image) -> Size;
     /// The host must preserve the physical image's canonical byte layout
@@ -226,11 +244,15 @@ impl<T, C: Default> NativeSlot<T, C> {
     /// New slots need no refresh because their first realization reads current bytes.
     pub(crate) fn refresh(&self, update: impl FnOnce(&Rc<T>) -> Result<(), String>) -> Result<(), String> {
         let state = self.state.try_borrow().map_err(|_| "native resource is busy")?;
-        match &*state {
-            State::Unprepared => Ok(()),
-            State::Ready(value, _) if Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 => update(value),
-            State::Ready(..) => Err("native resource still has prepared or submitted owners".into()),
-        }
+        let value = match &*state {
+            State::Unprepared => return Ok(()),
+            State::Ready(value, _) if Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 => value.clone(),
+            State::Ready(..) => return Err("native resource still has prepared or submitted owners".into()),
+        };
+        // The temporary owner excludes another update. Context selection
+        // may call application code and must run outside the slot borrow.
+        drop(state);
+        update(&value)
     }
     /// Backend-owned constructors run outside the cell borrow under exclusive preparation.
     pub(crate) fn realize(&self, create: impl FnOnce() -> Result<Rc<T>, String>) -> Result<Rc<T>, String> {
@@ -239,7 +261,11 @@ impl<T, C: Default> NativeSlot<T, C> {
             State::Unprepared => {}
         }
         let value = create()?;
-        *self.state.try_borrow_mut().map_err(|_| "native resource is busy")? = State::Ready(value.clone(), C::default());
+        let mut state = self.state.try_borrow_mut().map_err(|_| "native resource is busy")?;
+        if !matches!(*state, State::Unprepared) {
+            return Err("native resource changed during creation".into());
+        }
+        *state = State::Ready(value.clone(), C::default());
         Ok(value)
     }
 }
@@ -284,10 +310,10 @@ impl<T> NativeSlot<T, Vec<UniformCopy<T>>> {
         let State::Ready(_, copies) = &mut *state else {
             return Err("missing uniform backing".into());
         };
-        if copies.len() == LIMIT {
-            copies.remove(0);
-        }
+        let previous = (copies.len() == LIMIT).then(|| copies.remove(0));
         copies.push(UniformCopy { key, range, native: native.clone() });
+        drop(state);
+        drop(previous);
         Ok(native)
     }
     /// Prepared draws still retain their copies through native retirement.

@@ -167,16 +167,19 @@ impl<B: NativeResources> Write<'_, B> {
 
     /// Infallible after preflight. No intervening observer can see only
     /// some of the writes to this revision.
-    pub(crate) fn accept(self, images: &crate::gpu::blit::Images<B::Image>, stores: [GpuStore; 4]) {
+    pub(crate) fn accept(self, images: &crate::gpu::blit::Images<B::Image>, stores: [GpuStore; 4]) -> crate::gpu::blit::Images<B::Image> {
+        // The caller can defer final release until the proof is registered.
+        let mut previous: crate::gpu::blit::Images<B::Image> = Default::default();
         for (i, slot) in self.slots.into_iter().enumerate() {
             if let Some((index, slot)) = slot {
                 let image = images[i].as_ref().expect("validated attachment set");
                 let plane = &mut self.contents.planes[index];
                 plane.slots[slot] = Rc::downgrade(image);
-                plane.image = (stores[i] == GpuStore::Store).then(|| image.clone());
+                previous[i] = std::mem::replace(&mut plane.image, (stores[i] == GpuStore::Store).then(|| image.clone()));
             }
         }
         self.contents.key.revision = self.revision;
+        previous
     }
 }
 
@@ -508,19 +511,20 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
     }
     /// An issued failure keeps every private allocation occupied through
     /// retirement without changing the committed revision or readable pixels.
-    pub(crate) fn retain_slots(self, actual: &mut Self) {
-        for ((key, _), head) in self.index.keys.into_iter().zip(self.entries) {
-            let old = &mut actual.entries[actual.index.positions[&key]];
-            for (committed, planned) in old.planes.iter_mut().zip(head.planes) {
-                committed.slots = planned.slots;
+    pub(crate) fn retain_slots(&mut self, actual: &mut Self) {
+        for ((key, _), head) in self.index.keys.iter().zip(&mut self.entries) {
+            let old = &mut actual.entries[actual.index.positions[key]];
+            for (committed, planned) in old.planes.iter_mut().zip(&mut head.planes) {
+                std::mem::swap(&mut committed.slots, &mut planned.slots);
             }
         }
     }
     /// No callbacks, allocations or new lookups of public handles are
     /// permitted here. The batch retains every registered storage identity.
-    pub(crate) fn publish(self, actual: &mut Self) {
-        for ((key, _), head) in self.index.keys.into_iter().zip(self.entries) {
-            actual.entries[actual.index.positions[&key]] = head;
+    /// The caller keeps the displaced heads until the receipt is visible.
+    pub(crate) fn publish(&mut self, actual: &mut Self) {
+        for ((key, _), head) in self.index.keys.iter().zip(&mut self.entries) {
+            std::mem::swap(&mut actual.entries[actual.index.positions[key]], head);
         }
     }
 }
@@ -529,6 +533,50 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
 mod tests {
     use super::*;
     use crate::gpu::testing::{Backend, Core, Image};
+    /// Releasing the first replaced image may permanently lose the context.
+    /// Both heads must already be installed before either callback runs.
+    #[test]
+    fn replacement_defers_both_releases_past_publication() {
+        use crate::gpu::native::physical::Device;
+        let size = Size { width: 2, height: 2 };
+        let core = Core::new();
+        let mut actual = Heads::<Backend>::default();
+        let mut planned = Heads::default();
+        let account = Account::new(RenderBudget::default()).unwrap();
+        let mut charges = Vec::new();
+        let targets = [1, 2].map(|storage| {
+            let id = actual.registration();
+            actual.install(
+                Rc::as_ptr(&id) as usize,
+                Rc::downgrade(&id),
+                Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage, revision: 0 }).unwrap(),
+            );
+            let target = Target {
+                info: color_info(size),
+                colors: [Some(Selection { storage: Attachment(id), plane: 0 }), None, None, None],
+                depth: None,
+            };
+            let plane = target.colors[0].as_ref().unwrap();
+            let mut old = Image::ordinary(core.clone(), size, 1);
+            Rc::get_mut(&mut old).unwrap().lose_on_release = storage == 1;
+            actual.blit_write(plane).unwrap().accept(&[Some(old), None, None, None], [GpuStore::Store; 4]);
+            planned.stage(&actual, &target, &account, &mut charges).unwrap();
+            let new = Image::ordinary(core.clone(), size, 2);
+            planned.blit_write(plane).unwrap().accept(&[Some(new), None, None, None], [GpuStore::Store; 4]);
+            target
+        });
+        planned.publish(&mut actual);
+        assert_eq!(core.destroyed(), 0);
+        core.storage_available().unwrap();
+        drop(planned);
+        assert_eq!(core.destroyed(), 2);
+        assert!(core.storage_available().is_err());
+        for target in targets {
+            let plane = target.colors[0].as_ref().unwrap();
+            assert_eq!(actual.contents(&plane.storage).unwrap().key.revision, 2);
+            assert_eq!(actual.image(plane).unwrap().unwrap().origin(), Some(2));
+        }
+    }
     /// A failed batch with two private writes must still fill the three
     /// physical slots until the first of its private owners retires.
     #[test]
@@ -570,6 +618,8 @@ mod tests {
             retained.push(image);
         }
         planned.retain_slots(&mut actual);
+        // Release private candidates after registering the retained work.
+        drop(planned);
         assert_eq!(actual.contents(&plane.storage).unwrap().key.revision, 1);
         assert!(Rc::ptr_eq(&actual.image(plane).unwrap().unwrap(), &original));
         assert_eq!(actual.blit_write(plane).err(), Some(RENDER_E_BUSY));

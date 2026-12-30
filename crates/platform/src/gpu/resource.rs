@@ -405,7 +405,7 @@ impl<B: NativeResources> TextureRecord<B> {
     /// Packed snapshots own only bytes. Native images also bind a physical core.
     pub(crate) fn compatible(&self, core: &Rc<B::Core>) -> bool {
         match self {
-            Self::Native { image, .. } => Rc::ptr_eq(core, B::image_core(image)),
+            Self::Native { image, .. } => crate::gpu::native::physical::Image::belongs_to(&**image, core),
             Self::Packed(_) => true,
         }
     }

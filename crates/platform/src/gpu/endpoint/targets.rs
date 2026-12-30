@@ -369,6 +369,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             Err(error) => return ComResult::Err(error),
         };
         let mut partial = None;
+        // Dropping either previous owner may select a GL context through
+        // the provider. Hold both until the work table is consistent.
+        let mut previous_planes = None;
+        let mut previous_handle = None;
         let result = (|| {
             self.render.require_idle()?;
             let samples = self.resources.surfaces.get(src)?.target.samples();
@@ -454,18 +458,20 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 }
                 batch::Issue::Submitted(fence) => {
                     if let Some(write) = write {
-                        write.accept(&outputs.items[0].colors, [GpuStore::Store; 4]);
+                        previous_planes = Some(write.accept(&outputs.items[0].colors, [GpuStore::Store; 4]));
                     } else {
-                        destination.completed = handle;
+                        previous_handle = std::mem::replace(&mut destination.completed, handle);
                     }
                     Ok((transfer::SubmissionFence::batch(Some(fence), outputs, batch::ChargedList::empty()), None))
                 }
             }
         })();
-        match (partial, result) {
+        let receipt = match (partial, result) {
             (Some(proof), Err(error)) => ComResult::Ok(self.work.failed(reservation, error, (proof, None))),
             (_, result) => self.work.register(reservation, result).into(),
-        }
+        };
+        drop((previous_planes, previous_handle));
+        receipt
     }
 
     fn read_pixels_result(

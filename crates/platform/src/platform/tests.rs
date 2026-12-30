@@ -155,7 +155,9 @@ fn native_order_ownership_reentry_and_final_release() {
     let mut native = platform.window("COM GPU acceptance", SIZE).unwrap();
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
-    let input_route = (native.sdl().window.clone(), native.sdl().host.clone());
+    // Simulate the SDL clone held by a late physical allocation.
+    let retained = native.sdl().window.clone();
+    let input_route = (retained.clone(), native.sdl().host.clone());
     let window = Rc::new(ComBox::<IPlatformWindowAbi>::new(native));
     assert_no_bootstrap(&window.clipboard().into_result().unwrap().query().unwrap());
     input_delivery(&window, input_route);
@@ -307,6 +309,7 @@ fn native_order_ownership_reentry_and_final_release() {
     device.render_window(info(), stream.as_com_ref()).unwrap();
     let open = device.begin_frame().into_result().unwrap();
     drop((window, platform));
+    assert_ne!(retained.window_flags() & sdl2::sys::SDL_WindowFlags::SDL_WINDOW_HIDDEN as u32, 0);
     assert!(!probe.is_alive());
     assert!(!probe.native_alive());
     assert_eq!(background.size().into_result().unwrap(), Size { width: 1, height: 1 });

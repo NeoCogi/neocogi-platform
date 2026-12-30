@@ -191,9 +191,6 @@ impl CompletionFence {
                     FramebufferAllocation {
                         core: core.clone(),
                         raw: gl.create_framebuffer()?,
-                        _image: image.allocation.clone(),
-                        _colors: Default::default(),
-                        _depth: None,
                         multisample: None,
                     },
                 )),
@@ -266,9 +263,11 @@ impl Fence for CompletionFence {
             let restore = bindings::TransferBuffer::Pack.save(&self.core)?;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
             let result = pixels.copy(bytes);
-            restore();
-            self.core.check_error("read pixel pack buffer")?;
-            result
+            let cleanup = self.core.ensure_live().and_then(|()| {
+                restore();
+                self.core.check_error("read pixel pack buffer")
+            });
+            result.and(cleanup)
         }
     }
     fn wait(&mut self, mut timeout_ns: u64) -> Result<bool, String> {

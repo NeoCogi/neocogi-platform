@@ -159,16 +159,23 @@ impl Buffers {
                 let begun = self.core.check_error("begin transform feedback");
                 if begun.is_ok() {
                     issue();
+                    self.core.ensure_live()?;
                     gl.end_transform_feedback();
                 }
-                gl.end_query(glow::TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
-                begun.and(self.core.check_error("capture vertices"))
+                let cleanup = self.core.ensure_live().and_then(|()| {
+                    gl.end_query(glow::TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+                    self.core.check_error("capture vertices")
+                });
+                begun.and(cleanup)
             })();
-            for i in 0..write.slots.len() {
-                gl.bind_buffer_base(target, i as u32, None);
-            }
-            restore();
-            result.and(self.core.check_error("detach transform feedback buffers"))
+            let cleanup = self.core.ensure_live().and_then(|()| {
+                for i in 0..write.slots.len() {
+                    gl.bind_buffer_base(target, i as u32, None);
+                }
+                restore();
+                self.core.check_error("detach transform feedback buffers")
+            });
+            result.and(cleanup)
         }
     }
     /// WebGL may expose the counters later than the fence. No partial
@@ -177,6 +184,9 @@ impl Buffers {
         if self.batch.writes.is_empty() {
             return Ok(true);
         }
+        // Results can be observed on a later poll after another context
+        // has run. No preceding fence selection is guaranteed here.
+        self.core.current()?;
         let gl = self.core.dispatch();
         for (&query, write) in self.counters.iter().zip(&self.batch.writes) {
             // SAFETY: all draws and queries are covered by the signalled fence.
@@ -202,8 +212,11 @@ impl Buffers {
                 let restore = TransferBuffer::CopyRead.save(&self.core)?;
                 gl.bind_buffer(glow::COPY_READ_BUFFER, Some(buffer));
                 let result = self.copy(bytes);
-                restore();
-                result.and(self.core.check_error("read transform feedback"))?;
+                let cleanup = self.core.ensure_live().and_then(|()| {
+                    restore();
+                    self.core.check_error("read transform feedback")
+                });
+                result.and(cleanup)?;
             }
         }
         Ok(true)
@@ -247,9 +260,15 @@ impl Drop for Buffers {
                     gl.delete_transform_feedback(object);
                 }
                 for query in self.counters.drain(..) {
+                    if self.core.ensure_live().is_err() {
+                        return;
+                    }
                     gl.delete_query(query);
                 }
                 for buffer in self.buffers.drain(..) {
+                    if self.core.ensure_live().is_err() {
+                        return;
+                    }
                     gl.delete_buffer(buffer);
                 }
             }

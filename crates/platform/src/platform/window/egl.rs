@@ -5,6 +5,8 @@ use std::ffi::c_void;
 /// Owner of one dedicated display, context and original draw/read surfaces.
 /// Keep the native library and all four objects live until the last owner
 /// drops. The embedding application controls destruction in its Drop impl.
+/// Keep callbacks independent of this generation's resources. A callback
+/// retaining one of its allocations would keep both alive indefinitely.
 /// See [`super::attach_graphics`] for the required native safety contract.
 pub trait Binding: 'static {
     /// Observe physical draw surface pixels, including zero during suspension.

@@ -74,6 +74,12 @@ the visible window had closed.
   release work and resources under the owning driver and release the
   drawable last. Respect backend retirement requirements. A retained
   extent returns `NC_E_DROPPED` after close. Recreate a lost full window.
+* Platform hides its own SDL window when its owner closes, including
+  failed construction. A surviving native image may retain the physical
+  binding needed to release it safely. It cannot acquire, present, poll
+  input or reopen the renderer. An owned canvas unmounts on close. Its
+  reservation and loss listener survive through the final eligible
+  native deletion. A restored canvas needs a new device.
 * A host can supply its own physical window to `attach_window` and retain
   that physical object after close. Only graphics-only `attach_graphics`
   and `attach_canvas` transfer a device box. Their callers own input and

@@ -1008,10 +1008,8 @@ impl RendererBackend for VulkanRenderer {
         self.ensure_usable().map_err(FrameError::new)?;
         let size = info.dimensions();
         let actual = <Backend as crate::gpu::native::NativeResources>::image_size(&output.state.image);
-        if !Rc::ptr_eq(
-            &self.context.core,
-            <Backend as crate::gpu::native::NativeResources>::image_core(&output.state.image),
-        ) || (size.width, size.height) != (actual.width, actual.height)
+        if !crate::gpu::native::physical::Image::belongs_to(&*output.state.image, &self.context.core)
+            || (size.width, size.height) != (actual.width, actual.height)
         {
             return Err(FrameError::new("invalid Vulkan output or extent"));
         }

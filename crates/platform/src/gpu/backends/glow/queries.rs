@@ -52,9 +52,12 @@ impl QueryPool {
         unsafe { gl.begin_query(glow::ANY_SAMPLES_PASSED, self.names[index as usize]) };
         self.core.check_error("begin occlusion query")?;
         let result = draw();
-        // SAFETY: begin succeeded and the draw cannot switch contexts.
-        unsafe { gl.end_query(glow::ANY_SAMPLES_PASSED) };
-        result.and(self.core.check_error("end occlusion query"))
+        let cleanup = self.core.ensure_live().and_then(|()| {
+            // SAFETY: begin succeeded and the draw cannot switch contexts.
+            unsafe { gl.end_query(glow::ANY_SAMPLES_PASSED) };
+            self.core.check_error("end occlusion query")
+        });
+        result.and(cleanup)
     }
 }
 
@@ -87,6 +90,9 @@ impl Drop for QueryPool {
     fn drop(&mut self) {
         if self.core.for_drop() {
             for &name in &self.names {
+                if self.core.ensure_live().is_err() {
+                    break;
+                }
                 // SAFETY: this generation owns the query. GL retains issued work.
                 unsafe { self.core.dispatch().delete_query(name) };
             }

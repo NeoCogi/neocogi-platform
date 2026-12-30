@@ -274,6 +274,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
     let physical = sdl::create(&video, "external", Size { width: 48, height: 48 }, request).unwrap();
+    let hidden = || physical.window_flags() & sdl2::sys::SDL_WindowFlags::SDL_WINDOW_HIDDEN as u32;
+    let initial = hidden();
     let source = sdl::source(&physical, request).unwrap();
     let state = Rc::<State>::default();
     let host: ComArc<IHostWindowAbi> = ComArc::new(Host {
@@ -312,6 +314,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(attach().unwrap().take_window().into_result().err(), Some(PLATFORM_E_BUSY));
     assert_eq!(state.attempts.get(), 4);
     drop(unused);
+    assert_eq!(hidden(), initial);
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 3);
     let mut result = attach().unwrap();
@@ -534,6 +537,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     window.device().into_result().unwrap().maintain_result().into_result().unwrap();
     assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     drop(window);
+    assert_eq!(hidden(), initial);
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 4);
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));

@@ -1,12 +1,10 @@
 //! A dedicated SDL GLES context is one physical presentation generation.
 //! Its clone of the window pins video independently of the input host.
 use super::*;
-use crate::{
-    gpu::backends::glow::Core,
-    render::{abi::*, backend::abi::*},
-};
+use crate::render::{abi::*, backend::abi::*};
 use neocogi_com_sdk::{ComArc, ComResult, NcCopyFromBufferOffset, NcStatus, com_object};
-use std::rc::Rc;
+#[cfg(test)]
+use {std::rc::Rc, crate::gpu::backends::glow::Core};
 
 #[cfg(test)]
 thread_local! {
@@ -80,6 +78,7 @@ pub(crate) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, String> 
 pub(super) fn reserved(window: &Window, presentation: Presentation) -> Result<ComArc<IDrawableAbi>, crate::gpu::attachment::OpenError> {
     Ok(ComArc::try_new(target(window.clone(), window.gl_create_context()?, presentation))?)
 }
+#[cfg(test)]
 impl Core {
     /// Transfer the SDL lifetime beside dispatch resolved for that context.
     ///
@@ -87,7 +86,7 @@ impl Core {
     /// `gl` must have been loaded for this live context. Transfer the
     /// unique context owner and never destroy or migrate it through raw
     /// handles. Keep resource namespaces exclusive and stay on the owner thread.
-    pub unsafe fn from_sdl(gl: Rc<glow::Context>, window: Window, context: sdl2::video::GLContext) -> Result<Rc<Self>, String> {
+    pub(crate) unsafe fn from_sdl(gl: Rc<glow::Context>, window: Window, context: sdl2::video::GLContext) -> Result<Rc<Self>, String> {
         let presentation = Presentation::reserve(&window).map_err(|s| s.to_string())?;
         let context = ComArc::try_new(target(window, context, presentation)).map_err(|s| s.to_string())?;
         // SAFETY: the caller guarantees dispatch and context correspondence.

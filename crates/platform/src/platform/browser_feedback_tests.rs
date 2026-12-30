@@ -6,6 +6,83 @@ use crate::gpu::{
 };
 use neocogi_com_sdk::{ComBox, NcOutputBuffer, NC_OK};
 
+#[wasm_bindgen(inline_js = r#"
+export function lose_during_begin(canvas, entry, submit) {
+    const gl = canvas.getContext("webgl2");
+    const extension = gl.getExtension("WEBGL_lose_context");
+    if (!extension) throw new Error("missing WebGL context loss extension");
+    const names = [
+        entry, "getError", "endQuery", "endTransformFeedback", "bindBufferBase",
+        "bindVertexArray", "bindBuffer", "bindTransformFeedback", "useProgram",
+        "bindFramebuffer", "deleteQuery", "deleteBuffer", "deleteShader", "deleteProgram",
+        "deleteTexture", "deleteFramebuffer", "deleteVertexArray", "deleteTransformFeedback",
+        "deleteSync", "clientWaitSync", "finish", "flush"
+    ];
+    const original = new Map();
+    let failed = false;
+    let triggered = false;
+    try {
+        for (const name of names) {
+            const call = gl[name];
+            original.set(name, Object.getOwnPropertyDescriptor(gl, name));
+            gl[name] = function(...args) {
+                if (failed) throw new Error("WebGL call after terminal loss " + name);
+                const value = call.apply(this, args);
+                if (name === entry && !triggered) {
+                    triggered = true;
+                    extension.loseContext();
+                }
+                if (name === "getError" && value === gl.CONTEXT_LOST_WEBGL) failed = true;
+                return value;
+            };
+        }
+        submit();
+        if (!triggered || !failed) throw new Error("loss was not observed at " + entry);
+    } finally {
+        for (const [name, descriptor] of original) {
+            if (descriptor) Object.defineProperty(gl, name, descriptor);
+            else delete gl[name];
+        }
+    }
+}
+"#)]
+extern "C" {
+    /// Observe the actual native entry and all subsequent cleanup calls.
+    fn lose_during_begin(canvas: &HtmlCanvasElement, entry: &str, submit: &js_sys::Function);
+}
+
+/// Loss inside begin invalidates the generation before query, binding
+/// and frame cleanup. Drop all owners while the instrumentation is active.
+fn terminal_cleanup(size: Size) {
+    for entry in ["beginQuery", "beginTransformFeedback"] {
+        let mut window = PlatformObject::new().window("terminal cleanup", size).unwrap();
+        let canvas = window.window.clone();
+        let target = {
+            let mut targets = window.device.query_mut::<IRenderTargetsAbi>().unwrap();
+            let color = targets.create_attachment(GpuAttachmentDesc::color(size)).into_result().unwrap();
+            let source = TargetDesc::color(color).source().unwrap();
+            targets.create_target(source.as_com_ref()).into_result().unwrap()
+        };
+        let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks {
+            blocks: vec![record(&mut window.device, &target, true, FULL)],
+        });
+        let mut owner = Some(window);
+        let submit = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || {
+            let mut window = owner.take().unwrap();
+            let work = window
+                .device
+                .query_mut::<IRenderTargetsAbi>()
+                .unwrap()
+                .submit_result(target.as_com_ref(), GpuPassInfo::color(size, 1, 1, [0.; 4]), stream.as_com_ref())
+                .into_result()
+                .unwrap();
+            assert_eq!(work.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+            drop((work, window));
+        });
+        lose_during_begin(&canvas, entry, submit.as_ref().unchecked_ref());
+    }
+}
+
 /// Require both immediate admission and successful asynchronous completion.
 async fn complete(device: &mut ComBox<IRenderDeviceAbi>, work: &ComBox<IGpuSubmissionAbi>) {
     assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
@@ -28,6 +105,7 @@ async fn complete(device: &mut ComBox<IRenderDeviceAbi>, work: &ComBox<IGpuSubmi
 /// position. Verify all bytes, including the paused and clipped draw cases.
 pub(super) async fn run() {
     let size = Size { width: FULL.width, height: FULL.height };
+    terminal_cleanup(size);
     let mut canvas = PlatformObject::new().window("WebGL separate feedback", size).unwrap();
     let device = &mut canvas.device;
     let caps = device.capabilities().into_result().unwrap();

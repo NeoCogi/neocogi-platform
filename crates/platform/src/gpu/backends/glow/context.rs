@@ -63,7 +63,7 @@ pub struct Core {
 /// Physical context availability has a terminal transition; restoration needs a new core/identity.
 enum State {
     /// Owns the physical context and the window/canvas it uses.
-    Live(Physical),
+    Live(Rc<Physical>),
     /// Native context is unavailable; old handles must never be used against another context.
     Failed(String),
 }
@@ -231,7 +231,7 @@ impl Core {
     /// # Safety
     /// Dispatch must target this exact context. The provider must retain
     /// the context and its surfaces on this thread until final release.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) unsafe fn from_context(gl: Rc<glow::Context>, context: ComArc<IGlesContextAbi>) -> Result<Rc<Self>, String> {
         select(&context).map_err(|e| crate::render::abi::RenderError::from(e).message)?;
         Self::from_current(gl, context).map_err(|e| crate::render::abi::RenderError::from(e).message)
@@ -271,7 +271,7 @@ impl Core {
             multisample: super::multisample::Limits::probe(&gl),
             texture_limits: Self::texture_limits(&gl),
             gl,
-            state: RefCell::new(State::Live(Physical { context })),
+            state: RefCell::new(State::Live(Rc::new(Physical { context }))),
         }))
     }
 
@@ -315,6 +315,7 @@ impl Core {
             ("glWaitSync", std::ptr::null()),
             ("glDeleteSync", std::ptr::null()),
             ("glFlush", std::ptr::null()),
+            ("glFinish", std::ptr::null()),
             ("glGetError", std::ptr::null()),
             ("glGetString", std::ptr::null()),
             ("glGetStringi", std::ptr::null()),
@@ -433,12 +434,11 @@ impl Core {
         Ok((Self::from_current(Rc::new(gl), context)?, max_side))
     }
 
-    /// Copy out the owner before a foreign call. Even terminal failure
-    /// must release the physical generation outside the state borrow.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn context(&self) -> Result<ComArc<IGlesContextAbi>, String> {
+    /// Only clone an Rc while borrowing state. COM AddRef, final release
+    /// and browser calls must all run outside this borrow.
+    fn physical(&self) -> Result<Rc<Physical>, String> {
         match &*self.state.borrow() {
-            State::Live(physical) => Ok(physical.context.clone()),
+            State::Live(physical) => Ok(physical.clone()),
             State::Failed(reason) => Err(reason.clone()),
         }
     }
@@ -448,8 +448,9 @@ impl Core {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn present(&self) -> Result<(), String> {
         self.current()?;
-        let context = self.context()?;
-        let result = context
+        let physical = self.physical()?;
+        let result = physical
+            .context
             .swap_result()
             .into_result()
             .map_err(|e| e.to_string())
@@ -506,7 +507,7 @@ impl Core {
             texture_limits: Self::texture_limits(&gl),
             gl,
             etc2: context.get_extension("WEBGL_compressed_texture_etc").ok().flatten().is_some(),
-            state: RefCell::new(State::Live(Physical { context, loss })),
+            state: RefCell::new(State::Live(Rc::new(Physical { context, loss }))),
             _drawable: drawable,
         });
         core.current()?;
@@ -514,7 +515,7 @@ impl Core {
     }
 
     /// Read-only dispatch for trusted native execution; allocation lifetime stays with this Core.
-    pub fn dispatch(&self) -> &Rc<glow::Context> {
+    pub(crate) fn dispatch(&self) -> &Rc<glow::Context> {
         &self.gl
     }
 
@@ -522,10 +523,8 @@ impl Core {
     /// across JS calls. Bindings may have been created outside glow.
     #[cfg(target_arch = "wasm32")]
     pub(super) fn webgl(&self) -> Result<WebGl2RenderingContext, String> {
-        match &*self.state.borrow() {
-            State::Live(physical) => Ok(physical.context.clone()),
-            State::Failed(reason) => Err(reason.clone()),
-        }
+        self.ensure_live()?;
+        Ok(self.physical()?.context.clone())
     }
 
     /// Observes the actual WebGL drawing buffer without depending on the renderer's
@@ -533,49 +532,38 @@ impl Core {
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn drawable_size(&self) -> Result<neocogi_platform::render::abi::Size, String> {
         self.current()?;
-        let State::Live(physical) = &*self.state.borrow() else {
-            unreachable!("current verified a live context")
-        };
-        Ok(neocogi_platform::render::abi::Size {
-            width: physical.context.drawing_buffer_width(),
-            height: physical.context.drawing_buffer_height(),
-        })
+        let physical = self.physical()?;
+        let width = physical.context.drawing_buffer_width();
+        self.ensure_live()?;
+        let height = physical.context.drawing_buffer_height();
+        self.current()?;
+        Ok(neocogi_platform::render::abi::Size { width, height })
     }
 
-    /// Selects/checks the actual owning context before each supported native execution phase.
-    /// A failure permanently tears down this core's context; later Ready handles cannot be reused.
-    pub fn current(&self) -> Result<(), String> {
+    /// Select the exact generation. A nested call can fail it even if
+    /// this outer selection (including outcome release) succeeds.
+    pub(crate) fn current(&self) -> Result<(), String> {
+        let physical = self.physical()?;
         #[cfg(not(target_arch = "wasm32"))]
-        let result = {
-            let result = select(&self.context()?).map_err(|e| crate::render::abi::RenderError::from(e).message);
-            // A nested call may have latched failure even if this selection
-            // completed. Never dispatch on a generation released meanwhile.
-            if let State::Failed(reason) = &*self.state.borrow() {
-                return Err(reason.clone());
-            }
-            result
-        };
+        select(&physical.context).map_err(|e| self.lose(crate::render::abi::RenderError::from(e).message))?;
         #[cfg(target_arch = "wasm32")]
-        let result = {
-            let state = self.state.borrow();
-            match &*state {
-                State::Failed(reason) => return Err(reason.clone()),
-                State::Live(physical) => {
-                    if physical.loss.observed.get() || physical.context.is_context_lost() {
-                        Err(WEBGL_LOSS_REASON.into())
-                    } else {
-                        Ok(())
-                    }
-                }
-            }
-        };
-        result.map_err(|reason| self.lose(reason))
+        if physical.loss.observed.get() || physical.context.is_context_lost() {
+            return Err(self.lose(WEBGL_LOSS_REASON.into()));
+        }
+        self.ensure_live()
     }
 
-    /// Report terminal loss without a new call into the context provider.
+    /// Report terminal loss without calling the context provider. A
+    /// browser can restore its own context while this core remains failed.
     pub(super) fn ensure_live(&self) -> Result<(), String> {
-        match &*self.state.borrow() {
+        let state = self.state.borrow();
+        match &*state {
             State::Failed(reason) => Err(reason.clone()),
+            #[cfg(target_arch = "wasm32")]
+            State::Live(physical) if physical.loss.observed.get() => {
+                drop(state);
+                Err(self.lose(WEBGL_LOSS_REASON.into()))
+            }
             State::Live(_) => Ok(()),
         }
     }
@@ -586,7 +574,7 @@ impl Core {
         // SAFETY: Only the owner of this context's active execution phase calls this method.
         let error = unsafe { self.gl.get_error() };
         match error {
-            glow::NO_ERROR => Ok(()),
+            glow::NO_ERROR => self.ensure_live(),
             CONTEXT_LOST => Err(self.lose(format!("{operation} failed with context loss (0x{error:04x})"))),
             _ => Err(format!("{operation} failed with error 0x{error:04x}")),
         }

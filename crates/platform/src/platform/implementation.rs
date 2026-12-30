@@ -210,9 +210,13 @@ struct WindowObject {
     /// The device and the input listener observe the same WebGL generation.
     #[cfg(target_arch = "wasm32")]
     extent: ComArc<IRenderExtentAbi>,
+    /// Only a Platform-created SDL window is hidden at logical close.
+    /// Its physical lifetime can extend past this owner for late GL deletion.
+    #[cfg(not(target_arch = "wasm32"))]
+    _created: Option<native::CreatedWindow>,
     /// The only execution owner. Sibling interfaces are short reborrows.
     device: neocogi_com_sdk::ComBox<IRenderDeviceAbi>,
-    /// Unmount after the renderer has torn down its context.
+    /// Unmount after the device shuts down. Native images can still pin the reservation.
     #[cfg(target_arch = "wasm32")]
     window: browser::MountedCanvas,
     /// Observe exact backend retention without extending the lifetime.

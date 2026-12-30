@@ -379,7 +379,7 @@ impl Driver<Backend> for Renderer {
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.initialize_linear(buffer)
     }
-    #[cfg(feature = "wgpu")]
+    #[cfg(not(feature = "vulkan"))]
     fn shutdown(&mut self) {
         Renderer::shutdown(self);
     }
@@ -624,6 +624,7 @@ impl Renderer {
             {
                 use glow::HasContext;
                 last_pixels.resize(frame_info.dimensions().width as usize * frame_info.dimensions().height as usize * 4, 0);
+                self.make_current().map_err(FrameError::new)?;
                 let gl = self.core_ref().dispatch();
                 let pack = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
                 // SAFETY: the test owns this current native context. Isolate
@@ -710,6 +711,7 @@ impl NativeDevice {
                 target.execute_block(block);
             }
             target.finish().unwrap();
+            self.driver.select().map_err(|_| RENDER_E_BACKEND)?;
             // SAFETY: Finish completes commands from this test's current context.
             unsafe {
                 self.driver.core_ref().dispatch().finish();

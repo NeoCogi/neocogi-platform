@@ -65,6 +65,9 @@ impl Drop for Raster {
             unsafe {
                 gl.delete_framebuffer(self.raw);
                 for name in self.planes.iter().flatten() {
+                    if self.core.ensure_live().is_err() {
+                        break;
+                    }
                     gl.delete_renderbuffer(*name);
                 }
             }
@@ -125,9 +128,10 @@ impl Raster {
 /// A GLES blit broadcasts to all enabled draw buffers. Select one source
 /// and its corresponding destination at a time, including sparse locations.
 pub(super) fn resolve(output: &OutputState) -> Result<(), String> {
-    let Some(allocation) = &output.allocation else { return Ok(()) };
+    let allocation = &output.allocation;
     let Some(raster) = &allocation.multisample else { return Ok(()) };
     let core = &allocation.core;
+    core.current()?;
     let gl = core.dispatch();
     let size = output.image.size;
     let read = bindings::Framebuffer::Read.save(core)?;

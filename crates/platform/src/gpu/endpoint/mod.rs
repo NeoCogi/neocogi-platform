@@ -222,13 +222,13 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
 impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
     fn drop(&mut self) {
         self.extent_source.take();
-        // GL needs the owning context while releasing native allocations.
-        // Loss paths remain responsible for abandoning invalid native handles.
+        // Retain all resources and standalone proofs through final synchronization.
         self.driver.shutdown();
         self.render = RenderState::new();
         self.resources = ResourceManager::new();
         self.staging.take();
         self.export.take();
+        #[cfg(feature = "vulkan")]
         let _ = self.driver.retire();
     }
 }
@@ -278,7 +278,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// The selected driver owns every table. Preserve physical failures across callbacks.
     fn check_storage(&self) -> Result<(), RenderError> {
-        B::storage_available(self.driver.core_ref()).map_err(failure)
+        crate::gpu::native::physical::Device::storage_available(&**self.driver.core_ref()).map_err(failure)
     }
 
     /// A resource callback can abandon a recording even on failure. Release
@@ -290,7 +290,15 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // A stream may release the last reader of a fixed-capacity slot,
         // including during selection. Reclaim it before a write chooses a slot.
         self.resources.blocks.collect();
-        result
+        // A last native owner may have run another provider callback
+        // during collection. Observe loss and reclaim earlier registrations.
+        result?;
+        if self.resources.has_dropped_resources() {
+            return Self::reclaim(&mut self.resources, &mut self.driver);
+        }
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        self.driver.drain_released().map_err(failure)?;
+        Ok(())
     }
 
     /// Mutable browser synchronization is a device operation, separate from observation.

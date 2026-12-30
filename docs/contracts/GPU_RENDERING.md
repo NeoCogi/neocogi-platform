@@ -2652,7 +2652,7 @@ never permits releasing potentially queued storage or reusing that executor.
 Each GL/WebGL frame owns one private vertex array, including clear-only frames.
 Draws share it until finish, abandonment or the next maintenance after a forgotten
 frame. Uploads use the neutral array and unbind their targets. Before polling
-fences and draining retirements, each executor deletes its array while its draws
+fences and releasing completed owners, each executor deletes its array while its draws
 still own all referenced buffers. A timeout retains the work and charges but
 allows a new frame. Native tests can isolate separate executors on a shared test core.
 
@@ -2698,7 +2698,21 @@ drops those handles directly. Shutdown stops submission and services
 outstanding work before releasing device state. A later resource drop
 cannot submit commands or present.
 
-On GL and Vulkan a last native backing owner transfers a sender-free owned packet through mpsc to
+GLES and WebGL allocations also release directly. A last release may
+call the context provider. Select the owning context after any callback
+or release before issuing more native commands. Observe and delete all
+signalled syncs before releasing their resources. A selection failure
+latches loss for that generation. Stop dispatch and never delete those
+objects on another context, including a restored canvas. At shutdown
+native GLES finishes outstanding work while its owners remain alive.
+WebGL leaves completion to the browser and never calls finish on close.
+
+A batch installs all replacement images and its proof before dropping
+any displaced owner. Failed work can reserve physical slots without
+publishing new contents. Loss during final release affects subsequent
+operations. It cannot revoke a committed result or request replay.
+
+On Vulkan a last native backing owner transfers a sender-free owned packet through mpsc to
 the existing driver. Packets contain native handles, narrow physical lifetime and
 opaque reservations without a driver, source version or sender.
 The physical core retains no device or submitted work. Completion retains the actual

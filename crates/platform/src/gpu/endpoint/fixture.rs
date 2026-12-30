@@ -144,13 +144,13 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         Err("CPU fixture".into())
     }
     fn prepare_buffer(&mut self, state: &mut IssueState, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
-        B::storage_available(&self.core)?;
+        crate::gpu::native::physical::Device::storage_available(&*self.core)?;
         state.begin();
         Ok(())
     }
     fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), String> {
         if texture.desc.update == GpuTextureUpdate::Device {
-            B::storage_available(&self.core)?;
+            crate::gpu::native::physical::Device::storage_available(&*self.core)?;
             state.begin();
             return Ok(());
         }
@@ -458,7 +458,7 @@ impl<B: NativeResources> TestDevice<B> {
     #[cfg(test)]
     pub(crate) fn import_native(&mut self, image: Rc<B::Image>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         let device = self.local()?;
-        if !Rc::ptr_eq(&device.driver.core, B::image_core(&image)) {
+        if !crate::gpu::native::physical::Image::belongs_to(&*image, &device.driver.core) {
             return Err(RENDER_E_OWNER);
         }
         let image = device.resources.register_texture(device.identity.clone(), image)?;

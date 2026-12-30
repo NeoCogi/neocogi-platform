@@ -295,6 +295,16 @@ fn x11_display_name(window: &sdl2::video::Window) -> Result<String, NcStatus> {
     }
 }
 
+/// Installed immediately after creation so all failed setup paths also
+/// hide this window. Caller-owned attachments never receive this guard.
+pub(super) struct CreatedWindow(sdl2::video::Window);
+
+impl Drop for CreatedWindow {
+    fn drop(&mut self) {
+        self.0.hide();
+    }
+}
+
 impl PlatformObject {
     /// Constructs the concrete native owner used by COM activation and native lifetime acceptance tests.
     #[cfg(any(test, all(feature = "test-support", target_arch = "wasm32")))]
@@ -317,6 +327,7 @@ impl PlatformObject {
         #[cfg(test)]
         WindowAllocation::NativeWindow.check()?;
         let window = window::sdl::create(&host.video, title, size, profile.drawable).map_err(failure)?;
+        let created = CreatedWindow(window.clone());
         let source = window::sdl::source(&window, profile.drawable)?;
         #[cfg(test)]
         let observed = Observed {
@@ -333,9 +344,12 @@ impl PlatformObject {
         WindowAllocation::Device.check()?;
         // SAFETY: the private SDL adapter owns this exact window and route.
         let public = unsafe { window::assemble(&services, owner, budget) }?;
-        #[cfg(test)]
-        let public = WindowObject { observed: Some(observed), ..public };
-        Ok(public)
+        Ok(WindowObject {
+            _created: Some(created),
+            #[cfg(test)]
+            observed: Some(observed),
+            ..public
+        })
     }
 }
 

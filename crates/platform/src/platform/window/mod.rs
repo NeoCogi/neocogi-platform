@@ -48,6 +48,8 @@ pub fn requirements(root: &PlatformObject) -> Result<DrawableRequest, NcStatus> 
 /// release must leave the selected context current. Never destroy, migrate
 /// or independently use these objects while attached. After terminal loss
 /// use a fresh generation. Keep input and render authority out of the drawable.
+/// A provider and its callbacks must never retain allocations belonging to
+/// this same generation, which would prevent its final release.
 pub unsafe fn attach_graphics(
     root: &PlatformObject,
     source: ComRef<'_, IDrawableSourceAbi>,
@@ -135,6 +137,7 @@ pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWi
     Ok(WindowObject {
         device: opened.device,
         _registration: registration,
+        _created: None,
         extent,
         owner: host,
         #[cfg(test)]

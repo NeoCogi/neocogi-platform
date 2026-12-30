@@ -211,6 +211,17 @@ fn view_dimension(dimension: GpuTextureDimension) -> wgpu::TextureViewDimension 
     }
 }
 
+impl crate::gpu::native::physical::Device for Core {
+    fn storage_available(&self) -> Result<(), String> {
+        self.check()
+    }
+}
+impl crate::gpu::native::physical::Image<Core> for Image {
+    fn belongs_to(&self, core: &Rc<Core>) -> bool {
+        Rc::ptr_eq(&self.core, core)
+    }
+}
+
 impl NativeResources for Backend {
     fn color_targets(core: &Self::Core) -> u32 {
         let limits = core.device.limits();
@@ -327,17 +338,11 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = PipelineKey;
     type Preparation<'a> = Preparation<'a>;
-    fn storage_available(core: &Core) -> Result<(), String> {
-        core.check()
-    }
     fn core<'a>(preparation: &'a Preparation<'_>) -> &'a Rc<Core> {
         &preparation.executor.core
     }
     fn check(preparation: &mut Preparation<'_>) -> Result<(), String> {
         preparation.executor.core.check()
-    }
-    fn image_core(image: &Image) -> &Rc<Core> {
-        &image.core
     }
     fn image_format(image: &Image) -> GpuTextureFormat {
         image.format

@@ -4,6 +4,16 @@ use super::Core;
 #[cfg(not(target_arch = "wasm32"))]
 use glow::HasContext;
 
+/// Restoring a name from an old generation after loss would modify the
+/// wrong context. The caller already selects after any foreign callbacks.
+fn only_live<'a>(core: &'a Core, restore: impl FnOnce() + 'a) -> impl FnOnce() + 'a {
+    move || {
+        if core.ensure_live().is_ok() {
+            restore();
+        }
+    }
+}
+
 /// The selected binding point and its distinct query token.
 #[derive(Clone, Copy)]
 pub(super) enum Framebuffer {
@@ -31,14 +41,14 @@ impl Framebuffer {
             // SAFETY: the same generation stays current and owns this name.
             let value = unsafe { gl.get_parameter_framebuffer(name) };
             core.check_error("save framebuffer binding")?;
-            Ok(move || unsafe { gl.bind_framebuffer(target, value) })
+            Ok(only_live(core, move || unsafe { gl.bind_framebuffer(target, value) }))
         }
         #[cfg(target_arch = "wasm32")]
         {
             let gl = core.webgl()?;
             let value = binding::<web_sys::WebGlFramebuffer>(&gl, name)?;
             core.check_error("save framebuffer binding")?;
-            Ok(move || gl.bind_framebuffer(target, value.as_ref()))
+            Ok(only_live(core, move || gl.bind_framebuffer(target, value.as_ref())))
         }
     }
 }
@@ -70,14 +80,14 @@ impl TransferBuffer {
             // SAFETY: the caller keeps this generation current through restoration.
             let value = unsafe { gl.get_parameter_buffer(name) };
             core.check_error("save transfer buffer binding")?;
-            Ok(move || unsafe { gl.bind_buffer(target, value) })
+            Ok(only_live(core, move || unsafe { gl.bind_buffer(target, value) }))
         }
         #[cfg(target_arch = "wasm32")]
         {
             let gl = core.webgl()?;
             let value = binding::<web_sys::WebGlBuffer>(&gl, name)?;
             core.check_error("save transfer buffer binding")?;
-            Ok(move || gl.bind_buffer(target, value.as_ref()))
+            Ok(only_live(core, move || gl.bind_buffer(target, value.as_ref())))
         }
     }
 }
@@ -91,23 +101,23 @@ pub(super) fn save_feedback(core: &Core) -> Result<impl FnOnce() + '_, String> {
         // SAFETY: the same generation stays current through restoration.
         let object = unsafe { gl.get_parameter_transform_feedback(glow::TRANSFORM_FEEDBACK_BINDING) };
         core.check_error("save transform feedback object")?;
-        Ok(move || {
+        Ok(only_live(core, move || {
             // SAFETY: the original object belongs to the current context.
             unsafe {
                 gl.bind_transform_feedback(glow::TRANSFORM_FEEDBACK, object);
             }
             buffer();
-        })
+        }))
     }
     #[cfg(target_arch = "wasm32")]
     {
         let gl = core.webgl()?;
         let object = binding::<web_sys::WebGlTransformFeedback>(&gl, glow::TRANSFORM_FEEDBACK_BINDING)?;
         core.check_error("save transform feedback object")?;
-        Ok(move || {
+        Ok(only_live(core, move || {
             gl.bind_transform_feedback(glow::TRANSFORM_FEEDBACK, object.as_ref());
             buffer();
-        })
+        }))
     }
 }
 
@@ -132,13 +142,13 @@ pub(super) fn save_renderbuffer(core: &Core) -> Result<impl FnOnce() + '_, Strin
         // SAFETY: The same context stays current throughout allocation.
         let value = unsafe { gl.get_parameter_renderbuffer(glow::RENDERBUFFER_BINDING) };
         core.check_error("save renderbuffer binding")?;
-        Ok(move || unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, value) })
+        Ok(only_live(core, move || unsafe { gl.bind_renderbuffer(glow::RENDERBUFFER, value) }))
     }
     #[cfg(target_arch = "wasm32")]
     {
         let gl = core.webgl()?;
         let value = binding::<web_sys::WebGlRenderbuffer>(&gl, glow::RENDERBUFFER_BINDING)?;
         core.check_error("save renderbuffer binding")?;
-        Ok(move || gl.bind_renderbuffer(glow::RENDERBUFFER, value.as_ref()))
+        Ok(only_live(core, move || gl.bind_renderbuffer(glow::RENDERBUFFER, value.as_ref())))
     }
 }

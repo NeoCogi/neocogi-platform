@@ -287,6 +287,9 @@ impl Drop for Storage {
 }
 /// Immutable native image stand-in; dimensions and core come from this actual allocation.
 pub struct Image {
+    /// Simulate terminal selection failure while releasing a displaced image.
+    #[cfg(test)]
+    pub(crate) lose_on_release: bool,
     /// Native lifetime only, never a logical factory or a public image COM owner.
     core: Rc<Core>,
     /// Admitted immutable logical image dimensions.
@@ -304,6 +307,8 @@ impl Image {
             core,
             size,
             origin: Some(origin),
+            #[cfg(test)]
+            lose_on_release: false,
             _receipt: None,
         })
     }
@@ -314,6 +319,10 @@ impl Image {
 }
 impl Drop for Image {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.lose_on_release {
+            self.core.lose();
+        }
         self.core.destroyed.set(self.core.destroyed.get() + 1);
     }
 }
@@ -329,6 +338,21 @@ impl Drop for Pipeline {
         self.core.destroyed.set(self.core.destroyed.get() + 1);
     }
 }
+impl crate::gpu::native::physical::Device for Core {
+    fn storage_available(&self) -> Result<(), String> {
+        if self.available.get() {
+            Ok(())
+        } else {
+            Err("virtual graphics core is unavailable".into())
+        }
+    }
+}
+impl crate::gpu::native::physical::Image<Core> for Image {
+    fn belongs_to(&self, core: &Rc<Core>) -> bool {
+        Rc::ptr_eq(&self.core, core)
+    }
+}
+
 impl NativeResources for Backend {
     fn shader_target(core: &Core) -> crate::render::shader::ShaderTarget {
         core.target
@@ -340,13 +364,6 @@ impl NativeResources for Backend {
     type Pipeline = Pipeline;
     type PipelineKey = u8;
     type Preparation<'a> = Preparation<'a>;
-    fn storage_available(core: &Core) -> Result<(), String> {
-        if core.available.get() {
-            Ok(())
-        } else {
-            Err("virtual graphics core is unavailable".into())
-        }
-    }
     fn core<'a>(preparation: &'a Preparation<'_>) -> &'a Rc<Core> {
         preparation.core
     }
@@ -356,9 +373,6 @@ impl NativeResources for Backend {
         } else {
             Err("virtual native device is lost".into())
         }
-    }
-    fn image_core(image: &Image) -> &Rc<Core> {
-        &image.core
     }
     fn image_size(image: &Image) -> Size {
         image.size
@@ -404,6 +418,8 @@ impl NativeResources for Backend {
             core: preparation.core.clone(),
             size: source.desc().size(),
             origin: None,
+            #[cfg(test)]
+            lose_on_release: false,
             _receipt: Some(source.receipt()),
         }))
     }
