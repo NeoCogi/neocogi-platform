@@ -187,3 +187,43 @@ fn creation_submits_only_for_actual_immutable_indices() {
     assert_eq!(local(&mut fixture).creation_probe().submissions, 68);
     assert_eq!(local(&mut fixture).creation_probe().waits, 67);
 }
+
+/// The high-level host image path uses the same padded staging ceiling as
+/// shader textures even though it has no permanent linear buffer allocation.
+#[cfg(feature = "test-support")]
+#[test]
+#[ignore = "requires a native wgpu window"]
+fn ordinary_image_pitch_shares_the_pending_linear_budget() {
+    use crate::render::source::Bytes;
+    let _session = native_session();
+    let size = Size { width: 1, height: 2 };
+    for (size, limit, required) in [
+        (Size { width: 1, height: 1 }, 255, 256),
+        (Size { width: 1, height: 1 }, 256, 256),
+        (size, 511, 512),
+        (size, 512, 512),
+    ] {
+        let bytes = Bytes::source(vec![255; 4 * size.height as usize]);
+        let mut fixture = window_with_budget(RenderBudget {
+            linear_backing_bytes: limit,
+            ..Default::default()
+        });
+        let account = local(&mut fixture).creation_account();
+        let gpu = &mut fixture.window.device;
+        let (empty, calls) = crate::gpu::testing::count_submissions(|| gpu.create_image(size, ComOption::None));
+        drop(empty.unwrap());
+        assert_eq!(calls, 0);
+        let mut create = || crate::gpu::testing::count_submissions(|| gpu.create_image(size, ComOption::Some(bytes.as_com_ref())));
+        let held = account.backing(0, 1).unwrap();
+        let (failed, calls) = create();
+        assert_eq!((failed.unwrap_err().status, calls), (NC_E_OUT_OF_RANGE, 0));
+        drop(held);
+        let (attempt, calls) = create();
+        if limit == required {
+            drop(attempt.unwrap());
+            assert_eq!(calls, 1);
+        } else {
+            assert_eq!((attempt.unwrap_err().status, calls), (NC_E_OUT_OF_RANGE, 0));
+        }
+    }
+}

@@ -424,7 +424,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     Ok(())
                 })?;
                 let fence = issue(failed, &mut self.driver, |d, state| {
-                    d.prepare_buffer(state, &candidate).map_err(failure)?;
+                    d.prepare_buffer(state, &candidate)?;
                     d.fence(state).map_err(failure)
                 });
                 if fence.is_ok() {
@@ -540,7 +540,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let target = self.resources.buffer_mut(handle)?;
                         let (slot, candidate) = target.copy_candidate(count, write)?;
                         let proof = issue(failed, &mut self.driver, |d, state| {
-                            d.prepare_buffer(state, &candidate).map_err(failure)?;
+                            d.prepare_buffer(state, &candidate)?;
                             fence(d, state)
                         });
                         if proof.is_ok() {
@@ -553,7 +553,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let target = self.resources.gpu_textures.get_mut(handle)?;
                         let (slot, candidate) = target.copy_candidate(write)?;
                         let proof = issue(failed, &mut self.driver, |d, state| {
-                            d.prepare_image(state, candidate.clone()).map_err(failure)?;
+                            d.prepare_image(state, candidate.clone())?;
                             fence(d, state)
                         });
                         if proof.is_ok() {

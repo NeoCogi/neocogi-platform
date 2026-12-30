@@ -300,17 +300,6 @@ fn presentation_bgra(format: vk::Format) -> Option<bool> {
     }
 }
 
-/// A private allocation reserved before acquisition. After issue the
-/// frame fence and public receipt each retain their own reference.
-pub(crate) struct Capture<'a> {
-    /// Host-visible copy destination, never reused for a later frame.
-    pixels: Rc<generic::readback::Readback>,
-    /// Independent queue proof reserved before any native issue.
-    fence: completion::ReservedFence,
-    /// The result stays private until presentation and retirement succeed.
-    output: &'a mut Option<CompletionFence>,
-}
-
 /// The same format table controls admission and public presentation metadata.
 fn presentation_color(format: vk::Format) -> Option<crate::gpu::abi::GpuTargetFormat> {
     use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F};
@@ -456,18 +445,6 @@ impl VulkanRenderer {
         )
     }
 
-    /// Allocate staging against the selected generation before image acquisition.
-    pub(crate) fn prepare_capture<'a>(&mut self, out: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>> {
-        let bgra = presentation_bgra(self.context.swapchain_format).ok_or("unsupported presentation capture")?;
-        let read = if bgra { out.read.blue_first() } else { out.read };
-        let pixels = Rc::new(generic::readback::Readback::new(&self.context.core, read)?);
-        Ok(Capture {
-            pixels,
-            fence: completion::ReservedFence::new(&mut self.generic)?,
-            output: &mut out.fence,
-        })
-    }
-
     /// Returns the current physical WSI extent for Rust callers recording a frame.
     pub fn drawable_size(&self) -> Result<Size> {
         self.context.surface.size()
@@ -489,12 +466,6 @@ impl VulkanRenderer {
             self.context.recreate_selected(caps, extent).map_err(FrameError::new)?;
         }
         Ok(())
-    }
-
-    /// Opens a frame against the generation selected after the final foreign callback.
-    /// The synchronous COM path runs only native preparation and submission from here.
-    pub(crate) fn prepared_window_frame(&mut self, info: FrameInfo) -> std::result::Result<VulkanFrame<'_>, FrameError> {
-        self.window_frame(info, false)
     }
 
     /// The borrowed frame keeps the selected generation fixed until finish or drop.
@@ -694,6 +665,7 @@ impl VulkanRenderer {
             }
             let pixels = capture
                 .map(|out| -> Result<_> {
+                    debug_assert!(out.fence.is_none());
                     // Emulated capture reads the private RGBA image.
                     let bgra = self.context.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
                         && presentation_bgra(self.context.swapchain_format).ok_or("unsupported presentation capture")?;
@@ -780,9 +752,9 @@ impl VulkanRenderer {
     }
 
     /// Submit the queued blocks to the selected Vulkan target.
-    fn finish(&mut self, target: FrameTarget, capture: Option<Capture<'_>>) -> std::result::Result<Option<Rc<Image>>, FrameError> {
+    fn finish(&mut self, target: FrameTarget) -> std::result::Result<Option<Rc<Image>>, FrameError> {
         match target {
-            FrameTarget::Window { reobserve_extent } => self.finish_window(reobserve_extent, capture).map(|_| None),
+            FrameTarget::Window { reobserve_extent } => self.finish_window(reobserve_extent).map(|_| None),
             FrameTarget::Texture(output) => {
                 let result = self.offscreen.as_mut().ok_or("offscreen execution was not initialized")?.render(
                     &self.generic,
@@ -799,7 +771,7 @@ impl VulkanRenderer {
     }
 
     /// Admits prepared blocks, retires prior uses and reserves completion storage before acquiring.
-    fn finish_window(&mut self, reobserve_extent: bool, capture: Option<Capture<'_>>) -> std::result::Result<(), FrameError> {
+    fn finish_window(&mut self, reobserve_extent: bool) -> std::result::Result<(), FrameError> {
         let mut commands = std::mem::take(&mut self.commands);
         let result = (|| {
             self.ensure_usable()?;
@@ -824,7 +796,6 @@ impl VulkanRenderer {
             self.context.wait_for_frame_slot()?;
             self.generic.collect()?;
             let retain = !commands.is_empty();
-            let retain = retain || capture.is_some();
             if retain {
                 self.generic.reserve_submission()?;
             }
@@ -835,19 +806,8 @@ impl VulkanRenderer {
                     depth_stencil: vk::ClearDepthStencilValue { depth: self.clear_depth, stencil: 0 },
                 },
             ];
-            self.context.draw_frame(
-                acquired,
-                clear,
-                &mut commands,
-                &mut self.generic,
-                &mut WindowWork {
-                    capture: capture.as_ref().map(|c| c.pixels.clone()),
-                    ..Default::default()
-                },
-            )?;
-            if let Some(capture) = capture {
-                *capture.output = Some(capture.fence.issue(&mut self.generic, Some(capture.pixels), &mut Default::default(), Ok)?);
-            }
+            self.context
+                .draw_frame(acquired, clear, &mut commands, &mut self.generic, &mut WindowWork::default())?;
             Ok(())
         })();
         // Reuse command storage only if no submission took ownership of it.
@@ -916,16 +876,16 @@ impl VulkanFrame<'_> {
 impl RendererFrame for VulkanFrame<'_> {
     type Image = Rc<Image>;
     fn finish(self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
-        self.finish_frame(None)
+        self.finish_frame()
     }
 }
 impl VulkanFrame<'_> {
     /// Finish native work and return the first retirement failure on success or retry.
     /// Drop remains armed until both steps return, including after the target is consumed.
-    pub(crate) fn finish_frame(mut self, capture: Option<Capture<'_>>) -> std::result::Result<Option<Rc<Image>>, FrameError> {
+    pub(crate) fn finish_frame(mut self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
         let target = self.target.take().expect("an active Vulkan frame owns its explicit target");
         let backend = self.backend.as_deref_mut().expect("an active Vulkan frame owns its backend");
-        let result = backend.finish(target, capture);
+        let result = backend.finish(target);
         backend.commands.clear();
         let retirement = backend.generic.collect().map_err(FrameError::new);
         self.backend = None;

@@ -303,13 +303,19 @@ impl Renderer {
     /// A native resource can fail during creation or after a real write.
     /// Keep one observation through all nested preparation calls. No other
     /// transfer can enter the same renderer while this borrow is active.
-    fn track_upload<T>(&mut self, state: &mut IssueState, operation: impl FnOnce(&mut Self) -> T) -> T {
+    fn track_upload<T>(&mut self, state: &mut IssueState, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, RenderError> {
         *self.upload_state() = IssueState::default();
         let result = operation(self);
         if std::mem::take(self.upload_state()).attempted() {
             state.begin();
         }
-        result
+        result.map_err(|message| {
+            #[cfg(feature = "wgpu")]
+            if let Some(status) = self.take_upload_status() {
+                return RenderError::new(status, message);
+            }
+            failure(message)
+        })
     }
 }
 impl Driver<Backend> for Renderer {
@@ -384,9 +390,17 @@ impl Driver<Backend> for Renderer {
         self.select()?;
         self.maintain().map_err(|error| error.to_string())
     }
-    fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<<Backend as NativeResources>::Image>, String> {
-        self.select()?;
-        self.create_texture(size, pixels).map_err(|e| e.to_string())
+    fn upload_image(&mut self, _account: &Rc<Account>, size: Size, pixels: Option<&[u8]>) -> Result<Rc<<Backend as NativeResources>::Image>, RenderError> {
+        self.select().map_err(failure)?;
+        #[cfg(feature = "wgpu")]
+        {
+            // Ordinary host images have a separate pixel limit, but every
+            // provider-owned upload contributes to the same staging budget.
+            let receipt = crate::gpu::resource::BackingCharge::bytes(Rc::new(_account.bytes(0)?));
+            self.track_upload(&mut IssueState::default(), |renderer| renderer.upload_rgba(size, pixels, receipt))
+        }
+        #[cfg(not(feature = "wgpu"))]
+        self.create_texture(size, pixels).map_err(|e| failure(e.to_string()))
     }
     #[cfg(feature = "wgpu")]
     fn read_linear(
@@ -395,15 +409,14 @@ impl Driver<Backend> for Renderer {
         source: &crate::gpu::resource::BufferVersion<Backend>,
         offset: usize,
     ) -> Result<Option<Self::Fence>, RenderError> {
-        self.track_upload(state, |renderer| renderer.read_linear_page(source, offset))
-            .map_err(failure)?
+        self.track_upload(state, |renderer| renderer.read_linear_page(source, offset))?
             .map(Some)
             .ok_or_else(|| RENDER_E_BUSY.into())
     }
-    fn prepare_buffer(&mut self, state: &mut IssueState, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
+    fn prepare_buffer(&mut self, state: &mut IssueState, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), RenderError> {
         self.track_upload(state, |renderer| renderer.prepare_transfer_buffer(source))
     }
-    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<Backend>>) -> Result<(), String> {
+    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<Backend>>) -> Result<(), RenderError> {
         // The caller already authenticated the texture and selected its context.
         self.track_upload(state, |renderer| renderer.prepare_texture(texture))
     }
@@ -535,55 +548,6 @@ impl Driver<Backend> for Renderer {
                 Ok(fence) => Issue::Submitted(fence),
                 Err(error) => Issue::Failed(failure(error), None),
             }
-        }
-    }
-    fn execute(
-        &mut self,
-        prepared: Prepared,
-        capture: Option<&mut WindowCapture<Self::Fence>>,
-        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
-    ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
-        // Synchronous image registration must succeed before any native upload.
-        let mut prepared = prepared;
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        self.prepare_plan(1, &mut IssueState::default(), |renderer| prepared.compile(renderer, &[]))?;
-        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-        prepared.compile(self, &[])?;
-        let Prepared { frame_info, blocks, target, .. } = prepared;
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        if let Some(output) = target {
-            return self.render_offscreen(frame_info, output, &blocks).map_err(Into::into);
-        }
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        {
-            let copy = capture.map(|out| self.prepare_copy(out, frame_info)).transpose()?;
-            self.draw_window(
-                frame_info,
-                &blocks,
-                copy,
-                #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-                last_pixels,
-            )?;
-            Ok(None)
-        }
-        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-        {
-            #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-            let capture = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
-            let mut frame = match target {
-                #[cfg(feature = "vulkan")]
-                None => self.prepared_window_frame(frame_info),
-                #[cfg(not(feature = "vulkan"))]
-                None => self.frame(frame_info),
-                Some(output) => self.texture_frame(frame_info, output),
-            }?;
-            for block in &blocks {
-                frame.execute_block(block);
-            }
-            // Drop abandons; consuming finish alone submits. Vulkan/WGPU also present inside their finish.
-            #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-            let completed = frame.finish_frame(capture)?;
-            Ok(completed)
         }
     }
 }

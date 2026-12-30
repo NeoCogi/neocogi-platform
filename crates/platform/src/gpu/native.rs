@@ -198,6 +198,17 @@ pub trait NativeResources: Sized + 'static {
         crate::gpu::abi::GpuTextureFormat::Rgba8Unorm
     }
 
+    /// A dropped tentative upload can require a complete retry even without a new CPU edit.
+    #[cfg(feature = "wgpu")]
+    fn buffer_needs_upload(_native: &Rc<Self::Buffer>, _preparation: &mut Self::Preparation<'_>) -> bool {
+        false
+    }
+    /// Includes compressed selections whose native allocation contains a prefix.
+    #[cfg(feature = "wgpu")]
+    fn image_needs_upload(_native: &Self::Image) -> bool {
+        false
+    }
+
     /// Creates/initializes a candidate, retaining actual unpublished owners for any issued uploads.
     fn buffer(source: &BufferVersion<Self>, preparation: &mut Self::Preparation<'_>) -> Result<Rc<Self::Buffer>, String>;
     /// Refreshes the same idle allocation after a published upload. No older
@@ -253,6 +264,15 @@ impl<T, C: Default> NativeSlot<T, C> {
             State::Ready(value, _) if !writing || (Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0) => Ok(Some(value.clone())),
             State::Ready(..) => Err("native resource still has prepared or submitted owners".into()),
         }
+    }
+
+    /// Inspect the native upload state without creating a second owner.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn needs_upload(&self, stale: impl FnOnce(&Rc<T>) -> bool) -> Result<bool, String> {
+        Ok(match &*self.state.try_borrow().map_err(|_| "native resource is busy")? {
+            State::Unprepared => false,
+            State::Ready(native, _) => stale(native),
+        })
     }
 
     /// A completed authoring write refreshes capacity without replacing its handle.

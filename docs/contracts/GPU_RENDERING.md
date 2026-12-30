@@ -578,6 +578,28 @@ reads unmap after the CPU copy or on final release. A failed map discards
 its staging allocation. The next use may allocate a replacement within
 the existing reservation.
 
+Native wgpu reserves the full padded size of every pending texture
+upload against `linear_backing_bytes`. Canonical pixels and any format
+conversion keep their own charges. Copy rows use whole format blocks and
+256-byte alignment. The reservation includes the final row's padding.
+A single transfer can use several staging buffers to respect the device
+limit. They share one queue submission and one aggregate byte limit.
+The provider rejects an impossible layout or budget before acquisition.
+
+On wgpu's GL adapter compressed subimages need an exact byte count.
+The provider also reserves tight CPU bytes for these regions. Only after
+validation and owner registration does it enqueue the tight writes,
+immediately followed by the dependent queue submission. This path
+counts as issued from the first write.
+
+Rendering, including synchronous image rendering, stages uploads during
+preparation. All copies precede their consumers in the same submission.
+An explicit texture preparation outside rendering submits any required
+copy immediately. A ready alias needs no work. If preparation fails after
+unmapping an upload page, maintenance completes its independent remap.
+The next use retries the dirty revision. It can return `RENDER_E_BUSY`
+while that page remains in use. Cancellation issues no queue commands.
+
 ## Ordered buffer transfers
 
 The host queries `IRenderTransfer` and `IRenderCompletion` on the same
@@ -2665,9 +2687,11 @@ bytes for retry. Repeated uses within the plan share one write. Up to 16
 weak cache entries per source can find still-live private ranges across plans.
 This lookup never caps the number of distinct bindings or pins idle storage.
 
-Each prepared occurrence has flat arrays of commands, vertex, sample and
-uniform bindings, and per-stage metadata. All owners release before these
-arrays become idle. The public account can keep at most two empty sets.
+GL and wgpu store prepared commands and their vertex, texture and
+uniform bindings in flat arrays per occurrence. GL includes per-stage
+metadata. wgpu creates each nonempty bind group for its exact resources
+and shares only empty groups on the pipeline. All owners release before
+these arrays become idle. The public account can keep at most two empty sets.
 They yield to pending work on the same account.
 
 GL/WebGL likewise fences preparatory uploads even when no frame is acquired.

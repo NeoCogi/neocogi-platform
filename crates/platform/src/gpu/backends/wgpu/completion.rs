@@ -3,7 +3,7 @@ use crate::gpu::native::IssueState;
 use super::{Core, Image};
 use crate::gpu::readback::PixelRead;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     sync::{Arc, OnceLock},
 };
 
@@ -93,9 +93,15 @@ struct Readback {
     /// Progress remains observable when the public receipt is abandoned.
     map: ReadMap,
 }
+impl Readback {
+    /// Only an unconsumed mapping owns its native buffer.
+    fn buffer(&self) -> &wgpu::Buffer {
+        self.buffer.as_ref().expect("live readback")
+    }
+}
 impl Drop for Readback {
     fn drop(&mut self) {
-        self.map.unmap(self.buffer.as_ref().expect("live map"));
+        self.map.unmap(self.buffer());
         if let Layout::Bytes(_, page) = &self.layout
             && (!self.map.scheduled.get() || self.map.unmapped.get())
         {
@@ -122,11 +128,18 @@ pub(crate) struct CompletionFence {
     pixels: Option<Staging>,
     /// Submission following all earlier commands and buffered queue writes.
     index: wgpu::SubmissionIndex,
+    /// True only after observing both the exact queue index and any map result.
+    complete: bool,
 }
 impl CompletionFence {
     /// Observe the render submission itself, without submitting a marker.
     pub(super) fn submitted(core: Rc<Core>, index: wgpu::SubmissionIndex) -> Self {
-        Self { core, index, pixels: None }
+        Self {
+            core,
+            index,
+            pixels: None,
+            complete: false,
+        }
     }
     /// A failed submit can also consume pending uploads. Invalidate the physical owner.
     fn insert(queue: &wgpu::Queue, core: Rc<Core>, state: &mut IssueState) -> Result<Self, String> {
@@ -138,7 +151,25 @@ impl CompletionFence {
                 Ok(queue.submit([]))
             })
             .inspect_err(|_| core.fail_submission())?;
-        Ok(Self { core, index, pixels: None })
+        Ok(Self::submitted(core, index))
+    }
+
+    /// The test must not keep either the executor record or the buffer alive.
+    #[cfg(test)]
+    pub(super) fn readback_witness(&self) -> impl Fn() -> bool + use<> {
+        let weak = Rc::downgrade(&self.pixels.as_ref().expect("read submission").0);
+        move || weak.upgrade().is_some_and(|slot| slot.borrow().is_some())
+    }
+}
+impl Drop for CompletionFence {
+    fn drop(&mut self) {
+        // A failed result or earlier query can skip the actual pixel copy.
+        // Leave unproven work installed until the executor observes it.
+        if self.complete
+            && let Some(staging) = self.pixels.take()
+        {
+            drop(staging.0.take());
+        }
     }
 }
 
@@ -198,9 +229,12 @@ impl super::WgpuRenderer {
     }
 }
 
-/// The buffer remains unmapped while the command encoder writes to it.
+/// The receipt and executor protect the same mapping generation. Once the
+/// receipt observes completion it may take the payload before the next
+/// maintenance pass, leaving an empty marker for the executor. No callback
+/// borrows the cell. Mapping progress has its own detached flag.
 #[derive(Clone)]
-pub(super) struct Staging(Rc<Readback>);
+pub(super) struct Staging(Rc<RefCell<Option<Readback>>>);
 impl PixelRead {
     /// PixelRead bounds the active row at 64 MiB. Align every native
     /// row, including the last, to match the mapped buffer allocation.
@@ -237,7 +271,9 @@ impl Staging {
 
     /// Place the copy after the render pass and before ownership returns to the surface.
     pub(super) fn record(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
-        let Layout::Pixels(read, stride) = self.0.layout else {
+        let owner = self.0.borrow();
+        let record = owner.as_ref().expect("unissued pixel readback");
+        let Layout::Pixels(read, stride) = record.layout else {
             unreachable!("pixel staging")
         };
         let rect = read.rect;
@@ -250,7 +286,7 @@ impl Staging {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: self.buffer(),
+                buffer: record.buffer(),
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(stride),
@@ -267,42 +303,56 @@ impl Staging {
 
     /// One generation starts unscheduled. Dropping it cannot wait for an unarmed callback.
     fn from_buffer(buffer: wgpu::Buffer, layout: Layout) -> Self {
-        Self(Rc::new(Readback {
+        Self(Rc::new(RefCell::new(Some(Readback {
             layout,
             buffer: Some(buffer),
             map: ReadMap::default(),
-        }))
+        }))))
     }
 
-    /// Borrow the native destination before arming its read map.
-    pub(super) fn buffer(&self) -> &wgpu::Buffer {
-        self.0.buffer.as_ref().expect("live readback")
+    /// A dedicated readback page always receives the entire aligned primary.
+    pub(super) fn record_linear(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer) {
+        let owner = self.0.borrow();
+        let record = owner.as_ref().expect("unissued linear readback");
+        encoder.copy_buffer_to_buffer(source, 0, record.buffer(), 0, source.size());
     }
 
     /// Only the issuing executor can schedule this read.
     pub(super) fn start(&self) {
-        self.0.map.start(self.buffer());
+        let owner = self.0.borrow();
+        let record = owner.as_ref().expect("submitted readback");
+        record.map.start(record.buffer());
     }
 
     /// A separate executor reference protects even abandoned, scheduled uses.
     pub(super) fn pending(&self) -> bool {
-        self.0.map.pending()
+        self.0.borrow().as_ref().is_some_and(|read| read.map.pending())
     }
 
     /// Transfer the receipt's reference to its queue proof.
     pub(super) fn map(self, core: Rc<Core>, index: wgpu::SubmissionIndex) -> CompletionFence {
-        debug_assert!(self.0.map.scheduled.get());
-        CompletionFence { core, index, pixels: Some(self) }
+        debug_assert!(self.0.borrow().as_ref().is_some_and(|read| read.map.scheduled.get()));
+        CompletionFence {
+            core,
+            index,
+            pixels: Some(self),
+            complete: false,
+        }
     }
 }
 impl Fence for CompletionFence {
     fn resolve_pixels(&mut self, bytes: &mut [u8]) -> Result<(), String> {
-        let pixels = self.pixels.as_mut().ok_or("missing pixel transfer")?;
-        if !pixels.0.map.ready()? {
+        if !self.complete {
+            return Err("pixel staging still in use".into());
+        }
+        // Consume once, including on failed mapping, validation or packing.
+        // The local owner unmaps a successful read after the view drops.
+        let pixels = self.pixels.take().and_then(|staging| staging.0.take()).ok_or("missing pixel transfer")?;
+        if !pixels.map.ready()? {
             return Err("missing readback mapping".into());
         }
         let mapped = pixels.buffer().slice(..).get_mapped_range().map_err(|e| e.to_string())?;
-        let result = match pixels.0.layout {
+        let result = match pixels.layout {
             Layout::Pixels(read, stride) => read.pack(&mapped, stride, bytes),
             Layout::Bytes(start, _) => {
                 let end = start.checked_add(bytes.len()).ok_or("readback overflow")?;
@@ -311,11 +361,12 @@ impl Fence for CompletionFence {
             }
         };
         drop(mapped);
-        pixels.0.map.unmap(pixels.buffer());
         result
     }
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         self.core.check()?;
+        // Even after the queue index is proven, later caller waits must
+        // still dispatch mapping callbacks for sibling query pools.
         let result = self.core.device.poll(wgpu::PollType::Wait {
             submission_index: Some(self.index.clone()),
             timeout: Some(Duration::from_nanos(timeout_ns)),
@@ -323,7 +374,10 @@ impl Fence for CompletionFence {
         // Poll dispatches callbacks, including asynchronous device loss.
         self.core.check()?;
         match result {
-            Ok(status) if status.wait_finished() => Ok(!self.pixels.as_ref().is_some_and(Staging::pending)),
+            Ok(status) if status.wait_finished() => {
+                self.complete = !self.pixels.as_ref().is_some_and(Staging::pending);
+                Ok(self.complete)
+            }
             Ok(_) => Ok(false),
             Err(wgpu::PollError::Timeout) => Ok(false),
             Err(error) => Err(error.to_string()),
@@ -357,4 +411,60 @@ fn abandoned_maps_keep_their_own_progress() {
     progress.set(Ok(())).unwrap();
     assert!(later.ready().unwrap() && !later.pending());
     assert!(next.pending());
+}
+
+/// A consumed or failed import read releases staging ahead of maintenance.
+/// An uncertain submission cannot be retired by its callback or an attempted fallback.
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn detached_pixel_readback_only_retires_after_its_own_proof() {
+    use crate::gpu::abi::{Rect, Size};
+    use super::generic::Executor;
+    let instance = wgpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (native, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
+    let core = Core::new(native.clone());
+    let mut executor = Executor::new(core.clone(), queue);
+    let size = Size { width: 2, height: 2 };
+    let source = executor.image(size, wgpu::TextureFormat::Rgba8Unorm, Some(&[97; 16]), None, false).unwrap();
+    let read = PixelRead::window(size, Rect { x: 0, y: 0, width: 2, height: 2 }).unwrap();
+    for length in [16, 15, 0] {
+        let staging = Staging::new(&core, read).unwrap();
+        let witness = Rc::downgrade(&staging.0);
+        let mut encoder = native.create_command_encoder(&Default::default());
+        staging.record(&mut encoder, &source._texture);
+        let command = encoder.finish();
+        executor.reserve_submission().unwrap();
+        executor.hold_read(&staging).unwrap();
+        executor.submit_failure = length == 0;
+        let result = executor.submit(Some(command), Vec::new(), vec![source.clone()], Vec::new());
+        if length != 0 {
+            let mut proof = staging.map(core.clone(), result.unwrap());
+            assert!(proof.wait(5_000_000_000).unwrap());
+            let mut bytes = [0; 16];
+            let status = proof.resolve_pixels(&mut bytes[..length]);
+            if length == bytes.len() {
+                status.unwrap();
+                assert_eq!(bytes, [97; 16]);
+            } else {
+                assert!(status.is_err());
+            }
+            drop(proof);
+            // The executor still owns a marker but no buffer or page.
+            assert!(witness.upgrade().unwrap().borrow().is_none());
+            continue;
+        }
+        assert!(result.is_err());
+        drop(staging);
+        let mut fallback = IssueState::default();
+        assert!(CompletionFence::insert(&executor.queue, core.clone(), &mut fallback).is_err());
+        assert!(!fallback.attempted(), "uncertainty disabled further submission");
+        native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(executor.collect().is_err());
+        assert!(witness.upgrade().unwrap().borrow().is_some());
+        executor.shutdown();
+        assert!(witness.upgrade().is_none());
+    }
+    assert!(pollster::block_on(scope.pop()).is_none());
 }

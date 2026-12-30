@@ -90,7 +90,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
         Ok(None)
     }
     /// Initialize a new destination before accepting its copy.
-    fn prepare_buffer(&mut self, state: &mut IssueState, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
+    fn prepare_buffer(&mut self, state: &mut IssueState, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), RenderError>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
     /// Select the owning context before destruction, including early failure.
@@ -125,9 +125,9 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Reclaim work only when completion is proven.
     fn retire(&mut self) -> Result<(), String>;
     /// Allocate and initialize an immutable native image.
-    fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<B::Image>, String>;
+    fn upload_image(&mut self, account: &Rc<Account>, size: Size, pixels: Option<&[u8]>) -> Result<Rc<B::Image>, RenderError>;
     /// Prepare an imported version without acquiring a target.
-    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), String>;
+    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), RenderError>;
     /// Finish fallible resource preparation before target acquisition.
     /// An explicit Load supplies the exact previous accepted image. All
     /// blits preserve untouched pixels or start with transparent black.
@@ -149,13 +149,6 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
         capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> batch::Issue<Self::Fence>;
-    /// Consume a fully prepared list without borrowing the stream or resource table.
-    fn execute(
-        &mut self,
-        prepared: Self::Prepared,
-        capture: Option<&mut WindowCapture<Self::Fence>>,
-        #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
-    ) -> Result<Option<Rc<B::Image>>, RenderError>;
     /// Check the canvas generation before a backing resize.
     #[cfg(target_arch = "wasm32")]
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
@@ -362,61 +355,43 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
             };
             let prepared = self.driver.prepare(packed()?, batch, None, None)?;
-            if window {
+            drop(submission);
+            // A synchronous call owns its private output from registration
+            // through mandatory cleanup. Both destinations use the same
+            // deferred compiler and native completion ledger as a batch.
+            let mut passes = batch::ChargedList::new(&account, if window { 2 } else { 1 })?;
+            let source = D::prepared_images(&prepared).colors[0].clone();
+            passes.items.push(prepared);
+            let handle = if let Some(install) = export {
+                Some(install(Rc::new(TextureRecord::output(source.ok_or(RENDER_E_BACKEND)?))))
+            } else {
                 drop(export);
-                drop(submission);
-                let mut passes = batch::ChargedList::new(&account, 2)?;
-                #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-                let source = D::prepared_images(&prepared).colors[0].clone();
-                passes.items.push(prepared);
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
                 if let Some(image) = source {
                     self.driver.retire().map_err(failure)?;
                     passes.items.push(self.prepare_presentation(info.size, &image)?);
                 }
-                // Vulkan already chose and validated the swapchain after the
-                // last stream callback in prepare_window, including a private
-                // presentation pass when needed. Acquisition handles later
-                // WSI changes. Other drivers still need this final observation.
                 if !D::VALIDATES_WINDOW_SIZE {
                     check_window_extent(info.size, self.driver.window_size(&self.extent)?, "drawable changed before synchronous issue")?;
                 }
-                // No result queries or public receipt. The native ledger
-                // owns all submitted blocks through completion.
-                return match self.driver.issue_batch(
-                    passes,
-                    &[],
-                    None,
-                    #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
-                    &mut self.last_pixels,
-                ) {
-                    batch::Issue::Submitted(_) => Ok(None),
-                    batch::Issue::Rejected(error) => Err(error),
-                    batch::Issue::Failed(mut error, _) => {
-                        if matches!(error.status, RENDER_E_WINDOW_RETRY | RENDER_E_BUSY) {
-                            error.status = RENDER_E_BACKEND
-                        }
-                        Err(error)
-                    }
-                };
-            }
-            // The output exists, but the deferred blocks have not compiled or
-            // issued. Install its record now and keep the handle private until
-            // execution and mandatory cleanup have both succeeded.
-            drop(submission);
-            let image = D::prepared_images(&prepared).colors[0].clone().ok_or(RENDER_E_BACKEND)?;
-            let install = export.expect("offscreen registration reserved above");
-            let handle = install(Rc::new(TextureRecord::output(image.clone())));
-            let completed = self.driver.execute(
-                prepared,
+                None
+            };
+            match self.driver.issue_batch(
+                passes,
+                &[],
                 None,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
-            )?;
-            if !completed.is_some_and(|value| Rc::ptr_eq(&image, &value)) {
-                return Err(RENDER_E_BACKEND.into());
+            ) {
+                batch::Issue::Submitted(_) => Ok(handle),
+                batch::Issue::Rejected(error) => Err(error),
+                batch::Issue::Failed(mut error, _) => {
+                    if matches!(error.status, RENDER_E_WINDOW_RETRY | RENDER_E_BUSY) {
+                        error.status = RENDER_E_BACKEND;
+                    }
+                    Err(error)
+                }
             }
-            Ok(Some(handle))
         })();
         // Cleanup itself can reject a successful finish. Its discarded handle
         // must no longer retain the provisional image after this call.
@@ -520,7 +495,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
                     Some(bytes)
                 }
             };
-            self.driver.upload_image(size, bytes.as_deref()).map_err(failure)
+            self.driver.upload_image(&self.account, size, bytes.as_deref())
         })();
         let result = self
             .cleanup(result)
@@ -666,7 +641,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             let buffer = self.resources.gpu_textures.get(texture)?;
             let version = buffer.texture()?.clone();
             self.select_resource_storage()?;
-            let result = self.driver.prepare_image(&mut IssueState::default(), version).map_err(failure);
+            let result = self.driver.prepare_image(&mut IssueState::default(), version);
             self.cleanup(result)?;
             Ok(())
         })();

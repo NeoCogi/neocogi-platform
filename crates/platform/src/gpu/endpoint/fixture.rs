@@ -137,21 +137,21 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         }
         Ok(())
     }
-    fn upload_image(&mut self, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, String> {
-        Err("CPU fixture".into())
+    fn upload_image(&mut self, _: &Rc<Account>, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, RenderError> {
+        Err(failure("CPU fixture".into()))
     }
-    fn prepare_buffer(&mut self, state: &mut IssueState, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
-        crate::gpu::native::physical::Device::storage_available(&*self.core)?;
+    fn prepare_buffer(&mut self, state: &mut IssueState, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), RenderError> {
+        crate::gpu::native::physical::Device::storage_available(&*self.core).map_err(failure)?;
         state.begin();
         Ok(())
     }
-    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), String> {
+    fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), RenderError> {
         if texture.desc.update == GpuTextureUpdate::Device {
-            crate::gpu::native::physical::Device::storage_available(&*self.core)?;
+            crate::gpu::native::physical::Device::storage_available(&*self.core).map_err(failure)?;
             state.begin();
             return Ok(());
         }
-        Err("CPU fixture".into())
+        Err(failure("CPU fixture".into()))
     }
     fn prepare(&mut self, _: FrameInfo, _: ValidatedBlocks<'_, B>, _: Option<PassInit<B::Image>>, _: Option<&mut query::Results>) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
@@ -168,14 +168,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     ) -> batch::Issue<Self::Fence> {
         batch::Issue::Rejected(RENDER_E_BACKEND.into())
     }
-    fn execute(
-        &mut self,
-        _: (),
-        _: Option<&mut WindowCapture<Self::Fence>>,
-        #[cfg(feature = "glow")] _: &mut Vec<u8>,
-    ) -> Result<Option<Rc<B::Image>>, RenderError> {
-        Err(RENDER_E_BACKEND.into())
-    }
+
     #[cfg(target_arch = "wasm32")]
     fn synchronize(&self, _: &web_sys::HtmlCanvasElement) -> Result<(), String> {
         Ok(())

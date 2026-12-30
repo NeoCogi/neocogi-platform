@@ -730,6 +730,11 @@ pub struct BackingCharge {
     _receipt: Rc<ByteCharge>,
 }
 impl BackingCharge {
+    /// Dedicated copy staging adds physical capacity without duplicating logical pixels.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn staging(&self, physical: usize) -> Result<ByteCharge, NcStatus> {
+        self._receipt.staging(physical)
+    }
     /// Waiting on a native initialization can only refund a unique receipt.
     #[cfg(feature = "wgpu")]
     pub(crate) fn releasable(&self, account: &Rc<Account>) -> Option<(u64, u64)> {
@@ -980,6 +985,10 @@ impl<B: NativeResources> BufferVersion<B> {
     /// Refreshes idle fixed storage before cloning a prepared native owner.
     pub fn native(&self, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Buffer>, String> {
         check_core::<B>(&self.core, preparation)?;
+        #[cfg(feature = "wgpu")]
+        if self.native.needs_upload(|native| B::buffer_needs_upload(native, preparation))? {
+            self.mark_dirty(0..self.bytes.len());
+        }
         if self.dirty.get().is_some() {
             self.native.refresh(|native| B::update_buffer(self, native, preparation))?;
         }
@@ -1007,6 +1016,10 @@ impl<B: NativeResources> TextureVersion<B> {
     /// Image handles are stable; only an exclusively reused slot can refresh pixels.
     pub fn native(&self, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Image>, String> {
         check_core::<B>(&self.core, preparation)?;
+        #[cfg(feature = "wgpu")]
+        if self.native.needs_upload(|native| B::image_needs_upload(native))? {
+            self.dirty.set(true);
+        }
         if self.dirty.get() {
             self.native.refresh(|native| B::update_image(self, native, preparation))?;
         }

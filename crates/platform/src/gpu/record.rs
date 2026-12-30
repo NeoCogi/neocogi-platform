@@ -52,6 +52,12 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
         self.replay_bytes
     }
 
+    /// Exact initialized column lengths for precharged native lowering.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn binding_counts(&self) -> [usize; 3] {
+        self.bindings.lengths()
+    }
+
     /// Returns None for a clear or an out-of-range index. Binding ranges
     /// always come from the same sealed block as the slices.
     pub fn draw_at(&self, index: usize) -> Option<DrawRef<'_, B>> {

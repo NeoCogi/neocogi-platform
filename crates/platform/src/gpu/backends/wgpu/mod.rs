@@ -44,6 +44,7 @@ pub(crate) use completion::CompletionFence;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
+pub(crate) use generic::NativeRows;
 #[cfg(test)]
 pub(crate) use generic::CreationProbe;
 pub use generic::{Backend, PreparedBlock};
@@ -187,6 +188,8 @@ pub struct Image {
     size: Size,
     /// Only generic allocation storage owns its original reservation. Imports own separate receipts.
     _charge: Option<BackingCharge>,
+    /// Unsubmitted staged content is invalid until a fresh full upload.
+    retry: std::cell::Cell<bool>,
     /// The device outlives this storage, including release after renderer shutdown.
     core: Rc<Core>,
 }
@@ -596,6 +599,15 @@ impl WgpuRenderer {
     pub(crate) fn creation_probe(&mut self) -> &mut CreationProbe {
         &mut self.generic.creation_probe
     }
+    /// The COM endpoint has checked RGBA size and input length. Its account
+    /// covers staging through completion, including ordinary host images.
+    pub(crate) fn upload_rgba(&mut self, size: Size, pixels: Option<&[u8]>, receipt: crate::gpu::resource::BackingCharge) -> Result<Rc<Image>, String> {
+        self.generic.image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, Some(receipt), false)
+    }
+    /// Read once at the public error boundary. Every fresh operation clears it.
+    pub(crate) fn take_upload_status(&mut self) -> Option<neocogi_com_sdk::NcStatus> {
+        self.generic.upload_status.take()
+    }
     /// Exclusively observe native writes during a standalone transfer.
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
         &mut self.generic.upload_state
@@ -744,9 +756,8 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    /// Acquire before any initialization writes. Encode all passes including
-    /// emulated presentation into one graphics command buffer. Retain every
-    /// referenced block and attachment until the queue index has completed.
+    /// Compile and stage all pass inputs before acquisition. Copy commands
+    /// and every render pass then share one ordered queue submission.
     pub(crate) fn render_batch(
         &mut self,
         mut passes: Vec<crate::gpu::endpoint::execute::Prepared>,
@@ -756,7 +767,8 @@ impl WgpuRenderer {
         use crate::gpu::endpoint::batch::Issue;
         let mut attachments = Vec::new();
         let mut blocks = Vec::new();
-        let start = (|| -> Result<_, FrameError> {
+        let start = (|| -> Result<_, crate::gpu::abi::RenderError> {
+            self.generic.begin_batch().map_err(FrameError::new)?;
             let last = passes.last().ok_or_else(|| FrameError::new("empty render batch"))?;
             let size = last.frame_info.dimensions();
             attachments.try_reserve_exact(14 * passes.len()).map_err(|e| FrameError::new(e.to_string()))?;
@@ -767,12 +779,24 @@ impl WgpuRenderer {
                 self.configure_surface(size.width as u32, size.height as u32)?;
             }
             let copy = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
-            let window = if last.target.is_none() { Some(self.acquire_surface_frame()?) } else { None };
-            self.generic.begin_batch().map_err(FrameError::new)?;
+            let window = last.target.is_none();
+            for pass in &mut passes {
+                pass.compile(self, outputs)?;
+            }
+            if copy.is_some() {
+                self.generic.reserve_uploads(1).map_err(FrameError::new)?;
+            }
+            let window = if window { Some(self.acquire_surface_frame()?) } else { None };
             Ok((window, copy))
         })();
         let (mut window, copy) = match start {
-            Err(e) => return Issue::Rejected(e.into()),
+            Err(mut e) => {
+                self.generic.cancel_batch();
+                if let Some(status) = self.take_upload_status() {
+                    e.status = status;
+                }
+                return Issue::Rejected(e);
+            }
             Ok(pair) => pair,
         };
         let core = self.core.clone();
@@ -781,7 +805,6 @@ impl WgpuRenderer {
             let mut encoder = core.device.create_command_encoder(&Default::default());
             let mut copied = false;
             for mut pass in passes.drain(..) {
-                pass.compile(self, outputs).map_err(|e| e.message)?;
                 let size = pass.frame_info.dimensions();
                 self.begin(size.width, size.height, pass.frame_info.clear());
                 self.clear_depth = pass.frame_info.clear_depth();
@@ -809,26 +832,29 @@ impl WgpuRenderer {
                     present = Some(frame);
                 }
             }
+            if copy.is_some() && !copied {
+                return Err("missing capture source".into());
+            }
             Ok(encoder.finish())
         });
-        let encoded = encoded.and_then(|command| {
+        let command = match encoded.and_then(|command| {
             if let Some(request) = &copy {
                 self.generic.hold_read(&request.staging)?;
             }
             Ok(command)
-        });
-        let (command, error) = match encoded {
-            Ok(c) => (Some(c), None),
-            Err(e) => (None, Some(e)),
+        }) {
+            Ok(command) => command,
+            Err(error) => {
+                self.generic.cancel_batch();
+                return Issue::Rejected(FrameError::new(error).into());
+            }
         };
-        let index = match self.generic.end_batch(command, blocks, attachments) {
+        let index = match self.generic.end_batch(Some(command), blocks, attachments) {
             Ok(Some(index)) => index,
-            Ok(None) => return Issue::Rejected(FrameError::new(error.unwrap_or_default()).into()),
-            Err(e) => return Issue::Failed(FrameError::new(error.unwrap_or(e)).into(), None),
+            Ok(None) => return Issue::Rejected(FrameError::new("missing encoded batch").into()),
+            Err(error) if !self.generic.upload_state.attempted() => return Issue::Rejected(FrameError::new(error).into()),
+            Err(error) => return Issue::Failed(FrameError::new(error).into(), None),
         };
-        if let Some(error) = error {
-            return Issue::Failed(FrameError::new(error).into(), Some(CompletionFence::submitted(core, index)));
-        }
         let fence = match copy {
             Some(request) => request.staging.map(core, index),
             None => CompletionFence::submitted(core, index),

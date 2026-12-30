@@ -480,9 +480,10 @@ fn abandoned_preparation_retains_upload_capacity_until_completion() {
     let resources = gpu.framebuffer().unwrap();
     let owner = clear_block(&mut gpu, &resources);
     let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-    let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
     let charged = gpu.recording_usage().unwrap().0;
     assert!(charged > 0);
+    let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
+    assert_eq!(gpu.recording_usage().unwrap().0, charged + prepared.native_storage().1);
     drop((prepared, snapshot, owner));
     assert_eq!(gpu.recording_usage().unwrap(), (charged, 0));
     // The upload was submitted during preparation on the existing queue, independently of any
@@ -491,6 +492,54 @@ fn abandoned_preparation_retains_upload_capacity_until_completion() {
     executor.collect().unwrap();
     assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
     drop(queue);
+}
+
+/// Completed unique native columns become reclaimable and pay their own
+/// exact price on checkout. A second reader must not expose them for reuse.
+#[test]
+#[ignore = "requires a native WGPU adapter, including a software adapter"]
+fn native_columns_wait_for_completion_and_fit_the_cold_budget() {
+    let (native, queue) = device();
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    let account = gpu.account().unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let owner = super::derivatives::block(&mut gpu, &surface, &super::derivatives::cases()[0].source);
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let baseline = account.pending_bytes();
+    let mut storage = None;
+    for keep in [false, false, true] {
+        let block = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, false).unwrap();
+        let (address, bytes) = block.native_storage();
+        assert_eq!(*storage.get_or_insert((address, bytes)), (address, bytes));
+        assert_eq!(account.pending_bytes(), baseline + bytes);
+        assert_eq!(account.idle_bytes(), 0);
+        let reader = keep.then(|| block.clone());
+        executor.reserve_submission().unwrap();
+        executor.submitted(vec![block], Vec::new());
+        native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(account.pending_bytes(), baseline + bytes);
+        executor.collect().unwrap();
+        if keep {
+            assert_eq!(account.pending_bytes(), baseline + bytes);
+            assert_eq!(account.idle_bytes(), 0);
+        } else {
+            assert_eq!(account.idle_bytes(), bytes);
+        }
+        drop(reader);
+        assert_eq!(account.pending_bytes(), baseline);
+    }
+    let bytes = storage.unwrap().1;
+    let pressure = account.pending((account.limits.pending_bytes - baseline - bytes + 1) as usize).unwrap();
+    assert!(executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, false).is_err());
+    assert_eq!(executor.upload_status, Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
+    drop(pressure);
+    let pressure = account.pending((account.limits.pending_bytes - baseline - bytes) as usize).unwrap();
+    let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, false).unwrap();
+    assert_eq!(account.pending_bytes(), account.limits.pending_bytes);
+    assert_eq!(executor.upload_status, None);
+    drop((prepared, pressure));
+    assert_eq!(account.pending_bytes(), baseline);
 }
 
 /// Native creation errors return through normal scopes, preserve retry, and never panic in mapping.
@@ -521,16 +570,15 @@ fn native_buffer_creation_failure_returns_error_without_panicking_or_leaking_sco
     assert!(pollster::block_on(outer.pop()).is_none());
 }
 
-/// A failed native preparation must retain earlier valid uploads after clearing unsuccessful caches.
+/// Rejected native preparation leaves no upload on the queue, including for an existing import.
 #[test]
 #[ignore = "requires a native WGPU adapter, including a software adapter"]
-fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_completion() {
+fn partial_preparation_failure_discards_tentative_uploads() {
     // Both paths reach the same scoped error after capturing their native image.
-    // The imported path has pending ordinary queue initialization and a facade
-    // which is removed before completion, rather than a generic pixel upload.
+    // Import construction is an independent successful resource operation.
     for imported in [false, true] {
         let (native, queue) = device_with_limits(wgpu::Limits {
-            max_buffer_size: 32,
+            max_buffer_size: 512,
             ..Default::default()
         });
         let outer = native.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -583,11 +631,11 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
         let vertices = gpu
             .create_buffer(
                 GpuBufferDesc {
-                    byte_len: 36,
+                    byte_len: 516,
                     usage: GpuBufferUsage::VERTEX,
                     memory: GpuMemory::Device,
                 },
-                neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 36]).as_com_ref()),
+                neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 516]).as_com_ref()),
             )
             .into_result()
             .unwrap();
@@ -649,16 +697,15 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
         let owner = gpu.take_block(recording.as_com_mut()).into_result().unwrap();
         gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        executor.upload_state = Default::default();
         let error = match executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true) {
             Ok(_) => panic!("native vertex allocation must fail"),
             Err(error) => error,
         };
         assert!(error.contains("maximum buffer size"), "unexpected error: {error}");
         drop((snapshot, owner, view, recording, pipeline, geometry, vertices, image, sampler, vs, fs));
-        // The 16-byte uniform and 16-byte image were queued. No native
-        // allocation survived for the rejected 36-byte vertex buffer.
-        assert_eq!(gpu.live_bytes().unwrap(), 32, "imported={imported}");
-        assert!(gpu.recording_usage().unwrap().0 > 0);
+        assert!(!executor.upload_state.attempted());
+        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
         native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         executor.collect().unwrap();
         assert_eq!(gpu.live_bytes().unwrap(), 0);
@@ -701,11 +748,11 @@ fn import_native_image(
     gpu.import_native(image).unwrap()
 }
 
-/// An import-only preflight must flush source initialization and retire it without a target frame.
+/// Independent source creation already submitted. Preparing a Ready alias is a no-op.
 #[test]
 #[cfg(feature = "test-support")]
 #[ignore = "requires wgpu,test-support and a native WGPU adapter with allocation counters"]
-fn imported_preparation_flushes_initialization_before_refunding_native_storage() {
+fn imported_preparation_does_not_issue_or_hold_an_unrelated_alias() {
     let (native, queue) = device();
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
@@ -721,9 +768,11 @@ fn imported_preparation_flushes_initialization_before_refunding_native_storage()
             "this native regression requires observable image allocation counters"
         );
         let imported = gpu.import_native(image).unwrap();
+        executor.upload_state = Default::default();
         executor.prepare_texture(gpu.texture_snapshot(imported.as_com_ref()).unwrap()).unwrap();
+        assert!(!executor.upload_state.attempted());
         drop(imported);
-        assert_eq!(gpu.live_bytes().unwrap(), 4);
+        assert_eq!(gpu.live_bytes().unwrap(), 0);
         // Wait/poll only observe submissions. This deliberately never submits a compensating
         // empty batch or renders a target: preparation must already have made progress possible.
         native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -1551,17 +1600,33 @@ fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
     executor.reserve_buffer(&value).unwrap();
     for _ in 0..2 {
         let mut read = executor.read_linear_page(&value, 1).unwrap().unwrap();
+        let alive = read.readback_witness();
+        assert!(read.resolve_pixels(&mut [0; 5]).is_err());
+        assert!(alive());
         assert!(executor.read_linear_page(&value, 0).unwrap().is_none());
         assert!(read.wait(5_000_000_000).unwrap());
+        assert!(alive());
         let mut bytes = [0; 5];
         read.resolve_pixels(&mut bytes).unwrap();
+        assert!(!alive(), "consumed staging must not wait for collect");
+        assert!(read.wait(0).unwrap());
+        assert!(read.resolve_pixels(&mut bytes).is_err());
         assert_eq!(bytes, [2, 3, 4, 5, 6]);
     }
+    let mut observed = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    let observed_alive = observed.readback_witness();
+    assert!(observed.wait(5_000_000_000).unwrap());
+    drop(observed);
+    assert!(!observed_alive(), "a failed result can skip pixel delivery");
     // Emulate a failed outer scope discarding the proof before its
     // callback is observed. A stale mapping cannot be recycled.
-    drop(executor.read_linear_page(&value, 0).unwrap().unwrap());
+    let abandoned = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    let abandoned_alive = abandoned.readback_witness();
+    drop(abandoned);
+    assert!(abandoned_alive());
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     executor.collect().unwrap();
+    assert!(!abandoned_alive());
     let mut retry = executor.read_linear_page(&value, 0).unwrap().unwrap();
     assert!(retry.wait(5_000_000_000).unwrap());
     let mut bytes = [0; 7];
@@ -1573,5 +1638,149 @@ fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
     executor.shutdown();
     assert!(executor.read_linear_page(&value, 0).is_err());
     drop((executor, pending, value));
+    assert!(pollster::block_on(scope.pop()).is_none());
+}
+
+/// A partial compile must restore the dirty revision and remap without a queue call.
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn rejected_linear_plan_remaps_then_retries_the_complete_revision() {
+    let (native, queue) = device();
+    let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    let mut buffer = gpu
+        .create_buffer(
+            GpuBufferDesc {
+                byte_len: 5,
+                usage: GpuBufferUsage::COPY_SRC,
+                memory: GpuMemory::Upload,
+            },
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[1, 2, 3, 4, 5]).unwrap();
+    let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+    executor.reserve_buffer(&source).unwrap();
+    executor.begin_batch().unwrap();
+    executor.prepare_transfer_buffer(&source).unwrap();
+    assert!(executor.end_batch(None, Vec::new(), Vec::new()).unwrap().is_none());
+    assert!(!executor.upload_state.attempted());
+    assert!(!source.native.idle(), "remap still owns the page");
+    // Retry before polling the cancelled map. Exclusive refresh must
+    // report temporary occupancy without exposing stale primary bytes.
+    assert!(source.native(&mut executor.test_preparation()).is_err());
+    assert_eq!(executor.upload_status, Some(RENDER_E_BUSY));
+    assert!(!executor.upload_state.attempted());
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    executor.collect().unwrap();
+    assert!(source.native.idle());
+    executor.prepare_transfer_buffer(&source).unwrap();
+    assert_eq!(executor.upload_status, None);
+    assert!(executor.upload_state.attempted());
+    let readback = native.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("linear retry pixels"),
+        size: 8,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = native.create_command_encoder(&Default::default());
+    source.native(&mut executor.test_preparation()).unwrap().read_into(&mut encoder, &readback);
+    executor.queue.submit(Some(encoder.finish()));
+    readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[1, 2, 3, 4, 5, 0, 0, 0]);
+    readback.unmap();
+    executor.collect().unwrap();
+    assert!(pollster::block_on(scope.pop()).is_none());
+}
+
+/// Two texture copies share one physical limit even when split by device limits.
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn texture_staging_charges_both_uploads_and_preserves_the_last_layer() {
+    let (native, queue) = device();
+    let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
+    executor.upload_limit = 256;
+    let desc = GpuTextureDesc {
+        dimension: GpuTextureDimension::D2Array,
+        depth_or_layers: 3,
+        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static)
+    };
+    for limit in [3071, 3072] {
+        let mut gpu = Fixture::with_budget(
+            executor.core.clone(),
+            RenderBudget {
+                linear_backing_bytes: limit,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let account = gpu.account().unwrap();
+        let mut create = || {
+            let handle = gpu
+                .create_texture(desc, neocogi_com_sdk::ComOption::Some(Bytes::source((0..24).collect::<Vec<u8>>()).as_com_ref()))
+                .into_result()
+                .unwrap();
+            gpu.texture_snapshot(handle.as_com_ref()).unwrap()
+        };
+        let first = create();
+        let second = create();
+        executor.begin_batch().unwrap();
+        executor.prepare_texture(first.clone()).unwrap();
+        executor.prepare_texture(first.clone()).unwrap();
+        assert_eq!(account.linear_bytes(), 1536, "repeated source shares tentative upload");
+        let result = executor.prepare_texture(second);
+        if limit == 3071 {
+            assert!(result.is_err());
+            assert_eq!(executor.upload_status, Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
+            assert_eq!(account.linear_bytes(), 1536);
+            executor.cancel_batch();
+            assert_eq!(account.linear_bytes(), 0);
+            assert!(!executor.upload_state.attempted());
+            executor.prepare_texture(first.clone()).unwrap();
+            assert_eq!(executor.upload_status, None);
+        } else {
+            result.unwrap();
+            assert_eq!(account.linear_bytes(), limit);
+            let command = native.create_command_encoder(&Default::default()).finish();
+            executor.end_batch(Some(command), Vec::new(), Vec::new()).unwrap().unwrap();
+        }
+        assert!(executor.upload_state.attempted());
+        let texture = first.native(&mut executor.test_preparation()).unwrap();
+        let readback = native.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("last layer"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = native.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture._texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: 0, y: 1, z: 2 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: Default::default(),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        executor.queue.submit(Some(encoder.finish()));
+        readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+        native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[20, 21, 22, 23]);
+        readback.unmap();
+        executor.collect().unwrap();
+        assert_eq!(account.linear_bytes(), 0);
+    }
     assert!(pollster::block_on(scope.pop()).is_none());
 }
