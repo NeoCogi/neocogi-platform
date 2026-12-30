@@ -2054,3 +2054,42 @@ fn depth_uploads_validate_only_active_texels_and_leave_failed_writes_unpublished
         assert_eq!(previous.pixels().unwrap(), vec![0; n * 2]);
     }
 }
+
+/// A held reader forces every update onto the other allocation. Neither
+/// storage nor the accounted high water may grow with the revision count.
+#[test]
+fn dynamic_texture_alternates_two_allocations_while_the_previous_version_is_live() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let size = Size { width: 1, height: 1 };
+    let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
+    let mut texture = device
+        .create_texture(
+            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic),
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let mut reader = device.texture_snapshot(texture.as_com_ref()).unwrap();
+    let mut addresses = [reader.pixels().unwrap().as_ptr(); 2];
+    let bytes = device.live_bytes().unwrap();
+    for revision in 1u32..=1_000 {
+        crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), rect, &revision.to_le_bytes()).unwrap();
+        let current = device.texture_snapshot(texture.as_com_ref()).unwrap();
+        assert_eq!(reader.pixels().unwrap(), &(revision - 1).to_le_bytes());
+        assert_eq!(current.pixels().unwrap(), &revision.to_le_bytes());
+        if revision == 1 {
+            addresses[1] = current.pixels().unwrap().as_ptr();
+            assert_ne!(addresses[0], addresses[1]);
+            assert_eq!(
+                crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), rect, &[0; 4]),
+                Err(RENDER_E_BUSY)
+            );
+        }
+        assert_eq!(current.pixels().unwrap().as_ptr(), addresses[revision as usize % 2]);
+        assert_eq!(device.live_bytes().unwrap(), 2 * bytes);
+        reader = current;
+    }
+    drop((reader, texture));
+    device.maintain().unwrap();
+    assert_eq!(device.live_bytes().unwrap(), 0);
+}

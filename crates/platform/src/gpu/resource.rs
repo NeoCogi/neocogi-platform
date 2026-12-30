@@ -470,6 +470,19 @@ macro_rules! register {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
+    /// A block destructor can select a native context and release another
+    /// builder through the provider. Drain both tables before charging the
+    /// next command. Each repeat removes at least one dead registration.
+    pub(crate) fn collect_recording_inputs(&mut self) {
+        loop {
+            self.batches.collect();
+            self.blocks.collect();
+            if !self.batches.has_dropped() {
+                break;
+            }
+        }
+    }
+
     /// Empty CPU tables require no renderer or driver identity.
     pub(crate) fn new() -> Self {
         Self {

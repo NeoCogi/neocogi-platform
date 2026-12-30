@@ -56,14 +56,17 @@ impl<B: NativeResources> ResourceManager<B> {
         account: &Rc<Account>,
         pipeline: &Binding<IGpuPipelineAbi>,
         input: &crate::gpu::vertex::Input,
-        (streams, first_stream): (&mut Vec<VertexBinding<B>>, usize),
+        streams: &mut [VertexBinding<B>],
         instances: u32,
-    ) -> Result<(), NcStatus> {
+    ) -> Result<Option<VertexBinding<B>>, NcStatus> {
+        // Conversion may replace only this draw’s bindings. The caller owns
+        // the reserved tail for the optional, trailing constant stream.
+        let mut constant = None;
         // At most one new entry per physical slot. Keep the live cache intact
         // until every stream, including a possible constant stream, succeeds.
         let mut additions = Vec::new();
         for (index, layout) in input.layouts.iter().copied().enumerate() {
-            let bound = streams.get(first_stream + index);
+            let bound = streams.get(index);
             let logical = input.logical.get(index);
             let packed = logical.is_none() || input.packed & (1 << layout.slot) != 0;
             let divisor = match logical.map(|v| v.step) {
@@ -148,10 +151,11 @@ impl<B: NativeResources> ResourceManager<B> {
                 offset: 0,
                 records,
             };
-            if first_stream + index == streams.len() {
-                streams.push(vertex);
+            if let Some(dest) = streams.get_mut(index) {
+                *dest = vertex;
             } else {
-                streams[first_stream + index] = vertex;
+                debug_assert_eq!(index, streams.len());
+                constant = Some(vertex);
             }
         }
         if !additions.is_empty() {
@@ -171,6 +175,6 @@ impl<B: NativeResources> ResourceManager<B> {
                 }
             }
         }
-        Ok(())
+        Ok(constant)
     }
 }

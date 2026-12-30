@@ -2735,6 +2735,27 @@ fn integer_texture_bindings_follow_pipeline_switches() {
     for (format, first, second) in [(GpuTextureFormat::R8Sint, &signed, &unsigned), (GpuTextureFormat::R8Uint, &unsigned, &signed)] {
         let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuTextureUpdate::Dynamic);
         let texture = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        // Neither a zero instance count nor an empty intersection skips
+        // validation of a stale sampler on an otherwise valid draw.
+        for instances in [0, 1] {
+            let mut frame = device.begin_frame().into_result().unwrap();
+            let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+            let stale = device.create_sampler(Default::default()).into_result().unwrap();
+            device.bind_pipeline(view.as_com_mut(), first.as_com_ref()).into_result().unwrap();
+            device
+                .bind_texture(view.as_com_mut(), stage, 0, texture.as_com_ref(), Default::default(), stale.as_com_ref())
+                .into_result()
+                .unwrap();
+            if instances != 0 {
+                device
+                    .push_clip(view.as_com_mut(), Rect { x: -2, y: -2, width: 1, height: 1 })
+                    .into_result()
+                    .unwrap();
+            }
+            drop(stale);
+            assert_eq!(device.draw(view.as_com_mut(), 3, instances, 0).into_result(), Err(NC_E_DROPPED));
+            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        }
         for instances in [0, 1] {
             let mut frame = device.begin_frame().into_result().unwrap();
             let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();

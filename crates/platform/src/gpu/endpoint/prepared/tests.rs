@@ -954,3 +954,61 @@ fn synchronous_scratch_reuses_exact_capacity_and_yields_to_recording() {
     assert_eq!(account.pending_bytes(), 0);
     assert_eq!(account.idle_bytes(), size_of::<Rc<Block<Native>>>() as u64);
 }
+
+/// Replaying the same block counts every logical query occurrence. The
+/// CPU driver deliberately rejects native preparation, after admission.
+#[test]
+fn batch_result_limit_counts_all_replayed_queries() {
+    let mut device = Fixture::with_budget(
+        crate::gpu::testing::Core::new(),
+        RenderBudget {
+            query_count: 65_536,
+            pending_bytes: 64 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let target = explicit_color(&mut device);
+    let mut make_stream = |count| {
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device
+            .begin_view(frame.as_com_mut(), target.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+            .into_result()
+            .unwrap();
+        for slot in 0..count {
+            assert_eq!(
+                device.begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassedConservative).into_result(),
+                Ok(slot)
+            );
+            device.end_query(view.as_com_mut(), slot).into_result().unwrap();
+        }
+        device.end_view(view.as_com_mut()).into_result().unwrap();
+        let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
+        ComArc::<IRenderStreamAbi>::new(ReleaseBuilder { previous: Rc::default(), block })
+    };
+    let full = make_stream(64);
+    let one = make_stream(1);
+    for extra in [false, true] {
+        let mut batch = device.create_batch().into_result().unwrap();
+        for _ in 0..2 {
+            let pass = GpuPassInfo::color(info(0).size, 1, 512, [0.; 4]);
+            device
+                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, full.as_com_ref())
+                .into_result()
+                .unwrap();
+        }
+        if extra {
+            let pass = GpuPassInfo::color(info(0).size, 1, 1, [0.; 4]);
+            device
+                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, one.as_com_ref())
+                .into_result()
+                .unwrap();
+        }
+        let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        assert_eq!(
+            receipt.status().into_result(),
+            Ok(if extra { NC_E_OUT_OF_RANGE } else { RENDER_E_BACKEND }.code())
+        );
+    }
+}

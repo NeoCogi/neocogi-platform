@@ -798,3 +798,150 @@ fn surface_release_during_fence_selection_preserves_transfers() {
         }
     }
 }
+
+/// Deleting the last uniform buffer selects EGL while collecting blocks.
+/// That selection can release a builder in the table already swept.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn block_destruction_reclaims_a_builder_before_the_next_command() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let owner = surface(&mut device);
+    let old = crate::gpu::testing::sampled::uniform_update_block(&mut device, &owner);
+    device.maintain().unwrap();
+    let snapshot = probe.local(device.as_com_mut()).unwrap().snapshot(old.as_com_ref()).unwrap();
+    let account = snapshot.account().clone();
+    let released = account.pending_bytes();
+    let needed = 129 * std::mem::size_of_val(&snapshot.commands()[0]) as u64;
+    drop(snapshot);
+
+    let mut builder = device.create_batch().into_result().unwrap();
+    let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+    device
+        .add_window_pass(
+            builder.as_com_mut(),
+            GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
+            empty.as_com_ref(),
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device
+        .begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+        .into_result()
+        .unwrap();
+    for n in 0..128 {
+        device.clear_color(view.as_com_mut(), n).into_result().unwrap();
+    }
+
+    // Even after dropping the block, the exact 129-element replacement
+    // needs one more byte. Only the callback's builder can provide it.
+    let available = needed - released - 1;
+    let _pressure = account
+        .pending((account.limits.pending_bytes - account.pending_bytes() - available) as usize)
+        .unwrap();
+    counts.select.arm(1, move || drop(builder));
+    drop(old);
+    device.clear_color(view.as_com_mut(), 128).into_result().unwrap();
+    assert_eq!(counts.select.remaining.get(), 0);
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+}
+
+/// Both receipt paths must poll before reserving their first list, even
+/// when the application has no public receipt to poll itself.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn async_retirement_precedes_implicit_and_explicit_pass_storage() {
+    let _session = native_session();
+    for explicit in [false, true] {
+        let (mut device, probe, counts) = fixture();
+        let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
+        let attachment = targets.create_attachment(GpuAttachmentDesc::color(SIZE)).into_result().unwrap();
+        let source = crate::render::source::TargetDesc::color(attachment).source().unwrap();
+        let target = targets.create_target(source.as_com_ref()).into_result().unwrap();
+        let draw = block(&mut device, &target, ROOT);
+        let account = probe.local(device.as_com_mut()).unwrap().snapshot(draw.as_com_ref()).unwrap().account().clone();
+        let calls = Rc::new(Cell::new(0));
+        let stream = ComArc::<IRenderStreamAbi>::new(Stream {
+            blocks: vec![draw],
+            last: Hook::default(),
+            calls: calls.clone(),
+        });
+        let pass = GpuPassInfo::color(SIZE, 1, 1, [0.; 4]);
+        let mut batch = device.create_batch().into_result().unwrap();
+        if explicit {
+            device
+                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, stream.as_com_ref())
+                .into_result()
+                .unwrap();
+        }
+        let pressure = account.pending((account.limits.pending_bytes - account.pending_bytes()) as usize).unwrap();
+        counts.select.arm(1, move || drop(pressure));
+        let receipt = if explicit {
+            device.submit_batch_result(batch.as_com_mut())
+        } else {
+            device
+                .query_mut::<IRenderTargetsAbi>()
+                .unwrap()
+                .submit_result(target.as_com_ref(), pass, stream.as_com_ref())
+        }
+        .into_result()
+        .unwrap();
+        assert_eq!(receipt.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(counts.select.remaining.get(), 0);
+    }
+}
+
+/// A completed query still occupies the only report slot for query data.
+/// The extent callback may release it while submitting the next window.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn window_extent_can_release_the_previous_query_receipt() {
+    use neocogi_com_sdk::{ComOption, NC_OK};
+    let _session = native_session();
+    let (mut device, _, counts) = fixture_with_budget(RenderBudget { query_count: 1, ..Default::default() });
+    let owner = surface(&mut device);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device
+        .begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+        .into_result()
+        .unwrap();
+    let slot = device
+        .begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassedConservative)
+        .into_result()
+        .unwrap();
+    device.end_query(view.as_com_mut(), slot).into_result().unwrap();
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let stream = ComArc::<IRenderStreamAbi>::new(Stream {
+        blocks: vec![block],
+        last: Hook::default(),
+        calls: calls.clone(),
+    });
+    let pass = GpuPassInfo::window(SIZE, 1, 1, INFO.clear.to_le_bytes().map(|b| f32::from(b) / 255.));
+    let previous = device.submit_window_result(pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+    assert_eq!(previous.status().into_result(), Ok(NC_OK.code()));
+    assert_eq!(
+        device
+            .query_mut::<IRenderCompletionAbi>()
+            .unwrap()
+            .wait(previous.as_com_ref(), 5_000_000_000)
+            .into_result(),
+        Ok(GpuCompletion::Complete)
+    );
+    let mut batch = device.create_batch().into_result().unwrap();
+    device
+        .add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None)
+        .into_result()
+        .unwrap();
+    counts.extent.arm(1, move || drop(previous));
+    let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
+    assert_eq!(counts.extent.remaining.get(), 0);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(counts.swaps.get(), 2);
+}

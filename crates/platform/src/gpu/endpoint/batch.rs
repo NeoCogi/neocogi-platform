@@ -106,6 +106,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 }
             }
         }
+        if standalone {
+            self.prepare_submission()?;
+        }
         Ok(info)
     }
 
@@ -127,6 +130,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // before reserving replay bytes, without retaining a mutable builder borrow.
         self.collect_result()?;
         Ok(blocks)
+    }
+    /// Return completed native owners before the first charged list. Retiring
+    /// a proof may run a provider callback that releases another builder, so
+    /// the registration sweep must follow retirement.
+    pub(super) fn prepare_submission(&mut self) -> Result<(), RenderError> {
+        self.render.require_idle()?;
+        self.driver.retire().map_err(failure)?;
+        self.collect_result()
     }
     /// Implement one-operation receipt APIs without a public builder handle.
     /// Reserve before the first client callback just like an explicit batch.
@@ -189,7 +200,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 }
             });
             let info = device.pass_info(&dest, pass, true)?;
-            device.collect_result()?;
             let blocks = device.snapshot_pass(private, &dest, info, stream)?;
             Ok(Op::Pass(dest, pass, blocks))
         })
@@ -296,6 +306,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let Some(reservation) = self.work.reserve(&self.success)? else {
             return completion::rejected(RENDER_E_BUSY.into());
         };
+        if let Err(error) = self.prepare_submission() {
+            drop(entries);
+            return completion::rejected(self.cleanup::<()>(Err(error)).unwrap_err());
+        }
         self.submit_entries(entries, reservation, false)
     }
     /// Plan a private color draw or a depth/stencil copy against the same
@@ -421,16 +435,22 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let mut result = None;
         let plan = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
-            self.collect_result()?;
             let entries = &entries.items;
-            if entries.is_empty() {
-                return Err(NC_E_INVALID_ARG.into());
-            }
+            // A window is always last. Its provider can release a receipt
+            // or builder, just like a stream or native retirement callback.
+            let window = match &entries.last().ok_or(NC_E_INVALID_ARG)?.op {
+                Op::Pass(Destination::Window(_), pass, _) => {
+                    check_window_extent(pass.size, self.synchronize()?, "stale batch window at submission")?;
+                    Some(pass.size)
+                }
+                _ => None,
+            };
+            self.work.maintain();
+            self.collect_result()?;
             let mut outputs = ChargedList::new(&account, entries.len())?;
             let mut passes = ChargedList::new(&account, entries.len() + 1)?;
             let mut totals = FrameCounters::default();
             let mut queries = 0usize;
-            let mut window = None;
             for entry in entries {
                 let (surface, point) = match &entry.op {
                     Op::Pass(dest, pass, blocks) => {
@@ -443,8 +463,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         }
                         match dest {
                             Destination::Window(rect) => {
-                                window = Some(pass.size);
-                                check_window_extent(pass.size, self.synchronize()?, "stale batch window at submission")?;
                                 if let Some(rect) = rect {
                                     let read = PixelRead::window(pass.size, *rect)?;
                                     if read.len > MAX_IMAGE_BYTES.saturating_sub(self.work.pixel_bytes()) {
@@ -484,9 +502,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     }
                 }
             }
-            self.collect_result()?;
-            self.driver.retire().map_err(failure)?;
-            self.work.maintain();
             reservation.queries.reserve_passes(entries.len(), &account)?;
             for (i, entry) in entries.iter().enumerate() {
                 let queries = reservation.queries.pass(i);

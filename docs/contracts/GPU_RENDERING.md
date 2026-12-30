@@ -1284,7 +1284,16 @@ before invoking the stream. Each occurrence reserves the replay cost
 of its used commands and bindings. A failed add discards its candidate
 and preserves earlier ordinals, storage and charges. Expired builders
 free capacity before the next add or recording, including a builder
-released inside a stream callback before replay admission.
+released inside a stream callback before replay admission. If releasing a
+block selects a GL context and that callback releases another builder,
+reclaim the builder before charging the next command or view.
+
+After validating a standalone pass, the device retires completed native
+work before charging the stream reference array. An explicit submission
+does so before reserving its output and prepared pass arrays. This also
+reclaims registrations released by retirement callbacks. The stream may
+itself release a receipt, so refresh report ownership again before
+admitting query results. None of these steps repeats a stream callback.
 
 Synchronous window and image calls use the same per-occurrence cost.
 For example, a stream returning one sealed block twice keeps one physical

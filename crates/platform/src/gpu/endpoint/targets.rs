@@ -356,6 +356,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                     if dst.samples() != 1 {
                         return Err(RENDER_E_UNSUPPORTED.into());
                     }
+                    device.prepare_submission()?;
                     Ok(crate::gpu::resource::batch::Op::Blit(src, dst, blit))
                 })
                 .into();

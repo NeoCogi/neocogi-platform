@@ -987,14 +987,16 @@ impl<B: NativeResources> Recorder<'_, B> {
                 &mut self.data.metadata[stage.0 as usize],
             )?);
         }
-        resources.prepare_vertices(
+        if let Some(constant) = resources.prepare_vertices(
             &self.data.target.core,
             &self.data.account,
             self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?,
             &pipeline.input,
-            (&mut bindings.vertices, start[0]),
+            &mut bindings.vertices[start[0]..],
             instances,
-        )?;
+        )? {
+            bindings.vertices.push(constant);
+        }
         #[cfg(any(test, feature = "test-support"))]
         for stream in &bindings.vertices[start[0]..] {
             if !stream.buffer.reusable() {
