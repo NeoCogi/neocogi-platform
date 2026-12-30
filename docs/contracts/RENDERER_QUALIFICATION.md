@@ -72,6 +72,47 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
 | [Interactive gallery](../../examples/gallery/README.md), eleven scenes, two modes, public API | All eleven | All eleven | Eleven scenes, Trails omits the feedback echo | All eleven in both modes |
 
+## GPU handle release
+
+Run `gpu::resource::table::` and `gpu::record::tests::release::` on each
+native feature set. The table tests exercise address and slot reuse,
+reservation failure, reentrant destruction and a partly full FIFO.
+The generated interface tests perform two cycles across all 15 families.
+Only the 13 storage families trigger draw-time reclamation. A successful
+draw keeps its 64 uniform bytes after release before sealing. A later
+draw that requires the expired page must fail.
+
+The Glow `gpu_shader_budget` test
+`sampler_release_burst_needs_no_allocator_requests` drops 512 public
+samplers in two groups, collects, and repeats with the same device.
+The allocator must see zero requests during both release and collection.
+
+On Linux, run `platform::window::egl::tests::callbacks::` with Glow and
+`--include-ignored --test-threads=1`. Check weak expiry inside selection,
+discard during deletion, and device loss during final capture destruction.
+Read command charges before a later call can trigger collection. On wgpu,
+`pending_creation_cannot_hide_release_from_the_source_read` distinguishes
+successful publication, rejection before submission and a failed source
+read. The separate uncertain-submission test must retain its physical
+charge until teardown.
+
+See the [Vulkan timing and memory comparison](../benchmarks/renderer-handle-release-2026-12-30.md)
+for the workloads and raw observations.
+
+### Linux verification at `64621d4`
+
+On 30 December 2026 the serialized library run selected `gpu::`,
+`surface_targets` and `platform::window::egl::tests::callbacks::` with
+ignored tests included. Intel Arc Graphics (MTL) on Mesa 26.2.4 ran
+332 cases on Glow, 349 on Vulkan and 326 on wgpu using Vulkan.
+The standard suites, Clippy with warnings denied, native gallery and
+dynamic deployment, viewer, graph and triangle checks passed on each.
+Both Vulkan compiler frontend selections loaded successfully.
+
+The WebAssembly check and Chromium DOM, WebGL gallery and audio tests
+passed. The nightly offline package check verified all three archives
+and both external consumers. These results cover the local Linux setup.
+
 ## Resource creation and conversion
 
 Run the wgpu library tests with the `creation_` filter and
