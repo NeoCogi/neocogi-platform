@@ -152,6 +152,65 @@ zero net heap growth and zero live recording charges. The operation array
 still grows on a new recording. Reusing the device scratch does not
 eliminate those allocations.
 
+### Reuse and recomputation
+
+The [three-block test](../../crates/platform/src/platform/tests/surface_targets.rs#L1746)
+rendered a clear, a sampled draw and a regional clear in each frame. It
+submitted frames in pairs and waited for each pair before maintenance.
+Across 1,002 frames, each backend needed fresh storage for six block
+occurrences. Vulkan retained 1,768 idle bytes, GLES 1,992 and wgpu 1,416.
+After the blocks were released, live recording charges returned to zero.
+Reserving the full pending budget reclaimed all three backends' idle
+storage in their respective tests.
+
+The [recording fixtures](../../crates/platform/src/gpu/record/tests.rs)
+counted derived data separately on a test device. These counts measure
+work done before native execution.
+
+| Recording input | Observed work |
+|---|---|
+| Two identical metadata captures per texture format | One 144-byte metadata payload and one reuse |
+| Instance counts of 1, 5 and 4 | Three conversions and three hits. The GLES build converted 60 bytes, the Vulkan and wgpu builds 76. Both paths also copied an eight-byte prefix. |
+| Converted spans 0 through 63, then 63, 64, 0 | One hit and 66 conversions. Inserting 64 evicted 0 and the last draw regenerated it. |
+| Four-vertex triangle fans starting at 7, 7 and 9 | Two generated index lists, one reuse and 48 bytes assembled across two ranges |
+
+### Application allocations
+
+The [client measurements](renderer-lifetime-2026-12-30-clients.csv) compare
+`73b7f06` with the final code. Temporary builds wrapped the Rust system
+allocator in Gallery and the viewer library. The probes counted successful
+requests and frees on the calling thread within each function or operation.
+They exclude the separately loaded Platform, native driver and work on other
+threads. Each version used its original Vulkan provider, verified byte for
+byte. The allocation probes ran separately from the FPS measurements.
+
+Each process rendered 1,010 frames. The first ten frames' worth of calls
+in each region were excluded. The glTF viewers used `--time 1 --no-frame-cap`.
+Every measured region had the same per-call request count and byte total
+on both versions. There were no reallocations or zeroed allocations.
+
+| Region | Calls in 1,000 frames | Requests per call | Requested bytes per call |
+|---|---:|---:|---:|
+| Gallery attempt reservation | 1,000 per scene | 1 | 120 |
+| Gallery stream construction | 2,000 Garden, 2,000 Picking, 1,000 Trails | 1 | 40 |
+| Gallery overlay preparation | 1,000 per scene | 11 | 64,058 |
+| Trails replay geometry and label | 1,000 → 999 | 1 | 66 |
+| Picking pass preparation, excluding stream construction | 1,000 | 4 | 128 |
+| Picking ID import after acceptance | 1,000 | 0 | 0 |
+| BrainStem scene recording | 1,000 | 63 | 11,968 |
+| Damaged Helmet scene recording | 1,000 | 5 | 4,544 |
+| Viewer stream construction | 1,000 per viewer | 1 | 40 |
+| Remaining viewer submission work, starting at maintenance | 1,000 per viewer | 0 | 0 |
+
+The [overlay](../../examples/gallery/src/overlay.rs#L262) reserves a fresh
+64,000-byte canvas every frame. All 64,058 bytes were freed inside that
+operation. The [Trails completion](../../examples/gallery/src/scenes/trails.rs#L106)
+still validated the final capture during shutdown and skipped making a
+new replay geometry for it. Each stream measurement includes taking the
+sealed block and wrapping it in a COM object. Nested regions report their
+own costs exclusively. A free can fall in a different region from the
+allocation, as when submission releases the viewer's 40-byte stream.
+
 ## CPU, memory and queue work
 
 Each entry shows baseline → final. The [96 process trials](renderer-lifetime-2026-12-30-process.csv)
@@ -262,8 +321,12 @@ any subsequent tick.
   five ignored, including the deployed plugin checks run separately.
   The xtask suite passed 83 with two ignored.
 * The Windows MSVC target passed Cargo checks for the three native
-  renderers with test code and for the default DLL. Native Windows,
-  macOS and the hosted CI workflow were not run in this workspace.
+  renderers with test code and for the default DLL, including a separate
+  `min-size` DLL check. The glTF importer, viewer and Gallery test code
+  passed `cargo check --tests` for MSVC in both the `test` and `min-size`
+  profiles. These checks stop before linking or running the Windows
+  binaries. Native Windows, macOS and the hosted CI workflow were not
+  run in this workspace.
 * Chromium with ANGLE and SwiftShader passed the DOM, WebGL Gallery
   and audio suite. The clipboard case started a second request from
   a new window before either reply arrived. Each callback received
