@@ -408,19 +408,18 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Preserve the first view error before a callback-capable drain.
     pub(crate) fn can_record(&mut self, key: &ViewKey) -> Result<(), NcStatus> {
-        match self.view(key)?.current {
-            CurrentView::Recording(..) => Ok(()),
-            _ => Err(RENDER_E_STATE),
-        }
+        self.recorder(key).map(|_| ())
     }
-    /// Save the original selection failure unless the caller abandoned this frame.
-    pub(crate) fn reject_draw(&mut self, key: &ViewKey, error: NcStatus) {
+    /// Reject once for a local error or a failed selection. Dropping the
+    /// recorded commands can run native destruction and abandon the frame.
+    pub(crate) fn reject_command(&mut self, key: &ViewKey, error: NcStatus) {
         self.discard_dropped_frame();
         if let Recording::Recording { current, .. } = &mut self.recording
             && matches!(current, CurrentView::Recording(k, _) if k.ptr_eq(key))
         {
             self.scratch.clear();
             *current = CurrentView::Rejected(key.clone(), error);
+            self.discard_dropped_frame();
         }
     }
     /// Access a live recording only, and remember the first command error.
@@ -429,16 +428,20 @@ impl<B: NativeResources> RenderState<B> {
         key: &ViewKey,
         apply: impl FnOnce(&mut FrameCounters, &mut Recorder<'_, B>) -> Result<T, NcStatus>,
     ) -> Result<T, NcStatus> {
+        let (work, mut recorder) = self.recorder(key)?;
+        let result = apply(work, &mut recorder);
+        if let Err(error) = result {
+            self.reject_command(key, error);
+        }
+        result
+    }
+    /// Validate the current recording before lending out local command state.
+    fn recorder(&mut self, key: &ViewKey) -> Result<(&mut FrameCounters, Recorder<'_, B>), NcStatus> {
         let ActiveView { work, current, scratch } = self.view(key)?;
         let CurrentView::Recording(_, recorder) = current else {
             return Err(RENDER_E_STATE);
         };
-        let result = apply(work, &mut Recorder { data: recorder, scratch });
-        if let Err(error) = result {
-            scratch.clear();
-            *current = CurrentView::Rejected(key.clone(), error);
-        }
-        result
+        Ok((work, Recorder { data: recorder, scratch }))
     }
     /// Metadata on a sealed view describes the original balanced root.
     pub(crate) fn view_info(&mut self, key: &ViewKey) -> Result<RenderViewInfo, NcStatus> {

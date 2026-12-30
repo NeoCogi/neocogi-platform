@@ -17,7 +17,7 @@ use storage::VersionedStorage;
 mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;
-pub(crate) use geometry::{Geometry, IndexData, VertexBuffers, VertexInputs, validate_primitive};
+pub(crate) use geometry::{Geometry, IndexData, VertexInputs, validate_primitive};
 pub(crate) use geometry::{primitive_list, Ramp};
 
 pub(crate) mod attachment;

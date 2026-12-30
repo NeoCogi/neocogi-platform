@@ -35,7 +35,7 @@ impl Releases {
     /// Final release cannot wait for a receiver or grow the allocation.
     fn send(&self, slot: u32) {
         let mut queue = self.0.borrow_mut();
-        debug_assert!(queue.len() < queue.capacity());
+        assert!(queue.len() < queue.capacity());
         queue.push_back(slot);
     }
 
@@ -171,7 +171,7 @@ impl<I, T> Table<I, T> {
     /// more slots. A second preparation in this table would spend the same
     /// reservation, so reject it before allocation or owner construction.
     fn unarmed(&mut self, public: bool) -> Result<Rc<Handle<I>>, NcStatus> {
-        assert_eq!(self.preparing.strong_count(), 0, "overlapping publications");
+        assert!(self.preparing.strong_count() == 0, "overlapping publications");
         if public {
             #[cfg(test)]
             self.reserving(Reservation::Address)?;
@@ -202,7 +202,7 @@ impl<I, T> Table<I, T> {
         let Pending { object, handle, address } = pending;
         // Only this table can have prepared this generation. Transfer its
         // weak identity into the row without acquiring another reference.
-        assert_eq!(self.preparing.as_ptr(), Rc::as_ptr(&handle));
+        assert!(self.preparing.as_ptr() == Rc::as_ptr(&handle));
         debug_assert!(address.is_none() || self.by_object.len() < self.by_object.capacity());
         debug_assert!(self.releases.covers(self.slots.len() + usize::from(self.free.is_none())));
         let row = Slot::Occupied {
@@ -217,7 +217,7 @@ impl<I, T> Table<I, T> {
             *slot = row;
             i
         } else {
-            debug_assert!(self.slots.len() < self.slots.capacity());
+            assert!(self.slots.len() < self.slots.capacity());
             let i = self.slots.len() as u32;
             self.slots.push(row);
             i

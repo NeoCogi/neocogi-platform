@@ -302,7 +302,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             if self.resources.has_resource_releases() {
                 Self::reclaim(&mut self.resources, &mut self.driver)
             } else {
-                crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)
+                self.check_health()
             }
         });
         // Deletion can reselect the context after the first check. Even a
@@ -316,7 +316,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn finish_resource<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
         self.render.discard_dropped_frame();
         let value = result?;
-        crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
+        self.check_health()?;
         Ok(value)
     }
 
@@ -325,14 +325,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn finish_local<T>(&mut self, result: Result<T, NcStatus>) -> Result<T, NcStatus> {
         self.render.discard_dropped_frame();
         let value = result?;
-        self.check_health()?;
+        self.check_health().map_err(|error| error.status)?;
         Ok(value)
     }
 
-    /// Passive device check after any last-owner deletion. No selection or
-    /// provider callback can intervene between this check and publication.
-    fn check_health(&self) -> Result<(), NcStatus> {
-        crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(|_| RENDER_E_BACKEND)
+    /// Check for loss after last-owner deletion without selecting the device.
+    /// Keep the original diagnostic for submission and synchronization errors.
+    fn check_health(&self) -> Result<(), RenderError> {
+        crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)
     }
 
     /// Mutable browser synchronization is a device operation, separate from observation.
@@ -646,7 +646,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn resize(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.require_idle()?;
-            self.check_health()?;
+            self.check_health().map_err(|error| error.status)?;
             let record = self.resources.surfaces.get_mut(surface)?;
             if record.target.kind() != RenderSurfaceKind::Image {
                 return Err(NC_E_INVALID_ARG);
@@ -719,7 +719,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.render.require_idle()?;
-            self.check_health()?;
+            self.check_health().map_err(|error| error.status)?;
             let (handle, frame) = self.resources.create_frame_handle()?;
             self.render.begin_frame(frame)?;
             Ok(handle)

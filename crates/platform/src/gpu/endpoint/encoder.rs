@@ -131,15 +131,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         ComResult::from_fn(|| {
             let key = self.resources.views.observe(view.as_com_ref())?;
             self.render.can_record(&key)?;
-            // Even a clear can charge command bytes. Return dead builder
-            // and block capacity before the command, then recheck the view.
+            // Even clears can charge command bytes. Reclaim them before
+            // recording and recheck the view after any native destruction.
             self.resources.collect_recording_inputs();
             self.finish_selection(&key, Ok(()))?;
-            let result = self.render.command(&key, |work, r| apply(&self.resources, work, r));
-            if result.is_err() {
-                self.render.discard_dropped_frame();
-            }
-            result
+            self.render.command(&key, |work, r| apply(&self.resources, work, r))
         })
     }
 
@@ -148,7 +144,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn make_geometry(
         &mut self,
         primitive: GpuPrimitiveState,
-        inputs: VertexBuffers<'_>,
+        inputs: [ComOption<ComRef<'_, IGpuBufferPageAbi>>; MAX_VERTEX_STREAMS],
         streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         indices: Option<(u32, u64, IndexData<'_>)>,
@@ -165,6 +161,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         self.select_storage()?;
         self.collect_storage()?;
+        let inputs = inputs.map(Option::from);
         if inputs.iter().skip(self.limits.streams as usize).any(Option::is_some) {
             return Err(NC_E_OUT_OF_RANGE);
         }
@@ -207,68 +204,50 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.resources.geometries.get(handle)?.with(apply)
     }
 
-    /// Complete-set validation and append are local to the selected mesh.
-    fn update_indices(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
-        self.geometry(geometry, |mesh| mesh.append_indices(first, data))
-    }
-
     /// Count the attempt exactly once, select storage, then revalidate
     /// the frame and resolve all weak bindings before appending a command.
     fn record_draw(&mut self, view: &ViewKey, request: DrawRequest<ComRef<'_, IGpuGeometryAbi>>) -> Result<(), NcStatus> {
-        self.render
-            .command(view, |work, r| {
-                // A bad range or owner still consumes a draw attempt. Never
-                // charge an untrusted count or let cancellation erase that debit.
-                let (count, instances) = match &request {
-                    DrawRequest::Procedural { count, instances, .. } => (Ok(*count), *instances),
-                    DrawRequest::Geometry { geometry, range_index, instances } => {
-                        let count = self
-                            .resources
-                            .geometries
-                            .get(*geometry)
-                            .and_then(|slot| slot.with(|mesh| mesh.count(*range_index)));
-                        (count, *instances)
-                    }
-                };
-                r.charge(work, u64::from(count.unwrap_or(0)) * u64::from(instances.max(1)))?;
-                count?;
-                Ok(())
-            })
-            .inspect_err(|_| {
-                self.render.discard_dropped_frame();
-            })?;
-        let selection = self.check_storage().map_err(|error| error.status);
+        self.render.command(view, |work, r| {
+            // A bad range or owner still consumes a draw attempt. Never
+            // charge an untrusted count or let cancellation erase that debit.
+            let (count, instances) = match &request {
+                DrawRequest::Procedural { count, instances, .. } => (Ok(*count), *instances),
+                DrawRequest::Geometry { geometry, range_index, instances } => {
+                    let count = self
+                        .resources
+                        .geometries
+                        .get(*geometry)
+                        .and_then(|slot| slot.with(|mesh| mesh.count(*range_index)));
+                    (count, *instances)
+                }
+            };
+            r.charge(work, u64::from(count.unwrap_or(0)) * u64::from(instances.max(1)))?;
+            count?;
+            Ok(())
+        })?;
+        let mut selection = self.check_storage().map_err(|error| error.status);
         // Selection can release registrations in any table. One guarded
         // sweep already follows cascaded releases until quiet.
         if self.resources.has_resource_releases() {
-            let cleanup = self.collect_storage();
-            self.finish_selection(view, selection.and(cleanup))?;
-        } else {
-            self.finish_selection(view, selection)?;
+            selection = selection.and(self.collect_storage());
         }
+        self.finish_selection(view, selection)?;
         // Direct input leaves no native conversion or cache eviction
         // between feedback capture and raster emission.
-        let result = self.render.command(view, |work, r| match request {
+        self.render.command(view, |work, r| match request {
             DrawRequest::Procedural { first, count, instances } => r.draw(&mut self.resources, DrawRequest::Procedural { first, count, instances }, work),
             DrawRequest::Geometry { geometry, range_index, instances } => self
                 .resources
                 .geometries
                 .get(geometry)?
                 .with(|mesh| r.draw(&mut self.resources, DrawRequest::Geometry { geometry: mesh, range_index, instances }, work)),
-        });
-        if result.is_err() {
-            self.render.discard_dropped_frame();
-        }
-        result
+        })
     }
 
     /// Complete provider work before resolving weak bindings. Rejection
     /// releases the view's commands, which can itself abandon the frame.
     fn finish_selection(&mut self, view: &ViewKey, result: Result<(), NcStatus>) -> Result<(), NcStatus> {
-        self.finish_local(result).inspect_err(|&error| {
-            self.render.reject_draw(view, error);
-            self.render.discard_dropped_frame();
-        })
+        self.finish_local(result).inspect_err(|&error| self.render.reject_command(view, error))
     }
 
     /// Private blits and application samplers share the validated allocation path.
@@ -439,6 +418,40 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             Ok(handle)
         })
     }
+}
+
+/// Creation and updates must agree on the element width and preserve the
+/// original offset. Only the typed input slice differs between ABI methods.
+macro_rules! indexed_geometry {
+    ($create:ident, $append:ident, $ty:ty, $variant:ident) => {
+        fn $create(
+            &mut self,
+            primitive: GpuPrimitiveState,
+            slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+            streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
+            ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
+            update: u32,
+            indices: NcCopyFromBufferOffset<'_, $ty>,
+        ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
+            let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7];
+            let data = IndexData::$variant(indices.as_slice());
+            self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
+                .into()
+        }
+
+        fn $append(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, $ty>) -> ComResult<(), NcStatus> {
+            let data = IndexData::$variant(indices.as_slice());
+            self.geometry(geometry.as_com_ref(), |mesh| mesh.append_indices(indices.offset(), data))
+                .into()
+        }
+    };
 }
 
 impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
@@ -614,72 +627,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
+        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7];
         self.make_geometry(primitive, inputs, streams, ranges, None).into()
     }
-    fn create_indexed_geometry_u8(
-        &mut self,
-        primitive: GpuPrimitiveState,
-        slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
-        ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        update: u32,
-        indices: NcCopyFromBufferOffset<'_, u8>,
-    ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
-        let data = IndexData::U8(indices.as_slice());
-        self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
-            .into()
-    }
-    fn create_indexed_geometry_u16(
-        &mut self,
-        primitive: GpuPrimitiveState,
-        slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
-        ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        update: u32,
-        indices: NcCopyFromBufferOffset<'_, u16>,
-    ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
-        let data = IndexData::U16(indices.as_slice());
-        self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
-            .into()
-    }
-    fn create_indexed_geometry_u32(
-        &mut self,
-        primitive: GpuPrimitiveState,
-        slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
-        ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        update: u32,
-        indices: NcCopyFromBufferOffset<'_, u32>,
-    ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
-        let data = IndexData::U32(indices.as_slice());
-        self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
-            .into()
-    }
+    indexed_geometry!(create_indexed_geometry_u8, append_indices_u8, u8, U8);
+    indexed_geometry!(create_indexed_geometry_u16, append_indices_u16, u16, U16);
+    indexed_geometry!(create_indexed_geometry_u32, append_indices_u32, u32, U32);
+
     fn geometry_info(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>) -> ComResult<GpuGeometryInfo, NcStatus> {
         self.geometry(geometry, |mesh| Ok(mesh.info())).into()
     }
@@ -688,18 +642,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     }
     fn geometry_range(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>, ordinal: u32) -> ComResult<GpuDrawRange, NcStatus> {
         self.geometry(geometry, |mesh| mesh.range(ordinal)).into()
-    }
-    fn append_indices_u8(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        self.update_indices(geometry.as_com_ref(), indices.offset(), IndexData::U8(indices.as_slice()))
-            .into()
-    }
-    fn append_indices_u16(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u16>) -> ComResult<(), NcStatus> {
-        self.update_indices(geometry.as_com_ref(), indices.offset(), IndexData::U16(indices.as_slice()))
-            .into()
-    }
-    fn append_indices_u32(&mut self, geometry: ComMut<'_, IGpuGeometryAbi>, indices: NcCopyFromBufferOffset<'_, u32>) -> ComResult<(), NcStatus> {
-        self.update_indices(geometry.as_com_ref(), indices.offset(), IndexData::U32(indices.as_slice()))
-            .into()
     }
     fn begin_view(
         &mut self,

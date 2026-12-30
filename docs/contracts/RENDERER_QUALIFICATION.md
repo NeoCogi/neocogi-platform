@@ -80,9 +80,10 @@ Run `gpu::resource::table::` and `gpu::record::tests::release::` on each
 native feature set. The table tests exercise address and slot reuse,
 reservation failure, reentrant destruction and a partly full FIFO.
 The generated interface tests perform two cycles across all 15 families.
-Only the 13 storage families trigger draw-time reclamation. A successful
-draw keeps its 64 uniform bytes after release before sealing. A later
-draw that requires the expired page must fail.
+Geometry drops directly. Of the 14 typed tables, the 12 storage tables
+trigger draw-time reclamation. Frames and views use their own recording
+checks. A successful draw keeps its 64 uniform bytes after release before
+sealing. A later draw that requires the expired page must fail.
 
 The Glow `gpu_shader_budget` test
 `sampler_release_burst_needs_no_allocator_requests` drops 512 public
@@ -98,8 +99,10 @@ successful publication, rejection before submission and a failed source
 read. The separate uncertain-submission test must retain its physical
 charge until teardown.
 
-See the [Vulkan timing and memory comparison](../benchmarks/renderer-handle-release-2026-12-30.md)
-for the workloads and raw observations.
+The [direct fetch measurements](../benchmarks/renderer-direct-fetch-2026-12-30.md)
+compare this design with the [original handle migration](../benchmarks/renderer-handle-release-2026-12-30.md).
+Both Vulkan providers load, but the 795,416-byte Python-enabled build
+fails the unchanged 768 KiB size check. The other build is 752,080 bytes.
 
 ### Linux verification at `64621d4`
 
@@ -143,6 +146,12 @@ verify that the next block cannot be handed out. Exercise nested mesh
 destruction during EGL selection and retarget an occupied stream with
 frame abandonment, context loss and both. In the optimized table tests
 verify a second outstanding reservation fails before allocating an owner.
+
+For EGL image deletion fixtures, the upload can hold an independent
+reference. Wait for the clear submitted after the old upload before
+testing direct attachment export. When deletion must occur inside image
+creation, the test may retry a timed-out poll with a bounded wait on the
+same fence. Require a real completion and verify the callback ran.
 
 ## Same-frame buffer updates
 

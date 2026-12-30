@@ -1684,49 +1684,24 @@ fn filter(value: GpuFilter) -> wgpu::FilterMode {
 }
 /// Map a checked input directly to the matching native fetch encoding.
 fn vertex_format(value: GpuVertexFormat) -> wgpu::VertexFormat {
-    use GpuVertexFormat as F;
-    match value {
-        F::Uint8 => wgpu::VertexFormat::Uint8,
-        F::Uint8x2 => wgpu::VertexFormat::Uint8x2,
-        F::Uint8x4 => wgpu::VertexFormat::Uint8x4,
-        F::Sint8 => wgpu::VertexFormat::Sint8,
-        F::Sint8x2 => wgpu::VertexFormat::Sint8x2,
-        F::Sint8x4 => wgpu::VertexFormat::Sint8x4,
-        F::Unorm8 => wgpu::VertexFormat::Unorm8,
-        F::Unorm8x2 => wgpu::VertexFormat::Unorm8x2,
-        F::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
-        F::Snorm8 => wgpu::VertexFormat::Snorm8,
-        F::Snorm8x2 => wgpu::VertexFormat::Snorm8x2,
-        F::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
-        F::Uint16 => wgpu::VertexFormat::Uint16,
-        F::Uint16x2 => wgpu::VertexFormat::Uint16x2,
-        F::Uint16x4 => wgpu::VertexFormat::Uint16x4,
-        F::Sint16 => wgpu::VertexFormat::Sint16,
-        F::Sint16x2 => wgpu::VertexFormat::Sint16x2,
-        F::Sint16x4 => wgpu::VertexFormat::Sint16x4,
-        F::Unorm16 => wgpu::VertexFormat::Unorm16,
-        F::Unorm16x2 => wgpu::VertexFormat::Unorm16x2,
-        F::Unorm16x4 => wgpu::VertexFormat::Unorm16x4,
-        F::Snorm16 => wgpu::VertexFormat::Snorm16,
-        F::Snorm16x2 => wgpu::VertexFormat::Snorm16x2,
-        F::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
-        F::Float16 => wgpu::VertexFormat::Float16,
-        F::Float16x2 => wgpu::VertexFormat::Float16x2,
-        F::Float16x4 => wgpu::VertexFormat::Float16x4,
-        F::Uint32 => wgpu::VertexFormat::Uint32,
-        F::Uint32x2 => wgpu::VertexFormat::Uint32x2,
-        F::Uint32x3 => wgpu::VertexFormat::Uint32x3,
-        F::Uint32x4 => wgpu::VertexFormat::Uint32x4,
-        F::Sint32 => wgpu::VertexFormat::Sint32,
-        F::Sint32x2 => wgpu::VertexFormat::Sint32x2,
-        F::Sint32x3 => wgpu::VertexFormat::Sint32x3,
-        F::Sint32x4 => wgpu::VertexFormat::Sint32x4,
-        F::Float32 => wgpu::VertexFormat::Float32,
-        F::Float32x2 => wgpu::VertexFormat::Float32x2,
-        F::Float32x3 => wgpu::VertexFormat::Float32x3,
-        F::Float32x4 => wgpu::VertexFormat::Float32x4,
-        F::Unorm10_10_10_2 => wgpu::VertexFormat::Unorm10_10_10_2,
-        _ => unreachable!("validated vertex format"),
+    // The portable set uses wgpu's spellings. Match by name, since the
+    // wire discriminants and native discriminants are independent.
+    macro_rules! direct {
+        ($($name:ident)+) => {
+            match value {
+                $(GpuVertexFormat::$name => wgpu::VertexFormat::$name,)+
+                _ => unreachable!("validated vertex format"),
+            }
+        };
+    }
+    direct! {
+        Uint8 Uint8x2 Uint8x4 Sint8 Sint8x2 Sint8x4
+        Unorm8 Unorm8x2 Unorm8x4 Snorm8 Snorm8x2 Snorm8x4
+        Uint16 Uint16x2 Uint16x4 Sint16 Sint16x2 Sint16x4
+        Unorm16 Unorm16x2 Unorm16x4 Snorm16 Snorm16x2 Snorm16x4
+        Float16 Float16x2 Float16x4 Float32 Float32x2 Float32x3 Float32x4
+        Uint32 Uint32x2 Uint32x3 Uint32x4 Sint32 Sint32x2 Sint32x3 Sint32x4
+        Unorm10_10_10_2
     }
 }
 /// Converts the validated complete depth predicate.

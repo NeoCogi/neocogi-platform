@@ -1216,6 +1216,8 @@ fn maintenance_observes_loss_while_discarding_the_final_capture() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn native_image_publication_observes_early_and_late_deletion() {
     let _session = native_session();
+    // The old texture must be the last owner even on an asynchronous driver.
+    let _wait = crate::gpu::backends::glow::WaitOverride::complete();
     for late in [false, true] {
         for fail in [false, true] {
             let (mut device, probe, counts) = fixture();
@@ -1241,6 +1243,8 @@ fn native_image_publication_observes_early_and_late_deletion() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn failed_image_registration_finishes_native_cleanup() {
     let _session = native_session();
+    // Exercise immediate deletion of the provisional image after upload.
+    let _wait = crate::gpu::backends::glow::WaitOverride::complete();
     for fail in [false, true] {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
@@ -1276,6 +1280,9 @@ fn direct_attachment_exports_check_the_last_texture_release() {
     let _session = native_session();
     for fail in [false, true] {
         let (mut device, probe, counts) = fixture();
+        // Submit the clear after this upload so waiting for the clear also
+        // lets maintenance retire the upload's independent image reference.
+        let old = device.create_image(SIZE, InitialGpuData::None).unwrap();
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
         let attachment = targets.create_attachment(GpuAttachmentDesc::color(SIZE)).into_result().unwrap();
         let source = crate::render::source::TargetDesc::color(attachment.clone()).source().unwrap();
@@ -1286,14 +1293,11 @@ fn direct_attachment_exports_check_the_last_texture_release() {
             .into_result()
             .unwrap();
         assert_eq!(work.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
-        // Retire the submitted clear before establishing the frame-only
-        // byte baseline. Software drivers can leave an accepted pass pending.
         let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
         assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
         drop(work);
         device.maintain().unwrap();
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
-        let old = device.create_image(SIZE, InitialGpuData::None).unwrap();
         let (frame, _view) = charged_view(&mut device, &target, None);
         assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0 > 0);
         drop(old);

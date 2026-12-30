@@ -794,7 +794,10 @@ impl Executor {
             // SAFETY: the selected generation owns every fence. A zero timeout only observes.
             let status = unsafe { self.gl.client_wait_sync(fence, 0, 0) };
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            let status = super::tests::wait_result(status);
+            let status = super::tests::wait_result(status, || {
+                // SAFETY: the same live fence is still owned by this batch.
+                unsafe { self.gl.client_wait_sync(fence, 0, 1_000_000_000) }
+            });
             match status {
                 glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {
                     self.core.ensure_live()?;

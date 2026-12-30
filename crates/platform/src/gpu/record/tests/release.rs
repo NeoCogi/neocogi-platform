@@ -4,7 +4,8 @@ use super::*;
 use neocogi_com_sdk::ComOption;
 
 /// Repeat a complete lifecycle with the same device so every family must
-/// reclaim its vacancies. Only frames and views bypass the draw checkpoint.
+/// reclaim its vacancies. Geometry unlinks immediately. Among the queued
+/// families only frames and views bypass the draw checkpoint.
 #[test]
 fn every_family_expires_once_and_reuses_its_slots() {
     let mut gpu = new_device(ComArc::new(

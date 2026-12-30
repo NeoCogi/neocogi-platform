@@ -7,17 +7,26 @@ use glow::{Framebuffer, VertexArray, Texture, Sampler, Buffer};
 /// SDL initialization is process-wide and rejects concurrent owners on different test threads.
 pub(super) static NATIVE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Test-only one-shot replacement of the result of a real zero-time sync observation.
+/// Sets the fence observation policy for one native fixture on this thread.
 pub(crate) struct WaitOverride;
+
+/// Only the first two modes substitute results. Completion requires a real fence.
+#[derive(Clone, Copy)]
+enum WaitMode {
+    /// Replace the first observation only.
+    First(u32),
+    /// Keep all uploads pending through setup, even on a fast driver.
+    Pending,
+    /// Allow a bounded wait when deletion must happen inside the call under test.
+    Complete,
+}
 
 /// Records calls within one override's lifetime on the current context thread.
 #[derive(Clone, Copy)]
 struct WaitObservation {
-    /// Replaces exactly the first result and leaves the GL error channel untouched.
-    first: u32,
-    /// Hold every sync through a fixture's setup, even on a fast driver.
-    hold: bool,
-    /// Counts both the substituted observation and any subsequent genuine polls.
+    /// Policy in effect until the guard drops.
+    mode: WaitMode,
+    /// Counts logical polls, including any with a substituted result.
     count: usize,
 }
 
@@ -27,28 +36,25 @@ thread_local! {
 }
 
 impl WaitOverride {
+    /// Fixtures never nest on the same thread.
+    fn arm(mode: WaitMode) -> Self {
+        assert!(WAIT_OBSERVATION.replace(Some(WaitObservation { mode, count: 0 })).is_none());
+        Self
+    }
+
     /// Arms replacement only for the following wait, after any earlier maintenance.
     pub(crate) fn first(status: u32) -> Self {
-        assert!(
-            WAIT_OBSERVATION
-                .replace(Some(WaitObservation { first: status, hold: false, count: 0 }))
-                .is_none()
-        );
-        Self
+        Self::arm(WaitMode::First(status))
     }
 
     /// Queue several batches before allowing even the first to retire.
     pub(crate) fn pending() -> Self {
-        assert!(
-            WAIT_OBSERVATION
-                .replace(Some(WaitObservation {
-                    first: glow::TIMEOUT_EXPIRED,
-                    hold: true,
-                    count: 0,
-                }))
-                .is_none()
-        );
-        Self
+        Self::arm(WaitMode::Pending)
+    }
+
+    /// Observe upload completion before the provisional owner is released.
+    pub(crate) fn complete() -> Self {
+        Self::arm(WaitMode::Complete)
     }
 
     /// Provider-side observation before failing a destructor selection.
@@ -70,14 +76,15 @@ impl Drop for WaitOverride {
 }
 
 /// Reports a controlled result after the native call has observed its real fence.
-pub(super) fn wait_result(actual: u32) -> u32 {
+pub(super) fn wait_result(actual: u32, wait: impl FnOnce() -> u32) -> u32 {
     let Some(mut observation) = WAIT_OBSERVATION.get() else { return actual };
     observation.count += 1;
     WAIT_OBSERVATION.set(Some(observation));
-    if observation.hold || observation.count == 1 {
-        observation.first
-    } else {
-        actual
+    match observation.mode {
+        WaitMode::First(status) if observation.count == 1 => status,
+        WaitMode::Pending => glow::TIMEOUT_EXPIRED,
+        WaitMode::Complete if actual == glow::TIMEOUT_EXPIRED => wait(),
+        _ => actual,
     }
 }
 
