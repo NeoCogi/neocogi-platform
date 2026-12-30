@@ -69,7 +69,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         use neocogi_platform_examples::sdk::render::app::Application as _;
         // A rejected window never issues the offscreen prefix. The first
         // Print attempt alone has two independent, accepted setup reports.
-        for scene in [Scene::Garden, Scene::Glitter, Scene::Print, Scene::Picking, Scene::Meadow] {
+        for scene in [Scene::Garden, Scene::Glitter, Scene::Print, Scene::Picking, Scene::Meadow, Scene::Occlusion] {
             let mut app = open();
             app.inspect(|g, _| g.select(scene));
             for attempt in 0..6 {
@@ -255,6 +255,8 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     check_meadow(&mut app, advance);
     #[cfg(feature = "test-support")]
     check_skinning(&mut app, advance);
+    #[cfg(feature = "test-support")]
+    check_occlusion(&mut app, advance);
 
     // Four seconds puts the sun nearly parallel to the left faces of the
     // orange trees. Use the largest allowed time step to reach that angle.
@@ -294,6 +296,43 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         assert!(brightest.saturating_sub(darkest) >= 32, "flat shadow map {darkest}..{brightest}");
         assert!(changed > 1000, "depth inspection must replace the lit grove");
     }
+}
+
+/// Compare two regions of the same horizontal floor. Both have the same
+/// normal, so the contrast must come from visibility in the depth atlas.
+#[cfg(feature = "test-support")]
+fn check_occlusion(app: &mut Fixture, advance: impl Fn(&mut Fixture, f32, bool)) {
+    app.inspect(|g, _| g.select(Scene::Occlusion));
+    advance(app, 0.05, true);
+    let (size, shaded) = app.finish().unwrap().unwrap();
+    app.inspect(|g, _| g.set_alternate(true));
+    advance(app, 0., true);
+    let (_, ao) = app.finish().unwrap().unwrap();
+    // Scale patches from the reference drawable to the current pixel density.
+    let offset = |x: i32, y: i32| {
+        let x = x * size.width / Gallery::SIZE.width;
+        let y = y * size.height / Gallery::SIZE.height;
+        ((y * size.width + x) * 4) as usize
+    };
+    let ball = offset(660, 400);
+    assert!(shaded[ball].saturating_sub(shaded[ball + 2]) > 100, "missing amber sphere");
+    let gray = |i: usize| {
+        assert!(ao[i].abs_diff(ao[i + 1]) <= 2 && ao[i].abs_diff(ao[i + 2]) <= 2);
+        u32::from(ao[i])
+    };
+    gray(ball);
+    let patch = |top| {
+        let mut sum = 0;
+        for y in top..top + 6 {
+            for x in 650..670 {
+                sum += gray(offset(x, y));
+            }
+        }
+        sum / 120
+    };
+    let contact = patch(464);
+    let open = patch(515);
+    assert!(open > 190 && open > contact + 70, "floor visibility near sphere {contact}, exposed {open}");
 }
 
 /// The inspection shader changes the fish while leaving the surrounding

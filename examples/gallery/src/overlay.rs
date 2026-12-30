@@ -185,7 +185,7 @@ impl Canvas {
             }
         }
         self.rect(24., h - 134., 180., 1., FAINT);
-        for (i, s) in ["1-9 S   SCENE", "SPACE   PAUSE", "ENTER   MODE", "R       RESET"].iter().enumerate() {
+        for (i, s) in ["1-9 S A SCENE", "SPACE   PAUSE", "ENTER   MODE", "R       RESET"].iter().enumerate() {
             self.text(24., h - 110. + 22. * i as f32, 1.65, s, MUTED);
         }
         self.text(246., 17., 2.45, technique, INK);

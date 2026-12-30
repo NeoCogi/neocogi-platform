@@ -1,6 +1,6 @@
 # NeoCogi Render Gallery
 
-Ten interactive scenes use the same public rendering contracts, shaders, controls and procedural artwork in a native window and a WebGL 2 canvas. The application starts in Orbital. Choose **S** for [Skinning](#skinning), **9** for [Meadow](#meadow) or **8** for Ring Light. In Ring Light, press **Enter** to see the particles that the planet hides.
+Eleven interactive scenes use the same public rendering contracts, shaders, controls and procedural artwork in a native window and a WebGL 2 canvas. The application starts in Orbital. Choose **S** for [Skinning](#skinning), **A** for [Ambient occlusion](#ambient-occlusion), **9** for [Meadow](#meadow) or **8** for Ring Light. In Ring Light, press **Enter** to see the particles that the planet hides.
 
 ![Ring Light on native GLES, with the NeoCogi wordmark and the brightness control](assets/ring-light.png)
 
@@ -11,6 +11,8 @@ From the repository root, build a linked provider or deploy a shared library. Ch
 ```sh
 cargo xtask build --backend glow
 target/debug/gallery --scene meadow
+target/debug/gallery --scene skinning
+target/debug/gallery --scene occlusion
 
 cargo xtask build --dynamic --backend vulkan --profile release
 target/release/gallery --backend vulkan
@@ -20,7 +22,7 @@ The dynamic launch checks the installed provider's descriptor. The executable ca
 
 ## Controls and techniques
 
-Click a row, use **1–9** or **S**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** requests close once per press.
+Click a row or use **1–9**, **S**, **A** or the **↑** and **↓** keys to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** requests close once per press.
 
 | Key and launch name | Try this | Rendering techniques |
 |---|---|---|
@@ -34,6 +36,7 @@ Click a row, use **1–9** or **S**, or press **↑** and **↓** to switch scen
 | 8 `glitter` | Compare occluded and X-ray views at the same time | 1,360 instanced billboard quads, divisor two, vertex texture sampling, occlusion and additive glints |
 | 9 `meadow` | Slide the divider across a seed head, lift the camera and zoom in | Alpha test, 4× alpha-to-coverage, alpha blending and 2×2 supersampling |
 | S `skinning` | Orbit the koi, vary the bend and inspect joint weights | Four influences per vertex, nine joint matrices and indexed 3D geometry |
+| A `occlusion` | Watch the amber sphere pass under an arch and isolate the ambient shadows | Instanced shadow maps, a depth atlas and cosine-weighted visibility |
 
 Sun Garden renders a 1024 × 1024 D16 shadow map. The [scene](src/scenes/garden.rs) creates one static vertex buffer and one geometry per visit. The geometry keeps the vertices alive after the temporary buffer handle drops. Both passes read the same 28-byte vertex records and the same light parameters, uploaded once per frame. The light pipeline reads position and writes depth. The camera pipeline also reads color and normals, then samples the stored depth. Switching to raw depth uses a screen triangle and leaves the grove intact.
 
@@ -58,13 +61,27 @@ The gallery allocates the targets once per visit. Both views, the optional resol
 
 ### Skinning
 
-![A red and white koi swimming under shafts of light in the native Gallery](assets/skinning.png)
+| Koi | Weights |
+|---|---|
+| ![A red and white koi swimming under shafts of light in the native Gallery](assets/skinning.png) | ![Blended joint colors on the same koi from head to tail](assets/skinning-weights.png) |
 
 Open `--scene skinning` or `?scene=skinning`. Pause with **Space** and drag horizontally to follow the spine from nose to tail. Move **Bend** to zero for the bind pose. Press **Enter** to replace the scales with a blend of joint colors. Adjacent colors overlap where the surface bends.
 
 The [mesh and pose generator](src/scenes/skinning.rs) builds the body, fins, eyes and tail once. Each frame the CPU follows a traveling wave down the spine and uploads nine joint transforms relative to the bind pose, plus the camera settings. The [vertex shader](src/scenes/skinning.sexp) indexes the palette with four unsigned bytes per vertex. It blends those transforms with normalized weights, applying translation to positions and leaving it out of normals. The artwork follows the original surface coordinates as the fish swims.
 
 This original model illustrates the techniques in NVIDIA’s [Improved Skinning](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#glsl_skinning) and [Matrix Palette Skin](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#HLSL_PaletteSkin).
+
+### Ambient occlusion
+
+| Shaded | AO only |
+|---|---|
+| ![A moving amber ball and glazed arches above a stone floor](assets/occlusion.png) | ![Grayscale visibility on the same floor, steps and arches](assets/occlusion-ao.png) |
+
+Open `--scene occlusion` or `?scene=occlusion`. Follow the contact shadow beneath the amber sphere as it travels under the left arch. Pause with **Space**, drag to orbit and press **Enter** to remove the surface colors and direct light. The darker regions receive less light from the sky. Move **Strength** to zero to remove the effect, then raise it to exaggerate the shadows in the corners.
+
+The [scene](src/scenes/occlusion.rs) adapts NVIDIA’s [Ambient Occlusion using Hardware Shadow Maps](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#ambient_occlusion) to an ordered render batch. One instanced draw projects the [3D model](src/scenes/occlusion/arcade.rs) from 64 directions over the upper hemisphere. Each projection gets a 256 × 256 tile in a 2048 × 2048 D16 atlas. The light and camera passes share one immutable projection table and the same sphere displacement.
+
+The [camera shader](src/scenes/occlusion.sexp) averages filtered depth comparisons with cosine weights. A blend of the projected sky area and an open floor reference keeps downward-facing surfaces dark. Geometry outside the camera view can still block light. The fixed set of directions gives a stable approximation, with some visible steps in soft shadows. The gallery reports the scene as unavailable if the device lacks the required atlas, depth comparison or depth bias support.
 
 ### Ownership and timing
 

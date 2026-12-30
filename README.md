@@ -86,8 +86,9 @@ The optional application argument `--backend vulkan` checks the selected library
 
 Each build includes the [interactive Render Gallery](examples/gallery/README.md).
 Run `target/debug/gallery --scene meadow` to compare transparency techniques
-on a 3D hillside. Press **8** for occlusion-mapped particle billboards
-or **S** for matrix palette skinning on a swimming koi.
+on a 3D hillside. Press **S** for matrix palette skinning on a swimming
+koi or **A** for ambient occlusion under a pair of arches. **Enter**
+switches between the shaded model and the technique’s inspection view.
 
 The native glTF examples include a textured DamagedHelmet and animated GPU-skinned
 BrainStem, both with arcball rotation, pan and zoom.

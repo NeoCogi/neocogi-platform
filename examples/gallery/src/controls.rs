@@ -25,10 +25,12 @@ pub enum Scene {
     Meadow,
     /// Matrix palette skinning on a swimming koi.
     Skinning,
+    /// Hemispherical visibility from instanced depth maps.
+    Occlusion,
 }
 impl Scene {
     /// Keyboard and list order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Orbit,
         Self::Coast,
         Self::Materials,
@@ -39,6 +41,7 @@ impl Scene {
         Self::Glitter,
         Self::Meadow,
         Self::Skinning,
+        Self::Occlusion,
     ];
     /// Parse a CLI or URL scene identifier.
     pub fn parse(name: &str) -> Option<Self> {
@@ -57,12 +60,14 @@ impl Scene {
             "glitter",
             "meadow",
             "skinning",
+            "occlusion",
         ][self as usize]
     }
     /// The sidebar and keyboard use the same key, including letter shortcuts.
     pub(crate) fn shortcut(self) -> char {
         match self {
             Self::Skinning => 'S',
+            Self::Occlusion => 'A',
             _ => char::from(b'1' + self as u8),
         }
     }
@@ -79,6 +84,7 @@ impl Scene {
             "RING LIGHT",
             "MEADOW",
             "SKINNING",
+            "OCCLUSION",
         ][self as usize]
     }
     /// Technique, adjustable value and two alternate modes.
@@ -93,6 +99,7 @@ impl Scene {
             Self::Glitter => ["SPARKLE BILLBOARDS", "BRIGHTNESS", "OCCLUDED", "X-RAY"],
             Self::Meadow => ["TRANSPARENCY AA", "ZOOM", "TEST / A2C", "BLEND / SSAA"],
             Self::Skinning => ["MATRIX PALETTE SKINNING", "BEND", "KOI", "WEIGHTS"],
+            Self::Occlusion => ["AMBIENT OCCLUSION", "STRENGTH", "SHADED", "AO ONLY"],
             Self::Trails => ["TRANSFORM FEEDBACK", "SPREAD", "COMETS", "SPARKS"],
         }
     }
@@ -375,8 +382,8 @@ mod tests {
         );
         assert_eq!(c.scene, Scene::Garden);
         assert_eq!(c.value, 0.42);
-        assert_eq!(Scene::Skinning.next(1), Scene::Orbit);
-        assert_eq!(Scene::Orbit.next(-1), Scene::Skinning);
+        assert_eq!(Scene::Occlusion.next(1), Scene::Orbit);
+        assert_eq!(Scene::Orbit.next(-1), Scene::Occlusion);
     }
 }
 

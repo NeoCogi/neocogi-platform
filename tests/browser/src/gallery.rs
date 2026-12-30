@@ -197,15 +197,24 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
         let alternate = frame(&mut app, expected).await?;
         assert_eq!(alternate.len(), observed.len());
         assert!(alternate != observed, "Mode did not change the stage in {scene:?}");
-        if scene == Scene::Skinning {
-            // Change only the bend, with the camera, animation clock,
-            // joint colors and water held fixed.
+        if matches!(scene, Scene::Skinning | Scene::Occlusion) {
+            // Hold the camera and animation clock fixed. Moving the slider
+            // to zero straightens the koi or removes all ambient shadow.
             for _ in 0..10 {
                 press("ArrowLeft");
             }
             let rest = frame(&mut app, expected).await?;
-            let changed = alternate.iter().zip(rest).filter(|(a, b)| a.abs_diff(*b) >= 16).count();
-            assert!(changed > 500, "Bend left the koi unchanged");
+            if scene == Scene::Skinning {
+                let changed = alternate.iter().zip(rest).filter(|(a, b)| a.abs_diff(*b) >= 16).count();
+                assert!(changed > 500, "Bend left the koi unchanged");
+            } else {
+                let mut brightened = 0;
+                for (&before, after) in alternate.iter().zip(rest) {
+                    assert!(after >= before, "Removing occlusion made a pixel darker");
+                    brightened += usize::from(after == 255 && before < 210);
+                }
+                assert!(brightened > 1000, "Missing shadow in the AO view");
+            }
         }
         if scene == Scene::Meadow {
             check_meadow(&mut app).await?;

@@ -9,6 +9,7 @@ mod garden;
 mod glitter;
 mod materials;
 mod meadow;
+mod occlusion;
 mod orbit;
 mod picking;
 mod print;
@@ -176,6 +177,8 @@ pub(super) enum Exhibit {
     Meadow(Box<meadow::Meadow>),
     /// A single indexed koi animated by a vertex-stage joint palette.
     Skinning(skinning::Skinning),
+    /// A single atlas gathers light from a hemisphere of directions.
+    Occlusion(occlusion::Occlusion),
     /// Live feedback capture and replay.
     Trails(trails::Trails),
     /// Capability rejected before drawing.
@@ -203,6 +206,8 @@ impl Exhibit {
             Scene::Meadow if meadow::Meadow::supported(caps)? => Self::Meadow(Box::new(meadow::Meadow::new(d, surface)?)),
             Scene::Meadow => Self::Unavailable("MEADOW TARGETS OR ALPHA COVERAGE UNAVAILABLE"),
             Scene::Skinning => Self::Skinning(skinning::Skinning::new(d, surface)?),
+            Scene::Occlusion if occlusion::Occlusion::supported(caps)? => Self::Occlusion(occlusion::Occlusion::new(d, surface)?),
+            Scene::Occlusion => Self::Unavailable("DEPTH ATLAS OR COMPARISON UNAVAILABLE"),
             Scene::Trails => Self::Trails(trails::Trails::new(d, surface, supports(GpuFeature::TransformFeedback)?)?),
         })
     }
@@ -218,6 +223,7 @@ impl Exhibit {
             Self::Glitter(_) => "1360 SPRITES / ENTER TO BYPASS OCCLUSION",
             Self::Meadow(_) => "DRAG X TO COMPARE / Y TO LIFT CAMERA / ENTER MODES",
             Self::Skinning(_) => "DRAG TO ORBIT / ENTER FOR JOINT WEIGHTS",
+            Self::Occlusion(_) => "64 SHADOW MAPS / DRAG TO ORBIT / ENTER FOR AO",
             Self::Trails(s) => &s.label,
             Self::Unavailable(reason) => reason,
         }
@@ -246,6 +252,7 @@ impl Exhibit {
             Self::Glitter(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Meadow(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Skinning(s) => s.prepare(d, c, stage),
+            Self::Occlusion(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Print(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Picking(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Garden(s) => s.prepare(d, c, stage, invocation, batch),
@@ -262,6 +269,7 @@ impl Exhibit {
             Self::Glitter(s) => s.draw(d, v),
             Self::Meadow(s) => s.draw(d, v, c.alternate),
             Self::Skinning(s) => s.draw(d, v),
+            Self::Occlusion(s) => s.draw(d, v),
             Self::Print(s) => s.draw(d, v),
             Self::Picking(s) => s.draw(d, v),
             Self::Garden(s) => s.draw(d, v, c.alternate),
