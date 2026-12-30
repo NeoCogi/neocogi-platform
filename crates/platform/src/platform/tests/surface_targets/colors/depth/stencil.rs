@@ -539,3 +539,102 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
         }
     }
 }
+
+/// A packed producer stores both components. Sampling only its depth must
+/// produce the same pixels with and without the intermediate packed copy.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn packed_blit_preserves_stencil_and_publishes_depth_to_the_declared_consumer() {
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let format = GpuTextureFormat::Depth24Stencil8;
+    let support = device
+        .capabilities()
+        .into_result()
+        .unwrap()
+        .format(format, GpuTextureDimension::D2, 1)
+        .into_result()
+        .unwrap();
+    if support.attachment == GpuSupport::Unsupported || support.sampled == GpuSupport::Unsupported {
+        return;
+    }
+    let mut desc = GpuAttachmentDesc::color(EXTENT);
+    desc.texture.format = format;
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::SAMPLED;
+    let mut make = || device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
+    let a = make();
+    let b = make();
+    let src = select(device, &a, None, true);
+    let dst = select(device, &b, None, true);
+    let colors = attachments(device);
+    let output = super::super::select(device, &colors, 1);
+    let make_pass = |mask, load, store| {
+        let mut p = pass(mask, 0);
+        p.depth = ComOption::Some(GpuDepthOps { load, store, clear: 0.25 });
+        p.stencil = ComOption::Some(GpuStencilOps { load, store: GpuStore::Store, clear: 3 });
+        p
+    };
+    let point = GpuAttachmentPoint::DepthStencil;
+    let blit = GpuBlit {
+        src: point,
+        dst: point,
+        src_rect: FULL,
+        dst_rect: FULL,
+        flip_x: false,
+        flip_y: false,
+        filter: GpuFilter::Nearest,
+    };
+    let empty = stream(vec![]);
+    let mut consume = pass(1, 0);
+    consume.block_count = 1;
+    let mut discarded = device.create_batch().into_result().unwrap();
+    let discard = make_pass(0, GpuLoad::Clear, GpuStore::Discard);
+    device
+        .add_pass(discarded.as_com_mut(), src.as_com_ref(), discard, empty.as_com_ref())
+        .into_result()
+        .unwrap();
+    let invalid = stream(vec![block(device, &output, Draw::PassDepth(0, &a))]);
+    assert_eq!(
+        device
+            .add_pass(discarded.as_com_mut(), output.as_com_ref(), consume, invalid.as_com_ref())
+            .into_result(),
+        Err(RENDER_E_STATE)
+    );
+    drop((invalid, discarded));
+
+    for (copy, storage, wrong) in [(false, &a, &b), (true, &b, &a)] {
+        let mut batch = device.create_batch().into_result().unwrap();
+        let write = make_pass(0, GpuLoad::Clear, GpuStore::Store);
+        let mut index = device
+            .add_pass(batch.as_com_mut(), src.as_com_ref(), write, empty.as_com_ref())
+            .into_result()
+            .unwrap();
+        if copy {
+            index = device
+                .add_blit(batch.as_com_mut(), src.as_com_ref(), dst.as_com_ref(), blit)
+                .into_result()
+                .unwrap();
+        }
+        for (producer, binding, expected) in [
+            (index + 1, storage, Err(RENDER_E_STATE)),
+            (index, wrong, Err(RENDER_E_OWNER)),
+            (index, storage, Ok(index + 1)),
+        ] {
+            let blocks = stream(vec![block(device, &output, Draw::PassDepth(producer, binding))]);
+            assert_eq!(
+                device
+                    .add_pass(batch.as_com_mut(), output.as_com_ref(), consume, blocks.as_com_ref())
+                    .into_result(),
+                expected
+            );
+        }
+        let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        wait(device, &work, NC_OK);
+        assert_eq!(read(device, &output, 0, NC_OK), [[64, 64, 0, 255]; 8]);
+        let combined = select(device, storage, Some(&colors[0]), true);
+        let test = block(device, &combined, equal(3));
+        submit(device, &combined, make_pass(1, GpuLoad::Load, GpuStore::Store), vec![test], NC_OK);
+        assert_eq!(read(device, &combined, 0, NC_OK), [GREEN; 8]);
+    }
+}

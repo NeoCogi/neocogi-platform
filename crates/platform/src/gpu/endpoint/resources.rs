@@ -22,31 +22,46 @@ impl IRenderDriverBound for Texture {
         ComResult::Ok(self.identity.clone())
     }
 }
+impl<B: NativeResources> TextureRecord<B> {
+    /// A single-level native output permits sampling and copying.
+    pub(super) fn output(image: Rc<B::Image>) -> Self {
+        Self::Native {
+            image,
+            usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
+        }
+    }
+}
+
 impl<B: NativeResources> ResourceManager<B> {
-    /// Install only completed images, never a temporary render target.
+    /// Register an exact image. An unpublished candidate's handle must stay
+    /// private until the operation and its mandatory cleanup have succeeded.
     pub(super) fn register_texture(&mut self, identity: DriverIdentity, image: Rc<B::Image>) -> Result<ComArc<ITextureAbi>, NcStatus> {
-        self.register_export(
-            identity,
-            TextureRecord::Native {
-                image,
-                usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
-            },
-        )
+        self.register_export(identity, TextureRecord::output(image))
     }
 
     /// Keep the export mask beside the exact image revision. The private
     /// framebuffer blit path never creates one of these public records.
     pub(super) fn register_export(&mut self, identity: DriverIdentity, record: TextureRecord<B>) -> Result<ComArc<ITextureAbi>, NcStatus> {
+        let install = self.reserve_export(identity, record.desc().size())?;
+        Ok(install(Rc::new(record)))
+    }
+
+    /// Reserve the wrapper and table capacity before any render work. The
+    /// installer borrows the table, so a later insertion cannot take its slot.
+    pub(super) fn reserve_export(
+        &mut self,
+        identity: DriverIdentity,
+        size: Size,
+    ) -> Result<impl FnOnce(Rc<TextureRecord<B>>) -> ComArc<ITextureAbi> + '_, NcStatus> {
         self.textures.collect();
         let lifetime = self.textures.registration();
         let marker = Rc::downgrade(&lifetime);
-        let handle: ComArc<ITextureAbi> = ComArc::try_new(Texture {
-            size: record.desc().size(),
-            identity,
-            _lifetime: lifetime,
-        })?;
-        self.textures.insert(handle.as_com_ref(), marker, Rc::new(record))?;
-        Ok(handle)
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_export_handle) {
+            return Err(NC_E_OUT_OF_MEMORY);
+        }
+        let handle: ComArc<ITextureAbi> = ComArc::try_new(Texture { size, identity, _lifetime: lifetime })?;
+        self.textures.reserve_handle(handle, marker)
     }
     /// Retaining the allocation cannot authenticate a later COM object.
     pub(super) fn texture_record(&self, image: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord<B>>, NcStatus> {

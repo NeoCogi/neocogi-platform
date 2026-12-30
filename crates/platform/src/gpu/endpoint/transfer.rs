@@ -77,7 +77,7 @@ enum Inputs<B: NativeResources> {
         /// Includes discarded outputs and resolved planes.
         _outputs: batch::ChargedList<PassImages<B::Image>>,
         /// One command list per occurrence plus strong target references.
-        _operations: Vec<crate::gpu::resource::batch::Entry<B>>,
+        _operations: batch::ChargedList<crate::gpu::resource::batch::Entry<B>>,
     },
     /// A pass may discard its result or lose all public owners immediately.
     Render { _images: PassImages<B::Image> },
@@ -117,7 +117,11 @@ enum Inputs<B: NativeResources> {
 
 impl<B: NativeResources, F> SubmissionFence<B, F> {
     /// Either an exact native proof or terminal quarantine after uncertain issue.
-    pub(super) fn batch(fence: Option<F>, outputs: batch::ChargedList<PassImages<B::Image>>, operations: Vec<crate::gpu::resource::batch::Entry<B>>) -> Self {
+    pub(super) fn batch(
+        fence: Option<F>,
+        outputs: batch::ChargedList<PassImages<B::Image>>,
+        operations: batch::ChargedList<crate::gpu::resource::batch::Entry<B>>,
+    ) -> Self {
         Self {
             fence,
             _inputs: Inputs::Batch {

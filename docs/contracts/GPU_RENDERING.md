@@ -1247,6 +1247,19 @@ One submission allows at most 4,096 visibility segments and 4,096 capture
 writes, subject to the remaining device budgets. Batch records, replayed
 commands, private attachment metadata and preparation arrays consume
 `pending_bytes`. A builder also consumes a resource registration.
+When a list grows, both the original and replacement arrays must fit.
+The device charges their actual capacities and the block references
+before invoking the stream. Each occurrence reserves the replay cost
+of its used commands and bindings. A failed add discards its candidate
+and preserves earlier ordinals, storage and charges. Expired builders
+free capacity before the next add or recording, including a builder
+released inside a stream callback before replay admission.
+
+A standalone pass checks every required color, depth and stencil load
+against committed contents before asking the stream for any blocks.
+An explicit list checks loads against the preceding stores in order.
+A packed depth/stencil blit can supply a later depth sample from the
+same storage and plane. It grants no stencil sampling capability.
 
 Load and blit read the latest stored version at that point in program order.
 Aliased targets share one private history per storage, mip and layer. Every
@@ -2083,13 +2096,18 @@ framebuffer follow every actual native use, including a zero-block host clear
 and uncertain submission. A retained completed image never changes on later
 frames, resize, or surface release.
 
-Imports use the borrowed interface address to authenticate the image without
-a foreign call. They capture the native image directly and retain no public
-COM owner. An
-ordinary image owns native pixels and physical device/context lifetime without
-retaining the driver facade, event pump, UI runtime, or provenance registry. Each
-import's logical reservation follows that import and its prepared/in-flight use;
-an unrelated long-lived alias does not retain that import's charge.
+A public COM image identifies an entry in the device's typed table.
+Closing the device invalidates that registration. Retaining the public
+metadata cannot keep the closed device or its pixels alive. An import
+authenticates the borrowed interface address without a foreign call and
+captures the native pixels. An internal import or a directly owned Rust
+image can retain physical storage independently of the public name.
+Each import's reservation follows that import through its last native use.
+
+Synchronous image rendering reserves the COM wrapper and table space
+before native preparation. The new record stays private until execution
+and mandatory cleanup succeed. A failed attempt preserves the previously
+completed image, including its identity and contents.
 `IRenderHost::prepare_texture` completes fallible native preparation before a
 compositor publishes a candidate asset revision.
 

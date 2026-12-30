@@ -5,7 +5,7 @@ use crate::gpu::blit::check_rect;
 
 /// Select precisely the aspects exposed by the surface. A packed transfer
 /// must copy both components and requires both of them to be valid.
-fn plane(target: &attachment::Target, point: GpuAttachmentPoint) -> Result<(&attachment::Selection, Aspects), NcStatus> {
+pub(in crate::gpu::endpoint) fn plane(target: &attachment::Target, point: GpuAttachmentPoint) -> Result<(&attachment::Selection, Aspects), NcStatus> {
     let aspects = Aspects {
         depth: matches!(target.info.depth, ComOption::Some(_)),
         stencil: matches!(target.info.stencil, ComOption::Some(_)),

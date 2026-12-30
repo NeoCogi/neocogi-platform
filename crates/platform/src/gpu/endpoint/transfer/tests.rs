@@ -862,7 +862,7 @@ fn window_copy_waits_for_the_final_draw_and_the_readback() {
     };
     let mut outputs = batch::ChargedList::new(&Account::new(RenderBudget::default()).unwrap(), 1).unwrap();
     outputs.items.push(images);
-    let mut work = SubmissionFence::<Backend, _>::batch(Some(Proof { polls: 0 }), outputs, Vec::new());
+    let mut work = SubmissionFence::<Backend, _>::batch(Some(Proof { polls: 0 }), outputs, batch::ChargedList::empty());
     work.wait_gpu().unwrap();
     assert!(!work.wait(100).unwrap());
     assert!(!work.wait(100).unwrap());

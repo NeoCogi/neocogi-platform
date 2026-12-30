@@ -37,6 +37,8 @@ enum Draw<'a> {
     Prepass,
     Test,
     Sample(&'a ComArc<ITextureAbi>),
+    /// Consume the depth aspect at a precise batch ordinal.
+    PassDepth(u32, &'a Attachment),
     /// Test, update or inspect the stencil plane at a known depth.
     Stencil(GpuStencilState, GpuFrontFace, GpuCompare),
 }
@@ -62,8 +64,12 @@ fn block(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, draw: Draw<'_
             desc.state.depth.compare = compare;
             b"test"
         }
-        Draw::Sample(image) => {
-            let imported = host.import_texture(image.as_com_ref()).unwrap();
+        Draw::Sample(_) | Draw::PassDepth(..) => {
+            let imported = if let Draw::Sample(image) = draw {
+                Some(host.import_texture(image.as_com_ref()).unwrap())
+            } else {
+                None
+            };
             let sampler = host.create_sampler(Default::default()).into_result().unwrap();
             pair = Some((imported, sampler));
             desc.bindings.push(GpuShaderBinding {
@@ -90,7 +96,22 @@ fn block(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, draw: Draw<'_
         .into_result()
         .unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    if let Some((image, sampler)) = &pair {
+    if let Some((None, sampler)) = &pair
+        && let Draw::PassDepth(index, storage) = draw
+    {
+        host.bind_pass_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            index,
+            GpuAttachmentPoint::Depth,
+            storage.as_com_ref(),
+            Default::default(),
+            sampler.as_com_ref(),
+        )
+        .into_result()
+        .unwrap();
+    } else if let Some((Some(image), sampler)) = &pair {
         host.bind_texture(
             view.as_com_mut(),
             GpuShaderStage::Fragment,

@@ -148,6 +148,26 @@ pub(super) fn depth_pass<B: NativeResources>(
     ))
 }
 
+/// Color and depth initialization for the same selected target.
+type PassInputs<I> = (ColorPass<I>, DepthPass<I>);
+
+/// Match load and clear semantics on committed and transaction-local storage.
+/// Private snapshots used for the standalone precheck never span a callback.
+pub(super) fn pass_inputs<B: NativeResources>(
+    heads: &attachment::Heads<B>,
+    target: &attachment::Target,
+    mut pass: GpuPassInfo,
+) -> Result<PassInputs<B::Image>, NcStatus> {
+    let mut previous: Images<B::Image> = Default::default();
+    for (i, color) in target.colors.iter().enumerate() {
+        if let Some(selected) = color {
+            previous[i] = heads.image(selected)?;
+        }
+    }
+    let depth = depth_pass(heads, target, &mut pass)?;
+    Ok((color_pass(pass, target.info, previous)?, depth))
+}
+
 /// Validate attachment operations before calling a stream. A Load needs a
 /// prior image only at submission, after the earlier writes are known.
 pub(super) fn validate_ops(target: &attachment::Target, mut pass: GpuPassInfo) -> Result<(), NcStatus> {
@@ -389,7 +409,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
             let prepared = self.driver.prepare(
                 frame,
-                blocks.defer(),
+                blocks,
                 Some(PassInit {
                     samples: 1,
                     colors: [Some(init), None, None, None],
@@ -429,7 +449,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                     if let Some(write) = write {
                         write.retain_slots(&outputs.items[0].colors);
                     }
-                    partial = Some(transfer::SubmissionFence::batch(fence, outputs, Vec::new()));
+                    partial = Some(transfer::SubmissionFence::batch(fence, outputs, batch::ChargedList::empty()));
                     Err(error)
                 }
                 batch::Issue::Submitted(fence) => {
@@ -438,7 +458,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                     } else {
                         destination.completed = handle;
                     }
-                    Ok((transfer::SubmissionFence::batch(Some(fence), outputs, Vec::new()), None))
+                    Ok((transfer::SubmissionFence::batch(Some(fence), outputs, batch::ChargedList::empty()), None))
                 }
             }
         })();

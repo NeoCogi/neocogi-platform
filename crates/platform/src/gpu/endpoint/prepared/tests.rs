@@ -1,6 +1,7 @@
 //! Stream validation owns no public handles and cannot leak snapshots.
 use super::*;
 use crate::gpu::testing::{Backend, TestDevice};
+use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
 
 use std::cell::Cell;
 type Fixture = TestDevice<Backend>;
@@ -412,7 +413,16 @@ impl IRenderStream for ForeignRetry {
 /// and another device cannot consume the builder.
 #[test]
 fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() {
-    let mut device = fixture();
+    // A maximal pointer array alone consumes the entire default 64-bit quota.
+    // Also allow for the separately charged candidate entry during the callback.
+    let mut device = Fixture::with_budget(
+        crate::gpu::testing::Core::new(),
+        RenderBudget {
+            pending_bytes: 16 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let mut other = fixture();
     let actual = device.synchronize_size().into_result().unwrap();
     let mut batch = device.create_batch().into_result().unwrap();
@@ -462,4 +472,249 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
             .into_result(),
         Err(RENDER_E_STATE)
     );
+}
+
+type BatchEntry = crate::gpu::resource::batch::Entry<Backend>;
+
+/// Exercise the public attachment and target constructors on the CPU device.
+fn explicit_color(device: &mut Fixture) -> ComArc<IRenderSurfaceAbi> {
+    let attachment = device
+        .targets()
+        .create_attachment(GpuAttachmentDesc::color(info(0).size))
+        .into_result()
+        .unwrap();
+    let target = crate::render::source::TargetDesc::color(attachment).source().unwrap();
+    device.targets().create_target(target.as_com_ref()).into_result().unwrap()
+}
+
+/// A failed preflight, failed stream and failed replacement must each leave
+/// the old list and its charge unchanged. Collection must precede the next add.
+#[test]
+fn batch_growth_is_atomic_and_cancelled_capacity_is_reusable_without_maintenance() {
+    let entry = size_of::<BatchEntry>() as u64;
+    let pointer = size_of::<Rc<Block<Backend>>>() as u64;
+    for budget in [1, entry - 1, entry, 3 * entry + pointer] {
+        let mut device = Fixture::with_budget(
+            crate::gpu::testing::Core::new(),
+            RenderBudget {
+                pending_bytes: budget,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let account = device.account().unwrap();
+        let mut first = device.create_batch().into_result().unwrap();
+        let mut second = device.create_batch().into_result().unwrap();
+        let invalid = device.framebuffer().unwrap();
+        let valid = explicit_color(&mut device);
+        let empty = GpuPassInfo::color(info(0).size, 1, 0, [0.; 4]);
+        let (src, calls) = source(vec![], None);
+        assert_eq!(
+            device.add_pass(first.as_com_mut(), invalid.as_com_ref(), empty, src.as_com_ref()).into_result(),
+            Err(RENDER_E_UNSUPPORTED)
+        );
+        assert_eq!(account.pending_bytes(), 0);
+        let added = device.add_pass(first.as_com_mut(), valid.as_com_ref(), empty, src.as_com_ref()).into_result();
+        if budget < entry {
+            assert_eq!(added, Err(NC_E_OUT_OF_RANGE));
+            assert_eq!(account.pending_bytes(), 0);
+            continue;
+        }
+        assert_eq!(added, Ok(0));
+        assert_eq!(account.pending_bytes(), entry);
+        if budget == entry {
+            drop(first);
+            assert_eq!(
+                device.add_pass(second.as_com_mut(), valid.as_com_ref(), empty, src.as_com_ref()).into_result(),
+                Ok(0)
+            );
+            assert_eq!(account.pending_bytes(), entry);
+        } else {
+            let bad = GpuPassInfo { block_count: 1, ..empty };
+            assert_eq!(
+                device.add_pass(first.as_com_mut(), valid.as_com_ref(), bad, src.as_com_ref()).into_result(),
+                Err(NC_E_INVALID_ARG)
+            );
+            assert_eq!(calls.get(), 1);
+            assert_eq!(account.pending_bytes(), entry);
+            assert_eq!(
+                device.add_pass(first.as_com_mut(), valid.as_com_ref(), empty, src.as_com_ref()).into_result(),
+                Ok(1)
+            );
+            assert_eq!(account.pending_bytes(), 2 * entry);
+            assert_eq!(
+                device.add_pass(first.as_com_mut(), valid.as_com_ref(), empty, src.as_com_ref()).into_result(),
+                Err(NC_E_OUT_OF_RANGE)
+            );
+            assert_eq!(account.pending_bytes(), 2 * entry);
+            drop(first);
+        }
+        drop(second);
+        assert_eq!(device.recording_usage().unwrap().0, 0);
+    }
+}
+
+#[com_object(persist = false, interfaces(IRenderStream))]
+/// Relinquish one independent builder while lending a live block to another.
+struct ReleaseBuilder {
+    /// One-shot release across the callback boundary.
+    previous: Rc<Cell<Option<ComBox<IRenderBatchAbi>>>>,
+    /// The same immutable block must remain reusable for both occurrences.
+    block: ComBox<IRenderViewBlockAbi>,
+}
+impl IRenderStream for ReleaseBuilder {
+    fn view(&self, _: u64, _: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        drop(self.previous.take());
+        ComResult::Ok(self.block.as_com_ref())
+    }
+}
+
+/// A block can be replayed twice by one builder and once by another.
+/// Physical storage stays shared while each occurrence consumes quota.
+#[test]
+fn duplicate_replay_has_an_exact_per_occurrence_cost() {
+    let mut device = fixture();
+    let target = explicit_color(&mut device);
+    let src = ComArc::<IRenderStreamAbi>::new(ReleaseBuilder {
+        previous: Rc::new(Cell::new(None)),
+        block: block(&mut device, &target, ROOT),
+    });
+    let account = device.account().unwrap();
+    let mut a = device.create_batch().into_result().unwrap();
+    let mut b = device.create_batch().into_result().unwrap();
+    let base = account.pending_bytes();
+    let per_occurrence = base + size_of::<Rc<Block<Backend>>>() as u64;
+    let overhead = size_of::<BatchEntry>() as u64;
+    let pass = GpuPassInfo::color(info(0).size, 1, 2, [0.; 4]);
+    let exact = base + 2 * overhead + 3 * per_occurrence;
+    let pressure = account.pending((account.limits.pending_bytes - exact) as usize).unwrap();
+    let short = account.pending(1).unwrap();
+    assert_eq!(
+        device.add_pass(a.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+        Ok(0)
+    );
+    let before = account.pending_bytes();
+    let pass = GpuPassInfo { block_count: 1, ..pass };
+    assert_eq!(
+        device.add_pass(b.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+        Err(NC_E_OUT_OF_RANGE)
+    );
+    assert_eq!(account.pending_bytes(), before);
+    drop(short);
+    assert_eq!(
+        device.add_pass(b.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+        Ok(0)
+    );
+    assert_eq!(account.pending_bytes(), account.limits.pending_bytes);
+    drop((pressure, a));
+    assert_eq!(device.recording_usage().unwrap().0, base + overhead + per_occurrence);
+    drop((src, b));
+    assert_eq!(device.recording_usage().unwrap().0, 0);
+}
+
+/// A stream may free another builder during its callback.
+#[test]
+fn batch_reclaims_after_stream_before_counting_replay() {
+    let mut device = fixture();
+    let account = device.account().unwrap();
+    let target = explicit_color(&mut device);
+    let previous = Rc::new(Cell::new(None));
+    let src = ComArc::<IRenderStreamAbi>::new(ReleaseBuilder {
+        previous: previous.clone(),
+        block: block(&mut device, &target, ROOT),
+    });
+    let pass = GpuPassInfo::color(info(0).size, 1, 1, [0.; 4]);
+    let mut a = device.create_batch().into_result().unwrap();
+    let mut b = device.create_batch().into_result().unwrap();
+    let base = account.pending_bytes();
+    assert_eq!(
+        device.add_pass(a.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+        Ok(0)
+    );
+    let before = account.pending_bytes();
+    let physical = (size_of::<BatchEntry>() + size_of::<Rc<Block<Backend>>>()) as u64;
+    assert_eq!(before, base * 2 + physical);
+    let pressure = account.pending((account.limits.pending_bytes - before - physical) as usize).unwrap();
+    // Pointer and candidate fit. The replay cost does not, so the add rolls back.
+    assert_eq!(
+        device.add_pass(b.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+        Err(NC_E_OUT_OF_RANGE)
+    );
+    previous.set(Some(a));
+    assert_eq!(
+        device.add_pass(b.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+        Ok(0)
+    );
+    drop(pressure);
+    assert_eq!(account.pending_bytes(), before);
+    drop((src, b));
+    assert_eq!(device.recording_usage().unwrap().0, 0);
+}
+
+/// A single pass can only load committed data. An explicit batch may first
+/// store the same plane and must recheck its tentative state at submission.
+#[test]
+fn undefined_single_load_precedes_stream_but_an_earlier_store_can_authorize_a_batch_load() {
+    let mut device = fixture();
+    let target = explicit_color(&mut device);
+    let clear = GpuPassInfo::color(info(0).size, 1, 1, [0.; 4]);
+    let mut load = clear;
+    let ComOption::Some(color) = &mut load.colors[0] else { unreachable!() };
+    color.load = GpuLoad::Load;
+    let (src, calls) = source(vec![block(&mut device, &target, ROOT)], None);
+    let result = device
+        .targets()
+        .submit_result(target.as_com_ref(), load, src.as_com_ref())
+        .into_result()
+        .unwrap();
+    assert_eq!(result.accepted().into_result(), Ok(false));
+    assert_eq!(result.status().into_result(), Ok(RENDER_E_STATE.code()));
+    assert_eq!(calls.get(), 0);
+    let mut batch = device.create_batch().into_result().unwrap();
+    for (index, pass) in [clear, load].into_iter().enumerate() {
+        assert_eq!(
+            device.add_pass(batch.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+            Ok(index as u32)
+        );
+    }
+    assert_eq!(calls.get(), 2);
+}
+
+/// An abandoned builder can be the last owner of an entire replay. Neither
+/// beginning a new view nor its first clear should need a maintenance call.
+#[test]
+fn abandoned_batches_return_capacity_before_a_begin_or_an_active_clear() {
+    let mut device = fixture();
+    let target = explicit_color(&mut device);
+    let empty = GpuPassInfo::color(info(0).size, 1, 0, [0.; 4]);
+    let account = device.account().unwrap();
+    let sample = block(&mut device, &target, ROOT);
+    let base = account.pending_bytes();
+    drop(sample);
+    for during_view in [false, true] {
+        let mut batch = device.create_batch().into_result().unwrap();
+        let (src, _) = source(vec![block(&mut device, &target, ROOT)], None);
+        let pass = GpuPassInfo { block_count: 1, ..empty };
+        device
+            .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref())
+            .into_result()
+            .unwrap();
+        drop(src);
+        let available = account.limits.pending_bytes - account.pending_bytes();
+        let pressure = account.pending((available - if during_view { base } else { 0 }) as usize).unwrap();
+        let mut owner = Some(batch);
+        let mut frame = device.begin_frame().into_result().unwrap();
+        if !during_view {
+            drop(owner.take());
+        }
+        let mut view = device
+            .begin_view(frame.as_com_mut(), target.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+            .into_result()
+            .unwrap();
+        drop(owner);
+        device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop((view, pressure));
+        assert_eq!(device.recording_usage().unwrap(), (0, 0));
+    }
 }

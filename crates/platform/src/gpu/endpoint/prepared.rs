@@ -29,6 +29,17 @@ impl<'a, B: NativeResources> Submission<'a, B> {
     /// snapshots survive the next provider call.
     pub(super) fn read(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &mut ResourceManager<B>) -> Result<(), RenderError> {
         self.0.try_reserve(info.block_count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        Self::read_into(self.0, info, stream, resources)
+    }
+
+    /// Read into an already reserved list. Its owner handles cleanup on every exit.
+    pub(super) fn read_into(
+        destination: &mut Vec<Rc<Block<B>>>,
+        info: RenderInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+        resources: &mut ResourceManager<B>,
+    ) -> Result<(), RenderError> {
+        debug_assert!(destination.is_empty() && destination.capacity() >= info.block_count as usize);
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -45,13 +56,9 @@ impl<'a, B: NativeResources> Submission<'a, B> {
                 return Err(preparation_error(NC_E_INVALID_ARG));
             }
             resources.seal_block(&block);
-            self.0.push(block);
+            destination.push(block);
         }
         Ok(())
-    }
-    /// Transfer exactly the separately reserved, complete batch contribution.
-    pub(super) fn take(self) -> Vec<Rc<Block<B>>> {
-        std::mem::take(self.0)
     }
     /// Validate authenticated snapshots after all stream callbacks return.
     pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<ValidatedBlocks<'_, B>, RenderError> {
@@ -77,10 +84,6 @@ pub(super) enum Destination {
 pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
     /// Accepted blocks in stream order.
     blocks: &'a [Rc<Block<B>>],
-    /// Delay native uploads until the final drawable check.
-    pub(super) deferred: bool,
-    /// Native outputs of earlier operations, scoped to this one preparation.
-    pub(super) outputs: &'a [PassImages<B::Image>],
     /// Derived from the same target used for every compatibility check.
     destination: Destination,
     /// The device selects the allocation budget for links and per-execution results.
@@ -99,7 +102,7 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         core: &Rc<B::Core>,
         target: SubmissionTarget<'_, B>,
         account: &Rc<Account>,
-        outputs: &'a [PassImages<B::Image>],
+        outputs: &[PassImages<B::Image>],
     ) -> Result<Self, RenderError> {
         for block in blocks {
             block.admit_on(core)?;
@@ -116,8 +119,6 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         }
         Ok(ValidatedBlocks {
             blocks,
-            outputs,
-            deferred: false,
             account: account.clone(),
             destination: if matches!(target, SubmissionTarget::Exact(_)) {
                 Destination::Offscreen
@@ -125,11 +126,6 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
                 Destination::Window
             },
         })
-    }
-    /// Retain inputs for a single issue boundary shared by multiple passes.
-    pub(super) fn defer(mut self) -> Self {
-        self.deferred = true;
-        self
     }
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]

@@ -563,6 +563,27 @@ fn glow_image_publication_requires_successful_finish_retirement() {
         invocation: 2,
         ..before
     };
+    let draw = crate::gpu::testing::sampled::block(
+        device,
+        &image,
+        Rect { x: 0, y: 0, width: 4, height: 4 },
+        Size { width: 1, height: 1 },
+        &[255; 4],
+    );
+    let draws = stream(vec![draw]);
+    for table in [false, true] {
+        probe.local(device.as_com_mut()).unwrap().fail_image_registration(table);
+        let waits = WaitOverride::first(glow::TIMEOUT_EXPIRED);
+        let error = device
+            .render_image(image.as_com_ref(), RenderInfo { block_count: 1, ..after }, draws.as_com_ref())
+            .unwrap_err();
+        assert_eq!(error.status, neocogi_com_sdk::NC_E_OUT_OF_MEMORY);
+        assert_eq!(waits.calls(), 0, "registration failure must precede issue");
+        assert_eq!(
+            identity(&device.completed_image(image.as_com_ref()).into_result().unwrap()),
+            identity(&previous)
+        );
+    }
     let first_wait = WaitOverride::first(glow::WAIT_FAILED);
     let error = device.render_image(image.as_com_ref(), after, empty.as_com_ref()).unwrap_err();
     assert_eq!(error.status, RENDER_E_BACKEND);

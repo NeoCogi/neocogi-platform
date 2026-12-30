@@ -1380,3 +1380,31 @@ fn fixed_extent_expires_with_its_device() {
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     assert_eq!(extent.driver_identity().into_result().unwrap().as_raw().object, id.as_raw().object);
 }
+
+/// Even malformed blits admitted with minimal pending quota cannot warm a
+/// builder with unchecked spare storage.
+#[test]
+fn bad_blit_retains_no_list_allocation() {
+    use crate::gpu::testing::{Backend, Core};
+    let mut gpu = TestDevice::<Backend>::with_budget(Core::new(), RenderBudget { pending_bytes: 1, ..Default::default() }).unwrap();
+    let mut builder = gpu.create_batch().into_result().unwrap();
+    let invalid = gpu.framebuffer().unwrap();
+    let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
+    let region = GpuBlit {
+        src: GpuAttachmentPoint::Color(0),
+        dst: GpuAttachmentPoint::Color(0),
+        src_rect: rect,
+        dst_rect: rect,
+        flip_x: false,
+        flip_y: false,
+        filter: GpuFilter::Nearest,
+    };
+    assert_eq!(
+        gpu.add_blit(builder.as_com_mut(), invalid.as_com_ref(), invalid.as_com_ref(), region)
+            .into_result(),
+        Err(RENDER_E_UNSUPPORTED)
+    );
+    let list = gpu.local().unwrap().resources.batches.get(builder.as_com_ref()).unwrap().list.as_ref().unwrap();
+    assert_eq!(list.items.capacity(), 0);
+    assert_eq!(gpu.recording_usage().unwrap().0, 0);
+}

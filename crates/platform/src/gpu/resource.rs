@@ -267,6 +267,15 @@ impl<I, T> Table<I, T> {
     }
 }
 impl<I: ComInterface, T> Table<I, T> {
+    /// Keep the table exclusively borrowed between reservation and installation.
+    /// Dropping the private handle instead leaves both index and entries unchanged.
+    pub(crate) fn reserve_handle(&mut self, handle: ComArc<I>, marker: Weak<Registration>) -> Result<impl FnOnce(T) -> ComArc<I> + '_, NcStatus> {
+        self.reserve()?;
+        Ok(move |record| {
+            self.install(handle.as_com_ref().as_raw().object as usize, marker, record);
+            handle
+        })
+    }
     /// Only locally constructed handles are registered.
     pub(crate) fn insert(&mut self, handle: ComRef<'_, I>, marker: Weak<Registration>, value: T) -> Result<Binding<I>, NcStatus> {
         let object = handle.as_raw().object as usize;
@@ -344,6 +353,9 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) gpu_textures: Table<IGpuTextureAbi, TextureObject<B>>,
     /// Public registrations name completed images owned by this device.
     pub(crate) textures: Table<ITextureAbi, Rc<TextureRecord<B>>>,
+    /// Simulate a recoverable failure of the next export's COM allocation.
+    #[cfg(test)]
+    pub(crate) fail_export_handle: bool,
     /// Immutable sampler registrations.
     pub(crate) samplers: Table<IGpuSamplerAbi, SamplerObject<B>>,
     /// Validated artifacts used to construct pipelines.
@@ -471,6 +483,8 @@ impl<B: NativeResources> ResourceManager<B> {
             writers: page::Writers::new(),
             geometries: Table::default(),
             textures: Table::default(),
+            #[cfg(test)]
+            fail_export_handle: false,
             samplers: Table::default(),
             shaders: Table::default(),
             pipelines: Table::default(),

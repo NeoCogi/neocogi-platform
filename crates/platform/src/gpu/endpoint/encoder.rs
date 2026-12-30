@@ -126,6 +126,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         ComResult::from_fn(|| {
             // Even a clear can charge command bytes. A stream released after
             // begin_view must refund them before the next command.
+            self.resources.batches.collect();
             self.resources.blocks.collect();
             self.render.discard_dropped_frame();
             let key = self.resources.views.binding(view.as_com_ref())?;
@@ -393,6 +394,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         ComResult::from_fn(|| {
             // Recording can continue without presentation or maintenance.
             // Return pending bytes of released blocks before charging this view.
+            self.resources.batches.collect();
             self.resources.blocks.collect();
             self.render.discard_dropped_frame();
             let frame = self.resources.frames.binding(frame.as_com_ref())?;

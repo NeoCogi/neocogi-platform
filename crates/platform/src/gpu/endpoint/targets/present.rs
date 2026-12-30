@@ -291,7 +291,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             )?;
         }
         let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
-        let presentation = self.driver.prepare(frame, batch.defer(), None, None)?;
+        let presentation = self.driver.prepare(frame, batch, None, None)?;
         let current = self.driver.window_info(size)?;
         if current.window_capture != GpuSupport::Emulated || current.colors[0] != ComOption::Some(GpuTargetFormat::Texture(B::image_format(image))) {
             return Err(RENDER_E_UNSUPPORTED.into());

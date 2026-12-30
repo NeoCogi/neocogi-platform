@@ -271,8 +271,8 @@ pub(crate) struct Prepared {
     pub(crate) frame_info: FrameInfo,
     /// Owned native draws and the versions they reference.
     pub(crate) blocks: Vec<PreparedBlock>,
-    /// A batch must finish validation and check its extent before a backend
-    /// can run a native initialization command. Standalone calls compile inline.
+    /// Both standalone and ordered calls compile these snapshots after
+    /// output reservations and all stream callbacks have finished.
     pending: Vec<Rc<Block<Backend>>>,
     /// Pre-allocated query slots, attached after lowering the native commands.
     bindings: Vec<query::Binding<QueryPool>>,
@@ -416,8 +416,6 @@ impl Driver<Backend> for Renderer {
             width: dimensions.width,
             height: dimensions.height,
         };
-        let deferred = batch.deferred;
-        let outputs = batch.outputs;
         let (prepared, destination, account) = batch.into_parts();
         let bindings = query::Results::prepare(queries, prepared, size, &account, |count, storage, batch| {
             QueryPool::new(self.core_ref().clone(), count, storage, batch)
@@ -458,25 +456,15 @@ impl Driver<Backend> for Renderer {
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let mut pending = Vec::new();
-        if deferred {
-            pending.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            pending.extend_from_slice(prepared);
-        } else {
-            for block in prepared {
-                blocks.push(self.prepare_pass_block(block, target.as_ref(), outputs).map_err(FrameError::new)?);
-            }
-        }
-        let mut result = Prepared {
+        pending.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        pending.extend_from_slice(prepared);
+        Ok(Prepared {
             frame_info,
             blocks,
             target,
             pending,
             bindings,
-        };
-        if !deferred {
-            result.compile(self, outputs)?;
-        }
-        Ok(result)
+        })
     }
     fn prepared_images(prepared: &Prepared) -> PassImages<<Backend as NativeResources>::Image> {
         prepared.target.as_ref().map(Output::images).unwrap_or_default()
@@ -545,6 +533,9 @@ impl Driver<Backend> for Renderer {
         capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
     ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
+        // Synchronous image registration must succeed before any native upload.
+        let mut prepared = prepared;
+        prepared.compile(self, &[])?;
         let Prepared { frame_info, blocks, target, .. } = prepared;
         #[cfg(any(feature = "glow", feature = "webgl"))]
         if let Some(output) = target {

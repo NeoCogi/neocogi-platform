@@ -160,3 +160,45 @@ fn preflight_failure_preserves_committed_heads_and_bounds_the_whole_builder() {
     drop((discarded, batch));
     assert_eq!(read(device, &target, 0, NC_OK), [RED; 8]);
 }
+
+/// A standalone undefined load must fail without reading a malformed
+/// stream. The same load is legal after a store in its own explicit batch.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn single_load_rejects_undefined_contents_but_batch_loads_see_prior_stores() {
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let colors = attachments(device);
+    let target = select(device, &colors, 1);
+    let empty = stream(vec![]);
+    for discarded in [false, true] {
+        if discarded {
+            let mut discard = pass(1, 0);
+            let ComOption::Some(color) = &mut discard.colors[0] else { unreachable!() };
+            color.store = GpuStore::Discard;
+            submit(device, &target, discard, vec![], NC_OK);
+        }
+        let malformed = GpuPassInfo { block_count: 1, ..pass(1, 1) };
+        let refused = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(target.as_com_ref(), malformed, empty.as_com_ref())
+            .into_result()
+            .unwrap();
+        assert_eq!(refused.accepted().into_result(), Ok(false));
+        wait(device, &refused, RENDER_E_STATE);
+        let mut batch = device.create_batch().into_result().unwrap();
+        for load in [0, 1] {
+            assert_eq!(
+                device
+                    .add_pass(batch.as_com_mut(), target.as_com_ref(), pass(1, load), empty.as_com_ref())
+                    .into_result(),
+                Ok(u32::from(load))
+            );
+        }
+        let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        wait(device, &work, NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), [RED; 8]);
+    }
+}

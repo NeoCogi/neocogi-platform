@@ -326,7 +326,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         account: Rc<Account>,
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
-    ) -> Result<Option<Rc<B::Image>>, RenderError> {
+    ) -> Result<Option<ComArc<ITextureAbi>>, RenderError> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
         let window = matches!(target, SubmissionTarget::Framebuffer);
@@ -340,6 +340,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             Self::reclaim(&mut self.resources, &mut self.driver)?;
+            let export = if window {
+                None
+            } else {
+                Some(self.resources.reserve_export(self.identity.clone(), info.size)?)
+            };
             let batch = submission.validate(self.driver.core_ref(), target, &account)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window && !D::VALIDATES_WINDOW_SIZE {
@@ -353,8 +358,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 let [r, g, b, a] = info.clear.to_le_bytes();
                 FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
             };
-            let prepared = self.driver.prepare(packed()?, if window { batch.defer() } else { batch }, None, None)?;
+            let prepared = self.driver.prepare(packed()?, batch, None, None)?;
             if window {
+                drop(export);
                 drop(submission);
                 let mut passes = batch::ChargedList::new(&account, 2)?;
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
@@ -391,14 +397,31 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     }
                 };
             }
-            self.driver.execute(
+            // The output exists, but the deferred blocks have not compiled or
+            // issued. Install its record now and keep the handle private until
+            // execution and mandatory cleanup have both succeeded.
+            drop(submission);
+            let image = D::prepared_images(&prepared).colors[0].clone().ok_or(RENDER_E_BACKEND)?;
+            let install = export.expect("offscreen registration reserved above");
+            let handle = install(Rc::new(TextureRecord::output(image.clone())));
+            let completed = self.driver.execute(
                 prepared,
                 None,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
-            )
+            )?;
+            if !completed.is_some_and(|value| Rc::ptr_eq(&image, &value)) {
+                return Err(RENDER_E_BACKEND.into());
+            }
+            Ok(Some(handle))
         })();
-        self.cleanup(result)
+        // Cleanup itself can reject a successful finish. Its discarded handle
+        // must no longer retain the provisional image after this call.
+        let result = self.cleanup(result);
+        if !window && result.is_err() {
+            self.resources.textures.collect();
+        }
+        result
     }
 }
 /// Classify validation errors independently from driver failures.
@@ -611,7 +634,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             let image = self
                 .submit(SubmissionTarget::Exact(&target), self.account.clone(), info, stream)?
                 .ok_or(RENDER_E_BACKEND)?;
-            let image = self.resources.register_texture(self.identity.clone(), image)?;
             self.resources.surfaces.get_mut(surface)?.completed = Some(image);
             Ok(())
         })();
@@ -788,5 +810,17 @@ impl NativeDevice {
     #[cfg(feature = "glow")]
     pub(crate) fn pixels(&self) -> Vec<u8> {
         self.last_pixels.clone()
+    }
+}
+
+#[cfg(all(test, feature = "glow"))]
+impl NativeDevice {
+    /// Fail one of the two recoverable image-registration boundaries.
+    pub(crate) fn fail_image_registration(&mut self, table: bool) {
+        if table {
+            self.resources.textures.fail_next_reservation = true;
+        } else {
+            self.resources.fail_export_handle = true;
+        }
     }
 }
