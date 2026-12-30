@@ -741,7 +741,7 @@ impl NativeDevice {
         self.account.resource().is_ok()
     }
     /// Inspect a sealed block for a test-only native measurement.
-    #[cfg(any(feature = "glow", all(test, feature = "vulkan")))]
+    #[cfg(any(feature = "glow", all(test, any(feature = "vulkan", feature = "wgpu"))))]
     pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
         let value = self.resources.block_snapshot(block)?;
         self.resources.seal_block(&value);

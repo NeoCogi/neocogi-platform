@@ -1738,3 +1738,64 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     queue.readback(emulated.as_com_ref(), fallback.output(0, 4)).into_result().unwrap();
     assert_eq!(fallback.as_slice(), bytes);
 }
+
+/// Two frames can overlap, each with more than two blocks. Wait for both
+/// before the next pair so a missed cache hit cannot be blamed on the GPU.
+#[test]
+#[ignore = "requires a real native renderer and window"]
+fn three_block_frames_reuse_completed_native_columns_for_a_thousand_frames() {
+    let _session = native_session();
+    let mut host = window();
+    let device = &mut host.window.device;
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: SIZE.width,
+        height: SIZE.height,
+    };
+    let first = clear_block(device, &surface, bounds, 0xff000000);
+    let account = host
+        .probe
+        .local(device.as_com_mut())
+        .unwrap()
+        .snapshot(first.as_com_ref())
+        .unwrap()
+        .account()
+        .clone();
+    let blocks = stream(vec![
+        first,
+        crate::gpu::testing::sampled::block(device, &surface, bounds, Size { width: 1, height: 1 }, &[255; 4]),
+        clear_block(device, &surface, Rect { width: 4, height: 4, ..bounds }, 0xffffffff),
+    ]);
+    let mut pair = || {
+        for _ in 0..2 {
+            device.render_window(RenderInfo { block_count: 3, ..info() }, blocks.as_com_ref()).unwrap();
+        }
+        {
+            let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+            let receipt = completion.fence_result().into_result().unwrap();
+            assert_eq!(completion.wait(receipt.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        }
+        device.maintain().unwrap();
+    };
+    pair();
+    let recording = account.pending_bytes();
+    assert!(recording > 0);
+    for _ in 0..500 {
+        pair();
+        assert_eq!(account.pending_bytes(), recording);
+        assert!(account.idle_bytes() + recording <= account.limits.pending_bytes);
+    }
+    // A fast first pair may execute serially. At most one additional
+    // complete set can be needed once two frames actually overlap.
+    let misses = account.native_misses.get();
+    eprintln!("1002 three-block frames: {misses} cold occurrences, {} idle bytes", account.idle_bytes());
+    assert!((3..=6).contains(&misses));
+    drop(blocks);
+    device.maintain().unwrap();
+    assert_eq!(account.pending_bytes(), 0);
+    let pressure = account.pending(account.limits.pending_bytes as usize).unwrap();
+    assert_eq!(account.idle_bytes(), 0);
+    drop(pressure);
+}

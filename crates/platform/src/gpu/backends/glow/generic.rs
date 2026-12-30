@@ -544,6 +544,8 @@ type NativeMetadata = crate::gpu::resource::metadata::StageMetadata;
 /// allocate and each is reserved at its checked final length, before issue.
 #[derive(Default)]
 pub(crate) struct NativeRows {
+    /// Position within a submission. This selects empty capacity only.
+    pub(crate) ordinal: usize,
     /// Exact painter-order native operations.
     commands: Vec<PreparedCommand>,
     /// Checked byte offsets and exact vertex buffer owners.

@@ -16,6 +16,8 @@ type Groups = [vk::DescriptorSet; 4];
 /// The idle cache may own only empty arrays and never a Vulkan handle.
 #[derive(Default)]
 pub(crate) struct NativeRows {
+    /// Position within a submission. This selects empty capacity only.
+    pub(crate) ordinal: usize,
     /// Clears and draws keep their original order, including query boundaries.
     pub(super) commands: Vec<PreparedCommand>,
     /// Complete physical vertex streams, including generated streams.

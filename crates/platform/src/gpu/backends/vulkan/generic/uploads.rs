@@ -4,9 +4,9 @@ use super::*;
 use std::{borrow::Cow, ops::Range};
 use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
-/// Dense writes in first-use order. All versions are pinned until the
-/// executor clears its identity index, so addresses cannot be recycled
-/// or collide across columns. No address is converted back to a pointer.
+/// Dense writes in first-use order. The source slot remembers a possible
+/// index, never a reference. The new list verifies every hit independently,
+/// even after cancellation, an unwind, a revision change or reordered draws.
 #[derive(Default)]
 pub(in crate::gpu::backends::vulkan) struct Uploads {
     /// At most one write for a given linear epoch, even across roles and stages.
@@ -42,14 +42,10 @@ struct Sample {
 impl Executor {
     /// Begin before compiling the first pass, after collecting earlier completions.
     pub(in crate::gpu::backends::vulkan) fn begin_uploads(&mut self) {
-        // An unwind during CPU preparation can bypass end_uploads. Drop
-        // every stale index before releasing its pinned source allocation.
-        self.upload_indices.clear();
         self.planned = Some(Uploads::default());
     }
     /// Take on every preparation exit. Dropping an unsubmitted plan publishes nothing.
     pub(in crate::gpu::backends::vulkan) fn end_uploads(&mut self) -> Uploads {
-        self.upload_indices.clear();
         self.planned.take().expect("paired Vulkan upload planning")
     }
 }
@@ -68,9 +64,10 @@ impl Preparation<'_> {
         if !Rc::ptr_eq(core, &source.core) {
             return Err("foreign Vulkan buffer".into());
         }
-        let key = Rc::as_ptr(source).addr();
-        if let Some(&index) = self.executor.upload_indices.get(&key) {
-            return Ok(plan.buffers[index].native.clone());
+        if let Some(entry) = plan.buffers.get(source.native.upload_index.get())
+            && entry.source.as_ref().is_some_and(|owner| Rc::ptr_eq(owner, source))
+        {
+            return Ok(entry.native.clone());
         }
         let (existing, dirty) = source.plan_native()?;
         let len = source.bytes().len();
@@ -86,8 +83,7 @@ impl Preparation<'_> {
             return Err("invalid Vulkan buffer update range".into());
         }
         plan.buffers.try_reserve(1).map_err(|e| e.to_string())?;
-        self.executor.upload_indices.try_reserve(1).map_err(|e| e.to_string())?;
-        self.executor.upload_indices.insert(key, plan.buffers.len());
+        source.native.upload_index.set(plan.buffers.len());
         plan.buffers.push(Linear {
             source: Some(source.clone()),
             native: native.clone(),
@@ -117,9 +113,10 @@ impl Preparation<'_> {
         if let Some(image) = source.imported_image() {
             return Ok(image.clone());
         }
-        let key = Rc::as_ptr(source).addr();
-        if let Some(&index) = self.executor.upload_indices.get(&key) {
-            return Ok(plan.images[index].native.clone());
+        if let Some(entry) = plan.images.get(source.native.upload_index.get())
+            && entry.source.as_ref().is_some_and(|owner| Rc::ptr_eq(owner, source))
+        {
+            return Ok(entry.native.clone());
         }
         let (existing, dirty) = source.plan_native()?;
         if !dirty && let Some(native) = &existing {
@@ -159,8 +156,7 @@ impl Preparation<'_> {
             Cow::Owned(bytes) => Some(bytes),
         };
         plan.images.try_reserve(1).map_err(|e| e.to_string())?;
-        self.executor.upload_indices.try_reserve(1).map_err(|e| e.to_string())?;
-        self.executor.upload_indices.insert(key, plan.images.len());
+        source.native.upload_index.set(plan.images.len());
         plan.images.push(Sample {
             source: Some(source.clone()),
             expanded,

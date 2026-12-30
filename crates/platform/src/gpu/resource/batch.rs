@@ -35,6 +35,12 @@ impl<T> ChargedList<T> {
         Self { items: Vec::new(), _capacity: None }
     }
 
+    /// The allocation, when present, identifies this list's storage budget.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+    pub(crate) fn account(&self) -> Option<&Rc<Account>> {
+        self._capacity.as_ref().map(PendingCharge::account)
+    }
+
     /// Charge before allocation. Reconcile spare bytes before publishing storage.
     pub(crate) fn new(account: &Rc<Account>, count: usize) -> Result<Self, NcStatus> {
         Self::with_storage(account, count, Vec::new())

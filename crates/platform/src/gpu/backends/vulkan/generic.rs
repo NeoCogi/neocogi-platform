@@ -1408,9 +1408,6 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
     transfer: Option<Transfer>,
     /// Present during preparation of every command in one complete graphics submission.
     planned: Option<Uploads>,
-    /// Reusable preparation scratch. Each live version has a distinct
-    /// address and the caller knows which typed column its index selects.
-    upload_indices: std::collections::HashMap<usize, usize>,
     /// Test-only status substitution, consumed once after installing all completion owners.
     #[cfg(test)]
     upload_failure: Option<UploadFailure>,
@@ -1442,7 +1439,6 @@ impl Executor {
             stencil: Default::default(),
             transfer: None,
             planned: None,
-            upload_indices: Default::default(),
             #[cfg(test)]
             upload_failure: None,
         })

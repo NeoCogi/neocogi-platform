@@ -51,6 +51,8 @@ rustflags = [
     "-Zfmt-debug=none",
     "-Cllvm-args=-enable-machine-outliner=always",
     "-Cllvm-args=-min-jump-table-entries=8",
+    # Sparse tables cost more space than branches in the Vulkan provider.
+    "-Cllvm-args=-optsize-jump-table-density=90",
     "--cfg=nc_pack_relative_relocs",
 ]
 

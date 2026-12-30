@@ -2732,8 +2732,20 @@ GLES, WebGL, Vulkan and wgpu store prepared commands and their vertex, texture a
 uniform bindings in flat arrays per occurrence. GL includes per-stage
 metadata. wgpu creates each nonempty bind group for its exact resources
 and shares only empty groups on the pipeline. All owners release before
-these arrays become idle. The public account can keep at most two empty sets.
-They yield to pending work on the same account.
+these arrays become idle. The public account can cache two complete sets
+of empty columns. Each position in the ordered batch can reuse either
+set when its shape matches exactly. A third live use allocates normally.
+The final public block uses the inline slot. Private blits do not consume
+a public position. The index for additional positions and all
+idle payloads share the pending limit. Pressure can evict that index even
+while a frame is in flight. Returning columns never reallocates the index
+or retains a resource. A cache miss costs the same as a cold allocation.
+
+Vulkan keeps the last upload position on each native buffer or image slot.
+The position is a hint into the current list of its own type. Reuse requires
+the same live source at that position. Cancellation, an unwind or different
+draw order can leave a stale hint, which simply misses. There is no
+device-wide upload index to retain high-water capacity across frames.
 
 GL/WebGL likewise fences preparatory uploads even when no frame is acquired.
 Frame abandonment never requires a later successful frame to retain that storage.

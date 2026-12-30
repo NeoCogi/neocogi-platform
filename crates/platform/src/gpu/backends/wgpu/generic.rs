@@ -1595,6 +1595,17 @@ impl Executor {
         }
     }
 
+    /// Delay observation of a real submission without blocking the queue.
+    /// The caller releases this extra count after the real callback runs.
+    #[cfg(test)]
+    pub(super) fn delay_latest(&self) -> Arc<AtomicUsize> {
+        let Completion::Pending(done) = &self.submitted.last().unwrap().completion else {
+            panic!("expected a queued submission")
+        };
+        done.fetch_add(1, Ordering::Relaxed);
+        done.clone()
+    }
+
     /// Both clear-only attachments and draw resources follow the actual ordered completion signal.
     #[cfg(test)]
     pub(in crate::gpu::backends::wgpu) fn submitted(&mut self, blocks: Vec<PreparedBlock>, attachments: Vec<Rc<Image>>) {

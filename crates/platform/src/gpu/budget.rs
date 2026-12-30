@@ -18,6 +18,39 @@ struct IdleRows {
     rows: NativeRows,
 }
 
+/// Two completed sets of columns per position. The single-block case
+/// needs no separate allocation. More live submissions can always use
+/// independently charged storage without displacing a live owner.
+#[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+type Columns = [Option<IdleRows>; 2];
+
+/// Only the empty directory and cleared columns are reclaimable. The
+/// count is reset by each exclusive submission, independent of completion.
+#[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+#[derive(Default)]
+struct RowCache {
+    /// First pair, inline in the account.
+    first: Columns,
+    /// Further pairs, paid by the idle allowance even while empty.
+    other: Vec<Columns>,
+    /// Assign positions from the end, saturating at zero for standalone work.
+    remaining: usize,
+    /// Directory and payload bytes above the inline pair.
+    extra_bytes: u64,
+}
+
+#[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+impl RowCache {
+    /// Late returns cannot recreate a directory evicted by another admission.
+    fn columns(&mut self, ordinal: usize) -> Option<&mut Columns> {
+        if ordinal == 0 {
+            Some(&mut self.first)
+        } else {
+            self.other.get_mut(ordinal - 1)
+        }
+    }
+}
+
 /// Mutable counters shared with destruction paths, without a renderer/device back-reference.
 pub(crate) struct Account {
     /// Host-selected limits, immutable for the device.
@@ -38,7 +71,7 @@ pub(crate) struct Account {
     pending: Cell<u64>,
     /// Only the public account caches arrays. Private blits have independent limits.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
-    idle: Option<std::cell::RefCell<[Option<IdleRows>; 2]>>,
+    idle: Option<std::cell::RefCell<RowCache>>,
     /// One empty inspection vector. Pending growth through a different
     /// owner must be able to discard it without borrowing the renderer.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
@@ -46,6 +79,9 @@ pub(crate) struct Account {
     /// Fast path when ordinary pending growth needs no eviction.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     idle_bytes: Cell<u64>,
+    /// Cold or evicted native occurrences, observed independently of allocator address reuse.
+    #[cfg(all(test, any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan")))]
+    pub(crate) native_misses: Cell<usize>,
     /// Live view handles, including those whose sessions have expired.
     views: Cell<u32>,
 }
@@ -107,9 +143,11 @@ impl Account {
             feedback: Cell::new(0),
             pending: Cell::new(0),
             #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
-            idle: _cache.then(|| std::cell::RefCell::new([None, None])),
+            idle: _cache.then(Default::default),
             #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
             idle_bytes: Cell::new(0),
+            #[cfg(all(test, any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan")))]
+            native_misses: Cell::new(0),
             #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
             inspection: Cell::default(),
             views: Cell::new(0),
@@ -257,7 +295,13 @@ impl Account {
             return;
         }
         let Some(cache) = &self.idle else { return };
-        for slot in cache.borrow_mut().iter_mut().rev() {
+        let mut cache = cache.borrow_mut();
+        self.idle_bytes.set(self.idle_bytes.get() - std::mem::take(&mut cache.extra_bytes));
+        cache.other = Vec::new();
+        if self.idle_bytes.get() <= free {
+            return;
+        }
+        for slot in cache.first.iter_mut().rev() {
             if let Some(old) = slot.take() {
                 self.idle_bytes.set(self.idle_bytes.get() - old.bytes);
                 if self.idle_bytes.get() <= free {
@@ -265,6 +309,37 @@ impl Account {
                 }
             }
         }
+    }
+
+    /// Prepare optional storage for the complete batch before any issue.
+    /// The directory may disappear at any subsequent admission. In that
+    /// case an otherwise valid request has exactly the cold allocation cost.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+    pub(crate) fn begin_native(&self, count: usize) {
+        let Some(cache) = &self.idle else { return };
+        let mut cache = cache.borrow_mut();
+        cache.remaining = count;
+        let n = count.saturating_sub(1);
+        if n <= cache.other.len() {
+            return;
+        }
+        let Some(bytes) = n.checked_mul(size_of::<Columns>()) else { return };
+        let free = self.limits.pending_bytes - self.pending.get() - self.idle_bytes.get();
+        if bytes as u64 > free {
+            return;
+        }
+        let mut other = Vec::new();
+        if other.try_reserve_exact(n).is_err() {
+            return;
+        }
+        let bytes = (other.capacity() * size_of::<Columns>()) as u64;
+        if bytes > free {
+            return;
+        }
+        other.resize_with(n, Default::default);
+        self.idle_bytes.set(self.idle_bytes.get() - cache.extra_bytes + bytes);
+        cache.extra_bytes = bytes;
+        cache.other = other;
     }
 
     /// Transfer an empty vector out of the reclaimable byte count.
@@ -443,19 +518,31 @@ impl PendingCharge {
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     pub(crate) fn native_rows(&self, bytes: usize, fits: impl Fn(&NativeRows) -> bool) -> Result<(NativeRows, Self), NcStatus> {
         let account = &self._allocation.account;
+        let mut ordinal = 0;
         let cached = account.idle.as_ref().and_then(|cache| {
-            let mut entries = cache.borrow_mut();
-            entries
+            let mut cache = cache.borrow_mut();
+            cache.remaining = cache.remaining.saturating_sub(1);
+            ordinal = cache.remaining;
+            let entry = cache
+                .columns(ordinal)?
                 .iter_mut()
-                .find(|slot| slot.as_ref().is_some_and(|entry| entry.bytes == bytes as u64 && fits(&entry.rows)))
-                .and_then(Option::take)
+                .find(|slot| slot.as_ref().is_some_and(|entry| entry.bytes == bytes as u64 && fits(&entry.rows)))?
+                .take()?;
+            // The directory retains the header even while the array is live.
+            let mut released = entry.bytes;
+            if ordinal != 0 {
+                released -= size_of::<NativeRows>() as u64;
+                cache.extra_bytes -= released;
+            }
+            account.idle_bytes.set(account.idle_bytes.get() - released);
+            Some(entry.rows)
         });
-        let rows = if let Some(entry) = cached {
-            account.idle_bytes.set(account.idle_bytes.get() - entry.bytes);
-            entry.rows
-        } else {
-            NativeRows::default()
-        };
+        #[cfg(test)]
+        if cached.is_none() {
+            account.native_misses.set(account.native_misses.get() + 1);
+        }
+        let mut rows = cached.unwrap_or_default();
+        rows.ordinal = ordinal;
         Ok((rows, account.pending(bytes)?))
     }
 
@@ -470,15 +557,21 @@ impl PendingCharge {
         let Some(cache) = &account.idle else { return };
         let bytes = self._allocation.count;
         drop(self);
-        let mut slots = cache.borrow_mut();
+        let mut cache = cache.borrow_mut();
+        let ordinal = rows.ordinal;
+        let Some(slots) = cache.columns(ordinal) else { return };
         if slots[0].is_some() {
-            let older = slots[0].take();
-            if let Some(old) = std::mem::replace(&mut slots[1], older) {
-                account.idle_bytes.set(account.idle_bytes.get() - old.bytes);
-            }
+            slots.swap(0, 1);
         }
-        slots[0] = Some(IdleRows { bytes, rows });
-        account.idle_bytes.set(account.idle_bytes.get() + bytes);
+        let old = slots[0].replace(IdleRows { bytes, rows });
+        let previous = old.as_ref().map_or(0, |old| old.bytes);
+        let mut idle = account.idle_bytes.get() - previous + bytes;
+        if ordinal != 0 {
+            let header = if old.is_none() { size_of::<NativeRows>() as u64 } else { 0 };
+            cache.extra_bytes = cache.extra_bytes - previous + bytes - header;
+            idle -= header;
+        }
+        account.idle_bytes.set(idle);
     }
 
     /// Budget headroom before the next pending allocation. The limit is at most 64 MiB.
@@ -582,4 +675,44 @@ fn idle_rows_yield_to_fresh_and_growing_pending_work() {
     let private = Account::blits();
     private.pending(bytes).unwrap().park_native(NativeRows::default());
     assert_eq!(private.idle_bytes(), 0);
+}
+
+/// The optional directory can disappear with every slot outstanding.
+/// A late return may keep only inline capacity until the next preparation.
+#[cfg(all(test, any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan")))]
+#[test]
+fn late_native_returns_cannot_reallocate_evicted_columns() {
+    let bytes = size_of::<NativeRows>();
+    let account = Account::new(Default::default()).unwrap();
+    let active = account.pending(1).unwrap();
+    let checkout = || {
+        account.begin_native(4);
+        [(); 4].map(|_| active.native_rows(bytes, |_| true).unwrap())
+    };
+    let park = |set: [(NativeRows, PendingCharge); 4]| {
+        for (rows, charge) in set {
+            charge.park_native(rows);
+        }
+    };
+    let sets = [checkout(), checkout(), checkout()];
+    let directory = account.idle_bytes();
+    assert!(directory >= (3 * size_of::<Columns>()) as u64);
+    for set in sets {
+        park(set);
+    }
+    assert_eq!(account.idle_bytes(), directory + 2 * bytes as u64);
+    assert_eq!(account.native_misses.get(), 12);
+    let live = [checkout(), checkout()];
+    assert_eq!(account.native_misses.get(), 12);
+    assert_eq!(account.idle_bytes(), directory);
+    let pressure = account.pending((account.limits.pending_bytes - account.pending_bytes()) as usize).unwrap();
+    assert_eq!(account.idle_bytes(), 0);
+    for set in live {
+        park(set);
+    }
+    assert_eq!(account.idle_bytes(), 2 * bytes as u64);
+    drop((pressure, active));
+    assert_eq!(account.pending_bytes(), 0);
+    drop(account.pending(account.limits.pending_bytes as usize).unwrap());
+    assert_eq!(account.idle_bytes(), 0);
 }

@@ -237,10 +237,19 @@ enum State<T, C> {
 pub(crate) struct NativeSlot<T, C = ()> {
     /// Short borrows inspect/publish a successful candidate, never span native construction.
     state: RefCell<State<T, C>>,
+    /// Last position in a Vulkan upload list. Immutable versions can be
+    /// shared across draws, so only this hint changes through a shared
+    /// borrow. A hit always requires the exact live source in this list.
+    #[cfg(feature = "vulkan")]
+    pub(crate) upload_index: std::cell::Cell<usize>,
 }
 impl<T, C> Default for NativeSlot<T, C> {
     fn default() -> Self {
-        Self { state: RefCell::new(State::Unprepared) }
+        Self {
+            state: RefCell::new(State::Unprepared),
+            #[cfg(feature = "vulkan")]
+            upload_index: Default::default(),
+        }
     }
 }
 impl<T, C: Default> NativeSlot<T, C> {

@@ -11,6 +11,8 @@ type Sample = (Rc<Image>, Rc<Sampler>, BackingCharge);
 /// Only empty vectors are eligible for the account's two reusable records.
 #[derive(Default)]
 pub(crate) struct NativeRows {
+    /// Position within a submission. This selects empty capacity only.
+    pub(crate) ordinal: usize,
     /// Painter order, one record per logical command including clears.
     pub(super) commands: Vec<PreparedCommand>,
     /// The only binding range accessed again during pass encoding.

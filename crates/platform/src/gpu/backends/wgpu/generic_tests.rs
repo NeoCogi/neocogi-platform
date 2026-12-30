@@ -1784,3 +1784,41 @@ fn texture_staging_charges_both_uploads_and_preserves_the_last_layer() {
     }
     assert!(pollster::block_on(scope.pop()).is_none());
 }
+
+/// Completion of a newer submission does not release earlier owners.
+/// A third live use must succeed even though only two are cached when idle.
+#[test]
+#[ignore = "requires a native WGPU adapter, including a software adapter"]
+fn three_delayed_submissions_retain_disjoint_native_columns() {
+    use std::sync::atomic::Ordering;
+    let (native, queue) = device();
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    let account = gpu.account().unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let owner = super::derivatives::block(&mut gpu, &surface, &super::derivatives::cases()[0].source);
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let baseline = account.pending_bytes();
+    let mut pins = Vec::new();
+    let mut addresses = Vec::new();
+    let mut cost = 0;
+    for _ in 0..3 {
+        let block = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, false).unwrap();
+        let (address, bytes) = block.native_storage();
+        assert!(!addresses.contains(&address));
+        addresses.push(address);
+        cost = bytes;
+        let command = native.create_command_encoder(&Default::default()).finish();
+        executor.submit(Some(command), vec![block], vec![], vec![]).unwrap();
+        pins.push(executor.delay_latest());
+    }
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    executor.collect().unwrap();
+    assert_eq!(account.pending_bytes(), baseline + 3 * cost);
+    for (remaining, index) in [(2, 1), (1, 2), (0, 0)] {
+        assert_eq!(pins[index].fetch_sub(1, Ordering::Release), 1);
+        executor.collect().unwrap();
+        assert_eq!(account.pending_bytes(), baseline + remaining * cost);
+        assert_eq!(account.idle_bytes(), (3u64 - remaining).min(2) * cost);
+    }
+}

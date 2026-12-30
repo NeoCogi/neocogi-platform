@@ -517,6 +517,17 @@ impl Driver<Backend> for Renderer {
         mut capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> batch::Issue<Self::Fence> {
+        // Private blits can precede or follow public draws. Their own
+        // budget never contributes a position to the public cache.
+        if let Some(account) = passes.account() {
+            let count = passes
+                .items
+                .iter()
+                .filter(|p| p.pending.account().is_some_and(|a| Rc::ptr_eq(a, account)))
+                .map(|p| p.pending.items.len())
+                .sum();
+            account.begin_native(count);
+        }
         #[cfg(feature = "vulkan")]
         return self.render_batch(passes, outputs, capture.take(), delivery);
         #[cfg(feature = "wgpu")]

@@ -1551,6 +1551,26 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             let first = prior.is_none();
             drop(prior);
             executor.upload_state = Default::default();
+            // A stale index can be in bounds and still identify a different
+            // source in either typed column. Change both orders between plans.
+            executor.begin_uploads();
+            {
+                let mut prep = Preparation {
+                    executor: &mut executor,
+                    pass: vk::RenderPass::null(),
+                };
+                let other = prep.linear(&pinned.0).unwrap();
+                let other_image = prep.sampled(&crate::gpu::command::SampleSource::Texture(pinned.2.clone()), &[]).unwrap();
+                source.native.upload_index.set(0);
+                pixels.native.upload_index.set(0);
+                assert!(!Rc::ptr_eq(&other, &prep.linear(&source).unwrap()));
+                let actual = prep.sampled(&crate::gpu::command::SampleSource::Texture(pixels.clone()), &[]).unwrap();
+                assert!(!Rc::ptr_eq(&other_image, &actual));
+                assert_eq!(source.native.upload_index.get(), 1);
+                assert_eq!(pixels.native.upload_index.get(), 1);
+            }
+            drop(executor.end_uploads());
+            assert_eq!(core.live_allocations(), allocations);
             // A caught panic after indexing a live version must not let
             // the next preparation reuse its position in a discarded list.
             let aborted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1562,9 +1582,11 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
                 let _ = prep.linear(&source).unwrap();
                 panic!("interrupted preparation");
             }));
-            assert!(aborted.is_err() && !executor.upload_indices.is_empty());
+            assert!(aborted.is_err());
             executor.begin_uploads();
-            assert!(executor.upload_indices.is_empty());
+            // The old positions are not authoritative for this plan.
+            source.native.upload_index.set(usize::MAX);
+            pixels.native.upload_index.set(usize::MAX);
             let mut prep = Preparation {
                 executor: &mut executor,
                 pass: vk::RenderPass::null(),

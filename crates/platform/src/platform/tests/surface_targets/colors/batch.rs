@@ -378,3 +378,60 @@ fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure()
         }
     }
 }
+
+/// The first operation uses private blit storage. All three following
+/// public blocks must nevertheless get independent reusable columns.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn leading_private_blit_preserves_public_column_reuse() {
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let first = attachments(device);
+    let source = select(device, &first, 1);
+    let second = attachments(device);
+    let destination = select(device, &second, 1);
+    submit(device, &source, pass(1, 0), vec![], NC_OK);
+    let screen = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let blocks: Vec<_> = (0..3).map(|i| clear_block(device, &screen, FULL, i)).collect();
+    let account = native
+        .probe
+        .local(device.as_com_mut())
+        .unwrap()
+        .snapshot(blocks[0].as_com_ref())
+        .unwrap()
+        .account()
+        .clone();
+    let draws = stream(blocks);
+    let region = GpuBlit {
+        src: GpuAttachmentPoint::Color(0),
+        dst: GpuAttachmentPoint::Color(0),
+        src_rect: FULL,
+        dst_rect: FULL,
+        flip_x: false,
+        flip_y: false,
+        filter: GpuFilter::Nearest,
+    };
+    let initial = account.native_misses.get();
+    for _ in 0..4 {
+        let mut batch = device.create_batch().into_result().unwrap();
+        device
+            .add_blit(batch.as_com_mut(), source.as_com_ref(), destination.as_com_ref(), region)
+            .into_result()
+            .unwrap();
+        device
+            .add_window_pass(
+                batch.as_com_mut(),
+                GpuPassInfo::window(SIZE, 1, 3, [0.; 4]),
+                draws.as_com_ref(),
+                ComOption::None,
+            )
+            .into_result()
+            .unwrap();
+        let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        wait(device, &work, NC_OK);
+        drop(work);
+        device.maintain().unwrap();
+        assert_eq!(account.native_misses.get(), initial + 3);
+    }
+}

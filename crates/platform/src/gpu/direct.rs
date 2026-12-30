@@ -130,6 +130,10 @@ impl<B: NativeResources> Replay<B> {
         for block in &self.blocks.items {
             block.prepare_links(block.account())?;
         }
+        #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+        if let Some(block) = self.blocks.items.first() {
+            block.account().begin_native(self.blocks.items.len());
+        }
         for block in &self.blocks.items {
             commands.push(lower(block, self.charge.clone())?);
         }
