@@ -4,6 +4,7 @@ use glow::HasContext;
 use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, native::NativeResources, resource::BackingCharge, scope::physical_rect};
 use std::rc::Rc;
 use super::{Core, Image, OutputState};
+mod plan;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
 type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
@@ -346,48 +347,18 @@ impl NativeResources for Backend {
         let span = source.dirty_range();
         let bytes = source.bytes().as_slice();
         let tail = if span.end == bytes.len() { capacity as usize - bytes.len() } else { 0 };
-        let restore = super::bindings::TransferBuffer::CopyWrite.save(&executor.core)?;
-        executor.uploads.push(Upload::Buffer { _resource: native.clone() });
-        // SAFETY: this idle store belongs to the current context. Check the
-        // bind before any write so a failed bind cannot modify a foreign store.
-        unsafe { executor.gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(native.raw)) };
-        let result = executor.core.check_error("bind upload buffer").and_then(|()| {
-            executor.upload_state.begin();
-            write_range(&executor.core, span.start as i32, &bytes[span], tail)
-        });
-        let cleanup = executor.core.ensure_live().and_then(|()| {
-            restore();
-            executor.core.check_error("restore upload binding")
-        });
         // GL_FALSE from unmap can invalidate even bytes outside this range.
-        // Keep the whole canonical store dirty until a full retry succeeds.
-        result.and(cleanup).inspect_err(|_| source.mark_dirty(0..bytes.len()))
+        executor
+            .write_buffer(native, span.start as i32, &bytes[span], tail)
+            .inspect_err(|_| source.mark_dirty(0..bytes.len()))
     }
-    /// Pixel replacement writes existing image storage; earlier captures forbid entry.
+    /// Pixel replacement writes existing image storage after earlier captures retire.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         let (desc, bytes) = source.upload_pixels()?;
         let executor = &mut preparation.executor;
-        executor.core.current()?;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
-        executor.uploads.push(Upload::Image {
-            _image: native.clone(),
-            _receipt: Some(source.receipt()),
-        });
-        let levels = desc.levels().map_err(|e| e.to_string())?;
         let encoding = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
-        // SAFETY: The full initialized level matches this existing image,
-        // unpack addressing is reset before the CPU slice reaches GL, and concrete
-        // completion/capture ownership ended before slot reuse.
-        unsafe {
-            super::GLRenderer::prepare_upload(&executor.gl);
-            executor.gl.bind_texture(native.target, Some(native.raw));
-            for (mip, level) in levels.enumerate() {
-                let data = level.bytes(&bytes).map_err(|e| e.to_string())?;
-                encoding.write_level(&executor.gl, native.target, mip as i32, level, data, &mut executor.upload_state)?;
-            }
-            executor.gl.bind_texture(native.target, None);
-        }
-        executor.check()
+        executor.write_image(native, desc, encoding, &bytes, source.receipt())
     }
     fn sampler(source: &SamplerVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Sampler>, String> {
         preparation.executor.create_sampler(source)
@@ -481,28 +452,28 @@ pub struct PreparedBlock {
     /// Native-only snapshots and original metadata accounting.
     data: Rc<PreparedData>,
 }
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl PreparedBlock {
     /// Copy names without extending storage lifetime.
     pub(super) fn last_buffers(&self) -> [glow::Buffer; 2] {
-        let PreparedCommand::Draw(draw) = self.data.commands.last().unwrap() else {
+        let PreparedCommand::Draw(draw) = self.data.rows.commands.last().unwrap() else {
             panic!("expected draw")
         };
-        [draw.vertices[0].1.raw, draw.index.as_ref().unwrap().0.raw]
+        [self.data.rows.vertices[draw.vertices.start].1.raw, draw.index.as_ref().unwrap().0.raw]
     }
     /// Strip the final vertex slot to force a lookup failure after earlier
     /// commands have issued. This fixture must still own its data exclusively.
     pub(super) fn remove_last_vertices(&mut self) {
         let data = Rc::get_mut(&mut self.data).unwrap();
-        let PreparedCommand::Draw(last) = data.commands.last_mut().unwrap() else {
+        let PreparedCommand::Draw(last) = data.rows.commands.last_mut().unwrap() else {
             panic!("expected draw")
         };
-        last.vertices.clear();
+        last.vertices.end = last.vertices.start;
     }
 
     /// Native test observation checks actual warm program reuse without an instrumentation cache.
     pub(super) fn first_pipeline(&self) -> Rc<Pipeline> {
-        let PreparedCommand::Draw(draw) = &self.data.commands[0] else {
+        let PreparedCommand::Draw(draw) = &self.data.rows.commands[0] else {
             panic!("draw")
         };
         draw.pipeline.clone()
@@ -516,10 +487,27 @@ struct PreparedData {
     core: Rc<Core>,
     /// Coordinate/winding adaptation is part of the prepared target contract.
     offscreen: bool,
-    /// Exact painter-order native operations.
-    commands: Vec<PreparedCommand>,
+    /// Flat native rows belong to one occurrence until its last use.
+    rows: NativeRows,
+    /// Taken only when the arrays are entirely empty again.
+    storage: Option<PendingCharge>,
     /// Original source capacity, no admission authority.
     _capacity: PendingCharge,
+}
+impl Drop for PreparedData {
+    fn drop(&mut self) {
+        // Destruction may select another context or reenter a provider.
+        // Finish all releases before taking the account's short cache borrow.
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.commands.clear();
+        rows.vertices.clear();
+        rows.uniforms.clear();
+        rows.textures.clear();
+        rows.metadata.clear();
+        if let Some(storage) = self.storage.take() {
+            storage.park_native(rows);
+        }
+    }
 }
 /// Real fence ownership covers draws, initialization and output attachments independently.
 struct Submitted {
@@ -541,20 +529,113 @@ enum Upload {
     /// Imports retain their own use charge independently from a shared image's lifetime.
     Image { _image: Rc<Image>, _receipt: Option<BackingCharge> },
 }
+/// Slot, native vertex store and byte offset.
+type NativeVertex = (u32, Rc<Buffer>, u64);
+/// Unit, sampled image, sampler and per-import receipt.
+type NativeSample = (u32, Rc<Image>, Rc<Sampler>, BackingCharge);
+/// Unit, uniform store, byte offset and native binding size.
+type NativeUniform = (u32, Rc<Buffer>, u64, i32);
+/// One physical stage's metadata rows.
+type NativeMetadata = crate::gpu::resource::metadata::StageMetadata;
+/// Native binding arrays belong to one occurrence. Only populated categories
+/// allocate and each is reserved at its checked final length, before issue.
+#[derive(Default)]
+pub(crate) struct NativeRows {
+    /// Exact painter-order native operations.
+    commands: Vec<PreparedCommand>,
+    /// Checked byte offsets and exact vertex buffer owners.
+    vertices: Vec<NativeVertex>,
+    /// Stage-addressed samples and independent per-import receipts.
+    textures: Vec<NativeSample>,
+    /// Stage-addressed, privately padded uniform bindings.
+    uniforms: Vec<NativeUniform>,
+    /// Up to two records per draw, matching linked pipeline order.
+    metadata: Vec<NativeMetadata>,
+}
+impl NativeRows {
+    /// An idle entry cannot retain a driver allocation or any other owner.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.vertices.is_empty() && self.uniforms.is_empty() && self.textures.is_empty() && self.metadata.is_empty()
+    }
+    /// Equal byte totals alone do not make binding layouts interchangeable.
+    fn capacities(&self) -> [usize; 5] {
+        [
+            self.commands.capacity(),
+            self.vertices.capacity(),
+            self.textures.capacity(),
+            self.uniforms.capacity(),
+            self.metadata.capacity(),
+        ]
+    }
+    /// Checked physical bytes, including one header for each retained array.
+    fn bytes(lengths: [usize; 5]) -> Option<usize> {
+        let units = [
+            size_of::<PreparedCommand>(),
+            size_of::<NativeVertex>(),
+            size_of::<NativeSample>(),
+            size_of::<NativeUniform>(),
+            size_of::<NativeMetadata>(),
+        ];
+        lengths
+            .into_iter()
+            .zip(units)
+            .try_fold(size_of::<Self>(), |bytes, (len, unit)| bytes.checked_add(len.checked_mul(unit)?))
+    }
+
+    /// The logical block already bounds the individual counts. Sum them
+    /// independently so empty categories do not allocate any backing array.
+    fn reserve(block: &Block, plan: &mut plan::Plan) -> Result<(Self, PendingCharge), String> {
+        let mut totals = [0usize; 4];
+        for (position, command) in block.commands().iter().enumerate() {
+            if !matches!(command, Command::Draw(_)) {
+                continue;
+            }
+            let draw = block.draw_at(position).ok_or("invalid draw ranges")?;
+            let lengths = [
+                draw.vertex_buffers.len(),
+                draw.textures.len(),
+                draw.uniforms.len(),
+                draw.pipeline.metadata_stages().count(),
+            ];
+            for (total, length) in totals.iter_mut().zip(lengths) {
+                *total = total.checked_add(length).ok_or_else(|| plan.reject(neocogi_com_sdk::NC_E_OUT_OF_RANGE))?;
+            }
+        }
+        let counts = [block.commands().len(), totals[0], totals[1], totals[2], totals[3]];
+        let requested = Self::bytes(counts).ok_or_else(|| plan.reject(neocogi_com_sdk::NC_E_OUT_OF_RANGE))?;
+        let (mut rows, mut charge) = block
+            .retain_capacity()
+            .native_rows(requested, |rows| rows.capacities() == counts)
+            .map_err(|e| plan.reject(e))?;
+        debug_assert!(rows.is_empty());
+        let mut oom = |_| plan.reject(neocogi_com_sdk::NC_E_OUT_OF_MEMORY);
+        rows.commands.try_reserve_exact(counts[0]).map_err(&mut oom)?;
+        rows.vertices.try_reserve_exact(totals[0]).map_err(&mut oom)?;
+        rows.textures.try_reserve_exact(totals[1]).map_err(&mut oom)?;
+        rows.uniforms.try_reserve_exact(totals[2]).map_err(&mut oom)?;
+        rows.metadata.try_reserve_exact(totals[3]).map_err(&mut oom)?;
+        let actual = Self::bytes(rows.capacities()).ok_or_else(|| plan.reject(neocogi_com_sdk::NC_E_OUT_OF_RANGE))?;
+        if actual != requested {
+            charge.resize_unique(actual).map_err(|e| plan.reject(e))?;
+        }
+        Ok((rows, charge))
+    }
+}
+
 /// Complete immutable native draw, with no source versions or drawing authority.
 struct PreparedDraw {
     /// Linked target variant and copied fixed/layout state.
     pipeline: Rc<Pipeline>,
     /// Exact slots, native allocation owners and validated byte bases.
-    vertices: Vec<(u32, Rc<Buffer>, u64)>,
+    vertices: std::ops::Range<usize>,
     /// Whole geometry index allocation and its physical element format.
     index: Option<(Rc<Buffer>, IndexFormat)>,
     /// Image/sampler pairs retain per-import use accounting independently of physical sharing.
-    textures: Vec<(u32, Rc<Image>, Rc<Sampler>, BackingCharge)>,
+    textures: std::ops::Range<usize>,
     /// Persistent uniform backing, logical offset and private std140 binding extent.
-    uniforms: Vec<(u32, Rc<Buffer>, u64, i32)>,
+    uniforms: std::ops::Range<usize>,
     /// Values ordered exactly as the linked pipeline's stage locations.
-    metadata: Vec<crate::gpu::resource::metadata::StageMetadata>,
+    metadata: std::ops::Range<usize>,
     /// Already checked direct primitive range.
     range: DrawRange,
     /// Flattened host-bounded viewport mapping.
@@ -588,6 +669,10 @@ pub(in crate::gpu::backends::glow) struct Executor {
     /// Only an executing frame may retain attribute references. Closed
     /// before any pending block can retire, including on forgotten frames.
     active_array: Option<glow::VertexArray>,
+    /// Unbound frame arrays reserved before the first payload upload.
+    arrays: Vec<glow::VertexArray>,
+    /// Exists only between begin_plan and end_plan on the owning renderer.
+    plan: Option<plan::Plan>,
     /// Actual issued immediate draw owners survive frame abandonment.
     pending: Vec<PreparedBlock>,
     /// Initialization is tracked even without an acquired rendering target.
@@ -610,6 +695,8 @@ impl Executor {
             core,
             closed: false,
             active_array: None,
+            arrays: Vec::new(),
+            plan: None,
             upload_state: Default::default(),
             pending: Vec::new(),
             uploads: Vec::new(),
@@ -620,7 +707,7 @@ impl Executor {
         }
     }
     /// Observe the name without extending any ownership.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn frame_array(&self) -> Option<glow::VertexArray> {
         self.active_array
     }
@@ -631,7 +718,10 @@ impl Executor {
         debug_assert!(self.active_array.is_none());
         self.core.current()?;
         // SAFETY: The current context owns this new name until close_array.
-        self.active_array = Some(unsafe { self.gl.create_vertex_array()? });
+        self.active_array = Some(match self.arrays.pop() {
+            Some(array) => array,
+            None => unsafe { self.gl.create_vertex_array()? },
+        });
         self.check()
     }
 
@@ -665,6 +755,10 @@ impl Executor {
     }
     /// Reclaims previous work before subsequent preparation, even when the next frame is empty.
     pub(in crate::gpu::backends::glow) fn collect(&mut self) -> Result<(), String> {
+        if !self.arrays.is_empty() {
+            // The next frame consumes the already prepared upload and VAO.
+            return self.core.current();
+        }
         self.maintain()
     }
     /// Observes actual completion; no reference count or frame return substitutes for a fence.
@@ -730,10 +824,21 @@ impl Executor {
         self.pending_targets.push(output);
         Ok(())
     }
-    /// Realize the complete immutable block before acquiring the target.
-    pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
-        self.prepare_inputs(block, offscreen, &[])
+    /// A setup error before the first upload, clear or copy cannot
+    /// require a phantom submission on the next maintenance call.
+    pub(super) fn cancel_unissued_target(&mut self) {
+        if !self.upload_state.attempted() {
+            self.pending_targets.pop();
+        }
     }
+
+    /// Tests can isolate one preparation without beginning a render pass.
+    pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
+        self.begin_plan()?;
+        let compiled = self.prepare_inputs(block, offscreen, &[]).map_err(|e| super::FrameError::new(e).into());
+        self.end_plan(0, &mut Default::default(), compiled).map_err(|error| error.to_string())
+    }
+
     /// Resolve each dependency against this invocation before lowering the draw.
     pub(in crate::gpu::backends::glow) fn prepare_inputs(
         &mut self,
@@ -741,83 +846,100 @@ impl Executor {
         offscreen: bool,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
-        block.admit_on(&self.core).map_err(|error| error.to_string())?;
-        self.collect()?;
-        self.upload_capacity.try_reserve(1).map_err(|error| error.to_string())?;
-        let before = self.uploads.len();
-        let result = self.prepare_inner(block, offscreen, outputs);
-        if self.uploads.len() > before {
-            self.upload_capacity.push(block.retain_capacity());
-        }
+        block.admit_on(&self.core).map_err(|e| e.to_string())?;
+        let mut plan = self.plan.take().ok_or("missing graphics preparation")?;
+        let result = self.prepare_inner(&mut plan, block, offscreen, outputs);
+        self.plan = Some(plan);
         result
     }
-    /// Partial failure leaves actual initialized candidates and charges in the upload tracker.
-    fn prepare_inner(&mut self, block: &Block, offscreen: bool, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
-        let mut commands = Vec::new();
-        commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
+
+    /// A failure here cannot leave a submitted upload or a dirty bit cleared.
+    fn prepare_inner(
+        &mut self,
+        plan: &mut plan::Plan,
+        block: &Block,
+        offscreen: bool,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+    ) -> Result<PreparedBlock, String> {
+        let before = plan.len();
+        let (mut rows, storage) = NativeRows::reserve(block, plan)?;
         for (position, command) in block.commands().iter().enumerate() {
-            commands.push(match command {
+            let prepared = match command {
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
                 Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(*value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => PreparedCommand::Depth(*depth, *clip),
-                Command::Draw(_) => PreparedCommand::Draw(self.prepare_draw(&block.draw_at(position).ok_or("invalid draw ranges")?, offscreen, outputs)?),
-            });
+                Command::Draw(_) => {
+                    PreparedCommand::Draw(self.prepare_draw(plan, &mut rows, &block.draw_at(position).ok_or("invalid draw ranges")?, offscreen, outputs)?)
+                }
+            };
+            rows.commands.push(prepared);
         }
-        // A clear-only block has no realization call to restore selection
-        // after collection. Never inspect a different context's errors.
         self.core.current()?;
         self.check()?;
+        plan.count_block(block, before)?;
         Ok(PreparedBlock {
             data: Rc::new(PreparedData {
                 queries: None,
                 core: self.core.clone(),
                 offscreen,
-                commands,
+                rows,
+                storage: Some(storage),
                 _capacity: block.retain_capacity(),
             }),
         })
     }
-    /// Captures native owners and independent import receipts, never the source draw or sealed block.
-    fn prepare_draw(&mut self, draw: &Draw<'_>, offscreen: bool, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedDraw, String> {
-        let mut preparation = Preparation { executor: self };
-        let pipeline = draw.pipeline.native(offscreen, &mut preparation)?;
-        let mut vertices = Vec::new();
-        vertices.try_reserve_exact(draw.vertex_buffers.len()).map_err(|error| error.to_string())?;
+
+    /// Capture native owners and import receipts, never a source draw or block.
+    fn prepare_draw(
+        &mut self,
+        plan: &mut plan::Plan,
+        rows: &mut NativeRows,
+        draw: &Draw<'_>,
+        offscreen: bool,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+    ) -> Result<PreparedDraw, String> {
+        let pipeline = draw.pipeline.native(offscreen, &mut Preparation { executor: self })?;
+        let vertices = rows.vertices.len();
         for binding in draw.vertex_buffers {
-            vertices.push((binding.slot, binding.buffer.native(&mut preparation)?, binding.offset));
+            rows.vertices.push((binding.slot, plan.buffer(self, &binding.buffer)?, binding.offset));
         }
         let index = draw
             .index
             .as_ref()
-            .map(|binding| binding.buffer.native(&mut preparation).map(|native| (native, binding.format)))
+            .map(|binding| plan.buffer(self, &binding.buffer).map(|native| (native, binding.format)))
             .transpose()?;
-        let mut textures = Vec::new();
-        textures.try_reserve_exact(draw.textures.len()).map_err(|error| error.to_string())?;
+        let textures = rows.textures.len();
         for binding in draw.textures {
-            textures.push((
+            let native = match &binding.texture {
+                crate::gpu::command::SampleSource::Texture(source) => plan.image(self, source)?,
+                crate::gpu::command::SampleSource::Pass(_) => binding.texture.native(&mut Preparation { executor: self }, outputs)?,
+            };
+            rows.textures.push((
                 texture_unit(binding.stage, binding.slot),
-                binding.texture.native(&mut preparation, outputs)?,
-                binding.sampler.native(&mut preparation)?,
+                native,
+                binding.sampler.native(&mut Preparation { executor: self })?,
                 binding.texture.receipt(),
             ));
         }
-        let mut uniforms = Vec::new();
-        uniforms.try_reserve_exact(draw.uniforms.len()).map_err(|error| error.to_string())?;
+        let uniforms = rows.uniforms.len();
         for binding in draw.uniforms {
-            let (buffer, offset, len) = Self::uniform(&binding.data, &mut preparation)?;
-            uniforms.push((block_unit(binding.stage, binding.slot), buffer, offset, len));
+            let (buffer, offset, len) = plan.uniform(self, &binding.data)?;
+            rows.uniforms.push((block_unit(binding.stage, binding.slot), buffer, offset, len));
         }
-        Ok(PreparedDraw {
-            metadata: pipeline
+        let metadata = rows.metadata.len();
+        rows.metadata.extend(
+            pipeline
                 .metadata
                 .iter()
-                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, draw.textures, &draw.pipeline))
-                .collect(),
+                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, draw.textures, &draw.pipeline)),
+        );
+        Ok(PreparedDraw {
             pipeline,
-            vertices,
             index,
-            textures,
-            uniforms,
+            vertices: vertices..rows.vertices.len(),
+            uniforms: uniforms..rows.uniforms.len(),
+            textures: textures..rows.textures.len(),
+            metadata: metadata..rows.metadata.len(),
             range: draw.range,
             viewport: draw.viewport,
             clip: draw.clip,
@@ -844,32 +966,6 @@ impl Executor {
     pub(in crate::gpu::backends::glow) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
         self.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))
     }
-    /// GL rounds a std140 range to sixteen bytes. A short block at the
-    /// allocation end can use the native zero tail. An interior block must
-    /// never expose adjacent data, even when it shares a vertex allocation.
-    fn uniform(data: &crate::gpu::command::UniformData<Backend>, preparation: &mut Preparation<'_>) -> Result<(Rc<Buffer>, u64, i32), String> {
-        let native = data.native(preparation)?;
-        let len = uniform_extent(data.byte_len())?;
-        let end = data.offset + data.len;
-        let source = &data.buffer;
-        // A zero alignment gap can share the original allocation. A native
-        // tail after the initialized prefix is also guaranteed to be zero.
-        let bytes = source.bytes().as_slice();
-        let tail = (data.offset + len as usize).min(bytes.len());
-        if bytes[end..tail].iter().all(|&v| v == 0) {
-            return Ok((native, data.offset(), len));
-        }
-        let private = source.native.uniform_copy(source.key, data.offset..end, || {
-            let charge = source.uniform_charge(len as usize).map_err(|e| format!("private uniform storage: {e}"))?;
-            preparation
-                .executor
-                .allocate_buffer(Some(data.bytes()), glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len, charge)
-        })?;
-        // Evicting a different range can destroy its GL allocation.
-        preparation.executor.core.current()?;
-        Ok((private, 0, len))
-    }
-
     /// BufferData with no payload reserves the full native store. A deferred
     /// first upload avoids pinning every slot during the same WebGL task.
     pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
@@ -902,25 +998,41 @@ impl Executor {
             if bytes.is_some() {
                 self.uploads.push(Upload::Buffer { _resource: value.clone() });
             }
-            // Work on the neutral VAO. Clear its element association before
-            // checking GL errors so a failed upload retains no hidden binding.
-            self.gl.bind_vertex_array(None);
+            // Restore the current VAO's element binding. Other targets
+            // use their generic binding independent of every indexed slot.
+            use super::bindings::TransferBuffer;
+            let restore = match target {
+                glow::ARRAY_BUFFER => TransferBuffer::Array,
+                glow::ELEMENT_ARRAY_BUFFER => TransferBuffer::Element,
+                glow::UNIFORM_BUFFER => TransferBuffer::Uniform,
+                _ => return Err("unsupported allocation target".into()),
+            }
+            .save(&self.core)?;
             self.gl.bind_buffer(target, Some(value.raw));
-            if bytes.is_some() {
-                self.upload_state.begin();
-            }
-            match bytes {
-                None => self.gl.buffer_data_size(target, native_len, hint),
-                Some(bytes) if bytes.len() == native_len as usize => self.gl.buffer_data_u8_slice(target, bytes, hint),
-                Some(bytes) => {
-                    let padding = native_len as usize - bytes.len();
-                    self.gl.buffer_data_size(target, native_len, hint);
-                    self.gl.buffer_sub_data_u8_slice(target, 0, bytes);
-                    self.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
+            let result = (|| {
+                self.core.check_error("bind allocation")?;
+                match bytes {
+                    None => self.gl.buffer_data_size(target, native_len, hint),
+                    Some(bytes) if bytes.len() == native_len as usize => {
+                        self.upload_state.begin();
+                        self.gl.buffer_data_u8_slice(target, bytes, hint);
+                    }
+                    Some(bytes) => {
+                        let padding = native_len as usize - bytes.len();
+                        self.gl.buffer_data_size(target, native_len, hint);
+                        self.core.check_error("allocate uniform backing")?;
+                        self.upload_state.begin();
+                        self.gl.buffer_sub_data_u8_slice(target, 0, bytes);
+                        self.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
+                    }
                 }
-            }
-            self.gl.bind_buffer(target, None);
-            self.check()?;
+                self.core.check_error("allocate graphics buffer")
+            })();
+            let cleanup = self.core.ensure_live().and_then(|()| {
+                restore();
+                self.core.check_error("restore allocation binding")
+            });
+            result.and(cleanup)?;
             Ok(value)
         }
     }
@@ -1015,7 +1127,7 @@ impl Executor {
     ) -> Result<Rc<Image>, String> {
         let size = desc.size();
         let levels = desc.levels().map_err(|e| e.to_string())?;
-        if pixels.is_none() && desc.mip_count != 1 {
+        if initialize && pixels.is_none() && desc.mip_count != 1 {
             return Err("missing texture pixels".into());
         }
         self.core.current()?;
@@ -1047,59 +1159,69 @@ impl Executor {
             if initialize {
                 self.uploads.push(Upload::Image { _image: image.clone(), _receipt: None });
             }
-            if initialize || pixels.is_some() {
+            let restore = super::bindings::save_texture(&self.core, target)?;
+            let unpack = (initialize || pixels.is_some()).then(|| super::bindings::save_unpack(&self.core)).transpose()?;
+            if unpack.is_some() {
                 super::GLRenderer::prepare_upload(&self.gl);
-            } else {
-                // Allocating immutable storage for an output consumes no
-                // pixel data and must leave all unpack parameters alone.
-                self.gl.active_texture(glow::TEXTURE0);
             }
             self.gl.bind_texture(target, Some(image.raw));
-            self.gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, 0);
-            self.gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, desc.mip_count as i32 - 1);
-            self.gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            self.gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            self.gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            self.gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            let format = match encoding {
-                Encoding::Texels(format, _, _) => format,
-                Encoding::Blocks(format) => format,
-            };
-            if matches!(target, glow::TEXTURE_3D | glow::TEXTURE_2D_ARRAY) {
-                self.gl
-                    .tex_storage_3d(target, desc.mip_count as i32, format, size.width, size.height, desc.depth_or_layers as i32);
-            } else {
-                self.gl.tex_storage_2d(target, desc.mip_count as i32, format, size.width, size.height);
-            }
-            self.check()?;
-            if let Some(pixels) = pixels {
-                for (mip, level) in levels.enumerate() {
-                    let data = level.bytes(pixels).map_err(|e| e.to_string())?;
-                    encoding.write_level(&self.gl, target, mip as i32, level, data, &mut self.upload_state)?;
-                    self.check()?;
+            let result = (|| -> Result<(), String> {
+                self.core.check_error("bind allocation texture")?;
+                self.gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, 0);
+                self.gl.tex_parameter_i32(target, glow::TEXTURE_MAX_LEVEL, desc.mip_count as i32 - 1);
+                self.gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+                self.gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+                self.gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+                self.gl.tex_parameter_i32(target, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+                let format = match encoding {
+                    Encoding::Texels(format, _, _) => format,
+                    Encoding::Blocks(format) => format,
+                };
+                if matches!(target, glow::TEXTURE_3D | glow::TEXTURE_2D_ARRAY) {
+                    self.gl
+                        .tex_storage_3d(target, desc.mip_count as i32, format, size.width, size.height, desc.depth_or_layers as i32);
+                } else {
+                    self.gl.tex_storage_2d(target, desc.mip_count as i32, format, size.width, size.height);
                 }
-            }
-            if initialize && pixels.is_none() {
-                let zero = &super::ZERO_BYTES;
-                for y in 0..size.height {
-                    for x in (0..size.width).step_by(zero.len() / 4) {
-                        let count = (size.width - x).min((zero.len() / 4) as i32);
-                        self.gl.tex_sub_image_2d(
-                            glow::TEXTURE_2D,
-                            0,
-                            x,
-                            y,
-                            count,
-                            1,
-                            glow::RGBA,
-                            glow::UNSIGNED_BYTE,
-                            glow::PixelUnpackData::Slice(Some(&zero[..count as usize * 4])),
-                        );
+                self.core.check_error("initialize graphics texture")?;
+                if let Some(pixels) = pixels {
+                    for (mip, level) in levels.enumerate() {
+                        let data = level.bytes(pixels).map_err(|e| e.to_string())?;
+                        encoding.write_level(&self.gl, target, mip as i32, level, data, &mut self.upload_state)?;
+                        self.core.check_error("initialize graphics texture")?;
                     }
                 }
-                self.check()?;
-            }
-            self.gl.bind_texture(target, None);
+                if initialize && pixels.is_none() {
+                    let zero = &super::ZERO_BYTES;
+                    for y in 0..size.height {
+                        for x in (0..size.width).step_by(zero.len() / 4) {
+                            let count = (size.width - x).min((zero.len() / 4) as i32);
+                            self.upload_state.begin();
+                            self.gl.tex_sub_image_2d(
+                                glow::TEXTURE_2D,
+                                0,
+                                x,
+                                y,
+                                count,
+                                1,
+                                glow::RGBA,
+                                glow::UNSIGNED_BYTE,
+                                glow::PixelUnpackData::Slice(Some(&zero[..count as usize * 4])),
+                            );
+                        }
+                    }
+                    self.core.check_error("initialize graphics texture")?;
+                }
+                Ok(())
+            })();
+            let cleanup = self.core.ensure_live().and_then(|()| {
+                if let Some(unpack) = unpack {
+                    unpack();
+                }
+                restore();
+                self.core.check_error("restore allocation texture")
+            });
+            result.and(cleanup)?;
             Ok(image)
         }
     }
@@ -1163,8 +1285,9 @@ impl Executor {
                 })
                 .collect(),
         });
+        let restore = super::bindings::save_program(&self.core)?;
         // SAFETY: reflection and every name refer to this linked program
-        // on the current context. Unbind even on an incomplete artifact.
+        // on the current context. Restore even on an incomplete artifact.
         let configured = (|| -> Result<(), String> {
             unsafe {
                 self.gl.use_program(Some(raw));
@@ -1198,8 +1321,7 @@ impl Executor {
             Ok(())
         })();
         let cleanup = self.core.ensure_live().and_then(|()| {
-            // SAFETY: no provider callback crosses the binding scope.
-            unsafe { self.gl.use_program(None) };
+            restore();
             self.check()
         });
         configured.and(cleanup)?;
@@ -1238,7 +1360,7 @@ impl Executor {
     /// Issue the commands under the active frame VAO in painter order.
     fn commands(&self, block: &PreparedBlock, logical: Size, physical: Size, offscreen: bool) -> Result<(), String> {
         let gl = &self.gl;
-        for (_position, command) in block.data.commands.iter().enumerate() {
+        for (_position, command) in block.data.rows.commands.iter().enumerate() {
             let clip = match command {
                 PreparedCommand::Draw(draw) => draw.clip,
                 PreparedCommand::Stencil(_, _, clip) => *clip,
@@ -1294,7 +1416,9 @@ impl Executor {
                         if let Some(binding) = &block.data.queries
                             && let Some(slot) = binding.slots.index(_position)
                         {
-                            binding.pool.draw(slot, || self.draw(draw, logical, physical, offscreen, None))?;
+                            binding
+                                .pool
+                                .draw(slot, || self.draw(draw, &block.data.rows, logical, physical, offscreen, None))?;
                             continue;
                         }
                         let capture = block
@@ -1302,7 +1426,7 @@ impl Executor {
                             .queries
                             .as_ref()
                             .and_then(|b| b.slots.capture(_position).map(|i| (&b.pool.feedback, i)));
-                        self.draw(draw, logical, physical, offscreen, capture)?;
+                        self.draw(draw, &block.data.rows, logical, physical, offscreen, capture)?;
                     }
                 }
             }
@@ -1314,6 +1438,7 @@ impl Executor {
     fn draw(
         &self,
         draw: &PreparedDraw,
+        rows: &NativeRows,
         logical: Size,
         physical: Size,
         offscreen: bool,
@@ -1413,7 +1538,7 @@ impl Executor {
             gl.front_face(if ccw { glow::CCW } else { glow::CW });
             gl.use_program(Some(draw.pipeline.raw));
             gl.uniform_1_f32(draw.pipeline.target_height.as_ref(), physical.height as f32);
-            for ((_, locations), state) in draw.pipeline.metadata.iter().zip(&draw.metadata) {
+            for ((_, locations), state) in draw.pipeline.metadata.iter().zip(&rows.metadata[draw.metadata.clone()]) {
                 let rows = state.levels.as_chunks::<4>().0.iter().chain(state.swizzle.as_chunks::<4>().0);
                 for (location, v) in locations.iter().zip(rows) {
                     if location.is_some() {
@@ -1434,8 +1559,7 @@ impl Executor {
                 }
             }
             for attribute in &draw.pipeline.attributes {
-                let (slot, buffer, offset) = draw
-                    .vertices
+                let (slot, buffer, offset) = rows.vertices[draw.vertices.clone()]
                     .iter()
                     .find(|(slot, _, _)| *slot == attribute.slot)
                     .ok_or("prepared vertex slot missing")?;
@@ -1462,12 +1586,12 @@ impl Executor {
                     },
                 );
             }
-            for (unit, texture, sampler, _) in &draw.textures {
+            for (unit, texture, sampler, _) in &rows.textures[draw.textures.clone()] {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(texture.target, Some(texture.raw));
                 gl.bind_sampler(*unit, Some(sampler.raw));
             }
-            for (unit, uniform, offset, len) in &draw.uniforms {
+            for (unit, uniform, offset, len) in &rows.uniforms[draw.uniforms.clone()] {
                 gl.bind_buffer_range(glow::UNIFORM_BUFFER, *unit, Some(uniform.raw), *offset as i32, *len);
             }
             match draw.range {
@@ -1513,6 +1637,7 @@ impl Executor {
             return;
         }
         let _ = self.close_array();
+        let _ = self.discard_arrays();
         if self.core.for_drop() {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -1676,4 +1801,46 @@ impl PreparedBlock {
         Rc::get_mut(&mut self.data).ok_or(crate::gpu::abi::RENDER_E_STATE)?.queries = Some(binding);
         Ok(())
     }
+}
+
+/// A hit must match all five typed arrays. Exercise a third simultaneous
+/// use, recovery and pressure at the exact bytes charged by this target.
+#[test]
+fn native_rows_return_empty_and_never_limit_simultaneous_uses() {
+    use crate::gpu::budget::Account;
+    let shape = [2, 1, 0, 1, 2];
+    let bytes = NativeRows::bytes(shape).unwrap();
+    let limit = 3 * bytes + 1;
+    let account = Account::new(RenderBudget {
+        pending_bytes: limit as u64,
+        ..Default::default()
+    })
+    .unwrap();
+    let source = account.pending(1).unwrap();
+    let get = || source.native_rows(bytes, |rows| rows.capacities() == shape);
+    let (mut a, charge) = get().unwrap();
+    assert!(a.is_empty());
+    a.commands.try_reserve_exact(shape[0]).unwrap();
+    a.vertices.try_reserve_exact(shape[1]).unwrap();
+    a.uniforms.try_reserve_exact(shape[3]).unwrap();
+    a.metadata.try_reserve_exact(shape[4]).unwrap();
+    let pointer = a.commands.as_ptr();
+    let b = get().unwrap();
+    let c = get().unwrap();
+    assert_eq!(get().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
+    drop((b, c));
+    assert_eq!(a.capacities(), shape);
+    charge.park_native(a);
+    assert_eq!(account.pending_bytes(), 1);
+    let (again, charge) = get().unwrap();
+    assert_eq!(again.capacities(), shape);
+    assert_eq!(again.commands.as_ptr(), pointer);
+    charge.park_native(again);
+    // The unrelated request consumes all headroom, dropping the idle arrays.
+    drop(account.pending(limit - 1).unwrap());
+    let (fresh, charge) = get().unwrap();
+    assert_eq!(fresh.capacities(), [0; 5]);
+    drop((fresh, charge, source));
+    assert_eq!(account.pending_bytes(), 0);
+    assert_eq!(NativeRows::bytes([usize::MAX; 5]), None);
 }

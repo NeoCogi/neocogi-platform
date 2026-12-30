@@ -962,6 +962,21 @@ impl<B: NativeResources> BufferVersion<B> {
         start..end
     }
 
+    /// A plan may retain a dirty backing only after checking exclusivity.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn plan_native(&self) -> Result<(Option<Rc<B::Buffer>>, bool), String> {
+        let dirty = self.dirty.get().is_some();
+        Ok((self.native.inspect(dirty)?, dirty))
+    }
+
+    /// Keep a failed upload dirty. Only the exact successful write can publish.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn publish_native(&self, native: &Rc<B::Buffer>) -> Result<(), String> {
+        self.native.publish(native)?;
+        self.dirty.set(None);
+        Ok(())
+    }
+
     /// Refreshes idle fixed storage before cloning a prepared native owner.
     pub fn native(&self, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Buffer>, String> {
         check_core::<B>(&self.core, preparation)?;
@@ -974,6 +989,21 @@ impl<B: NativeResources> BufferVersion<B> {
     }
 }
 impl<B: NativeResources> TextureVersion<B> {
+    /// A plan may retain a dirty backing only after checking exclusivity.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn plan_native(&self) -> Result<(Option<Rc<B::Image>>, bool), String> {
+        let dirty = self.dirty.get();
+        Ok((self.native.inspect(dirty)?, dirty))
+    }
+
+    /// Keep a failed upload dirty. Only the exact successful write can publish.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn publish_native(&self, native: &Rc<B::Image>) -> Result<(), String> {
+        self.native.publish(native)?;
+        self.dirty.set(false);
+        Ok(())
+    }
+
     /// Image handles are stable; only an exclusively reused slot can refresh pixels.
     pub fn native(&self, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Image>, String> {
         check_core::<B>(&self.core, preparation)?;

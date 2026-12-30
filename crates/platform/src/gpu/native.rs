@@ -244,20 +244,38 @@ impl<T, C: Default> NativeSlot<T, C> {
         }
     }
 
+    /// Check exclusivity before installing any planning or refresh owner.
+    /// Release the cell borrow before any GL callback can select a context.
+    pub(crate) fn inspect(&self, writing: bool) -> Result<Option<Rc<T>>, String> {
+        let state = self.state.try_borrow().map_err(|_| "native resource is busy")?;
+        match &*state {
+            State::Unprepared => Ok(None),
+            State::Ready(value, _) if !writing || (Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0) => Ok(Some(value.clone())),
+            State::Ready(..) => Err("native resource still has prepared or submitted owners".into()),
+        }
+    }
+
     /// A completed authoring write refreshes capacity without replacing its handle.
     /// New slots need no refresh because their first realization reads current bytes.
     pub(crate) fn refresh(&self, update: impl FnOnce(&Rc<T>) -> Result<(), String>) -> Result<(), String> {
-        let state = self.state.try_borrow().map_err(|_| "native resource is busy")?;
-        let value = match &*state {
-            State::Unprepared => return Ok(()),
-            State::Ready(value, _) if Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0 => value.clone(),
-            State::Ready(..) => return Err("native resource still has prepared or submitted owners".into()),
-        };
-        // The temporary owner excludes another update. Context selection
-        // may call application code and must run outside the slot borrow.
-        drop(state);
-        update(&value)
+        if let Some(value) = self.inspect(true)? {
+            update(&value)?;
+        }
+        Ok(())
     }
+
+    /// Publication follows a successful upload and revalidates the exact backing.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    pub(crate) fn publish(&self, native: &Rc<T>) -> Result<(), String> {
+        let mut slot = self.state.try_borrow_mut().map_err(|_| "native resource is busy")?;
+        match &*slot {
+            State::Unprepared => *slot = State::Ready(native.clone(), C::default()),
+            State::Ready(value, _) if Rc::ptr_eq(value, native) => {}
+            State::Ready(..) => return Err("different native resource published during initialization".into()),
+        }
+        Ok(())
+    }
+
     /// Backend-owned constructors run outside the cell borrow under exclusive preparation.
     pub(crate) fn realize(&self, create: impl FnOnce() -> Result<Rc<T>, String>) -> Result<Rc<T>, String> {
         match &*self.state.try_borrow().map_err(|_| "native resource is busy")? {
@@ -282,44 +300,53 @@ pub(crate) struct UniformCopy<T> {
     key: crate::gpu::resource::ContentKey,
     /// Exact logical bytes excluding native padding.
     range: std::ops::Range<usize>,
-    /// Separately charged, initialized storage.
-    native: Rc<T>,
+    /// Prepared draws and outstanding writes keep storage charged. A cache
+    /// hit is possible only while at least one such strong owner remains.
+    native: std::rc::Weak<T>,
 }
 
 #[cfg(any(feature = "glow", feature = "webgl"))]
 impl<T> NativeSlot<T, Vec<UniformCopy<T>>> {
-    /// No borrow spans a native driver call. The exclusive device serializes
-    /// preparation, and the slot caches at most sixteen distinct ranges.
-    pub(crate) fn uniform_copy(
+    /// Lookup never extends an idle allocation past the last active use.
+    pub(crate) fn uniform_copy(&self, key: crate::gpu::resource::ContentKey, range: std::ops::Range<usize>) -> Result<Option<Rc<T>>, String> {
+        let slot = self.state.try_borrow().map_err(|_| "native resource is busy")?;
+        let State::Ready(_, copies) = &*slot else { return Ok(None) };
+        Ok(copies
+            .iter()
+            .find(|entry| entry.key == key && entry.range == range)
+            .and_then(|hit| hit.native.upgrade()))
+    }
+
+    /// Install at most sixteen weak entries. The caller reserved spare slots
+    /// during preparation, before a newly created backing could be published.
+    pub(crate) fn cache_uniform(
         &self,
         key: crate::gpu::resource::ContentKey,
         range: std::ops::Range<usize>,
-        create: impl FnOnce() -> Result<Rc<T>, String>,
-    ) -> Result<Rc<T>, String> {
-        const LIMIT: usize = 16;
-        {
-            let mut state = self.state.try_borrow_mut().map_err(|_| "native resource is busy")?;
-            let State::Ready(_, copies) = &mut *state else {
-                return Err("missing uniform backing".into());
-            };
-            if let Some(hit) = copies.iter().find(|entry| entry.key == key && entry.range == range) {
-                return Ok(hit.native.clone());
-            }
-            if copies.len() < LIMIT {
-                copies.try_reserve(1).map_err(|err| err.to_string())?;
-            }
-        }
-        let native = create()?;
-        let mut state = self.state.try_borrow_mut().map_err(|_| "native resource is busy")?;
-        let State::Ready(_, copies) = &mut *state else {
+        native: &Rc<T>,
+        spare: &mut Vec<UniformCopy<T>>,
+    ) -> Result<(), String> {
+        let mut slot = self.state.try_borrow_mut().map_err(|_| "native resource is busy")?;
+        let State::Ready(_, copies) = &mut *slot else {
             return Err("missing uniform backing".into());
         };
-        let previous = (copies.len() == LIMIT).then(|| copies.remove(0));
-        copies.push(UniformCopy { key, range, native: native.clone() });
-        drop(state);
-        drop(previous);
-        Ok(native)
+        if copies.capacity() == 0 {
+            std::mem::swap(copies, spare);
+        }
+        // Weak references can never invoke a GL destructor during eviction.
+        copies.retain(|entry| entry.native.strong_count() != 0);
+        if copies.len() == 16 {
+            copies.remove(0);
+        }
+        debug_assert!(copies.len() < copies.capacity());
+        copies.push(UniformCopy {
+            key,
+            range,
+            native: Rc::downgrade(native),
+        });
+        Ok(())
     }
+
     /// Prepared draws still retain their copies through native retirement.
     pub(crate) fn clear_uniforms(&mut self) {
         if let State::Ready(_, copies) = self.state.get_mut() {

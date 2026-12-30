@@ -795,7 +795,7 @@ impl NativeDevice {
         self.resources.surfaces.contains(key)
     }
     /// Inspect CPU ownership after submission returns.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn prepared_is_empty(&self) -> bool {
         self.render.prepared.is_empty()
     }

@@ -436,13 +436,15 @@ fn verify_shared_uniform(
             let mut first = None;
             for _ in 0..2 {
                 let prepared = renderer.prepare_block(&block, false).unwrap();
-                let PreparedCommand::Draw(draw) = prepared.data.commands.last().unwrap() else {
+                let PreparedCommand::Draw(draw) = prepared.data.rows.commands.last().unwrap() else {
                     panic!("missing GL draw")
                 };
-                let (_, copy, offset, len) = &draw.uniforms[0];
+                let (_, copy, offset, len) = &prepared.data.rows.uniforms[draw.uniforms.start];
                 assert_eq!((*offset, *len), (0, 32));
-                assert_eq!(*first.get_or_insert(copy.raw), copy.raw);
-                let (_, shared, base) = &draw.vertices[0];
+                // Keep one real reader through the second lookup. A weak cache
+                // entry alone must not retain the charged private backing.
+                assert!(Rc::ptr_eq(first.get_or_insert_with(|| copy.clone()), copy));
+                let (_, shared, base) = &prepared.data.rows.vertices[draw.vertices.start];
                 assert_eq!(*base, 20);
                 assert_ne!(copy.raw, shared.raw);
                 assert_eq!(gpu.live_bytes().unwrap(), before + 32, "round={round} draw={i}");

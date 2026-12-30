@@ -2436,12 +2436,11 @@ paths restore the caller's copy-write binding and preserve the current VAO.
 
 Every GL/WebGL CPU texture upload establishes the same complete unpack state,
 including in-place refresh of dynamic and streamed native slots. The adapter
-selects texture unit zero, unbinds pixel-unpack buffers, clears row/image strides
-and skips, and disables WebGL flip, premultiplication and color conversion.
-Application GL state therefore cannot reinterpret an admitted tightly packed
-RGBA slice. Refresh retains native names and the existing version/completion
-ownership; establishing upload inputs does not restore arbitrary application
-state after the operation.
+uses the active texture unit, unbinds pixel-unpack buffers, clears row/image
+strides and skips, and disables WebGL flip, premultiplication and color
+conversion. Upload restores the original texture binding, pixel-unpack buffer
+and unpack parameters while the generation remains live. Refresh retains
+the native name and the existing version and completion ownership.
 WebGL 2 caps stride at 255 bytes, while WebGPU requires four-byte stride
 alignment. Providers repack wide and unaligned records into the
 words consumed by the shader. A single WebGL stream that still requires
@@ -2651,10 +2650,25 @@ never permits releasing potentially queued storage or reusing that executor.
 
 Each GL/WebGL frame owns one private vertex array, including clear-only frames.
 Draws share it until finish, abandonment or the next maintenance after a forgotten
-frame. Uploads use the neutral array and unbind their targets. Before polling
+frame. Initial allocation preserves the host's buffer bindings, including
+the current VAO's element binding. Before polling
 fences and releasing completed owners, each executor deletes its array while its draws
 still own all referenced buffers. A timeout retains the work and charges but
 allows a new frame. Native tests can isolate separate executors on a shared test core.
+
+GL prepares every pass in one ordered operation before the first user
+upload, clear, copy or draw. The plan reserves command and binding arrays,
+frame arrays, programs, samplers, texture storage and private uniform ranges.
+An interior 20-byte uniform followed by nonzero neighboring data needs a
+separate 32-byte store. Rejection for insufficient backing preserves dirty
+bytes for retry. Repeated uses within the plan share one write. Up to 16
+weak cache entries per source can find still-live private ranges across plans.
+This lookup never caps the number of distinct bindings or pins idle storage.
+
+Each prepared occurrence has flat arrays of commands, vertex, sample and
+uniform bindings, and per-stage metadata. All owners release before these
+arrays become idle. The public account can keep at most two empty sets.
+They yield to pending work on the same account.
 
 GL/WebGL likewise fences preparatory uploads even when no frame is acquired.
 Frame abandonment never requires a later successful frame to retain that storage.

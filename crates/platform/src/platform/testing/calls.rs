@@ -2,6 +2,9 @@
 use std::{cell::Cell, ffi::c_void};
 /// Exact system ABI supplied by SDL for glBufferData.
 type BufferData = unsafe extern "system" fn(u32, isize, *const c_void, u32);
+/// Actual map of an upload interval, distinct from allocation or readback.
+#[cfg(test)]
+type MapBufferRange = unsafe extern "system" fn(u32, isize, isize, u32) -> *mut c_void;
 /// Exact system ABI supplied by SDL for glTexStorage2D.
 type ImageData = unsafe extern "system" fn(u32, i32, u32, i32, i32);
 /// Exact system ABI supplied by SDL for glLinkProgram.
@@ -10,6 +13,9 @@ type LinkProgram = unsafe extern "system" fn(u32);
 /// Native calls rather than logical resource versions; never compiled into deployed providers.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct Calls {
+    /// Count actual native write maps and direct buffer payloads.
+    #[cfg(test)]
+    pub(crate) writes: u64,
     /// Actual immutable buffer initialization calls.
     buffers: u64,
     /// Full stores matching the three captured vec4 positions in the reservation test.
@@ -29,6 +35,8 @@ impl Calls {
 }
 thread_local! {
     /// Typed dispatch pointers follow SDL's current-thread context affinity.
+    #[cfg(test)]
+    static MAP:Cell<Option<MapBufferRange>>=const {Cell::new(None)};
     static BUFFER: Cell<Option<BufferData>> = const { Cell::new(None) };
     static IMAGE: Cell<Option<ImageData>> = const { Cell::new(None) };
     static LINK: Cell<Option<LinkProgram>> = const { Cell::new(None) };
@@ -44,6 +52,10 @@ unsafe extern "system" fn buffer(target: u32, size: isize, data: *const c_void, 
     COUNTS.with(|cell| {
         let mut value = cell.get();
         value.buffers += 1;
+        #[cfg(test)]
+        if !data.is_null() {
+            value.writes += 1;
+        }
         #[cfg(all(test, feature = "glow", target_os = "linux"))]
         if target == glow::ARRAY_BUFFER && size == 48 {
             value.vertex_stores_48 += 1;
@@ -52,6 +64,19 @@ unsafe extern "system" fn buffer(target: u32, size: isize, data: *const c_void, 
     });
     // SAFETY: The loader installs the exact typed function for the live owning context.
     unsafe { BUFFER.with(|function| function.get().unwrap()(target, size, data, usage)) };
+}
+/// The first attempted map counts even if the driver refuses it.
+#[cfg(test)]
+unsafe extern "system" fn map(target: u32, offset: isize, len: isize, flags: u32) -> *mut c_void {
+    if flags & glow::MAP_WRITE_BIT != 0 {
+        COUNTS.with(|cell| {
+            let mut value = cell.get();
+            value.writes += 1;
+            cell.set(value);
+        });
+    }
+    // SAFETY: forward unchanged to the live dispatch installed by the loader.
+    unsafe { MAP.with(|f| f.get().unwrap()(target, offset, len, flags)) }
 }
 /// Count allocation of an entire immutable 2D chain once, independent of uploads.
 unsafe extern "system" fn image(target: u32, levels: i32, internal: u32, width: i32, height: i32) {
@@ -81,6 +106,11 @@ pub(crate) fn load(name: &str, pointer: *const c_void) -> *const c_void {
     // SAFETY: Each matched name specifies exactly the function ABI represented by its alias.
     unsafe {
         match name {
+            #[cfg(test)]
+            "glMapBufferRange" => {
+                MAP.with(|value| value.set(Some(std::mem::transmute::<*const c_void, MapBufferRange>(pointer))));
+                map as *const c_void
+            }
             "glBufferData" => {
                 BUFFER.with(|value| value.set(Some(std::mem::transmute::<*const c_void, BufferData>(pointer))));
                 buffer as *const c_void

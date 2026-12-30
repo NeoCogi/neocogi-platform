@@ -388,10 +388,14 @@ fn native_completion_owns_resource_and_command_charges() {
         let owner = device.take_block(recording.as_com_mut()).into_result().unwrap();
         device.end_frame(recording.as_com_mut()).into_result().unwrap();
         let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+        let logical = device.recording_usage().unwrap().0;
         let prepared = renderer.prepare_block(&block, false).unwrap();
         drop((view, recording, owner, block, pipeline, vs, fs));
         let pending = device.recording_usage().unwrap().0;
-        assert!(pending > 0);
+        // A submitted draw needs both the logical capacity and native rows.
+        // Uploads alone can return empty native command arrays immediately.
+        assert!(pending > logical && logical > 0);
+        let pending = if matches!(path, CompletionPath::UploadOnly) { logical } else { pending };
         // The executor must own issued work after the last public/prepared owner
         // disappears, before any subsequent fence poll is allowed to release it.
         let mut assert_retained = || {

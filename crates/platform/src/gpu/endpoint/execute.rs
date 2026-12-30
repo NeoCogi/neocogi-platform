@@ -498,12 +498,16 @@ impl Driver<Backend> for Renderer {
             if let Err(e) = self.begin_batch(window) {
                 return Issue::Rejected(failure(e));
             }
-            // Native uploads can start here. Resolve all programs before the
-            // first clear and retain any partial uploads on error.
+            // Finish every pass's admission before initializing any payload.
+            // A definite rejection never manufactures an empty marker.
+            let mut issue = IssueState::default();
             let result = (|| -> Result<(), RenderError> {
-                for pass in &mut passes {
-                    pass.compile(self, outputs)?;
-                }
+                self.prepare_plan(passes.len(), &mut issue, |renderer| {
+                    for pass in &mut passes {
+                        pass.compile(renderer, outputs)?;
+                    }
+                    Ok(())
+                })?;
                 let mut copy = copy;
                 for pass in passes {
                     match pass.target {
@@ -522,6 +526,9 @@ impl Driver<Backend> for Renderer {
                 Ok(())
             })();
             if let Err(e) = result.and(self.end_batch().map_err(failure)) {
+                if !issue.attempted() && !self.upload_state().attempted() {
+                    return Issue::Rejected(e);
+                }
                 return Issue::Failed(e, capture.and_then(|c| c.fence.take()).or_else(|| self.fence(&mut IssueState::default()).ok()));
             }
             match capture.and_then(|c| c.fence.take()).map_or_else(|| self.fence(&mut IssueState::default()), Ok) {
@@ -538,6 +545,9 @@ impl Driver<Backend> for Renderer {
     ) -> Result<Option<Rc<<Backend as NativeResources>::Image>>, RenderError> {
         // Synchronous image registration must succeed before any native upload.
         let mut prepared = prepared;
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        self.prepare_plan(1, &mut IssueState::default(), |renderer| prepared.compile(renderer, &[]))?;
+        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
         prepared.compile(self, &[])?;
         let Prepared { frame_info, blocks, target, .. } = prepared;
         #[cfg(any(feature = "glow", feature = "webgl"))]

@@ -38,6 +38,7 @@ mod feedback;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
+pub(crate) use generic::NativeRows;
 pub use generic::{Backend, PreparedBlock};
 use std::{io, rc::Rc};
 use glow::*;
@@ -242,7 +243,8 @@ impl GLRenderer {
     /// Seal both success and partial work before releasing its last owners.
     pub(crate) fn end_batch(&mut self) -> Result<(), String> {
         self.generic.batching = false;
-        self.generic.maintain()
+        let arrays = self.generic.discard_arrays();
+        arrays.and(self.generic.maintain())
     }
     /// An offscreen transfer may now draw as well as copy. Restore the
     /// host's draw framebuffer after the last command even if setup or
@@ -355,6 +357,19 @@ impl GLRenderer {
         }
         Ok(info)
     }
+    /// Lower the entire invocation, including every ordered pass, before
+    /// performing a user-visible upload or clearing any attachment.
+    pub(crate) fn prepare_plan<T>(
+        &mut self,
+        passes: usize,
+        state: &mut crate::gpu::native::IssueState,
+        compile: impl FnOnce(&mut Self) -> Result<T, crate::gpu::abi::RenderError>,
+    ) -> Result<T, crate::gpu::abi::RenderError> {
+        self.generic.begin_plan().map_err(FrameError::new)?;
+        let compiled = compile(self);
+        self.generic.end_plan(passes, state, compiled)
+    }
+
     /// Prepare without consulting any completed public attachment.
     pub(crate) fn prepare_pass_block(
         &mut self,
@@ -500,10 +515,9 @@ impl GLRenderer {
 
     /// Resets pixel-unpack inputs before any tightly packed CPU RGBA upload.
     fn prepare_upload(gl: &glow::Context) {
-        // Selecting the unit precedes binding a texture. A stale unpack buffer would reinterpret
-        // a CPU slice as a buffer offset; stale strides/skips would change its addressed byte range.
+        // SAFETY: the selected context's active unit stays unchanged.
+        // A stale PBO or row layout would reinterpret the supplied CPU slice.
         unsafe {
-            gl.active_texture(glow::TEXTURE0);
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             for parameter in [
@@ -560,6 +574,9 @@ impl GLRenderer {
             {
                 let restore = bindings::Framebuffer::Read.save(&self.core).map_err(FrameError::new)?;
                 self.bind_target(self.full_clip());
+                // Every valid attachment set has a color or depth operation
+                // below. There are no fallible calls until its clear or copy.
+                self.generic.upload_state.begin();
                 for (i, init) in colors.set.init.iter().enumerate() {
                     let Some(init) = init else { continue };
                     self.gl.draw_buffers(&draw_buffers(1 << i));
@@ -635,6 +652,7 @@ impl GLRenderer {
                 self.gl.clear_depth_f32(info.clear_depth());
                 attachments |= glow::DEPTH_BUFFER_BIT;
             }
+            self.generic.upload_state.begin();
             self.gl.clear(attachments);
         }
         self.generic.check().map_err(FrameError::new)
@@ -770,6 +788,7 @@ impl RendererBackend for GLRenderer {
         self.generic.retain_target(output.state.clone()).map_err(FrameError::new)?;
         self.target = DrawTarget::Texture(output.state);
         if let Err(error) = self.begin(info) {
+            self.generic.cancel_unissued_target();
             self.target = DrawTarget::Window;
             let _ = self.generic.maintain();
             return Err(error);

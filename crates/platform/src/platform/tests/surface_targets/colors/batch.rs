@@ -202,3 +202,179 @@ fn single_load_rejects_undefined_contents_but_batch_loads_see_prior_stores() {
         assert_eq!(read(device, &target, 0, NC_OK), [RED; 8]);
     }
 }
+
+/// Reuse the original 44-byte B2 layout. Each 20-byte logical range
+/// neighbors nonzero positions, so the native tail needs independent storage.
+#[cfg(all(feature = "glow", not(target_arch = "wasm32")))]
+#[ignore = "requires a native GLES3 display"]
+#[test]
+fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure() {
+    use crate::{gpu::backends::glow::WaitOverride, platform::testing::calls};
+    use crate::render::abi::*;
+    use crate::render::{
+        geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream},
+        source::{Bytes, PipelineDesc},
+    };
+    use neocogi_com_sdk::NcCopyFromBufferOffset;
+    let _session = native_session();
+    // The two larger cases first exercise all 17 bindings in one plan,
+    // then keep a first reader alive while acquiring the remaining sixteen.
+    for (ranges, extra, prior) in [(1u64, 0, false), (1, 31, false), (1, 32, false), (17, 544, false), (17, 544, true)] {
+        let bytes = (ranges - 1) * 256 + 44;
+        let limit = 3 * (bytes + bytes.next_multiple_of(16)) + extra;
+        let mut f = window_with_budget(RenderBudget {
+            linear_backing_bytes: limit,
+            ..Default::default()
+        });
+        let gpu = &mut f.window.device;
+        let colors = attachments(gpu);
+        let output = select(gpu, &colors, 1);
+        let target = output.as_com_ref();
+        let code = Bytes::source(
+            br#"(module
+        (struct Values (a f32) (b f32) (c f32) (d f32) (red f32))
+        (uniform values Values fragment 0)
+        (vertex vs ((p vec2 (location 0))) (returns vec4 (builtin position)) (return (vec4 p 0.5 1.0)))
+        (fragment fs () (returns vec4 (location 0)) (return (vec4 (. values red) 0.0 0.0 1.0))))"#
+                .to_vec(),
+        );
+        let vs = gpu
+            .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+            .unwrap();
+        let fs = gpu
+            .create_shader(GpuShaderStage::Fragment, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+            .unwrap();
+        let desc = PipelineDesc {
+            vertex_buffers: vec![GpuVertexBufferLayout {
+                slot: 0,
+                stride: 8,
+                step: GpuStepMode::Vertex,
+            }],
+            attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 2, GpuVertexConversion::Float)],
+            bindings: vec![GpuShaderBinding {
+                stage: GpuShaderStage::Fragment,
+                slot: 0,
+                kind: GpuBindingKind::Uniform(20),
+            }],
+            ..Default::default()
+        }
+        .source()
+        .unwrap();
+        let pipeline = gpu
+            .create_pipeline(target, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .into_result()
+            .unwrap();
+        let mut buffer = gpu
+            .create_buffer(
+                GpuBufferDesc {
+                    byte_len: bytes,
+                    usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
+                    memory: GpuMemory::Upload,
+                },
+                ComOption::None,
+            )
+            .into_result()
+            .unwrap();
+
+        let root = FULL;
+        let red: u8 = 20;
+        let prefix: Vec<_> = [0., 0., 0., 0., f32::from(red) / 255., -1., -1., 3., -1., -1., 3.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut data = vec![0; bytes as usize];
+        for row in data.chunks_mut(256) {
+            row[..prefix.len()].copy_from_slice(&prefix);
+        }
+        let page = crate::gpu::testing::upload_page(gpu, buffer.as_com_mut(), &data).unwrap();
+        let mesh = create_geometry(
+            &mut gpu.query_mut::<IRenderEncoderAbi>().unwrap(),
+            GpuGeometryDesc {
+                primitive: Default::default(),
+                streams: &[Some(GpuVertexStream {
+                    page: page.as_com_ref(),
+                    offset: 20,
+                    stride: 8,
+                    element_count: 3,
+                })],
+                indices: None,
+                ranges: &[GpuDrawRange { first: 0, count: 3 }],
+            },
+        )
+        .unwrap();
+
+        let mut record = |n: u64| {
+            let mut frame = gpu.begin_frame().into_result().unwrap();
+            let mut view = gpu
+                .begin_view(frame.as_com_mut(), target, RenderViewRoot { local: root, target: root })
+                .into_result()
+                .unwrap();
+            gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+            // Revisit the first range after the nominal cache limit.
+            for offset in (0..n).chain((n > 1).then_some(0)) {
+                gpu.bind_uniform_buffer(
+                    view.as_com_mut(),
+                    GpuShaderStage::Fragment,
+                    0,
+                    page.as_com_ref(),
+                    GpuBufferRange { offset: offset * 256, byte_len: 20 },
+                )
+                .into_result()
+                .unwrap();
+                gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+            }
+            gpu.end_view(view.as_com_mut()).into_result().unwrap();
+            let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+            gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+
+            stream(vec![owner])
+        };
+        let first = prior.then(|| record(1));
+        let draws = record(ranges);
+        let mut p = pass(1, 0);
+        p.block_count = 1;
+        let hold = prior.then(WaitOverride::pending);
+        let mut earlier = None;
+        if let Some(first) = first {
+            let work = gpu
+                .query_mut::<IRenderTargetsAbi>()
+                .unwrap()
+                .submit_result(target, p, first.as_com_ref())
+                .into_result()
+                .unwrap();
+            assert_eq!(work.accepted().into_result(), Ok(true));
+            earlier = Some(work);
+        }
+        let _ = calls::take();
+        let work = gpu
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(target, p, draws.as_com_ref())
+            .into_result()
+            .unwrap();
+        let writes = calls::take().writes;
+        drop(hold);
+        if extra < 32 {
+            assert_eq!(writes, 0, "limit={limit}");
+            assert_eq!(work.accepted().into_result(), Ok(false));
+            wait(gpu, &work, NC_E_OUT_OF_RANGE);
+            let again = gpu
+                .query_mut::<IRenderTargetsAbi>()
+                .unwrap()
+                .submit_result(target, p, draws.as_com_ref())
+                .into_result()
+                .unwrap();
+            assert_eq!(again.accepted().into_result(), Ok(false));
+            wait(gpu, &again, NC_E_OUT_OF_RANGE);
+            assert_eq!(calls::take().writes, 0);
+        } else {
+            assert_eq!(work.accepted().into_result(), Ok(true));
+            assert_eq!(writes, if prior { ranges - 1 } else { 1 + ranges });
+            if let Some(earlier) = earlier {
+                wait(gpu, &earlier, NC_OK);
+            }
+            wait(gpu, &work, NC_OK);
+            assert_eq!(read(gpu, &output, 0, NC_OK), [[red, 0, 0, 255]; 8]);
+        }
+    }
+}

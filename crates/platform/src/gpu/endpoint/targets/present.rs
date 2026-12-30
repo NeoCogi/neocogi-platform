@@ -240,7 +240,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl NativeDevice {
     /// Use the same transfer pass and request a crop before its only swap.
     pub(crate) fn capture_window_blit(
