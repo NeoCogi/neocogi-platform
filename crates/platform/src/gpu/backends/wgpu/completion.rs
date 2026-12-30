@@ -2,25 +2,114 @@
 use crate::gpu::native::IssueState;
 use super::{Core, Image};
 use crate::gpu::readback::PixelRead;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::{
+    cell::Cell,
+    sync::{Arc, OnceLock},
+};
 
-/// The mapping callback may run later than the queue submission signal.
+/// One mapping generation. The callback can only publish into its own flag,
+/// never into a subsequently allocated use of the same buffer.
+#[derive(Default)]
+pub(super) struct ReadMap {
+    /// Set only after an actual queue call, never by an abandoned encoder.
+    scheduled: Cell<bool>,
+    /// No queue, device, driver, buffer or receipt escapes to a worker thread.
+    result: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
+    /// A successful read map must be unmapped exactly once.
+    unmapped: Cell<bool>,
+}
+
+impl ReadMap {
+    /// A query pool can occur in several blocks of the same pass.
+    pub(super) fn start(&self, buffer: &wgpu::Buffer) {
+        if !self.scheduled.replace(true) {
+            let result = self.result.clone();
+            buffer.map_async(wgpu::MapMode::Read, .., move |outcome| {
+                let _ = result.set(outcome);
+            });
+        }
+    }
+
+    /// Only an armed, unfinished mapping prevents submission retirement.
+    pub(super) fn pending(&self) -> bool {
+        self.scheduled.get() && self.result.get().is_none()
+    }
+
+    /// A failed mapping is terminal independently of queue completion.
+    pub(super) fn ready(&self) -> Result<bool, String> {
+        match self.result.get() {
+            Some(Err(error)) => Err(error.to_string()),
+            Some(Ok(())) => Ok(!self.unmapped.get()),
+            None => Ok(false),
+        }
+    }
+
+    /// Drop also reaches this path for an abandoned or unread receipt.
+    pub(super) fn unmap(&self, buffer: &wgpu::Buffer) {
+        if matches!(self.result.get(), Some(Ok(()))) && !self.unmapped.replace(true) {
+            buffer.unmap();
+        }
+    }
+}
+
+/// The owner is empty while a read is in progress. After a failed map
+/// discard that buffer and replace it on the next use under the same charge.
+pub(super) struct ReadPage(Cell<Option<wgpu::Buffer>>);
+impl ReadPage {
+    /// Called under device validation and allocation scopes.
+    fn allocate(core: &Core, size: u64) -> wgpu::Buffer {
+        core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("neocogi.readback.page"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Reserve the dedicated readback at page creation.
+    pub(super) fn new(core: &Core, size: u64) -> Rc<Self> {
+        Rc::new(Self(Cell::new(Some(Self::allocate(core, size)))))
+    }
+
+    /// No overlapping use of any interval of one mapped buffer.
+    pub(super) fn acquire(self: &Rc<Self>, core: &Core, size: u64, offset: usize) -> Result<Option<Staging>, String> {
+        if Rc::strong_count(self) != 1 {
+            return Ok(None);
+        }
+        let buffer = match self.0.take() {
+            Some(buffer) => buffer,
+            None => core.scoped(|| Ok(Self::allocate(core, size)))?,
+        };
+        Ok(Some(Staging::from_buffer(buffer, Layout::Bytes(offset, self.clone()))))
+    }
+}
+
+/// Both the submission and its receipt retain this exact mapping use.
 struct Readback {
     /// Layout used only after a successful mapping callback.
     layout: Layout,
-    /// The last reference outside the page prevents premature map reuse.
-    buffer: Rc<wgpu::Buffer>,
-    /// A single callback. No blocking receive on the device thread.
-    ready: Receiver<Result<(), wgpu::BufferAsyncError>>,
-    /// Record a failed map independently of a successful queue wait.
-    mapped: Option<Result<(), wgpu::BufferAsyncError>>,
+    /// Taken only on successful return of a dedicated read page.
+    buffer: Option<wgpu::Buffer>,
+    /// Progress remains observable when the public receipt is abandoned.
+    map: ReadMap,
 }
+impl Drop for Readback {
+    fn drop(&mut self) {
+        self.map.unmap(self.buffer.as_ref().expect("live map"));
+        if let Layout::Bytes(_, page) = &self.layout
+            && (!self.map.scheduled.get() || self.map.unmapped.get())
+        {
+            page.0.set(self.buffer.take());
+        }
+    }
+}
+
 /// Convert the padded native transfer into the exact receipt payload.
 enum Layout {
     /// Rows may require orientation and channel conversion.
     Pixels(PixelRead, usize),
     /// Whole page copied, requested interval may start between words.
-    Bytes(usize),
+    Bytes(usize, Rc<ReadPage>),
 }
 use crate::gpu::native::Fence;
 use std::{rc::Rc, time::Duration};
@@ -30,23 +119,9 @@ pub(crate) struct CompletionFence {
     /// Device that issued the submission index.
     core: Rc<Core>,
     /// Staging lives until both the submission and its mapping are observed.
-    pixels: Option<Readback>,
+    pixels: Option<Staging>,
     /// Submission following all earlier commands and buffered queue writes.
     index: wgpu::SubmissionIndex,
-}
-impl Drop for CompletionFence {
-    fn drop(&mut self) {
-        if let Some(read) = &self.pixels {
-            if matches!(read.mapped, Some(Ok(()))) {
-                read.buffer.unmap();
-            } else if matches!(read.layout, Layout::Bytes(_)) {
-                // A failed or unobserved callback can leave the reusable
-                // buffer in wgpu's mapped state. Unmap is legal only after a
-                // successful callback. Quarantine before releasing our lease.
-                self.core.fail_submission();
-            }
-        }
-    }
 }
 impl CompletionFence {
     /// Observe the render submission itself, without submitting a marker.
@@ -54,40 +129,16 @@ impl CompletionFence {
         Self { core, index, pixels: None }
     }
     /// A failed submit can also consume pending uploads. Invalidate the physical owner.
-    pub(crate) fn insert(core: Rc<Core>, state: &mut IssueState) -> Result<Self, String> {
+    fn insert(queue: &wgpu::Queue, core: Rc<Core>, state: &mut IssueState) -> Result<Self, String> {
         let index = core
             .scoped(|| {
                 #[cfg(feature = "test-support")]
                 crate::gpu::testing::submitting();
                 state.begin();
-                Ok(core.queue.submit([]))
+                Ok(queue.submit([]))
             })
             .inspect_err(|_| core.fail_submission())?;
         Ok(Self { core, index, pixels: None })
-    }
-    /// Start mapping only after the executor has registered both native
-    /// buffers and submitted their aligned copy to the ordered queue.
-    pub(super) fn read_linear(core: Rc<Core>, index: wgpu::SubmissionIndex, buffer: Rc<wgpu::Buffer>, offset: usize) -> Self {
-        Readback::map(core, index, buffer, Layout::Bytes(offset))
-    }
-    /// Encode one checked rectangle, then request a read mapping. Device
-    /// polling drives the callback even when the application stops drawing.
-    pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead, state: &mut IssueState) -> Result<Self, String> {
-        let staging = Staging::new(&core, read)?;
-        let command = core.scoped(|| {
-            let mut encoder = core.device.create_command_encoder(&Default::default());
-            staging.record(&mut encoder, &image._texture);
-            Ok(encoder.finish())
-        })?;
-        let index = core
-            .scoped(|| {
-                #[cfg(feature = "test-support")]
-                crate::gpu::testing::submitting();
-                state.begin();
-                Ok(core.queue.submit([command]))
-            })
-            .inspect_err(|_| core.fail_submission())?;
-        Ok(staging.map(core, index))
     }
 }
 
@@ -100,6 +151,32 @@ pub(crate) struct Capture<'a> {
 }
 
 impl super::WgpuRenderer {
+    /// The renderer owns the only submission queue. Fences can observe its progress.
+    pub(crate) fn issue_fence(&mut self, state: &mut IssueState) -> Result<CompletionFence, String> {
+        CompletionFence::insert(&self.generic.queue, self.core.clone(), state)
+    }
+    /// Copy from the selected snapshot on the same ordered queue as rendering.
+    pub(crate) fn issue_read_pixels(&mut self, state: &mut IssueState, image: &Rc<Image>, read: PixelRead) -> Result<CompletionFence, String> {
+        self.generic.collect()?;
+        let core = self.core.clone();
+        let staging = Staging::new(&core, read)?;
+        let command = core.scoped(|| {
+            let mut encoder = core.device.create_command_encoder(&Default::default());
+            staging.record(&mut encoder, &image._texture);
+            Ok(encoder.finish())
+        })?;
+        let mut attachments = Vec::new();
+        attachments.try_reserve_exact(1).map_err(|e| e.to_string())?;
+        attachments.push(image.clone());
+        self.generic.reserve_submission()?;
+        self.generic.hold_read(&staging)?;
+        self.generic.upload_state = IssueState::default();
+        let issued = self.generic.submit(Some(command), Vec::new(), attachments, Vec::new());
+        if std::mem::take(&mut self.generic.upload_state).attempted() {
+            state.begin();
+        }
+        Ok(staging.map(core, issued?))
+    }
     /// Configure native channel order and allocate padded storage before acquisition.
     pub(crate) fn prepare_capture<'a>(&self, capture: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>, String> {
         use wgpu::TextureFormat::*;
@@ -122,14 +199,8 @@ impl super::WgpuRenderer {
 }
 
 /// The buffer remains unmapped while the command encoder writes to it.
-pub(super) struct Staging {
-    /// Validated region and canonical result layout.
-    read: PixelRead,
-    /// Native row pitch, including copy alignment.
-    stride: u32,
-    /// Private, dedicated transfer destination.
-    buffer: wgpu::Buffer,
-}
+#[derive(Clone)]
+pub(super) struct Staging(Rc<Readback>);
 impl PixelRead {
     /// PixelRead bounds the active row at 64 MiB. Align every native
     /// row, including the last, to match the mapped buffer allocation.
@@ -161,13 +232,16 @@ impl Staging {
                 mapped_at_creation: false,
             }))
         })?;
-        Ok(Self { read, stride, buffer })
+        Ok(Self::from_buffer(buffer, Layout::Pixels(read, stride as usize)))
     }
 
     /// Place the copy after the render pass and before ownership returns to the surface.
     pub(super) fn record(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
-        let rect = self.read.rect;
-        let stride = self.stride;
+        let Layout::Pixels(read, stride) = self.0.layout else {
+            unreachable!("pixel staging")
+        };
+        let rect = read.rect;
+        let stride = stride as u32;
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture,
@@ -176,7 +250,7 @@ impl Staging {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
-                buffer: &self.buffer,
+                buffer: self.buffer(),
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(stride),
@@ -191,40 +265,54 @@ impl Staging {
         );
     }
 
-    /// Mapping follows queue submission. The completion object owns its callback.
-    pub(super) fn map(self, core: Rc<Core>, index: wgpu::SubmissionIndex) -> CompletionFence {
-        let Self { read, stride, buffer } = self;
-        Readback::map(core, index, Rc::new(buffer), Layout::Pixels(read, stride as usize))
+    /// One generation starts unscheduled. Dropping it cannot wait for an unarmed callback.
+    fn from_buffer(buffer: wgpu::Buffer, layout: Layout) -> Self {
+        Self(Rc::new(Readback {
+            layout,
+            buffer: Some(buffer),
+            map: ReadMap::default(),
+        }))
     }
-}
-impl Readback {
-    /// The owner thread drives all callbacks through queue polling.
-    fn map(core: Rc<Core>, index: wgpu::SubmissionIndex, buffer: Rc<wgpu::Buffer>, layout: Layout) -> CompletionFence {
-        let (send, ready) = mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-            // Teardown may drop the receiving proof before wgpu delivers this callback.
-            let _ = send.send(result);
-        });
-        CompletionFence {
-            core,
-            index,
-            pixels: Some(Readback { layout, buffer, ready, mapped: None }),
-        }
+
+    /// Borrow the native destination before arming its read map.
+    pub(super) fn buffer(&self) -> &wgpu::Buffer {
+        self.0.buffer.as_ref().expect("live readback")
+    }
+
+    /// Only the issuing executor can schedule this read.
+    pub(super) fn start(&self) {
+        self.0.map.start(self.buffer());
+    }
+
+    /// A separate executor reference protects even abandoned, scheduled uses.
+    pub(super) fn pending(&self) -> bool {
+        self.0.map.pending()
+    }
+
+    /// Transfer the receipt's reference to its queue proof.
+    pub(super) fn map(self, core: Rc<Core>, index: wgpu::SubmissionIndex) -> CompletionFence {
+        debug_assert!(self.0.map.scheduled.get());
+        CompletionFence { core, index, pixels: Some(self) }
     }
 }
 impl Fence for CompletionFence {
     fn resolve_pixels(&mut self, bytes: &mut [u8]) -> Result<(), String> {
         let pixels = self.pixels.as_mut().ok_or("missing pixel transfer")?;
-        pixels.mapped.as_ref().ok_or("missing readback mapping")?.as_ref().map_err(|e| e.to_string())?;
-        let mapped = pixels.buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
-        match pixels.layout {
+        if !pixels.0.map.ready()? {
+            return Err("missing readback mapping".into());
+        }
+        let mapped = pixels.buffer().slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+        let result = match pixels.0.layout {
             Layout::Pixels(read, stride) => read.pack(&mapped, stride, bytes),
-            Layout::Bytes(start) => {
+            Layout::Bytes(start, _) => {
                 let end = start.checked_add(bytes.len()).ok_or("readback overflow")?;
                 bytes.copy_from_slice(mapped.get(start..end).ok_or("readback range")?);
                 Ok(())
             }
-        }
+        };
+        drop(mapped);
+        pixels.0.map.unmap(pixels.buffer());
+        result
     }
     fn wait(&mut self, timeout_ns: u64) -> Result<bool, String> {
         self.core.check()?;
@@ -235,18 +323,7 @@ impl Fence for CompletionFence {
         // Poll dispatches callbacks, including asynchronous device loss.
         self.core.check()?;
         match result {
-            Ok(status) if status.wait_finished() => {
-                if let Some(pixels) = &mut self.pixels
-                    && pixels.mapped.is_none()
-                {
-                    match pixels.ready.try_recv() {
-                        Ok(result) => pixels.mapped = Some(result),
-                        Err(TryRecvError::Empty) => return Ok(false),
-                        Err(TryRecvError::Disconnected) => return Err("pixel mapping callback lost".into()),
-                    }
-                }
-                Ok(true)
-            }
+            Ok(status) if status.wait_finished() => Ok(!self.pixels.as_ref().is_some_and(Staging::pending)),
             Ok(_) => Ok(false),
             Err(wgpu::PollError::Timeout) => Ok(false),
             Err(error) => Err(error.to_string()),
@@ -256,4 +333,28 @@ impl Fence for CompletionFence {
         // wgpu orders resource use and transitions on this single queue.
         self.core.check()
     }
+}
+
+/// One failed pool cannot hide a delayed success from a sibling pool or capture.
+/// A subsequently allocated use of the same page has a fresh callback target.
+#[test]
+fn abandoned_maps_keep_their_own_progress() {
+    let [failed, later, capture] = std::array::from_fn(|_| ReadMap::default());
+    assert!(!later.pending());
+    for state in [&failed, &later, &capture] {
+        state.scheduled.set(true);
+        assert!(state.pending());
+    }
+    let progress = later.result.clone();
+    failed.result.set(Err(wgpu::BufferAsyncError)).unwrap();
+    assert!(failed.ready().is_err());
+    assert!(later.pending() && capture.pending());
+    capture.result.set(Ok(())).unwrap();
+    assert!(capture.ready().unwrap());
+    assert!(later.pending());
+    let next = ReadMap::default();
+    next.scheduled.set(true);
+    progress.set(Ok(())).unwrap();
+    assert!(later.ready().unwrap() && !later.pending());
+    assert!(next.pending());
 }

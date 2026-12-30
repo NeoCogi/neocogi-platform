@@ -88,7 +88,7 @@ fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4],
 fn regional_depth_clears_ordered_views_and_completion_keep_their_contracts() {
     let (native, queue) = device();
     let outer = native.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let pipeline = pipeline(&mut gpu, &resources, 15);
@@ -242,7 +242,7 @@ fn indexed_textures_and_uniform_versions_execute_without_public_owners() {
 fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     let (native, queue) = device();
     let outer = native.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let source = Bytes::source(
@@ -475,7 +475,7 @@ fn clear_block(gpu: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>) -> ComB
 #[ignore = "requires a native WGPU adapter, including a software adapter"]
 fn abandoned_preparation_retains_upload_capacity_until_completion() {
     let (native, queue) = device();
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let owner = clear_block(&mut gpu, &resources);
@@ -502,7 +502,7 @@ fn native_buffer_creation_failure_returns_error_without_panicking_or_leaking_sco
         ..Default::default()
     });
     let outer = native.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let owner = clear_block(&mut gpu, &resources);
@@ -534,7 +534,7 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
             ..Default::default()
         });
         let outer = native.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+        let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
         let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
         let resources = gpu.framebuffer().unwrap();
         let source = Bytes::source(
@@ -655,9 +655,9 @@ fn partial_preparation_failure_keeps_resource_versions_charged_through_upload_co
         };
         assert!(error.contains("maximum buffer size"), "unexpected error: {error}");
         drop((snapshot, owner, view, recording, pipeline, geometry, vertices, image, sampler, vs, fs));
-        // The CPU versions include 36 vertex bytes and 16 image bytes. Both still have private
-        // upload owners even though the frame failed and its native caches have been invalidated.
-        assert!(gpu.live_bytes().unwrap() >= 52);
+        // The 16-byte uniform and 16-byte image were queued. No native
+        // allocation survived for the rejected 36-byte vertex buffer.
+        assert_eq!(gpu.live_bytes().unwrap(), 32, "imported={imported}");
         assert!(gpu.recording_usage().unwrap().0 > 0);
         native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         executor.collect().unwrap();
@@ -707,7 +707,7 @@ fn import_native_image(
 #[ignore = "requires wgpu,test-support and a native WGPU adapter with allocation counters"]
 fn imported_preparation_flushes_initialization_before_refunding_native_storage() {
     let (native, queue) = device();
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
 
     let baseline = native.get_internal_counters().hal.texture_memory.read();
@@ -743,11 +743,11 @@ fn imported_preparation_flushes_initialization_before_refunding_native_storage()
 #[ignore = "requires a native WGPU adapter"]
 fn native_slots_reuse_variants_reject_other_devices_and_release_without_submission() {
     let (native, queue) = device();
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let (other_native, other_queue) = device();
-    let mut other = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(other_native, other_queue));
+    let mut other = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(other_native), other_queue);
     let foreign = Fixture::new(other.core.clone()).unwrap();
     assert_ne!(
         gpu.driver_identity().into_result().unwrap().as_raw().object,
@@ -789,8 +789,8 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
 #[ignore = "requires a native WGPU adapter"]
 fn initialization_submission_is_scoped_and_invalidates_all_compatible_facades_on_failure() {
     let (native, queue) = device();
-    let core = Core::new(native.clone(), queue);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(core.clone());
+    let core = Core::new(native.clone());
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(core.clone(), queue.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(core.clone()).unwrap();
 
     let image = gpu
@@ -811,7 +811,7 @@ fn initialization_submission_is_scoped_and_invalidates_all_compatible_facades_on
     };
     assert!(error.to_lowercase().contains("mapped"), "unexpected error: {error}");
     assert!(pollster::block_on(outer.pop()).is_none(), "submission scopes must own the native error");
-    let mut compatible = crate::gpu::backends::wgpu::generic::Executor::new(core);
+    let mut compatible = crate::gpu::backends::wgpu::generic::Executor::new(core, queue);
     assert!(
         compatible.prepare_texture(source.clone()).is_err(),
         "a Ready slot cannot bypass failed initialization through another facade"
@@ -834,7 +834,7 @@ fn initialization_submission_is_scoped_and_invalidates_all_compatible_facades_on
 #[ignore = "requires a native WGPU adapter, including a software adapter"]
 fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
     let (native, queue) = device();
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = Fixture::with_budget(
         executor.core.clone(),
         RenderBudget {
@@ -904,7 +904,7 @@ fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
 fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     let (native, queue) = device();
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let source = Bytes::source(vec![1, 2, 3, 4, 5]);
     let account = gpu.account().unwrap();
@@ -952,7 +952,7 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
 fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
     let (native, queue) = device();
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
 
     let mut buffer = gpu
@@ -1130,7 +1130,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
     #[cfg(target_endian = "little")]
     assert_float_layouts(&native, &queue);
     let mut executor =
-        crate::gpu::backends::wgpu::generic::Executor::new(Core::with_flags(native.clone(), queue.clone(), adapter.get_downlevel_capabilities().flags));
+        crate::gpu::backends::wgpu::generic::Executor::new(Core::with_flags(native.clone(), adapter.get_downlevel_capabilities().flags), queue.clone());
     assert_eq!(<Backend as crate::gpu::native::NativeResources>::color_targets(&executor.core), 1);
     let color = |format| <Backend as crate::gpu::native::NativeResources>::attachment_limits(&executor.core, format).is_some();
     assert!(color(GpuTextureFormat::Rgba8Unorm));
@@ -1254,7 +1254,7 @@ fn half_conversion_rounds_all_binary16_intervals() {
 /// 0.25. The second triangle at 0.375 passes only the former. Discarded
 /// fragments leave the initial depth untouched in both cases.
 fn assert_fragment_depth(native: &wgpu::Device, queue: &wgpu::Queue) {
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     crate::gpu::backends::wgpu::tests::compressed_limits(&mut gpu, native.features());
     let resources = gpu.framebuffer().unwrap();
@@ -1341,7 +1341,7 @@ fn fragment_depth_replaces_interpolated_depth_on_surviving_samples() {
 /// and the identity of the executable retained by each prepared draw.
 #[cfg(target_endian = "little")]
 fn assert_float_layouts(native: &wgpu::Device, queue: &wgpu::Queue) {
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let code = Bytes::source(
@@ -1508,7 +1508,7 @@ fn gl_sample_coverage(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wg
     executor
         .submit(Some(encoder.finish()), commands, vec![raster, target.clone()], Vec::new())
         .unwrap();
-    let pixels = texture_pixels(&executor.core.device, &executor.core.queue, &target._texture, Dimensioni::new(4, 4));
+    let pixels = texture_pixels(&executor.core.device, &executor.queue, &target._texture, Dimensioni::new(4, 4));
     for (i, pixel) in pixels.as_chunks::<4>().0.iter().copied().enumerate() {
         assert_eq!(pixel, if i % 4 < 2 { [255; 4] } else { [0, 255, 0, 255] }, "resolved pixel {i}");
     }
@@ -1522,7 +1522,7 @@ fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
     use crate::gpu::native::Fence;
     let (native, queue) = device();
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let create = |gpu: &mut Fixture, usage, memory| {
         gpu.create_buffer(GpuBufferDesc { byte_len: 7, usage, memory }, neocogi_com_sdk::ComOption::None)
@@ -1560,7 +1560,18 @@ fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
     // Emulate a failed outer scope discarding the proof before its
     // callback is observed. A stale mapping cannot be recycled.
     drop(executor.read_linear_page(&value, 0).unwrap().unwrap());
-    assert!(executor.core.check().is_err());
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    executor.collect().unwrap();
+    let mut retry = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    assert!(retry.wait(5_000_000_000).unwrap());
+    let mut bytes = [0; 7];
+    retry.resolve_pixels(&mut bytes).unwrap();
+    assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7]);
+    drop(retry);
+    let pending = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    executor.shutdown();
+    executor.shutdown();
     assert!(executor.read_linear_page(&value, 0).is_err());
+    drop((executor, pending, value));
     assert!(pollster::block_on(scope.pop()).is_none());
 }

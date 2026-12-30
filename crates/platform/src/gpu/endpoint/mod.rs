@@ -95,6 +95,10 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn core_ref(&self) -> &Rc<B::Core>;
     /// Select the owning context before destruction, including early failure.
     fn select(&self) -> Result<(), String>;
+    /// Stop queue work before releasing the device's resources and proofs.
+    fn shutdown(&mut self) {
+        let _ = self.select();
+    }
     /// Vulkan performs the final drawable check when preparing the swapchain.
     const VALIDATES_WINDOW_SIZE: bool = false;
     /// Preserve backend-specific loss diagnostics where a report is available.
@@ -220,7 +224,7 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         self.extent_source.take();
         // GL needs the owning context while releasing native allocations.
         // Loss paths remain responsible for abandoning invalid native handles.
-        let _ = self.driver.select();
+        self.driver.shutdown();
         self.render = RenderState::new();
         self.resources = ResourceManager::new();
         self.staging.take();

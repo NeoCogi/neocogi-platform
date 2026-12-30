@@ -65,8 +65,7 @@ impl Executor {
         self.core.check().map_err(|_| RENDER_E_BACKEND)?;
         let fits = |count: usize| (!issue || count < MAX_INITIALIZATIONS) && logical <= account.remaining_bytes() && physical <= account.remaining_linear();
         if !fits(self.initializations.len()) {
-            // Poll only on pressure. Successful polls also drain retirement
-            // packets for primaries whose last owner was the pending copy.
+            // Poll only on pressure. Completed copies may release their primary.
             self.collect().map_err(|_| RENDER_E_BACKEND)?;
             while !fits(self.initializations.len()) {
                 let need = (
@@ -136,7 +135,6 @@ impl Executor {
             return Err(RENDER_E_BACKEND);
         }
         self.release_initializations();
-        self.drain();
         Ok(())
     }
 
@@ -158,6 +156,9 @@ impl Executor {
 
     /// A Ready alias observes the original copy through queue ordering.
     pub(in crate::gpu::backends::wgpu) fn initialize_immutable(&mut self, source: &BufferVersion) -> Result<(), String> {
+        if self.closed {
+            return Err("renderer closed".into());
+        }
         self.core.check()?;
         source.native.realize(|| {
             if source.reusable() || self.initializations.len() >= self.initializations.capacity().min(MAX_INITIALIZATIONS) {
@@ -191,8 +192,8 @@ impl Executor {
             let result = core.scoped(|| {
                 #[cfg(feature = "test-support")]
                 crate::gpu::testing::submitting();
-                entry.index = Some(core.queue.submit([command]));
-                core.queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
+                entry.index = Some(self.queue.submit([command]));
+                self.queue.on_submitted_work_done(move || done.store(true, Ordering::Release));
                 #[cfg(test)]
                 {
                     self.creation_probe.submissions += 1;

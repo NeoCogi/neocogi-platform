@@ -318,7 +318,9 @@ impl Driver<Backend> for Renderer {
     fn fence(&mut self, state: &mut IssueState) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
         return self.insert_fence(state);
-        #[cfg(not(feature = "vulkan"))]
+        #[cfg(feature = "wgpu")]
+        return self.issue_fence(state);
+        #[cfg(any(feature = "glow", feature = "webgl"))]
         CompletionFence::insert(self.core_ref().clone(), state)
     }
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
@@ -333,6 +335,9 @@ impl Driver<Backend> for Renderer {
     ) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
         self.ensure_usable()?;
+        #[cfg(feature = "wgpu")]
+        return self.issue_read_pixels(state, image, read);
+        #[cfg(not(feature = "wgpu"))]
         CompletionFence::read_pixels(self.core_ref().clone(), image, read, state)
     }
     fn core_ref(&self) -> &Rc<<Backend as NativeResources>::Core> {
@@ -373,6 +378,10 @@ impl Driver<Backend> for Renderer {
     #[cfg(feature = "wgpu")]
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.initialize_linear(buffer)
+    }
+    #[cfg(feature = "wgpu")]
+    fn shutdown(&mut self) {
+        Renderer::shutdown(self);
     }
     fn drain_released(&mut self) -> Result<bool, String> {
         self.drain_released()

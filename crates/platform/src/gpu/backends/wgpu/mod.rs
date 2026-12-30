@@ -30,10 +30,8 @@
 //! Native WGPU presentation, immutable images and sealed generic graphics execution.
 use std::{
     rc::Rc,
-    ops::Deref,
     sync::{
         Arc,
-        mpsc::{Sender, SendError},
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -57,8 +55,6 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 pub struct Core {
     /// WGPU device owns the underlying native dispatch and allocation lifetime.
     device: wgpu::Device,
-    /// Native submission queue belongs to the same compatible device instance.
-    queue: wgpu::Queue,
     /// Public shader slots from the granted device descriptor.
     bindings: crate::render::shader::BindingLimits,
     /// The chosen HAL determines which vertex supplies a flat varying.
@@ -109,13 +105,13 @@ impl Core {
 
     /// Tests without an adapter have no optional downlevel capabilities.
     #[cfg(test)]
-    fn new(device: wgpu::Device, queue: wgpu::Queue) -> Rc<Self> {
-        Self::with_flags(device, queue, wgpu::DownlevelFlags::empty())
+    fn new(device: wgpu::Device) -> Rc<Self> {
+        Self::with_flags(device, wgpu::DownlevelFlags::empty())
     }
 
-    /// Takes one compatible device/queue pair and the selected adapter's
+    /// Takes the compatible device and the selected adapter's
     /// capabilities. The device-loss callback belongs exclusively to Core.
-    fn with_flags(device: wgpu::Device, queue: wgpu::Queue, _flags: wgpu::DownlevelFlags) -> Rc<Self> {
+    fn with_flags(device: wgpu::Device, _flags: wgpu::DownlevelFlags) -> Rc<Self> {
         // Record the granted device's backend and driver for native qualification runs.
         #[cfg(any(test, feature = "test-support"))]
         if std::env::var_os("NEOCOGI_REPORT_GPU").is_some() {
@@ -134,7 +130,6 @@ impl Core {
             depth_copies: _flags.contains(wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES | wgpu::DownlevelFlags::COMPARISON_SAMPLERS),
             bindings: binding_limits(&device.limits(), device.adapter_info().backend),
             device,
-            queue,
             unavailable,
         })
     }
@@ -180,42 +175,20 @@ impl Core {
         }
     }
 }
-/// Sender-free owned retirement packet; no logical source, public COM image or driver back-edge.
-pub struct ImageAllocation {
+/// Immutable native image. Release the view before storage and its reservation.
+pub struct Image {
     /// Preserve the storage encoding when the host exports a rendered image.
     format: crate::gpu::abi::GpuTextureFormat,
-    /// Actual compatible native device lifetime.
-    core: Rc<Core>,
-    /// Native allocation is retained alongside its read-only view.
-    _texture: wgpu::Texture,
     /// Sampling/output view of exactly this allocation.
     view: wgpu::TextureView,
+    /// Native allocation is retained alongside its read-only view.
+    _texture: wgpu::Texture,
     /// Admitted logical pixel extent.
     size: Size,
-    /// Only generic allocation storage owns its original reservation; imports own separate receipts.
+    /// Only generic allocation storage owns its original reservation. Imports own separate receipts.
     _charge: Option<BackingCharge>,
-}
-/// Immutable initialized native image. Its last owner notifies the existing driver by owned packet.
-pub struct Image {
-    /// Taken exactly once on final release; packet itself contains no producer.
-    allocation: Option<ImageAllocation>,
-    /// Disconnected receiver returns the same owned packet for native-safe late cleanup.
-    retired: Sender<generic::Retirement>,
-}
-impl Deref for Image {
-    type Target = ImageAllocation;
-    fn deref(&self) -> &ImageAllocation {
-        self.allocation.as_ref().expect("live image")
-    }
-}
-impl Drop for Image {
-    fn drop(&mut self) {
-        if let Some(allocation) = self.allocation.take()
-            && let Err(SendError(packet)) = self.retired.send(generic::Retirement::Image(allocation))
-        {
-            packet.discard();
-        }
-    }
+    /// The device outlives this storage, including release after renderer shutdown.
+    core: Rc<Core>,
 }
 /// Single-use unpublished destination; only successful finish returns its initialized immutable image.
 pub struct Output {
@@ -291,6 +264,8 @@ impl Presentation {
 
 /// One native device executes UI and recorded blocks through the same executor.
 pub struct WgpuRenderer {
+    /// Sole native graphics execution/cache/completion owner.
+    generic: generic::Executor,
     /// Native dispatch and surface assembly outlive the executor and pending submissions.
     _instance: wgpu::Instance,
     /// Native presentation target is independent of offscreen UI outputs.
@@ -317,8 +292,6 @@ pub struct WgpuRenderer {
     clear_color: [f32; 4],
     /// Normalized window depth initialization.
     clear_depth: f32,
-    /// Sole native graphics execution/cache/completion owner.
-    generic: generic::Executor,
     /// Keep last: native handles outlive surfaces and every native resource on success and failure.
     _window: NativeWindow,
 }
@@ -499,7 +472,7 @@ impl WgpuRenderer {
         }))
         .map_err(|err| format!("failed to request wgpu device: {err}"))?;
 
-        let core = Core::with_flags(device, queue, adapter.get_downlevel_capabilities().flags);
+        let core = Core::with_flags(device, adapter.get_downlevel_capabilities().flags);
         core.extent(width, height)?;
         // Surface configuration defines the swapchain textures wgpu will present into.
         let mut config = surface
@@ -512,7 +485,7 @@ impl WgpuRenderer {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
         let depth_target = Self::configure_target(&core, &surface, &config)?;
-        let generic = generic::Executor::new(core.clone());
+        let generic = generic::Executor::new(core.clone(), queue);
         let renderer = Self {
             _instance: instance,
             surface,
@@ -535,7 +508,8 @@ impl WgpuRenderer {
     }
 
     /// Shared physical lifetime has no input, renderer, submissions or channel receiver authority.
-    pub fn core(&self) -> Rc<Core> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn core(&self) -> Rc<Core> {
         self.core.clone()
     }
     /// Borrow the physical owner without adding a second core to the device.
@@ -595,9 +569,12 @@ impl WgpuRenderer {
         self.generic.prepare(block, format, !offscreen)
     }
 
-    /// Destroy only packets whose final native owner has gone away.
+    /// Drain callbacks before releasing any presentation or resource dependencies.
+    pub(crate) fn shutdown(&mut self) {
+        self.generic.shutdown();
+    }
+    /// WGPU native objects are destroyed directly by their final owner.
     pub(crate) fn drain_released(&mut self) -> std::result::Result<bool, String> {
-        self.generic.drain();
         // Destruction cannot invoke an application context provider.
         Ok(false)
     }
@@ -677,7 +654,7 @@ impl WgpuRenderer {
             assert!(rejected.is_err(), "fixture requires an acquired output");
         }
         let result = self.core.scoped(|| {
-            self.core.queue.present(frame);
+            self.generic.queue.present(frame);
             Ok(())
         });
         if result.is_err() {
@@ -839,6 +816,12 @@ impl WgpuRenderer {
             }
             Ok(encoder.finish())
         });
+        let encoded = encoded.and_then(|command| {
+            if let Some(request) = &copy {
+                self.generic.hold_read(&request.staging)?;
+            }
+            Ok(command)
+        });
         let (command, error) = match encoded {
             Ok(c) => (Some(c), None),
             Err(e) => (None, Some(e)),
@@ -874,11 +857,13 @@ impl WgpuRenderer {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.encoder") });
         let mut attachments = Vec::new();
+        self.generic.reserve_submission().map_err(FrameError::new)?;
         self.record_target(&target, &self.commands, &mut encoder, &mut attachments)?;
         if let Some(request) = &capture {
             let FrameTarget::Window(frame) = &target else {
                 return Err(FrameError::new("window capture requires a surface"));
             };
+            self.generic.hold_read(&request.staging).map_err(FrameError::new)?;
             request.staging.record(&mut encoder, &frame.texture);
         }
         let blocks = std::mem::take(&mut self.commands);

@@ -35,7 +35,7 @@ fn texture_upload_failures_are_returned_without_poisoning_later_uploads() {
     // An outer scope catches any validation error the helper accidentally lets escape. A real
     // existing texture remains owned while each invalid replacement candidate is rejected.
     let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(device.clone(), queue.clone()));
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(device.clone()), queue.clone());
     depth_limits(
         &mut crate::gpu::testing::TestDevice::<Backend>::new(executor.core.clone()).unwrap(),
         wgpu::DownlevelFlags::empty(),
@@ -110,10 +110,32 @@ fn texture_pixels(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Te
 fn pixels(renderer: &WgpuRenderer, image: &Image) -> Vec<u8> {
     texture_pixels(
         &renderer.core.device,
-        &renderer.core.queue,
+        &renderer.generic.queue,
         &image._texture,
         Dimensioni::new(image.size.width, image.size.height),
     )
+}
+
+/// Offscreen values can outlive the renderer without retaining its queue or window.
+#[test]
+#[ignore = "requires an SDL native display and WGPU adapter"]
+fn image_and_unused_output_release_after_renderer_shutdown() {
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let window = video.window("WGPU late release", 64, 64).hidden().build().unwrap();
+    let mut renderer = WgpuRenderer::new(&window, 64, 64).unwrap();
+    let core = Rc::downgrade(renderer.core_ref());
+    let size = Size { width: 2, height: 2 };
+    let pending = renderer.create_render_texture(size).unwrap();
+    let output = renderer.create_render_texture(size).unwrap();
+    let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(17, 31, 63, 255)).unwrap();
+    let image = renderer.texture_frame(info, output).unwrap().finish().unwrap().unwrap();
+    drop((renderer, window));
+    assert!(core.upgrade().is_some());
+    drop(image);
+    assert!(core.upgrade().is_some());
+    drop(pending);
+    assert!(core.upgrade().is_none());
 }
 
 /// Real texture passes preserve source orientation and older outputs without touching window extent.

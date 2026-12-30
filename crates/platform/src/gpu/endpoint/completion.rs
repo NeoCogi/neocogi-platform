@@ -73,6 +73,7 @@ impl<F: Fence> State<F> {
                         Ok(false) => return GpuCompletion::Pending,
                         Ok(true) => {}
                         Err(error) => {
+                            *queries = Default::default();
                             *self = Self::Failed(try_operation_error(failure(error)).unwrap_or_else(|_| fallback.clone()), None);
                             return GpuCompletion::Failed;
                         }
@@ -82,6 +83,7 @@ impl<F: Fence> State<F> {
                     {
                         // The GPU has finished. No further wait can repair
                         // a failed map, so release its staging immediately.
+                        *queries = Default::default();
                         *self = Self::Failed(try_operation_error(failure(error)).unwrap_or_else(|_| fallback.clone()), None);
                         return GpuCompletion::Failed;
                     }
@@ -104,6 +106,7 @@ impl<F: Fence> State<F> {
         match self {
             Self::Failed(_, held) => {
                 if held.as_mut().is_some_and(|f| f.wait(0) == Ok(true)) {
+                    *queries = Default::default();
                     *held = None;
                 }
                 held.is_none()

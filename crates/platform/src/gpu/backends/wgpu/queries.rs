@@ -1,10 +1,7 @@
 //! One render pass has one occlusion set. Its resolve buffer cannot also
 //! be mapped on portable devices, so copy to a dedicated readback buffer.
-use super::Core;
-use std::{
-    rc::Rc,
-    sync::{Arc, OnceLock},
-};
+use super::{Core, completion::ReadMap};
+use std::rc::Rc;
 
 /// One fresh set and its ordered staging copy, retained by prepared blocks.
 pub(crate) struct QueryPool {
@@ -15,7 +12,7 @@ pub(crate) struct QueryPool {
     /// Read only after both the queue and the mapping callback finish.
     staging: wgpu::Buffer,
     /// wgpu may deliver the single mapping callback on another thread.
-    mapped: Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>,
+    mapped: ReadMap,
     /// One native allocation charge per contributing block occurrence.
     _storage: Vec<crate::gpu::budget::ByteCharge>,
 }
@@ -54,20 +51,29 @@ impl QueryPool {
                 set,
                 resolved,
                 staging,
-                mapped: Arc::default(),
+                mapped: ReadMap::default(),
                 _storage: storage,
             }))
         })
     }
 
-    /// Queue resolve and mapping after the render pass in the same command buffer.
+    /// Encode the resolve. Scheduling waits until the executor actually submits this command buffer.
     pub(super) fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.resolve_query_set(&self.set, 0..self.set.count(), &self.resolved, 0);
         encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.staging, 0, self.staging.size());
-        let mapped = self.mapped.clone();
-        encoder.map_buffer_on_submit(&self.staging, wgpu::MapMode::Read, .., move |result| {
-            let _ = mapped.set(result);
-        });
+    }
+    /// Arm once even when several blocks share this pass.
+    pub(super) fn start(&self) {
+        self.mapped.start(&self.staging);
+    }
+    /// A failed earlier query cannot strand this pool on a discarded receipt.
+    pub(super) fn pending(&self) -> bool {
+        self.mapped.pending()
+    }
+}
+impl Drop for QueryPool {
+    fn drop(&mut self) {
+        self.mapped.unmap(&self.staging);
     }
 }
 impl crate::gpu::query::Reader for QueryPool {
@@ -75,14 +81,15 @@ impl crate::gpu::query::Reader for QueryPool {
         2 * wgpu::QUERY_SIZE as usize
     }
     fn read(&self, words: &mut [u64]) -> Result<bool, String> {
-        let Some(mapped) = self.mapped.get() else { return Ok(false) };
-        mapped.as_ref().map_err(|e| e.to_string())?;
+        if !self.mapped.ready()? {
+            return Ok(false);
+        }
         let view = self.staging.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
         for (word, bytes) in words.iter_mut().zip(view.as_chunks::<8>().0) {
             *word = u64::from_ne_bytes(*bytes);
         }
         drop(view);
-        self.staging.unmap();
+        self.mapped.unmap(&self.staging);
         Ok(true)
     }
 }

@@ -569,6 +569,15 @@ busy until the copy retires and staging remaps successfully. CPU append
 success does not guarantee native preparation will succeed. No pointer
 to mapped memory crosses the ABI.
 
+Each native wgpu readback or occlusion staging buffer has one mapping
+generation at a time. The executor starts its callback only after submission
+and retains all outstanding generations independently of the receipt.
+A callback can update only that generation's result. Dropping a receipt or
+failing one query leaves the remaining callbacks observable. Successful
+reads unmap after the CPU copy or on final release. A failed map discards
+its staging allocation. The next use may allocate a replacement within
+the existing reservation.
+
 ## Ordered buffer transfers
 
 The host queries `IRenderTransfer` and `IRenderCompletion` on the same
@@ -2683,7 +2692,13 @@ issues its own token once. A matching backend type or metadata token alone
 cannot establish compatibility. Terminal
 native loss invalidates previously Ready slots and rejects future native realization.
 
-A last native backing owner transfers a sender-free owned packet through mpsc to
+On wgpu the executor alone owns the queue. A resource retains its native
+handles, backing charges and physical device lifetime. The final owner
+drops those handles directly. Shutdown stops submission and services
+outstanding work before releasing device state. A later resource drop
+cannot submit commands or present.
+
+On GL and Vulkan a last native backing owner transfers a sender-free owned packet through mpsc to
 the existing driver. Packets contain native handles, narrow physical lifetime and
 opaque reservations without a driver, source version or sender.
 The physical core retains no device or submitted work. Completion retains the actual
