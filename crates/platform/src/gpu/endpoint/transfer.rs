@@ -296,7 +296,7 @@ impl Handle<'_> {
         Ok(match self {
             Self::Page(handle) => {
                 let version = resources.pages.get(handle)?.version.clone();
-                resources.writers.seal(&version);
+                version.seal();
                 Capture::Buffer(version)
             }
             Self::Buffer(b) => Capture::Buffer(resources.buffer_mut(b)?.linear()?.clone()),

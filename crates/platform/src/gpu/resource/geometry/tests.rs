@@ -18,7 +18,7 @@ fn snapshot(gpu: &mut Fixture, handle: &ComBox<IGpuGeometryAbi>) -> Rc<BufferVer
         .geometries
         .get(handle.as_com_ref())
         .unwrap()
-        .capture(0, 1)
+        .with(|mesh| mesh.capture(0, 1))
         .unwrap()
         .1
         .unwrap()
@@ -228,7 +228,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         gpu.append_indices_u32(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2, 3])),
         ComResult::Err(NC_E_INVALID_ARG)
     );
-    assert!(snapshot(&mut gpu, &a).dirty.get().is_some());
+    assert!(snapshot(&mut gpu, &a).pending_upload().is_some());
     assert_eq!(snapshot(&mut gpu, &a).key.revision, 3);
     assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     gpu.append_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 3, 0, 3]))
@@ -264,14 +264,14 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     };
     assert_eq!(append(&mut gpu, &mut mesh, &[4]), Err(NC_E_INVALID_ARG));
     append(&mut gpu, &mut mesh, &[2, 1, 0]).unwrap();
-    let (range, binding) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap();
+    let (range, binding) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
     assert!(matches!(range, DrawRange::Indices { first: 4, count: 3, .. }));
     assert!(Rc::ptr_eq(&binding.unwrap().buffer, &a));
     assert_eq!(physical(&mut gpu, &mesh, 0), [2, 1, 0]);
     append(&mut gpu, &mut mesh, &[3, 4, 5]).unwrap();
     assert_eq!(&a.bytes.as_slice()[..6], &[0, 0, 1, 0, 2, 0]);
     let b = snapshot(&mut gpu, &mesh);
-    gpu.tables().writers.seal(&b);
+    b.seal();
     append(&mut gpu, &mut mesh, &[6, 7, 8]).unwrap();
     let c = snapshot(&mut gpu, &mesh);
     append(&mut gpu, &mut mesh, &[9, 10, 11]).unwrap();
@@ -506,7 +506,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
 /// from the target architecture instead of hard-coding a pointer size.
 #[test]
 fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget() {
-    let metadata = (size_of::<[Option<Stream<Backend>>; MAX_VERTEX_STREAMS]>() + std::mem::size_of_val(TRIANGLE)) as u64;
+    let metadata = (registry::metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)) as u64;
     for limit in [metadata - 1, metadata + 5, metadata + 11, metadata + 23, metadata + 24] {
         let mut device = Fixture::with_budget(
             Core::new(),
@@ -528,6 +528,7 @@ fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget(
             }),
             ranges: TRIANGLE,
         };
+        let account = device.account().unwrap();
         for _ in 0..128 {
             VALIDATED.set(0);
             let result = create_geometry(&mut device.encoder(), desc());
@@ -541,7 +542,8 @@ fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget(
                 assert!(matches!(result, Err(NC_E_OUT_OF_RANGE)));
                 assert_eq!(VALIDATED.get(), 0);
             }
-            assert_eq!(device.live_bytes().unwrap(), 0);
+            // Neither observer performs maintenance, even on rollback.
+            assert_eq!((account.live_resources(), account.live_bytes()), (0, 0));
             assert_eq!(device.tables().geometries.occupied(), 0);
             // Probe the resource count independently of the byte limit.
             let probe = device
@@ -602,7 +604,7 @@ fn geometry_requires_registration_even_with_the_matching_driver_identity() {
 fn dynamic_slots_are_charged_before_first_use() {
     for indices in [false, true] {
         let metadata = if indices {
-            size_of::<[Option<Stream<Backend>>; MAX_VERTEX_STREAMS]>() + std::mem::size_of_val(TRIANGLE)
+            registry::metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)
         } else {
             0
         };
@@ -729,24 +731,30 @@ fn maximum_disabled_restart_index_survives_physical_conversion() {
 
 /// Decode just the submitted slice. Prefix and tail capacity stay private.
 fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> Vec<u32> {
-    let (range, binding) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(ordinal, 1).unwrap();
+    let (range, binding) = gpu
+        .tables()
+        .geometries
+        .get(mesh.as_com_ref())
+        .unwrap()
+        .with(|mesh| mesh.capture(ordinal, 1))
+        .unwrap();
     let DrawRange::Indices { first, count, .. } = range else {
         panic!("expected indexed list")
     };
     let binding = binding.unwrap();
     let width = binding.format.width();
-    gpu.tables()
-        .writers
-        .bytes(&binding.buffer)
-        .chunks_exact(width)
-        .skip(first as usize)
-        .take(count as usize)
-        .map(|chunk| {
-            let mut buf = [0; 4];
-            buf[..width].copy_from_slice(chunk);
-            u32::from_le_bytes(buf)
-        })
-        .collect()
+    binding.buffer.with_prefix(|prefix| {
+        prefix
+            .chunks_exact(width)
+            .skip(first as usize)
+            .take(count as usize)
+            .map(|chunk| {
+                let mut buf = [0; 4];
+                buf[..width].copy_from_slice(chunk);
+                u32::from_le_bytes(buf)
+            })
+            .collect()
+    })
 }
 
 /// The ordinal selects a range. Its first element is independent of the
@@ -773,7 +781,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
             },
         )
         .unwrap();
-        let (range, index) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap();
+        let (range, index) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
         let DrawRange::Indices { first, count, .. } = range else {
             panic!("indexed points")
         };
@@ -804,7 +812,13 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
     )
     .unwrap();
     for (ordinal, expected) in [(0, 0), (1, 4)] {
-        let (range, _) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(ordinal, 1).unwrap();
+        let (range, _) = gpu
+            .tables()
+            .geometries
+            .get(mesh.as_com_ref())
+            .unwrap()
+            .with(|mesh| mesh.capture(ordinal, 1))
+            .unwrap();
         assert!(matches!(range, DrawRange::Indices { first, count: 4, .. } if first == expected));
         assert_eq!(
             gpu.geometry_range(mesh.as_com_ref(), ordinal).into_result().unwrap().first,
@@ -967,4 +981,33 @@ fn direct_loops_use_original_numbers_and_sum_overlapping_ranges() {
         gpu.append_indices_u32(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])),
         ComResult::Err(RENDER_E_STATE)
     );
+}
+
+/// Closing a private index page without ever recording a draw publishes
+/// its original allocation. No table cleanup or native read intervenes.
+#[test]
+fn an_unrecorded_index_prefix_moves_on_mesh_release() {
+    let mut gpu = setup();
+    let mesh = create_geometry(
+        &mut gpu.encoder(),
+        GpuGeometryDesc {
+            primitive: Default::default(),
+            streams: &[],
+            indices: Some(GpuIndexDesc {
+                data: GpuIndexData::U16(&[0, 1, 2]),
+                sets_per_page: 3,
+            }),
+            ranges: TRIANGLE,
+        },
+    )
+    .unwrap();
+    let page = snapshot(&mut gpu, &mesh);
+    let address = page.with_prefix(<[u8]>::as_ptr);
+    assert!(page.is_open());
+    drop(mesh);
+    assert!(!page.is_open());
+    assert_eq!(page.bytes.as_slice().as_ptr(), address);
+    assert_eq!(page.dirty_range(), 0..8);
+    drop(page);
+    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }

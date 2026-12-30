@@ -139,3 +139,40 @@ fn entry_checks_loss_while_retiring_abandoned_commands() {
         }
     }
 }
+
+/// A visible capture records both commands. At the second growth the
+/// one-command prefix coexists with the new two-command allocation. A
+/// builder released in selection must return the missing byte in time.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn feedback_and_raster_charge_both_attempts_and_reuse_released_quota() {
+    let _session = native_session();
+    for release in [false, true] {
+        let (mut device, probe, counts) = fixture();
+        let owner = surface(&mut device);
+        let pipeline = crate::gpu::testing::feedback::pipeline(&mut device, &owner, GpuFeedbackMode::Interleaved, false);
+        let sample = block(&mut device, &owner, ROOT);
+        let snapshot = probe.local(device.as_com_mut()).unwrap().snapshot(sample.as_com_ref()).unwrap();
+        let account = snapshot.account().clone();
+        let peak = 3 * std::mem::size_of_val(&snapshot.commands()[0]) as u64;
+        drop((snapshot, sample));
+        device.maintain().unwrap();
+
+        let mut builder = device.create_batch().into_result().unwrap();
+        let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+        device.add_window_pass(builder.as_com_mut(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), empty.as_com_ref(), neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT }).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device.begin_transform_feedback(view.as_com_mut(), GpuFeedbackPrimitive::Triangles, NcCopyFromBufferOffset::new(0, &[144])).into_result().unwrap();
+        let _pressure = account.pending((account.limits.pending_bytes - account.pending_bytes() - (peak - 1)) as usize).unwrap();
+        let mut live = Some(builder);
+        let abandoned = if release { live.take() } else { None };
+        counts.select.arm(1, move || drop(abandoned));
+        let result = device.draw(view.as_com_mut(), 3, 2, 0).into_result();
+        assert_eq!(counts.select.remaining.get(), 0);
+        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_attempts(), (2, 12));
+        assert_eq!(result, if release { Ok(()) } else { Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE) });
+        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}

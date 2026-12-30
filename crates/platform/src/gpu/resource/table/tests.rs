@@ -224,11 +224,53 @@ fn invalid_release_is_detected_before_a_live_row_can_be_removed() {
     }
 }
 
-#[cfg(debug_assertions)]
+/// Private pins and public registrations prepare independently. Cancellation
+/// leaves capacity for retry and never arms an extra release.
+#[test]
+fn independent_reservations_allow_retry_without_growing_on_commit_or_release() {
+    let mut public = Table::<IGpuBufferAbi, usize>::default();
+    let mut storage = Table::<ImageStorage, usize>::default();
+    let cancelled = pending(&mut public, 17);
+    let expired = cancelled.observer();
+    let pin = storage.prepare_storage().unwrap();
+    drop(cancelled);
+    assert_eq!(expired.strong_count(), 0);
+    assert!(!public.has_releases());
+    let candidate = pending(&mut public, 17);
+    let saved = candidate.observer();
+    let reserved = (public.slots.capacity(), public.by_object.capacity(), public.releases.0.borrow().capacity());
+    let retained = storage.commit(pin, 31);
+    let handle = public.commit(candidate, 29);
+    assert_eq!(storage.storage(&retained), Ok(&31));
+    assert_eq!(public.resolve(&saved), Ok(&29));
+    assert_eq!(public.resolve(&expired), Err(NC_E_DROPPED));
+    assert_eq!(Rc::weak_count(&handle), 2); // One observer and the transferred witness.
+    drop((handle, retained));
+    assert_eq!(
+        (public.slots.capacity(), public.by_object.capacity(), public.releases.0.borrow().capacity()),
+        reserved
+    );
+    assert!(public.has_releases() && storage.has_releases());
+    public.drain();
+    storage.drain();
+    assert_eq!((public.occupied(), storage.occupied()), (0, 0));
+}
+
+/// Even in optimized builds the overlap check precedes allocation and shell construction.
 #[test]
 #[should_panic(expected = "overlapping publications")]
 fn a_second_candidate_cannot_spend_reserved_capacity() {
     let mut table = Table::<_, ()>::default();
     let _first = pending(&mut table, 1);
-    let _second = pending(&mut table, 2);
+    table.fail_next_reservation();
+    let _second = table.prepare(|_| unreachable!());
+}
+
+/// Private storage uses the same exclusive reservation protocol.
+#[test]
+#[should_panic(expected = "overlapping publications")]
+fn overlapping_private_pins_cannot_take_the_same_slot() {
+    let mut table = Table::<ImageStorage, ()>::default();
+    let _first = table.prepare_storage().unwrap();
+    let _second = table.prepare_storage().unwrap();
 }

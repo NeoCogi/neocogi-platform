@@ -3,30 +3,34 @@ use super::*;
 use crate::gpu::source::PipelineDesc;
 use neocogi_com_sdk::{ComOption, NcOutputWriter, NC_E_OUT_OF_MEMORY, NC_OK};
 
+/// Procedural entry points let a failed pipeline release all candidate storage.
 const PROGRAM: &[u8] = br#"(module
     (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.0 1.0)))
     (fragment fs () (returns vec4 (location 0)) (return (vec4 1.0))))"#;
-const ROOTS: RenderViewRoot = RenderViewRoot { local: ROOT, target: ROOT };
 
 /// Retain live observations separately from the hook. Even an unused hook
 /// cannot retain the physical owner through the provider.
 struct Case {
+    /// The generated device is the only path used to create resources.
     device: ComBox<IRenderDeviceAbi>,
+    /// Same target for warming and replacing the pipeline.
     owner: ComArc<IRenderSurfaceAbi>,
+    /// The provider can drop a frame and fail selection independently.
     counts: Rc<Counts>,
+    /// Observe quota without triggering a normal reclamation pass.
     probe: NativeProbe,
-    mesh: ComBox<IGpuGeometryAbi>,
 }
 impl Case {
+    /// Each terminal fault needs a fresh EGL generation.
     fn new() -> Self {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
-        let mesh = indexed_mesh(&mut device).unwrap();
-        Self { device, owner, counts, probe, mesh }
+        Self { device, owner, counts, probe }
     }
 
+    /// Pending bytes establish whether the abandoned frame was discarded.
     fn pending(&mut self) -> u64 {
-        self.probe.local(self.device.as_com_mut()).unwrap().audit_pending(self.mesh.as_com_ref())
+        self.probe.local(self.device.as_com_mut()).unwrap().audit_publications().0
     }
 
     /// Observe all counters before entering another collecting method.
@@ -39,13 +43,7 @@ impl Case {
     ) -> Result<T, NcStatus> {
         let charges = self.probe.local(self.device.as_com_mut()).unwrap().observe_charges();
         assert_eq!(self.pending(), 0);
-        let mut frame = self.device.begin_frame().into_result().unwrap();
-        let mut view = self
-            .device
-            .begin_view(frame.as_com_mut(), self.owner.as_com_ref(), ROOTS)
-            .into_result()
-            .unwrap();
-        self.device.clear_color(view.as_com_mut(), 0).into_result().unwrap();
+        let (frame, mut view) = charged_view(&mut self.device, &self.owner, None);
         let before = self.pending();
         assert!(before > 0);
 
@@ -76,7 +74,7 @@ impl Case {
             }
         }
         drop(live);
-        assert_eq!(self.device.maintain().err().map(|error| error.status), lose.then_some(RENDER_E_BACKEND));
+        check_retirement(&mut self.device, &self.counts, lose);
         result
     }
 
@@ -84,8 +82,7 @@ impl Case {
     /// strong reference in the public pipeline about to be released.
     fn warm(&mut self, pipeline: &ComBox<IGpuPipelineAbi>) {
         let device = &mut self.device;
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), self.owner.as_com_ref(), ROOTS).into_result().unwrap();
+        let (mut frame, mut view) = charged_view(device, &self.owner, None);
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -109,11 +106,15 @@ impl Case {
 /// Release on the header as a control, or at the last bulk read.
 #[com_object(persist = false, interfaces(IGpuPipelineSource))]
 struct Descriptor {
+    /// Trigger at the header instead of the final bulk read.
     early: bool,
+    /// Return a descriptor failure that must outrank any later device loss.
     fail: bool,
+    /// The only public pipeline owner, released from the chosen callback.
     release: Hook,
 }
 impl Descriptor {
+    /// Trigger exactly once at the selected read.
     fn read(&self, early: bool) -> Result<(), NcStatus> {
         if self.early == early {
             self.release.run();
@@ -142,6 +143,7 @@ impl IGpuPipelineSource for Descriptor {
     }
 }
 
+/// Both release points must finish deletion before returning a replacement.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn pipeline_publication_finishes_native_program_deletion() {
@@ -183,14 +185,20 @@ fn pipeline_publication_finishes_native_program_deletion() {
     }
 }
 
+/// The provider destructor that owns the final native reference.
 #[derive(Clone, Copy, PartialEq)]
 enum Release {
+    /// New code export after a valid copy.
     Export,
+    /// Prior report released when draining the handle dropped by the new export.
     OldReport,
+    /// New code export after a failed copy.
     CopyError,
+    /// Candidate report destroyed on failed publication.
     RegistrationError,
 }
 
+/// Valid candidates retain their own report. Rejection refunds both copies.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn shader_publication_finishes_export_and_report_deletion() {
@@ -210,14 +218,9 @@ fn shader_publication_finishes_export_and_report_deletion() {
                     .map_err(|error| error.status)
             };
 
-            // Drop only the final native allocation from the callback. Its
-            // registration has already retired, so no later sweep can help.
-            let image = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
-            let retained = Rc::new(Cell::new(Some(
-                case.probe.local(device.as_com_mut()).unwrap().image(image.as_com_ref()).unwrap(),
-            )));
-            drop(image);
-            device.maintain().unwrap();
+            // A public mesh release synchronously deletes its private indices.
+            // The weak hook cannot retain that mesh through its own provider.
+            let retained = Rc::new(Cell::new(Some(indexed_mesh(device).unwrap())));
             let weak = Rc::downgrade(&retained);
             let delete = Box::new(move || drop(weak.upgrade().unwrap().take()));
             let prior = match release {

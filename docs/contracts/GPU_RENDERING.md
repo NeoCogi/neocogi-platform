@@ -34,7 +34,7 @@ native driver, the sole public identity, the extent observer and the
 [submission queue](../../crates/platform/src/gpu/endpoint/completion.rs). [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
 [ResourceManager](../../crates/platform/src/gpu/resource.rs) holds typed tables
-for buffers, pages, open page writers, geometry, shaders,
+for buffers, pages, shaders,
 samplers, pipelines, surfaces and recording handles. Device methods have
 exclusive access to the renderer and its resources.
 
@@ -48,14 +48,30 @@ the call. Read a saved extent during a callback. Borrow the window again
 only after returning the projection. After close, extent reads fail with
 `NC_E_DROPPED`.
 
-The device authenticates a borrowed GPU handle by its canonical COM
+An exclusive geometry handle owns its [mesh](#geometry-ranges-and-instances).
+Its device keeps a weak index keyed by canonical COM address. Only that
+device may resolve the handle, even when another device shares its driver.
+The device borrows the mesh for local work and rechecks ownership after
+provider calls. A driver never looks up a mesh. A draw captures the actual
+vertex and index versions, range and primitive.
+
+Dropping the geometry unlinks the address, seals its private index page
+and releases its resource count and metadata immediately. Shared buffers
+and in-flight versions keep their own charges. The final release may select
+a native context. During an operation, the device settles any resulting
+abandonment and checks for context loss. An idle release has no return
+status and leaves loss latched for subsequent device work. On shutdown,
+the device synchronizes first, detaches the index and takes each surviving
+payload once. An old shell cannot retain the drawable or contact the provider.
+
+For other registered resources the device authenticates the canonical COM
 address in the table for that interface. Each concrete COM object owns
 one private handle. Shared clones keep that same object alive. A recorded binding
 stores a weak reference to that generation. Its lookup briefly reads the
 slot and checks the exact owner in the issuing table. A provider callback
 can drop the owner. No lookup holds it alive across a callback.
 
-Final release immediately invalidates the binding and queues the slot for
+Final release of a table handle invalidates the binding and queues the slot for
 the device. The queue has room for every assigned slot, including releases
 that are still pending. The device unlinks a queued row before running its
 cleanup. A reused COM address can already identify a new object in another
@@ -208,8 +224,10 @@ Driver-private allocation overhead and actual residency can differ.
 Vulkan reserves a 16-byte rounded native allocation. GL rounds uniform
 buffers to 16 bytes. wgpu rounds to four and budgets an additional
 padded staging allocation even for immutable creation mappings.
-Conversions that depend on the pipeline or draw, such as expanded vertex
-formats, have independent bounded charges. They never increase page capacity.
+Vertex fetch reads these versions directly. Geometry metadata covers its
+mesh allocation, reference counters, shell fields, one index entry and
+the authored range table. Unused hash capacity and allocator overhead
+are outside this logical byte charge.
 
 `GpuTextureUpdate` still controls image updates. Static textures require
 exact initial data. Dynamic and Streamed textures permit optional exact
@@ -1906,7 +1924,10 @@ dropping the public owners leaves the mesh unchanged. Retarget an
 occupied slot with `set_geometry_stream` using a new page and offset
 with the original stride and count. This preserves the validated index
 bounds. A change of stream shape requires new geometry. Layout belongs
-to the pipeline.
+to the pipeline. A failed validation leaves the previous stream installed.
+After a successful swap the mesh borrow ends before releasing the old
+stream. An abandoned frame is refunded independently. Context loss during
+release reports `RENDER_E_BACKEND` and leaves the new stream installed.
 
 Each geometry requires a nonempty range table that stays fixed for its lifetime.
 `GpuDrawRange { first, count }` selects vertex records for direct geometry
@@ -1924,6 +1945,15 @@ to inspect the original descriptor. A hole returns `NC_E_INVALID_ARG`
 and a slot outside the eight-entry table returns `NC_E_OUT_OF_RANGE`.
 The original and widened index data and the range table
 each have a 64 MiB limit. Geometry creation reserves all native index slots.
+
+An appendable version holds its own open allocation. A mesh may append
+complete sets after ending a view or taking a block. First preparation
+that reads the block seals its captured pages, even if a later block fails
+validation. Filling or rotating a private page or dropping the mesh also
+seals the initialized prefix. The allocation moves into immutable storage
+once, without copying. Further appends need an idle slot. For example,
+two U16 triangles occupy 16 bytes after padding and start at elements 0
+and 4. Both draws can replay that prefix after the mesh is released.
 
 A captured index binding owns the whole physical allocation and its element
 format. The first element belongs to the draw range. For example, ordinal

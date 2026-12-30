@@ -89,7 +89,15 @@ fn every_family_expires_once_and_reuses_its_slots() {
         let high_water = [
             release!(buffers, buffer),
             release!(pages, page),
-            release!(geometries, mesh),
+            {
+                let tables = gpu.tables();
+                assert_eq!(tables.geometries.occupied(), 1);
+                let capacity = tables.geometries.capacity();
+                drop(mesh);
+                assert_eq!(tables.geometries.occupied(), 0);
+                assert!(!tables.has_resource_releases());
+                capacity
+            },
             release!(gpu_textures, texture),
             release!(samplers, sampler),
             release!(shaders, shader),

@@ -432,12 +432,23 @@ impl<B: NativeResources> Table<ImageStorage, Contents<B>> {
     }
 }
 
+/// One transaction-local snapshot of a committed storage. Publishing
+/// exchanges only the contents, leaving ownership and accounting here.
+struct Staged<B: NativeResources> {
+    /// Keeps the authenticated slot available through issue and publication.
+    pin: Attachment,
+    /// Private candidate, or the displaced head after a successful issue.
+    contents: Contents<B>,
+    /// Refund the snapshot after its pin and last native captures drop.
+    _charge: crate::gpu::budget::PendingCharge,
+}
+
 /// Only touched storage participates. This transaction owns no release queue.
 pub(crate) struct StagedHeads<B: NativeResources> {
     /// Committed stable slot to dense scratch row.
     by_slot: HashMap<u32, usize>,
-    /// One pin and a private version per storage, including blit sources.
-    rows: Vec<(Attachment, Contents<B>)>,
+    /// Dense rows allow simultaneous writes to disjoint selections.
+    rows: Vec<Staged<B>>,
 }
 
 impl<B: NativeResources> Default for StagedHeads<B> {
@@ -451,29 +462,31 @@ impl<B: NativeResources> Default for StagedHeads<B> {
 
 impl<B: NativeResources> Heads<B> for StagedHeads<B> {
     fn contents(&self, id: &Attachment) -> Result<&Contents<B>, NcStatus> {
-        Ok(&self.rows[self.position(id)?].1)
+        Ok(&self.rows[self.position(id)?].contents)
     }
 }
 
 impl<B: NativeResources> StagedHeads<B> {
     /// A matching integer from a different device must never alias a staged row.
-    fn position(&self, id: &Attachment) -> Result<usize, NcStatus> {
-        self.by_slot
-            .get(&id.index())
-            .copied()
-            .filter(|&i| Rc::ptr_eq(&self.rows[i].0, id))
-            .ok_or(RENDER_E_OWNER)
+    fn find(&self, id: &Attachment) -> Result<Option<usize>, NcStatus> {
+        let Some(&i) = self.by_slot.get(&id.index()) else {
+            return Ok(None);
+        };
+        if !Rc::ptr_eq(&self.rows[i].pin, id) {
+            return Err(RENDER_E_OWNER);
+        }
+        Ok(Some(i))
     }
 
-    /// Access a staged head only through its original pin.
-    pub(crate) fn contents_mut(&mut self, id: &Attachment) -> Result<&mut Contents<B>, NcStatus> {
-        let i = self.position(id)?;
-        Ok(&mut self.rows[i].1)
+    /// Reading or writing requires a prior successful stage.
+    fn position(&self, id: &Attachment) -> Result<usize, NcStatus> {
+        self.find(id)?.ok_or(RENDER_E_OWNER)
     }
 
     /// Remap the selected plane to the private blit's only output.
     pub(crate) fn blit_write(&mut self, selection: &Selection) -> Result<Write<'_, B>, NcStatus> {
-        self.contents_mut(&selection.storage)?.write([Some(selection.plane), None, None, None])
+        let i = self.position(&selection.storage)?;
+        self.rows[i].contents.write([Some(selection.plane), None, None, None])
     }
 
     /// Borrow each distinct storage once. Aliased color planes share the
@@ -499,13 +512,13 @@ impl<B: NativeResources> StagedHeads<B> {
         let [a, b, c, d, entry] = self.rows.get_disjoint_mut(spans).map_err(|_| RENDER_E_OWNER)?;
         let mut colors = [None, None, None, None];
         for (i, entry) in [a, b, c, d].into_iter().enumerate() {
-            if let Some((_, contents)) = entry.first_mut() {
-                colors[i] = Some(contents.write(planes[i])?);
+            if let Some(row) = entry.first_mut() {
+                colors[i] = Some(row.contents.write(planes[i])?);
             }
         }
         let depth = if let Some(selection) = &target.depth {
-            let (_, contents) = entry.first_mut().ok_or(RENDER_E_OWNER)?;
-            Some(contents.write([Some(selection.plane), None, None, None])?)
+            let row = entry.first_mut().ok_or(RENDER_E_OWNER)?;
+            Some(row.contents.write([Some(selection.plane), None, None, None])?)
         } else {
             None
         };
@@ -519,18 +532,17 @@ impl<B: NativeResources> StagedHeads<B> {
         actual: &Table<ImageStorage, Contents<B>>,
         selected: &Selection,
         account: &Rc<Account>,
-        charges: &mut Vec<crate::gpu::budget::PendingCharge>,
-    ) -> Result<(), NcStatus> {
+    ) -> Result<&mut Contents<B>, NcStatus> {
         let old = actual.contents(&selected.storage)?;
-        let key = selected.storage.index();
-        if self.by_slot.contains_key(&key) {
-            return self.position(&selected.storage).map(drop);
+        if let Some(i) = self.find(&selected.storage)? {
+            return Ok(&mut self.rows[i].contents);
         }
+        // The quota covers the pin, head, index and planes. The receipt
+        // tracking that quota is not itself part of the logical payload.
         let bytes = std::mem::size_of::<(Attachment, Contents<B>)>()
             .checked_add(std::mem::size_of::<(u32, usize)>())
             .and_then(|n| n.checked_add(std::mem::size_of_val(old.planes.as_slice())))
             .ok_or(NC_E_OUT_OF_RANGE)?;
-        charges.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let charge = account.pending(bytes)?;
         self.by_slot.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.rows.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -544,25 +556,26 @@ impl<B: NativeResources> StagedHeads<B> {
             slots: p.slots.clone(),
             planned: u8::from(p.image.is_some()),
         }));
-        charges.push(charge);
-        self.by_slot.insert(key, self.rows.len());
-        self.rows.push((
-            selected.storage.clone(),
-            Contents {
+        let i = self.rows.len();
+        self.by_slot.insert(selected.storage.index(), i);
+        self.rows.push(Staged {
+            pin: selected.storage.clone(),
+            contents: Contents {
                 key: old.key,
                 desc: old.desc,
                 planes,
                 snapshots: old.snapshots.clone(),
             },
-        ));
-        Ok(())
+            _charge: charge,
+        });
+        Ok(&mut self.rows[i].contents)
     }
     /// An issued failure keeps every private allocation occupied through
     /// retirement without changing the committed revision or readable pixels.
     pub(crate) fn retain_slots(&mut self, actual: &mut Table<ImageStorage, Contents<B>>) {
-        for (pin, head) in &mut self.rows {
-            let old = actual.pinned_mut(pin);
-            for (committed, planned) in old.planes.iter_mut().zip(&mut head.planes) {
+        for row in &mut self.rows {
+            let old = actual.pinned_mut(&row.pin);
+            for (committed, planned) in old.planes.iter_mut().zip(&mut row.contents.planes) {
                 std::mem::swap(&mut committed.slots, &mut planned.slots);
             }
         }
@@ -571,8 +584,8 @@ impl<B: NativeResources> StagedHeads<B> {
     /// permitted here. The batch retains every registered storage identity.
     /// The caller keeps the displaced heads until the receipt is visible.
     pub(crate) fn publish(&mut self, actual: &mut Table<ImageStorage, Contents<B>>) {
-        for (pin, head) in &mut self.rows {
-            std::mem::swap(actual.pinned_mut(pin), head);
+        for row in &mut self.rows {
+            std::mem::swap(actual.pinned_mut(&row.pin), &mut row.contents);
         }
     }
 }
@@ -606,27 +619,69 @@ mod tests {
         };
         let plane = target.blit_plane(GpuAttachmentPoint::Color(2)).unwrap();
         let account = Account::new(RenderBudget::default()).unwrap();
-        let mut charges = Vec::new();
         let mut heads = StagedHeads::default();
-        heads.stage(&actual, plane, &account, &mut charges).unwrap();
+        heads.stage(&actual, plane, &account).unwrap();
         let bytes = account.pending_bytes();
         assert!(bytes > 0);
-        heads.stage(&actual, plane, &account, &mut charges).unwrap();
-        assert_eq!(heads.stage(&actual, &other, &account, &mut charges), Err(RENDER_E_OWNER));
-        assert_eq!(heads.stage(&foreign, &other, &account, &mut charges), Err(RENDER_E_OWNER));
+        heads.stage(&actual, plane, &account).unwrap();
+        assert_eq!(heads.stage(&actual, &other, &account).err(), Some(RENDER_E_OWNER));
+        assert_eq!(heads.stage(&foreign, &other, &account).err(), Some(RENDER_E_OWNER));
         assert_eq!(account.pending_bytes(), bytes);
-        assert_eq!(charges.len(), 1);
+        assert_eq!(heads.rows.len(), 1);
         assert!(heads.contents(&target.colors[0].as_ref().unwrap().storage).is_err());
         drop(target);
         actual.drain();
         assert_eq!(witness.strong_count(), 1);
         assert_eq!(actual.occupied(), 1);
-        drop((heads, charges));
+        drop(heads);
         assert_eq!(witness.strong_count(), 0);
         assert_eq!(account.pending_bytes(), 0);
         assert_eq!(actual.release_stats(), (1, 2));
         actual.drain();
         assert_eq!(actual.occupied(), 0);
+    }
+
+    /// Two blits can touch both layers of the same storage. A read and
+    /// two writes use the same snapshot, even with no room for a second row.
+    #[test]
+    fn staged_layers_share_exact_quota_and_rollback_after_a_later_failure() {
+        let size = Size { width: 4, height: 2 };
+        let mut desc = GpuAttachmentDesc::color(size);
+        desc.texture.dimension = GpuTextureDimension::D2Array;
+        desc.texture.depth_or_layers = 2;
+        let mut actual = Table::<ImageStorage, Contents<Backend>>::default();
+        let [pin, other] = [1, 2].map(|storage| {
+            let pending = actual.prepare_storage().unwrap();
+            actual.commit(pending, Contents::new(desc, ContentKey { storage, revision: 0 }).unwrap())
+        });
+        let selected = [0, 1].map(|plane| Selection { storage: pin.clone(), plane });
+        let extra = Selection { storage: other, plane: 0 };
+        let bytes =
+            (std::mem::size_of::<(Attachment, Contents<Backend>)>() + std::mem::size_of::<(u32, usize)>() + 2 * std::mem::size_of::<Plane<Image>>()) as u64;
+        let budget = |pending_bytes| Account::new(RenderBudget { pending_bytes, ..Default::default() }).unwrap();
+        let short = budget(bytes - 1);
+        let exact = budget(bytes);
+        let mut staged = StagedHeads::default();
+        let owners = Rc::strong_count(&pin);
+        assert_eq!(staged.stage(&actual, &selected[0], &short).err(), Some(NC_E_OUT_OF_RANGE));
+        assert_eq!((short.pending_bytes(), Rc::strong_count(&pin)), (0, owners));
+        let core = Core::new();
+        for (i, dst) in selected.iter().enumerate() {
+            staged.stage(&actual, &selected[1 - i], &exact).unwrap();
+            let row = staged.stage(&actual, dst, &exact).unwrap();
+            assert_eq!(row.key.revision, i as u64);
+            let image = Image::ordinary(core.clone(), size, i);
+            staged.blit_write(dst).unwrap().accept(&[Some(image), None, None, None], [GpuStore::Store; 4]);
+            assert_eq!((exact.pending_bytes(), Rc::strong_count(&pin)), (bytes, owners + 1));
+        }
+        assert_eq!(staged.stage(&actual, &extra, &exact).err(), Some(NC_E_OUT_OF_RANGE));
+        assert_eq!(staged.contents(&pin).unwrap().key.revision, 2);
+        assert_eq!(staged.contents(&extra.storage).err(), Some(RENDER_E_OWNER));
+        drop(staged);
+        assert_eq!((exact.pending_bytes(), Rc::strong_count(&pin)), (0, owners));
+        assert_eq!(actual.contents(&pin).unwrap().key.revision, 0);
+        assert!(selected.iter().all(|plane| actual.image(plane).unwrap().is_none()));
+        assert_eq!(core.destroyed(), 2);
     }
 
     /// Releasing the first replaced image may permanently lose the context.
@@ -639,7 +694,6 @@ mod tests {
         let mut actual = Table::<ImageStorage, Contents<Backend>>::default();
         let mut planned = StagedHeads::default();
         let account = Account::new(RenderBudget::default()).unwrap();
-        let mut charges = Vec::new();
         let targets = [1, 2].map(|storage| {
             let pending = actual.prepare_storage().unwrap();
             let id = actual.commit(
@@ -655,15 +709,19 @@ mod tests {
             let mut old = Image::ordinary(core.clone(), size, 1);
             Rc::get_mut(&mut old).unwrap().lose_on_release = storage == 1;
             actual.blit_write(plane).unwrap().accept(&[Some(old), None, None, None], [GpuStore::Store; 4]);
-            planned.stage(&actual, plane, &account, &mut charges).unwrap();
+            planned.stage(&actual, plane, &account).unwrap();
             let new = Image::ordinary(core.clone(), size, 2);
             planned.blit_write(plane).unwrap().accept(&[Some(new), None, None, None], [GpuStore::Store; 4]);
             target
         });
+        let charged = account.pending_bytes();
+        assert!(charged > 0);
         planned.publish(&mut actual);
+        assert_eq!(account.pending_bytes(), charged);
         assert_eq!(core.destroyed(), 0);
         core.storage_available().unwrap();
         drop(planned);
+        assert_eq!(account.pending_bytes(), 0);
         assert_eq!(core.destroyed(), 2);
         assert!(core.storage_available().is_err());
         for target in targets {
@@ -696,9 +754,8 @@ mod tests {
             .unwrap()
             .accept(&[Some(original.clone()), None, None, None], [GpuStore::Store; 4]);
         let mut planned = StagedHeads::default();
-        planned
-            .stage(&actual, plane, &Account::new(RenderBudget::default()).unwrap(), &mut Vec::new())
-            .unwrap();
+        let account = Account::new(RenderBudget::default()).unwrap();
+        planned.stage(&actual, plane, &account).unwrap();
         // Staging pins the committed row until publication or cancellation.
         actual.drain();
         assert_eq!(actual.occupied(), 1);
@@ -712,8 +769,10 @@ mod tests {
             retained.push(image);
         }
         planned.retain_slots(&mut actual);
+        assert!(account.pending_bytes() > 0);
         // Release private candidates after registering the retained work.
         drop(planned);
+        assert_eq!(account.pending_bytes(), 0);
         assert_eq!(actual.contents(&plane.storage).unwrap().key.revision, 1);
         assert!(Rc::ptr_eq(&actual.image(plane).unwrap().unwrap(), &original));
         assert_eq!(actual.blit_write(plane).err(), Some(RENDER_E_BUSY));

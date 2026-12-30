@@ -221,6 +221,9 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         self.extent_source.take();
         // Retain all resources and standalone proofs through final synchronization.
         self.driver.shutdown();
+        // No old shell may keep this generation's drawable pinned. A
+        // finalizer can destroy another mesh while the index is detached.
+        self.resources.geometries.revoke();
         // Field order now releases recording, tables, proofs and private
         // transfers before the renderer's presentation and physical owners.
     }
@@ -814,7 +817,7 @@ impl NativeDevice {
     #[cfg(any(feature = "glow", all(test, any(feature = "vulkan", feature = "wgpu"))))]
     pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
         let value = self.resources.block_snapshot(block)?;
-        self.resources.seal_block(&value);
+        value.seal_pages();
         Ok(value)
     }
     /// A callback can observe final release without borrowing the device.
@@ -829,10 +832,15 @@ impl NativeDevice {
         self.resources.geometries.get(mesh).unwrap();
         self.account.pending_bytes()
     }
+    /// Read the installed stream after loss without reselecting the context.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn audit_stream(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> GpuVertexStreamInfo {
+        self.resources.geometries.get(mesh).unwrap().with(|mesh| mesh.stream(0)).unwrap()
+    }
     /// Copy the committed index identity, contents and dirty bit.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_indices(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> (usize, Vec<u8>, bool) {
-        self.resources.geometries.get(mesh).unwrap().audit_indices(&self.resources.writers)
+        self.resources.geometries.get(mesh).unwrap().with(|mesh| Ok(mesh.audit_indices())).unwrap()
     }
     /// Check draw accounting before abort discards the rejected frame.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]

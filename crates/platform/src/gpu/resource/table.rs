@@ -129,7 +129,6 @@ pub(crate) struct Table<I, T> {
     recent: u32,
     /// Detect overlapping creation operations. Cancellation expires this
     /// witness automatically, including on early return from a callback.
-    #[cfg(debug_assertions)]
     preparing: Weak<Handle<I>>,
     /// Exercise recoverable admission failures before native issue.
     #[cfg(test)]
@@ -146,7 +145,6 @@ impl<I, T> Default for Table<I, T> {
             recent: 0,
             #[cfg(test)]
             fail: None,
-            #[cfg(debug_assertions)]
             preparing: Weak::new(),
         }
     }
@@ -169,10 +167,10 @@ impl<I, T> Table<I, T> {
         Ok(())
     }
 
-    /// Reserve at the prospective high water mark. Collection can only
-    /// improve the available capacity before this operation commits.
+    /// Reserve at the prospective high water mark. Collection may free
+    /// more slots. A second preparation in this table would spend the same
+    /// reservation, so reject it before allocation or owner construction.
     fn unarmed(&mut self, public: bool) -> Result<Rc<Handle<I>>, NcStatus> {
-        #[cfg(debug_assertions)]
         assert_eq!(self.preparing.strong_count(), 0, "overlapping publications");
         if public {
             #[cfg(test)]
@@ -194,10 +192,7 @@ impl<I, T> Table<I, T> {
             sender: Rc::downgrade(&self.releases),
             interface: PhantomData,
         });
-        #[cfg(debug_assertions)]
-        {
-            self.preparing = Rc::downgrade(&handle);
-        }
+        self.preparing = Rc::downgrade(&handle);
         Ok(handle)
     }
 
@@ -205,17 +200,14 @@ impl<I, T> Table<I, T> {
     /// callback may have released an older row while the shell was pending.
     pub(crate) fn commit<O>(&mut self, pending: Pending<I, O>, value: T) -> O {
         let Pending { object, handle, address } = pending;
-        assert_eq!(handle.sender.as_ptr(), Rc::as_ptr(&self.releases));
+        // Only this table can have prepared this generation. Transfer its
+        // weak identity into the row without acquiring another reference.
+        assert_eq!(self.preparing.as_ptr(), Rc::as_ptr(&handle));
         debug_assert!(address.is_none() || self.by_object.len() < self.by_object.capacity());
         debug_assert!(self.releases.covers(self.slots.len() + usize::from(self.free.is_none())));
-        #[cfg(debug_assertions)]
-        {
-            assert_eq!(self.preparing.as_ptr(), Rc::as_ptr(&handle));
-            self.preparing = Weak::new();
-        }
         let row = Slot::Occupied {
             object: address,
-            owner: Rc::downgrade(&handle),
+            owner: std::mem::take(&mut self.preparing),
             value,
         };
         let index = if let Some(i) = self.free {
@@ -353,6 +345,14 @@ impl<I: ComInterface, T> Table<I, T> {
         Ok(Pending { object, handle, address: Some(address) })
     }
 
+    /// Publish a ready payload without any intervening drain or callback.
+    /// Callers needing capacity before a source read or native issue use
+    /// explicit preparation and commit instead.
+    pub(crate) fn insert(&mut self, value: T, make: impl FnOnce(Rc<Handle<I>>) -> Result<ComBox<I>, NcStatus>) -> Result<ComBox<I>, NcStatus> {
+        let pending = self.prepare(make)?;
+        Ok(self.commit(pending, value))
+    }
+
     /// Prepare an exclusive shell, leaving the slot unassigned on error.
     pub(crate) fn prepare(&mut self, make: impl FnOnce(Rc<Handle<I>>) -> Result<ComBox<I>, NcStatus>) -> Result<Pending<I>, NcStatus> {
         let handle = self.unarmed(true)?;
@@ -382,11 +382,19 @@ impl<I: ComInterface, T> Table<I, T> {
     /// Remember identity without keeping a public owner alive.
     #[inline]
     pub(crate) fn observe(&self, handle: ComRef<'_, I>) -> Result<Weak<Handle<I>>, NcStatus> {
+        self.get_with_observer(handle).map(|(_, owner)| owner)
+    }
+
+    /// Validate a direct argument once at bind time. Only the weak
+    /// identity can outlive this borrow. Resolve it again at each draw,
+    /// after the last callback that might have released the owner.
+    #[inline]
+    pub(crate) fn get_with_observer(&self, handle: ComRef<'_, I>) -> Result<(&T, Weak<Handle<I>>), NcStatus> {
         let index = self.lookup(handle.as_raw().object as usize)?;
-        let Slot::Occupied { owner, .. } = &self.slots[index as usize] else {
+        let Slot::Occupied { owner, value, .. } = &self.slots[index as usize] else {
             unreachable!()
         };
-        Ok(owner.clone())
+        Ok((value, owner.clone()))
     }
 }
 

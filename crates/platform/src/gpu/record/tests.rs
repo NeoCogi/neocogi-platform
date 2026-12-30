@@ -1,5 +1,6 @@
 //! Actual generated recorder ABI tests cover admission, lifetime, ordering and immutable draws.
 use super::*;
+mod pages;
 mod release;
 use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 use neocogi_com_sdk::ComArc;
@@ -2529,6 +2530,12 @@ fn check_selection_charge(format: GpuTextureFormat, reservation: u64) {
     let used = device.live_bytes().unwrap();
     let temporary = positions(&mut device, vec![0; (limits.live_bytes - used) as usize]);
     assert_eq!(device.live_bytes().unwrap(), limits.live_bytes);
+    // An empty draw authenticates both bindings, but cannot allocate any
+    // selected backing or metadata even when no resource quota remains.
+    let (_, empty) = crate::gpu::testing::derived::measure(|| {
+        device.draw(view.as_com_mut(), 0, 1, 0).into_result().unwrap();
+    });
+    assert_eq!((empty.mip_selections, empty.mip_hits, empty.metadata_records), (0, 0, 0));
     drop(temporary);
     let (_, work) = crate::gpu::testing::derived::measure(|| {
         for _ in 0..2 {

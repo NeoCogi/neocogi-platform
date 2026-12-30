@@ -454,7 +454,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Inspect the exact block the driver would prepare.
     pub(crate) fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
-        self.local()?.resources.seal_block(&snapshot);
+        snapshot.seal_pages();
         // Direct native tests prepare this snapshot without passing through
         // the production stream. Do the same CPU linking before driver use.
         snapshot.prepare_links(&self.local()?.account).map_err(|error| error.status)?;
@@ -484,7 +484,7 @@ impl<B: NativeResources> TestDevice<B> {
     pub fn page_snapshot(&mut self, handle: ComRef<'_, IGpuBufferPageAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let resources = &mut self.local()?.resources;
         let value = resources.pages.get(handle)?.version.clone();
-        resources.writers.seal(&value);
+        value.seal();
         Ok(value)
     }
     /// Inspect a fixed device destination.
@@ -1008,7 +1008,15 @@ fn mip_captures_share_live_views_and_survive_replacement() {
         ..Default::default()
     };
     let original = device.texture_snapshot(texture.as_com_ref()).unwrap();
+    let full = GpuTextureView {
+        mip_count: desc.mip_count,
+        ..Default::default()
+    };
+    let complete = device.local().unwrap().resources.select_mips(&handle, full).unwrap();
+    assert!(Rc::ptr_eq(&complete, &original));
+    drop(complete);
     let a = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
+    assert_eq!(a.key.storage, original.key.storage + 1);
     let b = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
     assert!(Rc::ptr_eq(&a, &b));
     assert_eq!(a.desc().size(), Size { width: 2, height: 1 });
@@ -1018,7 +1026,8 @@ fn mip_captures_share_live_views_and_survive_replacement() {
     testing::write_mip(&mut device, texture.as_com_mut(), 2, Rect { x: 0, y: 0, width: 1, height: 1 }, &[255; 4]).unwrap();
     let c = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
     assert!(!Rc::ptr_eq(&a, &c));
-    assert_ne!(a.key, c.key);
+    // Neither the complete view nor the second lookup consumed a key.
+    assert_eq!(c.key.storage, a.key.storage + 1);
     assert_eq!(&a.pixels().unwrap()[8..], &[68, 69, 70, 71]);
     assert_eq!(&c.pixels().unwrap()[8..], &[255; 4]);
     assert_eq!(device.live_bytes().unwrap(), 2 * (72 + 12));
@@ -1063,6 +1072,7 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
     assert_eq!(device.live_bytes().unwrap(), 76);
     drop(a);
     let b = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)).unwrap();
+    assert_eq!(b.key.storage, first.storage + 1);
     assert_eq!(device.live_bytes().unwrap(), 80);
     drop(b);
     assert_eq!(device.live_bytes().unwrap(), 72);

@@ -1,5 +1,5 @@
 //! Device-local registrations and immutable native resource versions.
-//! Final handle release queues a stable slot. The manager owns its storage.
+//! Ordinary handles queue a stable slot. Geometry owns its mesh directly.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
 mod link;
@@ -72,7 +72,6 @@ macro_rules! handle {
 handle!(BufferHandle, IGpuBuffer, IGpuBufferAbi, exclusive);
 handle!(GpuTextureHandle, IGpuTexture, IGpuTextureAbi, exclusive);
 handle!(PageHandle, IGpuBufferPage, IGpuBufferPageAbi, exclusive);
-handle!(GeometryHandle, IGpuGeometry, IGpuGeometryAbi, exclusive);
 handle!(ShaderHandle, IGpuShader, IGpuShaderAbi, exclusive);
 handle!(SamplerHandle, IGpuSampler, IGpuSamplerAbi, exclusive);
 handle!(PipelineHandle, IGpuPipeline, IGpuPipelineAbi, exclusive);
@@ -90,6 +89,13 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
     pub(crate) completed: Option<ComArc<ITextureAbi>>,
 }
 
+/// Capture a fresh identity without borrowing any table. A selected mip
+/// can keep its texture row borrowed through cache insertion.
+fn next_content_key(last: &mut u64) -> Result<ContentKey, NcStatus> {
+    *last = last.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
+    Ok(ContentKey { storage: *last, revision: 0 })
+}
+
 /// No device reference or execution facilities. Each table is local to its owner.
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
@@ -103,10 +109,8 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     pub(crate) pages: Table<IGpuBufferPageAbi, Page<B>>,
     /// Builders retain sealed blocks independently of their original owners.
     pub(crate) batches: Table<IRenderBatchAbi, batch::Builder<B>>,
-    /// Mutable bytes live only here until first consumption.
-    pub(crate) writers: page::Writers<B>,
-    /// Meshes pin the precise vertex versions selected at creation or retarget.
-    pub(crate) geometries: Table<IGpuGeometryAbi, Geometry<B>>,
+    /// Local authentication and shutdown revocation, with no device-owned meshes.
+    pub(crate) geometries: geometry::Registry<B>,
     /// Formatted image storage is never a linear buffer registration.
     pub(crate) gpu_textures: Table<IGpuTextureAbi, TextureObject<B>>,
     /// Public registrations name completed images owned by this device.
@@ -198,8 +202,7 @@ macro_rules! register {
     ($method:ident,$name:ident,$abi:ident,$field:ident,$value:ident) => {
         /// Moves the value and all of its existing reservations into this table.
         pub(crate) fn $method(&mut self, identity: DriverIdentity, value: $value<B>) -> Result<ComBox<$abi>, NcStatus> {
-            let pending = self.$field.prepare(|_handle| ComBox::try_new($name { identity, _handle }))?;
-            Ok(self.$field.commit(pending, value))
+            self.$field.insert(value, |_handle| ComBox::try_new($name { identity, _handle }))
         }
     };
 }
@@ -225,8 +228,7 @@ impl<B: NativeResources> ResourceManager<B> {
             gpu_textures: Table::default(),
             pages: Table::default(),
             batches: Table::default(),
-            writers: page::Writers::new(),
-            geometries: Table::default(),
+            geometries: geometry::Registry::default(),
             textures: Table::default(),
             #[cfg(test)]
             fail_export_handle: false,
@@ -243,15 +245,13 @@ impl<B: NativeResources> ResourceManager<B> {
     }
     /// Consume an identity before constructing storage. A failed admission leaves a gap.
     pub(crate) fn content_key(&mut self) -> Result<ContentKey, NcStatus> {
-        self.last_storage = self.last_storage.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-        Ok(ContentKey { storage: self.last_storage, revision: 0 })
+        next_content_key(&mut self.last_storage)
     }
     /// A draw may need to reclaim released storage before selecting mip images.
     pub(crate) fn has_resource_releases(&self) -> bool {
         self.blocks.has_releases()
             || self.textures.has_releases()
             || self.buffers.has_releases()
-            || self.geometries.has_releases()
             || self.gpu_textures.has_releases()
             || self.pages.has_releases()
             || self.batches.has_releases()
@@ -285,14 +285,9 @@ impl<B: NativeResources> ResourceManager<B> {
         self.frames.drain();
         self.views.drain();
     }
-    /// Seal open pages before dropping their owners. Recorded draws can still refer to the version.
+    /// Dropping a public page seals any prefix still owned by a draw.
     fn collect_buffers(&mut self) {
-        self.geometries.drain_with(|mesh| {
-            if let Some(version) = mesh.index_version() {
-                self.writers.seal(version);
-            }
-        });
-        self.pages.drain_with(|page| self.writers.seal(&page.version));
+        self.pages.drain();
         self.buffers.drain();
     }
 
@@ -406,14 +401,8 @@ pub enum VersionBytes {
     Owned(Vec<u8>),
     /// Fixed initialized authoring/upload capacity reused after all captures end.
     Upload(buffer::UploadBytes),
-    /// The manager exclusively owns a page's writer until sealing moves
-    /// the allocation here. One publication per generation, no bytes copied.
-    Page {
-        /// A private index valid only while sealed is empty. Never exposed through a handle.
-        writer: usize,
-        /// First preparation transfers the allocation here exactly once.
-        sealed: std::cell::OnceCell<buffer::UploadBytes>,
-    },
+    /// A page publishes its initialized prefix here once per generation.
+    Page(std::cell::OnceCell<buffer::UploadBytes>),
 }
 impl VersionBytes {
     /// Admitted logical size, excluding allocation padding.
@@ -429,7 +418,7 @@ impl VersionBytes {
         match self {
             Self::Owned(bytes) => bytes,
             Self::Upload(bytes) => bytes.bytes(),
-            Self::Page { sealed, .. } => sealed.get().expect("page must be sealed before native use").bytes(),
+            Self::Page(sealed) => sealed.get().expect("page must be sealed before native use").bytes(),
         }
     }
     /// Copies the complete defined contents into an already admitted output allocation.
@@ -496,6 +485,19 @@ enum Contents {
     Submitted(std::cell::OnceCell<Result<(), NcStatus>>),
 }
 
+/// An open allocation cannot have a pending native upload. Reuse the
+/// space for the byte interval once the page publishes its prefix.
+#[derive(Default)]
+enum UploadState {
+    /// No native update is pending.
+    #[default]
+    Clean,
+    /// Prepared writes remain dirty until the backend accepts them.
+    Dirty(usize, usize),
+    /// Append-only CPU storage. Sealing moves this allocation into VersionBytes.
+    Open(buffer::UploadBytes),
+}
+
 /// Immutable buffer version owns its native realization, with no native-to-version back-reference.
 pub struct BufferVersion<B: NativeResources> {
     /// Unambiguous even when a completed allocation is rewritten in place.
@@ -508,9 +510,8 @@ pub struct BufferVersion<B: NativeResources> {
     role: LinearRole,
     /// Native allocation policy is fixed independently of the role.
     pub(crate) reusable: bool,
-    /// Pending native byte interval. Only preparation clears it through
-    /// a shared immutable draw snapshot, after the backend accepted the write.
-    dirty: Cell<Option<(usize, usize)>>,
+    /// Scoped CPU access only. No borrow crosses a native operation.
+    upload: RefCell<UploadState>,
     /// Initialized fixed contents, immutable while any draw or native owner retains this slot.
     pub(crate) bytes: VersionBytes,
     /// Native memoization is private and may only publish backend-validated candidates.
@@ -681,26 +682,35 @@ macro_rules! native_resource {
 type PlannedBacking<T> = (Option<Rc<T>>, bool);
 
 impl<B: NativeResources> BufferVersion<B> {
+    /// Return a copy so no borrow follows the range into the driver.
+    fn pending_upload(&self) -> Option<(usize, usize)> {
+        match *self.upload.borrow() {
+            UploadState::Clean => None,
+            UploadState::Dirty(start, end) => Some((start, end)),
+            UploadState::Open(_) => unreachable!("seal before native preparation"),
+        }
+    }
+
     /// Merge edits to the same slot until native preparation succeeds.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
     pub(super) fn mark_dirty(&self, range: std::ops::Range<usize>) {
-        let span = match self.dirty.get() {
-            Some((start, end)) => (start.min(range.start), end.max(range.end)),
-            None => (range.start, range.end),
+        let span = match self.pending_upload() {
+            Some((start, end)) => UploadState::Dirty(start.min(range.start), end.max(range.end)),
+            None => UploadState::Dirty(range.start, range.end),
         };
-        self.dirty.set(Some(span));
+        self.upload.replace(span);
     }
 
     /// Called only by a refresh after native and logical ownership checks.
     pub(crate) fn dirty_range(&self) -> std::ops::Range<usize> {
-        let (start, end) = self.dirty.get().expect("refresh requires pending bytes");
+        let (start, end) = self.pending_upload().expect("refresh requires pending bytes");
         start..end
     }
 
     /// A plan may retain a dirty backing only after checking exclusivity.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
     pub(crate) fn plan_native(&self) -> Result<PlannedBacking<B::Buffer>, String> {
-        let dirty = self.dirty.get().is_some();
+        let dirty = self.pending_upload().is_some();
         Ok((self.native.inspect(dirty)?, dirty))
     }
 
@@ -708,14 +718,14 @@ impl<B: NativeResources> BufferVersion<B> {
     #[cfg(feature = "vulkan")]
     pub(crate) fn commit_planned(&self, native: &Rc<B::Buffer>) {
         self.native.commit_planned(native);
-        self.dirty.set(None);
+        self.upload.replace(UploadState::Clean);
     }
 
     /// Keep a failed upload dirty. Only the exact successful write can publish.
     #[cfg(any(feature = "glow", feature = "webgl"))]
     pub(crate) fn publish_native(&self, native: &Rc<B::Buffer>) -> Result<(), String> {
         self.native.publish(native)?;
-        self.dirty.set(None);
+        self.upload.replace(UploadState::Clean);
         Ok(())
     }
 
@@ -726,11 +736,11 @@ impl<B: NativeResources> BufferVersion<B> {
         if self.native.needs_upload(|native| B::buffer_needs_upload(native, preparation))? {
             self.mark_dirty(0..self.bytes.len());
         }
-        if self.dirty.get().is_some() {
+        if self.pending_upload().is_some() {
             self.native.refresh(|native| B::update_buffer(self, native, preparation))?;
         }
         let native = self.native.realize(|| B::buffer(self, preparation))?;
-        self.dirty.set(None);
+        self.upload.replace(UploadState::Clean);
         Ok(native)
     }
 }

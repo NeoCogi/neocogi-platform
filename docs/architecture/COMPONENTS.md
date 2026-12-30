@@ -137,16 +137,16 @@ checks it before registering input, acquiring a drawable or creating a
 context. Private presentation and color blits use a separate bounded account.
 Application handles cannot select that account.
 
-Resource tables share one address lookup implementation. Each table keeps
-the current weak registrations and a separate dense vector of its own
-concrete payload type. A position is valid only during the current device
-borrow. Removing a registration moves the tail into its position and updates
-the reverse lookup. A saved binding always checks its original generation.
-An open page carries a private writer index until sealing transfers its
-allocation to the recorded version. A sealed version never follows that
-index again, even if the writer position has since been reused.
+Typed tables use device-local stable slots. A queued release unlinks the
+original registration before dropping its payload. Only one publication
+may reserve a table at a time. A binding keeps a weak generation and must
+resolve it again after a callback. Each upload version owns its writable
+prefix and moves it into immutable storage on first use.
 
-Resources belong to the device. Geometry keeps its vertex storage alive.
+An [exclusive geometry handle](../contracts/GPU_RENDERING.md#geometry-ranges-and-instances)
+owns its streams and private indices. The device keeps a weak address
+index for authentication and shutdown. Dropping the mesh returns its
+metadata quota immediately. Recorded commands retain the versions they use.
 Pipelines store the output layout by value. Views and sealed blocks keep the
 actual target and captured versions. Two passes may share geometry, textures
 and compatible pipelines. They cannot submit each other's image blocks, even

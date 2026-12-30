@@ -430,7 +430,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let account = if private { self.blit_account.clone() } else { self.account.clone() };
         let mut heads = StagedHeads::default();
-        let mut charges = Vec::new();
         let mut capture = None;
         let mut result = None;
         let plan = (|| -> Result<_, RenderError> {
@@ -477,7 +476,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         }
                     }
                     Op::Blit(from, to, blit) => {
-                        heads.stage(&self.resources.images, target(from)?.blit_plane(blit.src)?, &self.account, &mut charges)?;
+                        heads.stage(&self.resources.images, target(from)?.blit_plane(blit.src)?, &self.account)?;
                         (to, Some(blit.dst))
                     }
                 };
@@ -485,8 +484,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 // Only actual inputs and outputs consume staging budget.
                 // Every output remains occupied until one proof retires.
                 let mut stage_output = |plane: &attachment::Selection| -> Result<(), RenderError> {
-                    heads.stage(&self.resources.images, plane, &self.account, &mut charges)?;
-                    let p = &mut heads.contents_mut(&plane.storage)?.planes[plane.plane];
+                    let head = heads.stage(&self.resources.images, plane, &self.account)?;
+                    let p = &mut head.planes[plane.plane];
                     p.planned += 1;
                     if p.planned > 3 {
                         return Err(NC_E_OUT_OF_RANGE.into());
@@ -541,7 +540,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let (passes, outputs) = match plan {
             Ok(pair) => pair,
             Err(error) => {
-                drop((entries, heads, charges));
+                drop((entries, heads));
                 return completion::rejected(self.cleanup::<()>(Err(error)).unwrap_err());
             }
         };

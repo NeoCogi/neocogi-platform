@@ -34,7 +34,7 @@ impl VersionBytes {
     fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
         match self {
             Self::Upload(data) => Ok(data.bytes_mut()),
-            Self::Owned(_) | Self::Page { .. } => Err(RENDER_E_PERMISSION),
+            Self::Owned(_) | Self::Page(_) => Err(RENDER_E_PERMISSION),
         }
     }
 }
@@ -63,7 +63,7 @@ impl<B: NativeResources> BufferVersion<B> {
             role,
             reusable,
             contents: Contents::Ready,
-            dirty: Cell::new(None),
+            upload: RefCell::default(),
             bytes,
             native: NativeSlot::default(),
             _charge: charge,
@@ -237,7 +237,7 @@ impl<B: NativeResources> LinearStorage<B> {
         v.key.revision = self.revision;
         #[cfg(any(feature = "glow", feature = "webgl"))]
         v.native.clear_uniforms();
-        *v.dirty.get_mut() = None;
+        *v.upload.get_mut() = UploadState::Clean;
         Ok(slot)
     }
     /// Pin the selected contents for recording or transfer.
@@ -338,7 +338,7 @@ impl<B: NativeResources> BufferObject<B> {
         }
         write(bytes)?;
         value.contents = Contents::Submitted(Default::default());
-        *value.dirty.get_mut() = Some((0, self.storage.len));
+        *value.upload.get_mut() = UploadState::Dirty(0, self.storage.len);
         Ok((slot, self.storage.slots[slot].clone()))
     }
     /// Publish only after a successful ordered submission.

@@ -25,10 +25,9 @@ fn upload(gpu: &mut testing::TestDevice<Backend>, usage: GpuBufferUsage, byte_le
     .unwrap()
 }
 
-/// Sealing returns a writer position immediately, even while the sealed
-/// generation is pinned. Repeated seal and drop must not seal its replacement.
+/// Repeated seal and drop of a pinned generation leave its successor open.
 #[test]
-fn a_reused_writer_never_reopens_an_older_page() {
+fn sealing_an_older_page_preserves_its_replacement() {
     let mut gpu = setup();
     let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX, 8);
     let mut older = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[7; 4]).unwrap();

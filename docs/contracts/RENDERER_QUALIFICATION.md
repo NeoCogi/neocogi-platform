@@ -134,12 +134,15 @@ page expiry. Verify that differently based draws share the original buffer revis
 through compilation, reflection, import and execution. Require a `snorm8x4`
 declaration to reject `Unorm8x4` and a plain `vec4` to accept either encoding.
 
-When geometry becomes a standalone owner, read passive counters immediately
+Read passive resource and byte counters immediately
 after release, before any call that collects resources or seals pages. Verify
 that recorded draws retain their bytes, two views can share a private index
 page until submission preparation, and an old geometry handle cannot delay
 EGL reacquisition. Inject context loss while reclaiming a previous block and
-verify that the next block cannot be handed out.
+verify that the next block cannot be handed out. Exercise nested mesh
+destruction during EGL selection and retarget an occupied stream with
+frame abandonment, context loss and both. In the optimized table tests
+verify a second outstanding reservation fails before allocating an owner.
 
 ## Same-frame buffer updates
 

@@ -205,6 +205,59 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
     drop((b, c));
 }
 
+/// Both blits write distinct planes of one array. A rejected second blit
+/// must also discard the first private replacement.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn ordered_blits_share_one_array_and_publish_both_layers_atomically() {
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let mut desc = GpuAttachmentDesc::color(EXTENT);
+    desc.texture.dimension = D::D2Array;
+    desc.texture.depth_or_layers = 2;
+    let attachment = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
+    let first = target(device, &attachment, &[(0, 0, 0)]).unwrap();
+    let second = target(device, &attachment, &[(0, 0, 1)]).unwrap();
+    submit(device, &first, pass(1, 0), vec![], NC_OK);
+    submit(device, &second, GpuPassInfo::color(EXTENT, 1, 0, [0., 0., 1., 1.]), vec![], NC_OK);
+    drop(attachment);
+    let left = Rect { width: 2, ..FULL };
+    let right = Rect { x: 2, ..left };
+    let blit = GpuBlit {
+        src_rect: left,
+        dst_rect: right,
+        ..SCALED
+    };
+    for reject in [true, false] {
+        let mut batch = device.create_batch().into_result().unwrap();
+        assert_eq!(
+            device.add_blit(batch.as_com_mut(), first.as_com_ref(), second.as_com_ref(), blit).into_result(),
+            Ok(0)
+        );
+        // The invalid control overlaps the just-written plane with itself.
+        let (dst, region) = if reject {
+            (&second, GpuBlit { dst_rect: left, ..blit })
+        } else {
+            (&first, blit)
+        };
+        assert_eq!(
+            device.add_blit(batch.as_com_mut(), second.as_com_ref(), dst.as_com_ref(), region).into_result(),
+            Ok(1)
+        );
+        let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        assert_eq!(work.accepted().into_result(), Ok(!reject));
+        wait(device, &work, if reject { NC_E_INVALID_ARG } else { NC_OK });
+        if reject {
+            assert_eq!(read(device, &first, 0, NC_OK), [RED; 8]);
+            assert_eq!(read(device, &second, 0, NC_OK), [BLUE; 8]);
+        } else {
+            assert_eq!(read(device, &first, 0, NC_OK), [RED, RED, BLUE, BLUE, RED, RED, BLUE, BLUE]);
+            assert_eq!(read(device, &second, 0, NC_OK), [BLUE, BLUE, RED, RED, BLUE, BLUE, RED, RED]);
+        }
+    }
+}
+
 /// Sample an array through a view starting at mip one. Level zero in
 /// the shader must see this mip even after we replace the original plane.
 fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) {

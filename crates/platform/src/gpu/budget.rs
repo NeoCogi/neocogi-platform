@@ -267,7 +267,7 @@ impl Account {
     }
 
     /// Count public resource charges without acquiring another registration.
-    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn live_resources(&self) -> u32 {
         self.resources.get()
     }

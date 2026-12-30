@@ -68,7 +68,7 @@ impl<'a, B: NativeResources> Submission<'a, B> {
             if !crate::gpu::scope::contains(bounds, block.root().target) {
                 return Err(preparation_error(NC_E_INVALID_ARG));
             }
-            resources.seal_block(&block);
+            block.seal_pages();
             destination.push(block);
         }
         Ok(())

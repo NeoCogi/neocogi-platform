@@ -1286,6 +1286,13 @@ fn direct_attachment_exports_check_the_last_texture_release() {
             .into_result()
             .unwrap();
         assert_eq!(work.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
+        // Retire the submitted clear before establishing the frame-only
+        // byte baseline. Software drivers can leave an accepted pass pending.
+        let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+        drop(work);
+        device.maintain().unwrap();
+        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
         let old = device.create_image(SIZE, InitialGpuData::None).unwrap();
         let (frame, _view) = charged_view(&mut device, &target, None);
         assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0 > 0);
@@ -1375,3 +1382,4 @@ fn block_transfer_checks_health_before_expiring_the_committed_view() {
 }
 
 mod recording;
+mod geometry;

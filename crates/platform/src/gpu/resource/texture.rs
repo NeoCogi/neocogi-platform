@@ -408,12 +408,16 @@ struct LevelSelection<B: NativeResources> {
 impl<B: NativeResources> ResourceManager<B> {
     /// Capture the exact current revision with levels relative to a new
     /// base. Native drivers reupload only this interval from the shared
-    /// canonical payload. No GL object parameters on the root are changed.
+    /// canonical payload. Complete views and cache hits require no new
+    /// identity. No GL object parameters on the root are changed.
     pub(crate) fn select_mips(&mut self, handle: &Weak<Handle<IGpuTextureAbi>>, selection: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
-        let texture = self.gpu_textures.resolve(handle)?;
+        let texture = self.gpu_textures.resolve_mut(handle)?;
         let source = texture.texture()?;
         let desc = source.desc();
         selection.validate(desc)?;
+        if selection.base_mip == 0 && selection.mip_count == desc.mip_count {
+            return Ok(source.clone());
+        }
         if let Some(v) = texture
             .views
             .iter()
@@ -451,7 +455,7 @@ impl<B: NativeResources> ResourceManager<B> {
         let source = source.clone();
         let current = Rc::new(TextureVersion {
             core: source.core.clone(),
-            key: self.content_key()?,
+            key: next_content_key(&mut self.last_storage)?,
             desc: selected,
             dirty: Cell::new(false),
             contents: TextureContents::Levels {
@@ -463,7 +467,7 @@ impl<B: NativeResources> ResourceManager<B> {
             native: NativeSlot::default(),
             charge,
         });
-        let views = &mut self.gpu_textures.resolve_mut(handle)?.views;
+        let views = &mut texture.views;
         // At most one live entry per distinct interval. Prune expired
         // entries before reserving, so repeated failed draws cannot grow it.
         views.retain(|e| e.version.strong_count() > 0);

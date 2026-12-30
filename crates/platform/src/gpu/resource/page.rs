@@ -1,7 +1,7 @@
-//! Append-only pages. The writer owns the allocation while open. Draws may
-//! retain its identity immediately but the driver sees bytes only after seal.
+//! A draw captures the version immediately. First use publishes its prefix
+//! without copying. Only the owning upload page or private mesh can append.
 use super::*;
-use buffer::{LinearStorage, UploadBytes};
+use buffer::LinearStorage;
 use neocogi_com_sdk::NcOutputWriter;
 
 /// A registered page pins exactly one epoch, independently of the parent handle.
@@ -14,128 +14,91 @@ pub(crate) struct Page<B: NativeResources> {
     _owner: ResourceCharge,
 }
 
-/// Open writers and a free list share a vector. Old pages keep a
-/// sealed allocation, so a recycled position cannot refer to them.
-enum Writer<B: NativeResources> {
-    /// Reused before the vector is allowed to grow.
-    Free(Option<usize>),
-    /// Pins the generation while draws may still append to its prefix.
-    Open {
-        /// Immutable identity shared with all recorded ranges.
-        version: Rc<BufferVersion<B>>,
-        /// Fixed capacity allocated with the buffer.
-        bytes: UploadBytes,
-    },
-}
-/// Only the resource manager can mutate the open bytes. The single
-/// publication cell lets earlier immutable draws observe the final prefix.
-pub(crate) struct Writers<B: NativeResources> {
-    /// One slot per simultaneously open page at the high water mark.
-    slots: Vec<Writer<B>>,
-    /// Head of the singly linked list of reusable positions.
-    free: Option<usize>,
-    /// Skip command traversal when all writers are closed.
-    open: usize,
-}
-impl<B: NativeResources> Writers<B> {
-    /// No allocation until the first open.
-    pub(super) fn new() -> Self {
-        Self { slots: Vec::new(), free: None, open: 0 }
-    }
-    /// Reserve before modifying a slot or registering an index owner.
-    pub(super) fn reserve(&mut self) -> Result<(), NcStatus> {
-        if self.free.is_none() {
-            self.slots.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        }
-        Ok(())
-    }
-    /// Move an idle allocation into its writer. A private index generation
-    /// can have a complete first set. Public acquisitions start empty.
-    pub(super) fn open(&mut self, storage: &mut LinearStorage<B>, slot: usize, prefix: usize) {
-        let writer = self.free.unwrap_or(self.slots.len());
-        let version = &mut storage.slots[slot];
-        let value = Rc::get_mut(version).expect("unpublished or idle");
-        let mut bytes = match std::mem::replace(&mut value.bytes, VersionBytes::Page { writer, sealed: Default::default() }) {
+impl<B: NativeResources> LinearStorage<B> {
+    /// Reuse the allocation in an unpublished or idle slot. Native capacity
+    /// was reserved before opening, even for an empty public upload.
+    pub(super) fn open(&mut self, slot: usize, prefix: usize) {
+        let version = Rc::get_mut(&mut self.slots[slot]).expect("exclusive slot");
+        let mut bytes = match std::mem::replace(&mut version.bytes, VersionBytes::Page(Default::default())) {
             VersionBytes::Upload(bytes) => bytes,
-            VersionBytes::Page { sealed, .. } => sealed.into_inner().expect("idle pages are sealed"),
+            VersionBytes::Page(sealed) => sealed.into_inner().expect("idle page is sealed"),
             VersionBytes::Owned(_) => unreachable!("immutable data"),
         };
         bytes.bytes.truncate(prefix);
-        let item = Writer::Open { version: version.clone(), bytes };
-        if let Some(index) = self.free {
-            let Writer::Free(next) = std::mem::replace(&mut self.slots[index], item) else {
-                unreachable!("vacant position")
-            };
-            self.free = next;
-        } else {
-            self.slots.push(item);
-        }
-        self.open += 1;
-        storage.current = slot;
+        *version.upload.get_mut() = UploadState::Open(bytes);
+        self.current = slot;
     }
-    /// An occupied publication cell takes precedence over any later writer
-    /// that reused the same index, including during replay.
-    fn position(version: &BufferVersion<B>) -> Option<usize> {
-        match &version.bytes {
-            VersionBytes::Page { writer, sealed } if sealed.get().is_none() => Some(*writer),
+}
+
+impl<B: NativeResources> BufferVersion<B> {
+    /// No allocation, lookup or writer pin. An open prefix belongs to this
+    /// generation until it moves to the publication cell.
+    pub(super) fn is_open(&self) -> bool {
+        matches!(&self.bytes, VersionBytes::Page(sealed) if sealed.get().is_none())
+    }
+
+    /// Restrict the writer guard to the checked append itself.
+    pub(super) fn active(&self) -> Option<std::cell::RefMut<'_, Vec<u8>>> {
+        std::cell::RefMut::filter_map(self.upload.borrow_mut(), |state| match state {
+            UploadState::Open(data) => Some(&mut data.bytes),
             _ => None,
+        })
+        .ok()
+    }
+
+    /// Local reads of an initialized prefix cannot keep a borrowed slice.
+    pub(super) fn with_prefix<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+        match &*self.upload.borrow() {
+            UploadState::Open(bytes) => read(bytes.bytes()),
+            _ => read(self.bytes.as_slice()),
         }
     }
-    /// CPU reads see the initialized prefix, including later appends.
-    pub(crate) fn bytes<'a>(&'a self, version: &'a BufferVersion<B>) -> &'a [u8] {
-        let Some(i) = Self::position(version) else { return version.bytes.as_slice() };
-        let Writer::Open { bytes, .. } = &self.slots[i] else {
-            unreachable!("open page")
-        };
-        bytes.bytes()
-    }
-    /// Expose the single writer only for an open generation.
-    pub(super) fn active(&mut self, version: &BufferVersion<B>) -> Option<&mut Vec<u8>> {
-        let Writer::Open { bytes, .. } = &mut self.slots[Self::position(version)?] else {
-            unreachable!("open page")
-        };
-        Some(&mut bytes.bytes)
-    }
-    /// No work for immutable or sealed submissions.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.open == 0
-    }
-    /// Move the allocation to the shared generation without copying.
-    /// Duplicate seals are inert and cannot affect a reused position.
-    pub(crate) fn seal(&mut self, value: &BufferVersion<B>) {
-        let Some(i) = Self::position(value) else { return };
-        let Writer::Open { version, bytes } = std::mem::replace(&mut self.slots[i], Writer::Free(self.free)) else {
-            unreachable!("open page")
-        };
-        debug_assert!(std::ptr::eq(value, version.as_ref()));
-        let VersionBytes::Page { sealed, .. } = &version.bytes else {
-            unreachable!("open page")
+
+    /// First consumption moves the allocation once. Later consumers use
+    /// immutable native bytes without borrowing the open state.
+    pub(crate) fn seal(&self) {
+        let VersionBytes::Page(sealed) = &self.bytes else { return };
+        if sealed.get().is_some() {
+            return;
+        }
+        let UploadState::Open(bytes) = self.upload.take() else {
+            unreachable!("missing open allocation")
         };
         let len = bytes.bytes.len();
-        assert!(sealed.set(bytes).is_ok(), "one publication");
-        version.dirty.set((len != 0).then_some((0, len)));
-        self.free = Some(i);
-        self.open -= 1;
+        assert!(sealed.set(bytes).is_ok(), "one publication per version");
+        if len != 0 {
+            self.upload.replace(UploadState::Dirty(0, len));
+        }
     }
+}
+
+impl<B: NativeResources> Drop for Page<B> {
+    fn drop(&mut self) {
+        self.version.seal();
+    }
+}
+
+impl<B: NativeResources> Page<B> {
     /// Validate the entire append before modifying bytes, including any gap.
-    pub(crate) fn append(&mut self, page: &Page<B>, data: &[u8]) -> Result<GpuBufferRange, NcStatus> {
-        if page.desc.memory != GpuMemory::Upload {
+    pub(crate) fn append(&mut self, data: &[u8]) -> Result<GpuBufferRange, NcStatus> {
+        if self.desc.memory != GpuMemory::Upload {
             return Err(RENDER_E_PERMISSION);
         }
         if data.is_empty() {
             return Err(NC_E_INVALID_ARG);
         }
-        let bytes = self.active(&page.version).ok_or(RENDER_E_STATE)?;
-        let uniform = page.desc.usage.contains(GpuBufferUsage::UNIFORM);
+        let mut bytes = self.version.active().ok_or(RENDER_E_STATE)?;
+        let uniform = self.desc.usage.contains(GpuBufferUsage::UNIFORM);
         let offset = bytes
             .len()
             .checked_next_multiple_of(if uniform { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 })
             .ok_or(NC_E_OUT_OF_RANGE)?;
-        if offset.checked_add(data.len()).is_none_or(|n| n > page.desc.byte_len as usize) {
+        if offset.checked_add(data.len()).is_none_or(|n| n > self.desc.byte_len as usize) {
             return Err(NC_E_OUT_OF_RANGE);
         }
         bytes.resize(offset, 0);
         bytes.extend_from_slice(data);
+        drop(bytes);
         #[cfg(any(test, feature = "test-support"))]
         if uniform {
             crate::gpu::testing::uniform_uploaded(data.len());
@@ -146,38 +109,38 @@ impl<B: NativeResources> Writers<B> {
         })
     }
     /// Capacity is never a substitute for the initialized prefix in span checks.
-    pub(crate) fn info(&self, page: &Page<B>) -> GpuPageInfo {
+    pub(crate) fn info(&self) -> GpuPageInfo {
         GpuPageInfo {
-            capacity: page.desc.byte_len,
-            initialized: self.bytes(&page.version).len() as u64,
-            usage: page.desc.usage,
-            memory: page.desc.memory,
-            sealed: Self::position(&page.version).is_none(),
+            capacity: self.desc.byte_len,
+            initialized: self.version.with_prefix(<[u8]>::len) as u64,
+            usage: self.desc.usage,
+            memory: self.desc.memory,
+            sealed: !self.version.is_open(),
         }
     }
     /// Synchronous reads are limited to CPU-authored pages. GPU results use receipts.
-    pub(crate) fn read(&self, page: &Page<B>, range: GpuBufferRange, mut output: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        if page.desc.memory != GpuMemory::Upload && page.version.reusable() {
+    pub(crate) fn read(&self, range: GpuBufferRange, mut output: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
+        if self.desc.memory != GpuMemory::Upload && self.version.reusable() {
             return Err(RENDER_E_PERMISSION);
         }
         if range.byte_len == 0 || output.offset() != 0 || output.capacity() as u64 != range.byte_len {
             return Err(NC_E_INVALID_ARG);
         }
-        let bytes = self.bytes(&page.version);
-        let end = range
-            .offset
-            .checked_add(range.byte_len)
-            .filter(|n| *n <= bytes.len() as u64)
-            .ok_or(NC_E_OUT_OF_RANGE)?;
-        output.extend_from_slice(&bytes[range.offset as usize..end as usize])
+        // NcOutputWriter<u8> copies directly into local output storage.
+        self.version.with_prefix(|bytes| {
+            let end = range
+                .offset
+                .checked_add(range.byte_len)
+                .filter(|n| *n <= bytes.len() as u64)
+                .ok_or(NC_E_OUT_OF_RANGE)?;
+            output.extend_from_slice(&bytes[range.offset as usize..end as usize])
+        })
     }
-}
-impl<B: NativeResources> Page<B> {
     /// Give existing validators the actual readable byte count.
-    pub(crate) fn initialized(&self, writers: &Writers<B>) -> Result<GpuBufferDesc, NcStatus> {
+    pub(crate) fn initialized(&self) -> Result<GpuBufferDesc, NcStatus> {
         self.version.ready()?;
         Ok(GpuBufferDesc {
-            byte_len: writers.bytes(&self.version).len() as u64,
+            byte_len: self.version.with_prefix(<[u8]>::len) as u64,
             ..self.desc
         })
     }
@@ -211,10 +174,9 @@ impl<B: NativeResources> ResourceManager<B> {
         let owner = account.resource()?;
         let pending = self.pages.prepare(|_handle| ComBox::try_new(PageHandle { identity, _handle }))?;
         if upload {
-            self.writers.reserve()?;
             let storage = &mut buffer.storage;
             let slot = storage.fresh(false)?;
-            self.writers.open(storage, slot, 0);
+            storage.open(slot, 0);
         }
         let value = Page {
             version: buffer.storage.capture().clone(),

@@ -97,8 +97,17 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                 gpu.append_indices_u32(mesh.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[u32::from(fill); 4]))
                     .into_result()
                     .unwrap();
-                let v = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().capture(0, 1).unwrap().1.unwrap().buffer;
-                gpu.tables().writers.seal(&v);
+                let v = gpu
+                    .tables()
+                    .geometries
+                    .get(mesh.as_com_ref())
+                    .unwrap()
+                    .with(|mesh| mesh.capture(0, 1))
+                    .unwrap()
+                    .1
+                    .unwrap()
+                    .buffer;
+                v.seal();
                 v
             } else {
                 let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 16]).unwrap();

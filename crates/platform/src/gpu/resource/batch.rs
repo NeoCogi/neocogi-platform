@@ -188,7 +188,6 @@ impl<B: NativeResources> ResourceManager<B> {
             count: 0,
             _owner: account.resource()?,
         };
-        let pending = self.batches.prepare(|_handle| ComBox::try_new(BatchHandle { identity, _handle }))?;
-        Ok(self.batches.commit(pending, batch))
+        self.batches.insert(batch, |_handle| ComBox::try_new(BatchHandle { identity, _handle }))
     }
 }

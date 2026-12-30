@@ -3,8 +3,9 @@
 use super::*;
 use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
 use buffer::LinearStorage;
-use page::Writers;
 
+mod registry;
+pub(crate) use registry::Registry;
 mod assembly;
 pub(crate) use assembly::{list as primitive_list, Ramp};
 
@@ -50,7 +51,7 @@ pub(crate) struct Geometry<B: NativeResources> {
     indices: Option<IndexBuffer<B>>,
     /// One public resource, including any private index data.
     _owner: ResourceCharge,
-    /// Fixed slot table and range allocation, independent of captured version charges.
+    /// Mesh, shell and range allocation, independent of captured version charges.
     _metadata: ByteCharge,
 }
 
@@ -87,13 +88,13 @@ impl<B: NativeResources> Geometry<B> {
                 continue;
             };
             let page = resources.pages.get(input)?;
-            crate::gpu::vertex::validate_span(span, page.initialized(&resources.writers)?)?;
+            crate::gpu::vertex::validate_span(span, page.initialized()?)?;
             let buffer = &page.version;
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
             streams[slot] = Some(Stream { buffer: buffer.clone(), span });
         }
         let owner = creation.account.resource()?;
-        let metadata = creation.metadata(range_bytes + std::mem::size_of_val(&streams), 0)?;
+        let metadata = creation.metadata(range_bytes + registry::metadata::<B>(), 0)?;
         let limit = match &data {
             Some((_, input)) => input.capacity()?,
             None => capacity.unwrap_or(i32::MAX as u32),
@@ -132,18 +133,21 @@ impl<B: NativeResources> Geometry<B> {
         self.indices.as_ref().map_or(&[], |indices| &indices.storage.slots)
     }
 
-    /// Remove any orphan writer when the geometry is collected.
-    pub(super) fn index_version(&self) -> Option<&Rc<BufferVersion<B>>> {
-        self.indices.as_ref().map(|i| i.storage.capture())
+    /// Open the private prefix only after the driver has reserved complete
+    /// slots. Immutable and single-set indices need no initial writer.
+    pub(crate) fn open_indices(&mut self) {
+        if let Some(index) = self.indices.as_mut().filter(|i| i.sets_per_page > 1) {
+            index.storage.open(0, index.stride);
+        }
     }
 
     /// Retargeting preserves every vertex bound proved at creation.
-    pub(crate) fn set_stream(&mut self, slot: u32, page: &Page<B>, writers: &Writers<B>, span: GpuVertexStreamInfo) -> Result<Rc<BufferVersion<B>>, NcStatus> {
+    pub(crate) fn set_stream(&mut self, slot: u32, page: &Page<B>, span: GpuVertexStreamInfo) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let old = self.stream(slot)?;
         if old.stride != span.stride || old.element_count != span.element_count {
             return Err(NC_E_INVALID_ARG);
         }
-        crate::gpu::vertex::validate_span(span, page.initialized(writers)?)?;
+        crate::gpu::vertex::validate_span(span, page.initialized()?)?;
         let previous = self.streams[slot as usize]
             .replace(Stream { buffer: page.version.clone(), span })
             .expect("validated source slot");
@@ -151,7 +155,7 @@ impl<B: NativeResources> Geometry<B> {
     }
 
     /// Validate one complete set before touching the selected page or range table.
-    pub(crate) fn append_indices(&mut self, writers: &mut Writers<B>, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
+    pub(crate) fn append_indices(&mut self, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
         let indices = self.indices.as_mut().ok_or(RENDER_E_STATE)?;
         if data.format() != indices.source.ok_or(RENDER_E_STATE)? || first != 0 || data.len() != indices.capacity as usize {
             return Err(NC_E_INVALID_ARG);
@@ -160,7 +164,7 @@ impl<B: NativeResources> Geometry<B> {
             return Err(RENDER_E_PERMISSION);
         }
         data.validate_with_marker(self.capacity, indices.expanded.as_ref().and_then(|e| e.marker))?;
-        indices.append(writers, data, &self.ranges)
+        indices.append(data, &self.ranges)
     }
 
     /// Describe only declared input, irrespective of the native index width.
@@ -241,10 +245,14 @@ impl<B: NativeResources> Geometry<B> {
 
     /// Snapshot the selected index slot without keeping it busy across a test write.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    pub(crate) fn audit_indices(&self, writers: &Writers<B>) -> (usize, Vec<u8>, bool) {
+    pub(crate) fn audit_indices(&self) -> (usize, Vec<u8>, bool) {
         let indices = self.indices.as_ref().unwrap();
         let buffer = indices.storage.capture();
-        (Rc::as_ptr(buffer) as usize, writers.bytes(buffer).to_vec(), buffer.dirty.get().is_some())
+        (
+            Rc::as_ptr(buffer) as usize,
+            buffer.with_prefix(<[u8]>::to_vec),
+            matches!(*buffer.upload.borrow(), UploadState::Dirty(..)),
+        )
     }
 
     /// Compare against the number of unique vertex slots visited by the pipeline.
@@ -407,24 +415,16 @@ struct IndexBuffer<B: NativeResources> {
     storage: LinearStorage<B>,
 }
 
-impl<B: NativeResources> ResourceManager<B> {
-    /// Complete all fallible registration before issuing an index upload.
-    pub(crate) fn reserve_geometry_handle(&mut self, identity: DriverIdentity, value: &Geometry<B>) -> Result<Pending<IGpuGeometryAbi>, NcStatus> {
-        self.collect_buffers();
-        let pending = self.geometries.prepare(|_handle| ComBox::try_new(GeometryHandle { identity, _handle }))?;
-        if value.indices.as_ref().is_some_and(|i| i.sets_per_page > 1) {
-            self.writers.reserve()?;
+impl<B: NativeResources> Drop for Geometry<B> {
+    fn drop(&mut self) {
+        // Finish the private prefix before any field can release a native
+        // allocation. Captured commands may still use this exact version.
+        if let Some(index) = &self.indices {
+            index.storage.capture().seal();
         }
-        Ok(pending)
-    }
-    /// Opening the private writer and publishing the handle are now infallible.
-    pub(crate) fn register_geometry(&mut self, pending: Pending<IGpuGeometryAbi>, mut value: Geometry<B>) -> ComBox<IGpuGeometryAbi> {
-        if let Some(index) = value.indices.as_mut().filter(|i| i.sets_per_page > 1) {
-            self.writers.open(&mut index.storage, 0, index.stride);
-        }
-        self.geometries.commit(pending, value)
     }
 }
+
 impl<B: NativeResources> IndexBuffer<B> {
     /// Provision the worst case for every range, even when the initial set
     /// contains restart markers that reduce its emitted count.
@@ -461,16 +461,15 @@ impl<B: NativeResources> IndexBuffer<B> {
     }
     /// Once a writable interval exists, lowering cannot fail. Earlier draws
     /// keep their own base and counts even when they share this page.
-    fn append(&mut self, writers: &mut Writers<B>, data: IndexData<'_>, ranges: &[GpuDrawRange]) -> Result<(), NcStatus> {
-        let old = self.storage.capture();
-        if writers.active(old).is_none_or(|bytes| bytes.len() == self.storage.len) {
-            writers.reserve()?;
-            let old = old.clone();
+    fn append(&mut self, data: IndexData<'_>, ranges: &[GpuDrawRange]) -> Result<(), NcStatus> {
+        // A full page was sealed by the append that filled it. Preserve the
+        // committed head if every other physical slot is still in use.
+        if !self.storage.capture().is_open() {
             let slot = self.storage.fresh(true)?;
-            writers.seal(&old);
-            writers.open(&mut self.storage, slot, 0);
+            self.storage.open(slot, 0);
         }
-        let bytes = writers.active(self.storage.capture()).expect("selected writer");
+        let version = self.storage.capture();
+        let mut bytes = version.active().expect("selected open page");
         let start = bytes.len();
         bytes.resize(start + self.stride, 0);
         self.base = (start / self.format.width()) as u32;
@@ -480,7 +479,8 @@ impl<B: NativeResources> IndexBuffer<B> {
             data.copy_to(self.format, &mut bytes[start..]);
         }
         if bytes.len() == self.storage.len {
-            writers.seal(self.storage.capture());
+            drop(bytes);
+            version.seal();
         }
         Ok(())
     }
