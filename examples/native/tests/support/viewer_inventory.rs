@@ -556,6 +556,19 @@ fn late_atlas_upload_failure_refunds_every_completed_owner() {
     assert_eq!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap(), 0);
 }
 
+/// wgpu submits immutable vertex and index uploads during setup. Even failed
+/// setup can leave those bytes charged until the queue finishes and the
+/// device retires the completed uploads. No draw follows in these fixtures.
+#[cfg(all(feature = "test-support", feature = "wgpu"))]
+fn finish_geometry_uploads(window: &mut IPlatformWindowWrapper) {
+    {
+        let mut completion = window.completion().into_result().unwrap();
+        let fence = completion.fence_result().into_result().unwrap();
+        assert_eq!(completion.wait(fence.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    }
+    window.device().into_result().unwrap().maintain().unwrap();
+}
+
 /// A truncated environment fails after the scene textures have uploaded.
 /// The entire setup must release its charges and permit a subsequent retry.
 #[cfg(feature = "test-support")]
@@ -586,6 +599,8 @@ fn failed_environment_upload_releases_scene_owners() {
         } else {
             drop(result.unwrap());
         }
+        #[cfg(feature = "wgpu")]
+        finish_geometry_uploads(&mut owner);
         assert_eq!(native.probe.live_bytes(owner.device().into_result().unwrap()).unwrap(), 0);
     }
 }
@@ -618,5 +633,7 @@ fn visible_geometry_still_obeys_the_normal_resource_limit() {
         &target.surface,
     );
     assert_eq!(result.err().unwrap().status, NC_E_OUT_OF_RANGE);
+    #[cfg(feature = "wgpu")]
+    finish_geometry_uploads(&mut owner);
     assert_eq!(native.probe.live_bytes(owner.device().into_result().unwrap()).unwrap(), 0);
 }
