@@ -9,6 +9,16 @@
 - [Drawing targets and device budgets](contracts/RENDER_SURFACES.md)
 - [Native artifact and resource staging](contracts/NATIVE_LAYOUT.md)
 
+## Renderer design baseline
+
+These diagrams, limits and matrices describe [`73b7f06`](https://github.com/NeoCogi/neocogi-platform/tree/73b7f06938d2bb2edf6c5a7602570b555225b096), before the renderer lifetime changes.
+For the changes to ownership and submission, see the [implementation report](benchmarks/renderer-lifetime-2026-12-30.md).
+
+- [Renderer ownership trees and frame timeline](architecture/RENDERER_OWNERSHIP.md)
+- [Renderer ownership matrix](architecture/RENDERER_OBJECTS.md) · [Runtime command matrices](architecture/RENDERER_COMMANDS.md)
+- [Interactive renderer explorer](architecture/RENDERER_OWNERSHIP.html) · [Matrix workbook](architecture/RENDERER_MATRICES.xlsx)
+- [Renderer limits for the API design](architecture/RENDERER_LIMITS.md)
+
 ## Examples and integration
 
 - [UI workspace integration](contracts/UI_INTEGRATION.md)
