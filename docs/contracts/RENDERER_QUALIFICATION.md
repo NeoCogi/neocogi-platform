@@ -130,6 +130,13 @@ no corresponding native queue count.
 
 ## Unified Vulkan provider
 
+The [30 December follow-up](../benchmarks/renderer-lifetime-2026-12-30.md)
+checks the final implementation through `07852e3`. It includes per-revision
+measurements, callback release, ordered batch ownership, recovery after
+viewer failures and the native close sequence. Recheck the Python-enabled
+provider on every toolchain change. The measured file is only 96 bytes
+below the exclusive 768 KiB limit.
+
 The [lifetime and storage comparison](../benchmarks/renderer-lifetime-2026-12-29.md)
 records the follow-up against `73b7f06`. It includes raw paired FPS and
 process trials, the Print repeat, exact allocator boundaries, native
