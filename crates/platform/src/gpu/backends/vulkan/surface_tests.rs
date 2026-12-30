@@ -561,10 +561,55 @@ fn rebuilt_window_composition_is_admitted_before_native_creation() {
 /// Read actual native pixels through a completed transfer, preserving the source layout.
 fn pixels(renderer: &VulkanRenderer, image: &Image) -> Vec<u8> {
     crate::gpu::backends::vulkan::generic::tests::readback(
-        &renderer.context.core,
+        &renderer.generic,
         &image.native,
         <Backend as crate::gpu::native::NativeResources>::image_size(image),
     )
+}
+
+/// The final wait belongs to this execution owner. Late raw releases
+/// destroy only their own native children and never invoke another wait.
+#[test]
+#[ignore = "requires an SDL native display and Vulkan adapter"]
+fn late_image_output_and_marker_share_one_final_idle() {
+    let _session = NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let window = video.window("Vulkan owner release", 64, 64).vulkan().hidden().build().unwrap();
+    let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
+    let core = renderer.core();
+    let size = Size { width: 2, height: 2 };
+    let unused = renderer.create_render_texture(size).unwrap();
+    let output = renderer.create_render_texture(size).unwrap();
+    let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(1, 2, 3, 255)).unwrap();
+    let image = renderer.texture_frame(info, output).unwrap().finish().unwrap().unwrap();
+    // A synchronous private read may immediately spend the refunded byte
+    // budget after consuming pixels. No collection or next frame intervenes.
+    use crate::gpu::native::Fence;
+    let read = crate::gpu::readback::PixelRead::window(size, crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 }).unwrap();
+    for _ in 0..2 {
+        let before = core.live_allocations();
+        let mut proof = renderer.issue_read_pixels(&mut Default::default(), &image, read).unwrap();
+        let witness = Rc::downgrade(&renderer.generic.proofs.borrow()[0]);
+        assert_eq!(core.live_allocations(), before + 1);
+        assert!(proof.wait(5_000_000_000).unwrap());
+        let mut pixels = [0; 16];
+        proof.resolve_pixels(&mut pixels).unwrap();
+        assert_eq!(&pixels[..4], &[1, 2, 3, 255]);
+        drop(proof);
+        assert!(witness.upgrade().is_none());
+        assert_eq!(core.live_allocations(), before);
+    }
+    let marker = renderer.insert_fence(&mut Default::default()).unwrap();
+    renderer.shutdown();
+    assert!(renderer.insert_fence(&mut Default::default()).is_err());
+    drop((renderer, window));
+    assert_eq!(core.final_waits.get(), 1);
+    assert_eq!(core.live_allocations(), 2);
+    drop((image, unused, marker));
+    assert_eq!(core.final_waits.get(), 1);
+    assert_eq!(core.live_allocations(), 0);
+    assert_eq!(Rc::strong_count(&core), 1);
 }
 
 /// Real texture passes preserve source orientation and older outputs without touching window extent.
@@ -837,12 +882,17 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
             assert!(renderer.frame(info).is_err());
             assert!(renderer.create_texture(Size { width: 1, height: 1 }, Some(&[255; 4])).is_err());
             assert!(renderer.create_render_texture(Size { width: 2, height: 2 }).is_err());
+            assert_eq!(renderer.context.core.live_allocations(), before);
+            let pixels = Rc::downgrade(&output.state.image);
             assert!(
                 renderer
                     .texture_frame(FrameInfo::try_new(Dimensioni::new(2, 2), color(0, 0, 0, 255)).unwrap(), output)
                     .is_err()
             );
-            assert_eq!(renderer.context.core.live_allocations(), before);
+            // Consuming a rejected output drops its one image directly.
+            // No maintenance call should be needed for the refund.
+            assert!(pixels.upgrade().is_none());
+            assert_eq!(renderer.context.core.live_allocations(), before - 1);
             let core = renderer.context.core.clone();
             // Normal Drop waits idle and releases the real partial generation.
             drop((renderer, gpu, resources, owner, block, image, snapshot));

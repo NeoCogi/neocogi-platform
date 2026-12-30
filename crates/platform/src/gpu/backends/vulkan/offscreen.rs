@@ -81,6 +81,12 @@ impl Offscreen {
         })
     }
 
+    /// Consume only after the execution owner's final wait. A standalone
+    /// session still has its own drop guard if it has uncertain work.
+    pub(super) fn release_after_idle(mut self) {
+        self.submission = Submission::Ready;
+    }
+
     /// Uncertain native completion permanently disables this output session.
     pub(super) fn unusable(&self) -> bool {
         !matches!(self.submission, Submission::Ready)
@@ -96,7 +102,7 @@ impl Offscreen {
         height: u32,
         blocks: &[PreparedBlock],
     ) -> Result<()> {
-        if self.unusable() {
+        if self.unusable() || executor.unusable() {
             return Err("offscreen Vulkan submission is unavailable after an unfinished frame".into());
         }
         let mut pending = Vec::new();
@@ -116,7 +122,7 @@ impl Offscreen {
         )?;
         self.pending = pending;
         self.attachment = Some(output.clone());
-        self.submit()
+        self.submit(executor.queue)
     }
 
     /// Record offscreen-only batches into the existing synchronous command
@@ -126,10 +132,13 @@ impl Offscreen {
         executor: &generic::Executor,
         passes: crate::gpu::endpoint::batch::ChargedList<crate::gpu::endpoint::execute::Prepared>,
     ) -> Result<()> {
+        if executor.unusable() {
+            return Err("closed Vulkan executor".into());
+        }
         self.begin()?;
         Self::record_batch(&self.core.device, self.render_pass, self.command_buffer, executor, &passes.items)?;
         self.batch = Some(passes);
-        self.submit()
+        self.submit(executor.queue)
     }
 
     /// The same recording works as the prefix of a swapchain command buffer.
@@ -300,7 +309,7 @@ impl Offscreen {
         Ok(())
     }
     /// End a fully recorded list. Failed submit or wait keeps the owners.
-    fn submit(&mut self) -> Result<()> {
+    fn submit(&mut self, queue: vk::Queue) -> Result<()> {
         let device = &self.core.device;
         // SAFETY: begin succeeded and all passes were closed.
         unsafe {
@@ -317,7 +326,7 @@ impl Offscreen {
         // whose execution status is uncertain. Failed sessions can retire only after idle or loss.
         // SAFETY: Command recording ended successfully; the reset fence and all referenced
         // native allocations are retained by this session before submission begins.
-        match unsafe { device.queue_submit(self.core.queue, &[submit], self.fence) } {
+        match unsafe { device.queue_submit(queue, &[submit], self.fence) } {
             Ok(()) => self.submission = Submission::Submitted,
             Err(e) => {
                 self.submission = Submission::Failed;

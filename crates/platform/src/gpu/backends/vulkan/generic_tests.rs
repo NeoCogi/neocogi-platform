@@ -354,7 +354,7 @@ impl Target {
             executor.submitted(self.fence, blocks, None, None);
             self.core
                 .device
-                .queue_submit(self.core.queue, &[vk::SubmitInfo::default().command_buffers(&[self.command])], self.fence)
+                .queue_submit(executor.queue, &[vk::SubmitInfo::default().command_buffers(&[self.command])], self.fence)
                 .unwrap();
         }
     }
@@ -1045,16 +1045,11 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
         colors: None,
         image: executor.own_image(native.clone(), size, None),
-        framebuffer: Some(crate::gpu::backends::vulkan::FramebufferAllocation {
+        framebuffer: crate::gpu::backends::vulkan::FramebufferAllocation {
             core: core.clone(),
             raw: framebuffer,
-            _native: native.clone(),
             pass: None,
-            _colors: Default::default(),
-            _multisampled: Default::default(),
-            _depth: None,
-        }),
-        retired: executor.sender(),
+        },
     });
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
@@ -1081,14 +1076,15 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         )
         .unwrap();
     assert!(!output_session.unusable());
-    assert_eq!(readback(&core, &native, size), colors);
+    assert_eq!(readback(&executor, &native, size), colors);
     core.wait_idle();
     drop(output);
     executor.collect().unwrap();
 }
 
 /// Native fixture readback preserves a completed image's shader-readable layout for later sampling.
-pub(in crate::gpu::backends::vulkan) fn readback(core: &Rc<Core>, native: &super::Image, size: Size) -> Vec<u8> {
+pub(in crate::gpu::backends::vulkan) fn readback(executor: &Executor, native: &super::Image, size: Size) -> Vec<u8> {
+    let core = &executor.core;
     // Target supplies only independent command/readback ownership; this image was rendered by
     // the production Offscreen session above, rather than a second test-only output executor.
     let target = Target::new(core.clone(), size.width as u32, size.height as u32);
@@ -1154,7 +1150,7 @@ pub(in crate::gpu::backends::vulkan) fn readback(core: &Rc<Core>, native: &super
         core.device.end_command_buffer(target.command).unwrap();
         core.device.reset_fences(&[target.fence]).unwrap();
         core.device
-            .queue_submit(core.queue, &[vk::SubmitInfo::default().command_buffers(&[target.command])], target.fence)
+            .queue_submit(executor.queue, &[vk::SubmitInfo::default().command_buffers(&[target.command])], target.fence)
             .unwrap();
     }
     target.read(&target.pixels)
@@ -1258,7 +1254,7 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
     drop((source, buffer, native));
     gpu.maintain().unwrap();
     assert!(executor.collect().is_err());
-    assert_eq!(core.live_allocations(), 0, "terminal admission must still drain safe native retirement");
+    assert_eq!(core.live_allocations(), 0, "final release must destroy native backing even after terminal loss");
 }
 
 /// Pool reset waits for every prepared clone and completion owner, then real replay rewrites
@@ -1286,12 +1282,15 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     let expected = target.read(&target.pixels);
     assert!(expected.as_chunks::<4>().0.iter().all(|pixel| pixel == &[255; 4]));
     executor.collect().unwrap();
-    assert!(executor.pools.idle.is_empty(), "a prepared clone still owns the descriptor handles");
+    assert!(
+        executor.pools.cached.iter().all(|pool| Rc::strong_count(pool) > 1),
+        "a prepared clone still owns the descriptor handles"
+    );
     let second = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     assert_ne!(second.0._pool.as_ref().unwrap().raw, handle);
     drop(retained);
     executor.collect().unwrap();
-    assert_eq!(executor.pools.idle.len(), 1);
+    assert_eq!(executor.pools.cached.iter().filter(|pool| Rc::strong_count(pool) == 1).count(), 1);
     let reused = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     assert_eq!(reused.0._pool.as_ref().unwrap().raw, handle);
     target.render_color(&mut executor, vec![reused], Size { width: 8, height: 8 }, [0., 0., 0., 1.]);
@@ -1301,7 +1300,7 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     executor.collect().unwrap();
     assert_eq!(gpu.live_bytes().unwrap(), 0);
     assert!(executor.pools.sets <= IDLE_DESCRIPTOR_SETS);
-    assert_eq!(executor.pools.idle.len(), 2);
+    assert_eq!(executor.pools.cached.len(), 2);
 }
 
 /// Descriptor caches bound both opaque native pool count and total declared set capacity.
@@ -1326,17 +1325,17 @@ fn idle_descriptor_capacity_obeys_pool_and_set_bounds() {
                 .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(sets).pool_sizes(&sizes), None)
         }
         .unwrap();
-        PoolAllocation {
+        Rc::new(PoolAllocation {
             core: core.clone(),
             raw,
             capacity: PoolCapacity { sets, uniforms, images },
-        }
+        })
     };
     let mut pools = DescriptorPools::default();
     for _ in 0..IDLE_DESCRIPTOR_POOLS + 1 {
         pools.put(make(4, 0, 0));
     }
-    assert_eq!(pools.idle.len(), IDLE_DESCRIPTOR_POOLS);
+    assert_eq!(pools.cached.len(), IDLE_DESCRIPTOR_POOLS);
     assert_eq!(pools.sets, 4 * IDLE_DESCRIPTOR_POOLS as u32);
     pools.clear();
     for (sets, uniforms, images) in [
@@ -1345,14 +1344,14 @@ fn idle_descriptor_capacity_obeys_pool_and_set_bounds() {
         (4, 0, IDLE_DESCRIPTOR_BINDINGS + 1),
     ] {
         pools.put(make(sets, uniforms, images));
-        assert!(pools.idle.is_empty());
+        assert!(pools.cached.is_empty());
         assert_eq!((pools.sets, pools.uniforms, pools.images), (0, 0, 0));
     }
     for _ in 0..2 {
         pools.put(make(4, IDLE_DESCRIPTOR_BINDINGS / 2, IDLE_DESCRIPTOR_BINDINGS / 2));
     }
     pools.put(make(4, 1, 1));
-    assert_eq!(pools.idle.len(), 2, "aggregate category capacities also obey their bounds");
+    assert_eq!(pools.cached.len(), 2, "aggregate category capacities also obey their bounds");
     assert_eq!((pools.uniforms, pools.images), (IDLE_DESCRIPTOR_BINDINGS, IDLE_DESCRIPTOR_BINDINGS));
     let allocation = pools.take(PoolCapacity { sets: 4, uniforms: 1, images: 1 }).unwrap();
     assert_eq!((pools.uniforms, pools.images), (IDLE_DESCRIPTOR_BINDINGS / 2, IDLE_DESCRIPTOR_BINDINGS / 2));
@@ -1557,23 +1556,82 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
 /// A driver error observed after submission cannot release queue objects early.
 #[test]
 #[ignore = "requires a native Vulkan graphics adapter"]
-fn uncertain_completion_submit_drains_before_destroying_objects() {
-    use crate::gpu::{backends::vulkan::CompletionFence, native::Fence};
+fn uncertain_completion_submit_needs_a_later_marker_or_final_shutdown() {
+    use crate::gpu::{
+        backends::vulkan::{CompletionFence, completion::ReservedFence},
+        native::Fence,
+    };
     let core = core();
-    let mut previous = CompletionFence::insert(core.clone(), &mut Default::default()).unwrap();
+    let mut executor = Executor::new(core.clone()).unwrap();
+    let mut previous = CompletionFence::insert(&mut executor, &mut Default::default()).unwrap();
     let mut observed = false;
     let mut state = crate::gpu::native::IssueState::default();
-    let failure = CompletionFence::submit(core.clone(), None, &mut state, |()| {
+    let failure = ReservedFence::new(&mut executor).unwrap().issue(&mut executor, None, &mut state, |()| {
         observed = true;
         Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)
     });
     assert!(observed && state.attempted());
     assert!(failure.err().unwrap().contains("submit completion fence"));
-    // The rejected submit drained this device. The earlier marker is already
-    // signalled and subsequent submissions use a healthy queue.
-    assert!(previous.wait(0).unwrap());
-    let mut next = CompletionFence::insert(core, &mut Default::default()).unwrap();
+    assert_eq!(core.final_waits.get(), 0, "ordinary error handling cannot force final idle");
+    assert!(previous.wait(5_000_000_000).unwrap());
+    executor.collect().unwrap();
+    assert_eq!(executor.proofs.borrow().len(), 1, "an earlier fence cannot protect later work");
+    let initial = Rc::downgrade(&executor.proofs.borrow()[0]);
+    let mut next = CompletionFence::insert(&mut executor, &mut Default::default()).unwrap();
+    assert!(initial.upgrade().is_some(), "an unobserved marker cannot authorize release");
     assert!(next.wait(5_000_000_000).unwrap());
+    assert!(initial.upgrade().is_none(), "the fallback marker covers earlier work");
+    assert!(executor.proofs.borrow().is_empty());
+
+    let late = CompletionFence::insert(&mut executor, &mut Default::default()).unwrap();
+    let failure = ReservedFence::new(&mut executor)
+        .unwrap()
+        .issue(&mut executor, None, &mut state, |()| Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY));
+    assert!(failure.is_err());
+    executor.collect().unwrap();
+    assert_eq!(executor.proofs.borrow().len(), 2);
+    let held = Rc::downgrade(executor.proofs.borrow().last().unwrap());
+    executor.shutdown();
+    assert!(held.upgrade().is_none());
+    executor.shutdown();
+    let mut rejected = Default::default();
+    assert!(CompletionFence::insert(&mut executor, &mut rejected).is_err());
+    assert!(!rejected.attempted());
+    drop((executor, previous, next, late));
+    assert_eq!(core.final_waits.get(), 1, "late completion owners cannot repeat shutdown");
+    // A second execution owner cannot inherit the first owner's observation.
+    let mut another = Executor::new(core.clone()).unwrap();
+    let next = CompletionFence::insert(&mut another, &mut Default::default()).unwrap();
+    drop((next, another));
+    assert_eq!(core.final_waits.get(), 2);
+}
+
+/// The test always supplies a terminal observation after the finite error
+/// prefix. An early return leaves observable calls missing.
+#[test]
+fn teardown_retries_allocation_errors_until_idle_or_loss() {
+    for (attempts, failure, terminal) in [
+        (0, vk::Result::ERROR_OUT_OF_HOST_MEMORY, Ok(())),
+        (0, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, Err(vk::Result::ERROR_DEVICE_LOST)),
+        (1, vk::Result::ERROR_OUT_OF_HOST_MEMORY, Ok(())),
+        (1, vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, Err(vk::Result::ERROR_DEVICE_LOST)),
+        (17, vk::Result::ERROR_OUT_OF_HOST_MEMORY, Ok(())),
+    ] {
+        let lost = Cell::new(false);
+        let mut calls = 0;
+        let owner = Rc::new(());
+        let probe = Rc::downgrade(&owner);
+        wait_for_teardown(&lost, || {
+            calls += 1;
+            assert!(probe.upgrade().is_some());
+            assert!(calls <= attempts + 1);
+            if calls <= attempts { Err(failure) } else { terminal }
+        });
+        drop(owner);
+        assert_eq!(calls, attempts + 1);
+        assert_eq!(lost.get(), terminal.is_err());
+        assert!(probe.upgrade().is_none());
+    }
 }
 
 /// Public bindings fit both stages, their private blocks and all four

@@ -375,11 +375,6 @@ impl GLRenderer {
         self.target = DrawTarget::Window;
     }
 
-    /// Final native owners delete directly. Propagate terminal selection
-    /// failures even when logical reclamation issued no new GL operations.
-    pub(crate) fn drain_released(&mut self) -> Result<bool, String> {
-        self.core.ensure_live().map(|()| false)
-    }
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.generic.reserve_buffer(source)

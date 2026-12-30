@@ -130,9 +130,6 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         }
         Ok(())
     }
-    fn drain_released(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
     fn retire(&mut self) -> Result<(), String> {
         #[cfg(test)]
         {

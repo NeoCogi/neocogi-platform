@@ -2712,16 +2712,26 @@ any displaced owner. Failed work can reserve physical slots without
 publishing new contents. Loss during final release affects subsequent
 operations. It cannot revoke a committed result or request replay.
 
-On Vulkan a last native backing owner transfers a sender-free owned packet through mpsc to
-the existing driver. Packets contain native handles, narrow physical lifetime and
-opaque reservations without a driver, source version or sender.
-The physical core retains no device or submitted work. Completion retains the actual
-backing before native use, so final-owner notification is not proof of completion.
-Maintenance observes completion, releases its owners and drains retirement packets.
-It runs before CPU admission, on frame exits, failures, abandonment and shutdown.
-Idle releases wait for maintenance; a disconnected send returns the same owned
-packet for safe late destruction. Image, sampler and pipeline storage is destroyed
-before its final reservation refunds. Persistent buffer slots retain their native
+Vulkan resources own their handles, memory and charges directly. Only
+the execution owner holds the queues. Queue work retains every allocation
+it uses. The last owner destroys each handle before releasing memory and
+refunding its reservation. Logical collection repeats when a destructor
+releases a registration in an earlier table. It needs no deletion queue.
+
+A failed attempt to issue a Vulkan marker or standalone read keeps its
+native dependencies. A proven later marker covering all commands on the
+same queue permits their release. Earlier completions cannot do this.
+A failed report stays failed even after its private storage is safe.
+
+After the last possible issue, Vulkan shutdown holds all outstanding
+owners through one device-wide wait. Device loss permits teardown without
+validating any results. On any other inconclusive error shutdown yields
+and retries. Persistent failure can block shutdown indefinitely. This
+loop never runs during an ordinary frame, a close veto or an application
+receipt wait. A late native release has no queue access and never repeats
+the wait.
+
+Persistent buffer slots retain their native
 allocation while the public buffer is alive. A slot becomes writable only after
 all logical captures and native prepared/submitted owners release it. Vulkan
 allocations stay mapped until native destruction; writes flush noncoherent memory

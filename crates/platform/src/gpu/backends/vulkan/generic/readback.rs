@@ -30,7 +30,7 @@ impl Readback {
     /// Append the copy and restore the image layout expected by the
     /// next consumer. The caller holds both native owners until retirement.
     pub(in crate::gpu::backends::vulkan) fn encode(&self, command: vk::CommandBuffer, image: vk::Image, window: bool) {
-        let device = &self.buffer.core.device;
+        let device = &self.buffer.core().device;
         let rect = self.read.rect;
         let barrier = |old, new, src, dst| {
             vk::ImageMemoryBarrier::default()
@@ -137,7 +137,7 @@ impl Readback {
 
     /// Copy only initialized pixels after host visibility and completion.
     pub(in crate::gpu::backends::vulkan) fn resolve(&self, dst: &mut [u8]) -> Result<(), String> {
-        let core = &self.buffer.core;
+        let core = self.buffer.core();
         let memory = &self.buffer.memory;
         // SAFETY: the fence completed the transfer and host barrier. The
         // entire allocation is mapped and dedicated to this read. Invalidate
@@ -157,7 +157,7 @@ impl Drop for Readback {
     fn drop(&mut self) {
         // SAFETY: unsubmitted, signalled or drained by the owning completion fence.
         if let Some((pool, _)) = self.recording {
-            unsafe { self.buffer.core.device.destroy_command_pool(pool, None) };
+            unsafe { self.buffer.core().device.destroy_command_pool(pool, None) };
         }
     }
 }

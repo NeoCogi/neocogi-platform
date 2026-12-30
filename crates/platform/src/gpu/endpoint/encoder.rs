@@ -18,7 +18,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 
     /// No public registration exists while the physical slots are reserved.
-    /// The caller drops every provisional owner before draining on failure.
+    /// The caller drops every provisional owner before reclaiming expired registrations.
     fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>], initialize: bool) -> Result<(), NcStatus> {
         for slot in slots {
             let mut reserve = || {
@@ -92,7 +92,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Ordinary buffers and completed feedback both need native storage
     /// before the caller can receive a handle. The closure owns the candidate
-    /// so failure releases it before collection drains native byte receipts.
+    /// so failure releases it before the next storage admission.
     fn reserve_and_register_buffer(
         &mut self,
         pending: Option<PendingRegistration<IGpuBufferAbi>>,

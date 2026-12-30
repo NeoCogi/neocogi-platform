@@ -122,9 +122,6 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
         self.reserve_buffer(buffer)
     }
-    /// Drain last-owner packets without polling queues or ending active work.
-    /// True means destruction may have released more application handles.
-    fn drain_released(&mut self) -> Result<bool, String>;
     /// Reclaim work only when completion is proven.
     fn retire(&mut self) -> Result<(), String>;
     /// Allocate and initialize an immutable native image.
@@ -224,26 +221,22 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         self.extent_source.take();
         // Retain all resources and standalone proofs through final synchronization.
         self.driver.shutdown();
-        self.render = RenderState::new();
-        self.resources = ResourceManager::new();
-        self.staging.take();
-        self.export.take();
-        #[cfg(feature = "vulkan")]
-        let _ = self.driver.retire();
+        // Field order now releases recording, tables, proofs and private
+        // transfers before the renderer's presentation and physical owners.
     }
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// A prepared block slice or transfer queue can borrow the rest of
     /// the device. Reclaim storage before charging that operation's quota.
-    /// Destruction can release a registration in an earlier table. Retry
-    /// only after a packet was drained or another generation expired. The
-    /// exclusive device prevents additions through this endpoint.
+    /// A destructor may drop a registration in an earlier table. Sweep
+    /// again only while such a registration exists. No physical queue is
+    /// involved and the exclusive device prevents additions here.
     fn reclaim(resources: &mut ResourceManager<B>, driver: &mut D) -> Result<(), RenderError> {
         loop {
             resources.remove_dropped_handles();
-            if !driver.drain_released().map_err(failure)? && !resources.has_dropped_resources() {
-                return Ok(());
+            if !resources.has_dropped_resources() {
+                return crate::gpu::native::physical::Device::health(&**driver.core_ref()).map_err(failure);
             }
         }
     }
@@ -296,9 +289,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if self.resources.has_dropped_resources() {
             return Self::reclaim(&mut self.resources, &mut self.driver);
         }
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        self.driver.drain_released().map_err(failure)?;
-        Ok(())
+        crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)
     }
 
     /// Mutable browser synchronization is a device operation, separate from observation.

@@ -7,14 +7,7 @@ pub(super) mod readback;
 mod stencil;
 use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, resource::BackingCharge, native::NativeResources, scope::physical_rect};
 use crate::gpu::resource_guard::ResourceGuard;
-use std::{
-    cell::Cell,
-    ops::Deref,
-    ptr::NonNull,
-    sync::mpsc::{self, Sender, Receiver, SendError},
-    ffi::CString,
-    rc::Rc,
-};
+use std::{cell::Cell, ptr::NonNull, ffi::CString, rc::Rc};
 
 /// Exact native storage for a canonical color payload.
 pub(super) fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
@@ -202,7 +195,7 @@ impl crate::gpu::native::physical::Device for Core {
 }
 impl crate::gpu::native::physical::Image<Core> for Texture {
     fn belongs_to(&self, core: &Rc<Core>) -> bool {
-        Rc::ptr_eq(&self.native.core, core)
+        Rc::ptr_eq(self.native.core(), core)
     }
 }
 
@@ -431,65 +424,13 @@ impl NativeResources for Backend {
         )
     }
 }
-/// Complete owned packets contain no logical source, domain, driver or producer endpoint.
-pub(in crate::gpu::backends::vulkan) enum Retirement {
-    /// Vertex/index/uniform storage and its opaque receipt.
-    Buffer(BufferAllocation),
-    /// Exclusive descriptor capacity after its final prepared/completion owner ends.
-    Pool(PoolAllocation),
-    /// Independent native sampling state.
-    Sampler(SamplerAllocation),
-    /// One target-compatible executable and dependency receipts.
-    Pipeline(PipelineAllocation),
-    /// Shared immutable native pixels and original allocation charge.
-    Texture(TextureAllocation),
-    /// Native framebuffer and its sender-free raw image owner.
-    Framebuffer(super::FramebufferAllocation),
-}
-impl Retirement {
-    /// Exhaustively destroy the returned/drained owned packet; payloads contain no producer.
-    pub(in crate::gpu::backends::vulkan) fn discard(self) {
-        match self {
-            Self::Buffer(value) => drop(value),
-            Self::Pool(value) => drop(value),
-            Self::Sampler(value) => drop(value),
-            Self::Pipeline(value) => drop(value),
-            Self::Texture(value) => drop(value),
-            Self::Framebuffer(value) => drop(value),
-        }
-    }
-}
-macro_rules! notifying {
-    ($name:ident,$allocation:ident) => {
-        /// Native last-owner notification; the owned packet itself contains no producer back-edge.
-        pub struct $name {
-            /// Taken once; the notifying wrapper and producer never enter the packet.
-            owner: Option<$allocation>,
-            /// Producer exists only on this native backing; disconnected sends recover ownership.
-            retired: Sender<Retirement>,
-        }
-        impl Deref for $name {
-            type Target = $allocation;
-            fn deref(&self) -> &$allocation {
-                self.owner.as_ref().expect("live native backing")
-            }
-        }
-        impl Drop for $name {
-            fn drop(&mut self) {
-                if let Some(owner) = self.owner.take()
-                    && let Err(SendError(packet)) = self.retired.send(Retirement::$name(owner))
-                {
-                    packet.discard();
-                }
-            }
-        }
-    };
-}
-
 /// Raw device/instance ownership is independent of presentation, caches and application registrations.
 pub struct Core {
     /// A native device-loss observation permanently invalidates every old slot.
     lost: Cell<bool>,
+    /// Distinguish execution shutdown from an unrelated resource drop.
+    #[cfg(test)]
+    pub(super) final_waits: Cell<usize>,
     /// Extension dispatch exists only after feature and property checks.
     feedback: Option<feedback::Dispatch>,
     /// Loader must remain live until instance and device destruction completes.
@@ -516,8 +457,6 @@ pub struct Core {
     sampler_count: Cell<u32>,
     /// Physical memory types used for explicit host/device allocations.
     memory: vk::PhysicalDeviceMemoryProperties,
-    /// Preparation uploads and final graphics use this same queue.
-    pub(super) queue: vk::Queue,
     /// Graphics family determines the executor's transient upload command pool.
     pub(super) family: u32,
 }
@@ -542,16 +481,11 @@ impl Core {
     /// Teardown cannot free children while completion is uncertain. Device loss permits native
     /// destruction; other wait failures retry rather than pretending that queue use has ended.
     pub(in crate::gpu::backends::vulkan) fn wait_idle(&self) {
-        loop {
-            match unsafe { self.device.device_wait_idle() } {
-                Ok(()) => return,
-                Err(vk::Result::ERROR_DEVICE_LOST) => {
-                    self.lost.set(true);
-                    return;
-                }
-                Err(_) => std::thread::yield_now(),
-            }
-        }
+        #[cfg(test)]
+        self.final_waits.set(self.final_waits.get() + 1);
+        // SAFETY: All dependencies are still live and the sole execution
+        // owner has stopped issuing work for the entire wait.
+        wait_for_teardown(&self.lost, || unsafe { self.device.device_wait_idle() });
     }
     /// Takes native ownership after bootstrap has transferred every handle successfully.
     pub(in crate::gpu::backends::vulkan) fn new(
@@ -576,9 +510,10 @@ impl Core {
             );
         }
         let limits = properties.limits;
-        let queue = unsafe { device.get_device_queue(family, 0) };
         Rc::new(Self {
             lost: Cell::new(false),
+            #[cfg(test)]
+            final_waits: Cell::new(0),
             feedback: feedback.load(&instance, &device),
             _entry: entry,
             instance,
@@ -592,7 +527,6 @@ impl Core {
             memory_count: Cell::new(0),
             sampler_count: Cell::new(0),
             memory,
-            queue,
             family,
         })
     }
@@ -723,11 +657,26 @@ impl Drop for NativeSampler {
         self.core.sampler_count.set(self.core.sampler_count.get() - 1);
     }
 }
+/// Vulkan permits cleanup on device loss. Allocation errors leave the
+/// device usable but do not establish whether pending work completed.
+fn wait_for_teardown(lost: &Cell<bool>, mut wait: impl FnMut() -> Result<(), vk::Result>) {
+    loop {
+        match wait() {
+            Ok(()) => return,
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                lost.set(true);
+                return;
+            }
+            Err(_) => std::thread::yield_now(),
+        }
+    }
+}
+
 impl Drop for Core {
     /// Remaining allocation owners keep this core alive; presentation has already released its objects.
     fn drop(&mut self) {
-        // SAFETY: This is the unique final native owner, with no cache/domain reverse edge.
-        self.wait_idle();
+        // SAFETY: Every executor waits before releasing its own dependencies.
+        // A later resource release has no authority to issue more work.
         unsafe {
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -767,8 +716,6 @@ impl Drop for MappedMemory {
 
 /// Fully bound, persistently mapped native storage with one exclusive initialization owner.
 struct Allocation {
-    /// Native allocation destruction remains valid after the renderer facade disappears.
-    core: Rc<Core>,
     /// Exactly one buffer, destroyed before its mapping and memory.
     raw: vk::Buffer,
     /// Complete host-visible mapping; no pointer escapes this allocation.
@@ -781,6 +728,11 @@ struct Allocation {
     coherent: bool,
 }
 impl Allocation {
+    /// The mapping always outlives destruction of the bound buffer.
+    fn core(&self) -> &Core {
+        &self.memory.memory.core
+    }
+
     /// Rounds nonempty native binding storage without overflowing its integer representation.
     fn padded_size(len: usize) -> Result<u64, String> {
         let len = u64::try_from(len).map_err(|_| "native buffer size overflow")?.max(1);
@@ -819,7 +771,6 @@ impl Allocation {
                 .map_err(|error| core.failure("bind graphics buffer", error))?;
             let memory = MappedMemory::new(memory)?;
             let mut value = Self {
-                core: core.clone(),
                 raw: raw.into_inner(),
                 memory,
                 size,
@@ -879,10 +830,10 @@ impl Allocation {
         if !self.coherent {
             // SAFETY: This live mapping covers the complete device allocation.
             unsafe {
-                self.core
+                self.core()
                     .device
                     .flush_mapped_memory_ranges(&[vk::MappedMemoryRange::default().memory(self.memory.memory.raw).offset(0).size(vk::WHOLE_SIZE)])
-                    .map_err(|error| self.core.failure("flush graphics buffer", error))?;
+                    .map_err(|error| self.core().failure("flush graphics buffer", error))?;
             }
         }
         Ok(())
@@ -892,24 +843,21 @@ impl Drop for Allocation {
     /// Completion owners end all native use before destruction and subsequent unmapping/freeing.
     fn drop(&mut self) {
         // SAFETY: Allocation owns the handle; its mapped memory remains live through this call.
-        unsafe { self.core.device.destroy_buffer(self.raw, None) };
+        unsafe { self.core().device.destroy_buffer(self.raw, None) };
     }
 }
 
-/// Sender-free packet retains immutable initialized storage until every native use ends.
-pub struct BufferAllocation {
+/// Immutable storage and its charge follow the same final native owner.
+pub struct Buffer {
     /// Persistent initialized storage is destroyed after its final native owner retires.
     allocation: Allocation,
     /// Shared original reservation, with no source-version or domain reference.
     _charge: BackingCharge,
 }
-notifying!(Buffer, BufferAllocation);
 /// Cache-free native image can be shared by ordinary UI images and generic sampled bindings.
 pub(in crate::gpu::backends::vulkan) struct Image {
     /// Bound storage drops after this owner's view and image destruction.
-    _memory: Memory,
-    /// Parent dispatch has no renderer/cache/domain reverse edge.
-    core: Rc<Core>,
+    memory: Memory,
     /// Fixed image allocation containing every selected mip.
     pub(in crate::gpu::backends::vulkan) raw: vk::Image,
     /// Native storage encoding, including imported host images.
@@ -918,6 +866,11 @@ pub(in crate::gpu::backends::vulkan) struct Image {
     pub(in crate::gpu::backends::vulkan) view: vk::ImageView,
 }
 impl Image {
+    /// The bound memory owns the device through image and view deletion.
+    fn core(&self) -> &Rc<Core> {
+        &self.memory.core
+    }
+
     /// Transfers fully initialized same-device handles from an armed creation transaction.
     /// Allocate one native image/view with device-limit checks and counted memory ownership.
     /// Both initialized uploads and host color/depth attachments use this same transaction.
@@ -1002,8 +955,7 @@ impl Image {
             |view| unsafe { device.destroy_image_view(view, None) },
         );
         Ok(Rc::new(Self {
-            _memory: memory,
-            core: core.clone(),
+            memory,
             raw: image.into_inner(),
             format,
             view: view.into_inner(),
@@ -1043,43 +995,41 @@ impl Image {
             .subresource_range(range);
         // SAFETY: matching immutable storage, validated range and sampled
         // usage. The binding owns this view and keeps the image alive.
-        unsafe { self.core.device.create_image_view(&info, None) }
+        unsafe { self.core().device.create_image_view(&info, None) }
             .map(Some)
-            .map_err(|e| self.core.failure("create sampled image view", e))
+            .map_err(|e| self.core().failure("create sampled image view", e))
     }
 }
 impl Drop for Image {
     /// Last native use is protected by upload/draw completion owners before this final release.
     fn drop(&mut self) {
         unsafe {
-            self.core.device.destroy_image_view(self.view, None);
-            self.core.device.destroy_image(self.raw, None);
+            self.core().device.destroy_image_view(self.view, None);
+            self.core().device.destroy_image(self.raw, None);
         }
     }
 }
 
-/// Sender-free image packet shares raw storage without retaining a source version or public image.
-pub struct TextureAllocation {
+/// Shared storage is independent of source versions and public handles.
+pub struct Texture {
     /// Canonical host encoding for snapshots and immutable imports.
     format: GpuTextureFormat,
-    /// Shared raw image owner contains neither a sender nor a logical source.
+    /// Raw image and memory stay live until the last attachment and sampling use.
     pub(in crate::gpu::backends::vulkan) native: Rc<Image>,
     /// Immutable admitted extent of this exact native allocation.
     size: Size,
-    /// Generic allocation charge; per-import use reservations stay outside this image.
-    _charge: Option<BackingCharge>,
-    /// Dynamic/streamed images retain one mapped native upload allocation per slot.
+    /// Reusable image slots keep a mapped upload allocation.
     upload: Option<Rc<Allocation>>,
+    /// Release the backing budget after both image and upload storage.
+    _charge: Option<BackingCharge>,
 }
-notifying!(Texture, TextureAllocation);
-/// Native sampling packet owns physical-count accounting and an opaque logical reservation.
-pub struct SamplerAllocation {
+/// Sampling state owns its physical counter and logical reservation.
+pub struct Sampler {
     /// The native owner also accounts for the physical device sampler limit.
     native: NativeSampler,
     /// Shared original reservation, with no source-version or domain reference.
     _charge: BackingCharge,
 }
-notifying!(Sampler, SamplerAllocation);
 
 /// Target compatibility is independent of swapchain geometry or descriptor-pool generations.
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -1132,7 +1082,7 @@ impl Signature {
     }
 }
 /// Pipeline layouts/descriptors are owned independently of the presentation render pass.
-pub struct PipelineAllocation {
+pub struct Pipeline {
     /// Opaque definition/shader reservations contain no authority or version back-reference.
     _charges: [BackingCharge; 3],
     /// Native core, without renderer/cache/domain authority.
@@ -1146,7 +1096,7 @@ pub struct PipelineAllocation {
     /// Graphics pipeline layout has no push constants and grants callers no direct native access.
     layout: vk::PipelineLayout,
 }
-impl Drop for PipelineAllocation {
+impl Drop for Pipeline {
     /// All command buffers referencing this pipeline have completed before final release.
     fn drop(&mut self) {
         unsafe {
@@ -1158,7 +1108,6 @@ impl Drop for PipelineAllocation {
         }
     }
 }
-notifying!(Pipeline, PipelineAllocation);
 /// Exact capacity of the four descriptor namespaces allocated for one prepared block.
 #[derive(Clone, Copy)]
 struct PoolCapacity {
@@ -1175,8 +1124,8 @@ impl PoolCapacity {
         self.sets >= requested.sets && self.uniforms >= requested.uniforms && self.images >= requested.images
     }
 }
-/// Sender-free descriptor storage never retains the resources referenced by stale sets.
-pub struct PoolAllocation {
+/// Descriptor storage never retains the resources referenced by stale sets.
+struct PoolAllocation {
     /// Keeps descriptor destruction valid after presentation teardown.
     core: Rc<Core>,
     /// Only exclusive checkout resets and reallocates this pool's sets.
@@ -1187,22 +1136,22 @@ pub struct PoolAllocation {
 impl Drop for PoolAllocation {
     /// Final ownership proves no queued command can still consume any set in this pool.
     fn drop(&mut self) {
-        // SAFETY: All prepared/completion owners ended before this exclusive packet was returned.
+        // SAFETY: All recorded and submitted owners have released the pool.
         unsafe { self.core.device.destroy_descriptor_pool(self.raw, None) };
     }
 }
-notifying!(Pool, PoolAllocation);
 /// Reuse must bound the number of native pools even when their descriptor namespaces are small.
 const IDLE_DESCRIPTOR_POOLS: usize = 32;
 /// A set-count bound limits retained driver capacity; Vulkan owns its opaque physical layout.
 const IDLE_DESCRIPTOR_SETS: u32 = 8192;
 /// Each descriptor category has its own retained-capacity bound, independently of set count.
 const IDLE_DESCRIPTOR_BINDINGS: u32 = 8192;
-/// Only final-owner packets enter this executor-owned descriptor allocator.
+/// Cache only a bounded number of strong candidates. A pool cannot be
+/// reset while any prepared work or in-flight submission still owns it.
 #[derive(Default)]
 struct DescriptorPools {
-    /// Exclusive pools are reset on checkout before any new set handle is published.
-    idle: Vec<PoolAllocation>,
+    /// Entries shared with prepared blocks are ineligible for reuse.
+    cached: Vec<Rc<PoolAllocation>>,
     /// Total retained set capacity, independent of logical recording charges.
     sets: u32,
     /// Total cached uniform-buffer descriptors, not current draw bindings.
@@ -1212,38 +1161,52 @@ struct DescriptorPools {
 }
 impl DescriptorPools {
     /// Finds a compatible capacity without retaining any earlier pipeline/layout identity.
-    fn take(&mut self, requested: PoolCapacity) -> Option<PoolAllocation> {
+    fn take(&mut self, requested: PoolCapacity) -> Option<Rc<PoolAllocation>> {
         let index = self
-            .idle
+            .cached
             .iter()
             .enumerate()
-            .filter(|(_, pool)| pool.capacity.fits(requested))
+            .filter(|(_, pool)| Rc::strong_count(pool) == 1 && pool.capacity.fits(requested))
             .min_by_key(|(_, pool)| pool.capacity.sets)
             .map(|(index, _)| index)?;
-        let pool = self.idle.swap_remove(index);
+        let pool = self.cached.swap_remove(index);
         self.sets -= pool.capacity.sets;
         self.uniforms -= pool.capacity.uniforms;
         self.images -= pool.capacity.images;
         Some(pool)
     }
-    /// Excess or uncacheable storage is destroyed rather than making retirement fail.
-    fn put(&mut self, pool: PoolAllocation) {
-        if self.idle.len() == IDLE_DESCRIPTOR_POOLS
-            || pool.capacity.sets > IDLE_DESCRIPTOR_SETS - self.sets
-            || pool.capacity.uniforms > IDLE_DESCRIPTOR_BINDINGS - self.uniforms
-            || pool.capacity.images > IDLE_DESCRIPTOR_BINDINGS - self.images
-            || self.idle.try_reserve(1).is_err()
+    /// Idle and currently checked out candidates share one bound. Work
+    /// outside that budget owns its pool outright and drops it on completion.
+    fn put(&mut self, pool: Rc<PoolAllocation>) -> Rc<PoolAllocation> {
+        if self.cached.len() < IDLE_DESCRIPTOR_POOLS
+            && pool.capacity.sets <= IDLE_DESCRIPTOR_SETS - self.sets
+            && pool.capacity.uniforms <= IDLE_DESCRIPTOR_BINDINGS - self.uniforms
+            && pool.capacity.images <= IDLE_DESCRIPTOR_BINDINGS - self.images
+            && self.cached.try_reserve(1).is_ok()
         {
-            return;
+            self.sets += pool.capacity.sets;
+            self.uniforms += pool.capacity.uniforms;
+            self.images += pool.capacity.images;
+            self.cached.push(pool.clone());
         }
-        self.sets += pool.capacity.sets;
-        self.uniforms += pool.capacity.uniforms;
-        self.images += pool.capacity.images;
-        self.idle.push(pool);
+        pool
     }
-    /// Failure, shutdown and an allocation miss release retained driver capacity.
+    /// Discard idle pools before a miss. Still-shared pools cannot free
+    /// native capacity and remain eligible after their last command retires.
+    fn evict_idle(&mut self) {
+        self.cached.retain(|pool| {
+            if Rc::strong_count(pool) != 1 {
+                return true;
+            }
+            self.sets -= pool.capacity.sets;
+            self.uniforms -= pool.capacity.uniforms;
+            self.images -= pool.capacity.images;
+            false
+        });
+    }
+    /// Failure and shutdown release cached references without disturbing live uses.
     fn clear(&mut self) {
-        self.idle.clear();
+        self.cached.clear();
         self.sets = 0;
         self.uniforms = 0;
         self.images = 0;
@@ -1271,7 +1234,7 @@ struct PreparedData {
     /// Ordered native primitive and regional clear operations.
     commands: Vec<PreparedCommand>,
     /// Descriptor storage is reclaimed only after the same submission completes.
-    _pool: Option<Pool>,
+    _pool: Option<Rc<PoolAllocation>>,
     /// Device-free logical recording capacity remains charged through actual native use.
     _capacity: PendingCharge,
 }
@@ -1309,7 +1272,7 @@ impl Drop for SampledBinding {
         let image = &self.texture.native;
         if let Some(view) = self.view {
             // SAFETY: only this binding owns the custom handle. All uses have retired.
-            unsafe { image.core.device.destroy_image_view(view, None) };
+            unsafe { image.core().device.destroy_image_view(view, None) };
         }
     }
 }
@@ -1404,13 +1367,16 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
     /// resets this before each operation and consumes it even on failure.
     pub(super) upload_state: crate::gpu::native::IssueState,
     /// Cache-free raw instance/device lifetime.
-    core: Rc<Core>,
+    pub(super) core: Rc<Core>,
     /// Dedicated upload command pool never selects or acquires presentation targets.
     uploads: vk::CommandPool,
-    /// Receiver remains on the existing executor; only actual native backings clone the producer.
-    retired_tx: Sender<Retirement>,
-    /// Drained after completion, failures, maintenance and shutdown, never owned by Core.
-    retired_rx: Receiver<Retirement>,
+    /// This execution owner alone can submit independent transfers and markers.
+    pub(super) queue: vk::Queue,
+    /// No final idle observation may be reused by a later executor.
+    closed: bool,
+    /// Non-slot proofs retain their synchronization and readback objects
+    /// through completion, including an uncertain submit with no public proof.
+    pub(super) proofs: Rc<super::completion::Pending>,
     /// Native completion retains private backing/receipts without retaining application registrations.
     submitted: Vec<Submitted>,
     /// Descriptor capacity follows the same final-owner and completion boundary as buffers.
@@ -1438,13 +1404,15 @@ impl Executor {
             )
         }
         .map_err(|error| core.failure("create graphics upload pool", error))?;
-        let (retired_tx, retired_rx) = mpsc::channel();
+        // SAFETY: Bootstrap requested queue zero of this graphics family.
+        let queue = unsafe { core.device.get_device_queue(core.family, 0) };
         Ok(Self {
             core,
             uploads,
             upload_state: Default::default(),
-            retired_tx,
-            retired_rx,
+            queue,
+            closed: false,
+            proofs: Default::default(),
             submitted: Vec::new(),
             pools: DescriptorPools::default(),
             stencil: Default::default(),
@@ -1455,7 +1423,7 @@ impl Executor {
         })
     }
 
-    /// Polls context-owned fences, releases completed native owners and drains owned retirement packets.
+    /// Release only native owners with an observed completion.
     pub(in crate::gpu::backends::vulkan) fn collect(&mut self) -> Result<(), String> {
         let mut failure = None;
         self.submitted.retain(|entry| {
@@ -1472,7 +1440,10 @@ impl Executor {
                 }
             }
         });
-        self.drain();
+        super::completion::Independent::collect(&self.proofs, None);
+        if self.unusable() {
+            self.pools.clear();
+        }
         match failure {
             Some(error) => Err(self.core.failure("observe graphics completion", error)),
             None => self.core.check(),
@@ -1546,7 +1517,7 @@ impl Executor {
     }
 
     /// Descriptor storage is sized from exact consumed bindings, never caller-claimed counts.
-    fn pool(&mut self, block: &Block) -> Result<Option<Pool>, String> {
+    fn pool(&mut self, block: &Block) -> Result<Option<Rc<PoolAllocation>>, String> {
         let mut draws = 0u32;
         let mut uniforms = 0u32;
         let mut images = 0u32;
@@ -1568,13 +1539,10 @@ impl Executor {
             // Reset invalidates only dead set handles and precedes all new descriptor writes.
             unsafe { self.core.device.reset_descriptor_pool(pool.raw, vk::DescriptorPoolResetFlags::empty()) }
                 .map_err(|error| self.core.failure("reset graphics descriptor pool", error))?;
-            return Ok(Some(Pool {
-                owner: Some(pool),
-                retired: self.retired_tx.clone(),
-            }));
+            return Ok(Some(self.pools.put(pool)));
         }
         // Do not retain idle driver capacity while requesting a pool it cannot serve.
-        self.pools.clear();
+        self.pools.evict_idle();
         let mut sizes = Vec::new();
         for (kind, count) in [
             (vk::DescriptorType::UNIFORM_BUFFER, uniforms),
@@ -1591,10 +1559,7 @@ impl Executor {
                 .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(capacity.sets).pool_sizes(&sizes), None)
         }
         .map_err(|error| self.core.failure("create graphics descriptor pool", error))?;
-        Ok(Some(Pool {
-            owner: Some(PoolAllocation { core: self.core.clone(), raw, capacity }),
-            retired: self.retired_tx.clone(),
-        }))
+        Ok(Some(self.pools.put(Rc::new(PoolAllocation { core: self.core.clone(), raw, capacity }))))
     }
 
     /// Captures concrete native owners before constructing descriptor writes into the private pool.
@@ -1603,7 +1568,7 @@ impl Executor {
         draw: &Draw<'_>,
         pass: vk::RenderPass,
         signature: Signature,
-        pool: &Pool,
+        pool: &PoolAllocation,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
     ) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self, pass };
@@ -1740,10 +1705,7 @@ impl Executor {
             }
         };
         let allocation = self.buffer_allocation(source.bytes().len(), Some(source.bytes().as_slice()), usage)?;
-        Ok(Rc::new(Buffer {
-            owner: Some(BufferAllocation { allocation, _charge: source.receipt() }),
-            retired: self.retired_tx.clone(),
-        }))
+        Ok(Rc::new(Buffer { allocation, _charge: source.receipt() }))
     }
     /// Reuses only exclusive last-owner storage. A miss releases idle capacity before allocation
     /// so the cache cannot manufacture a device-allocation-count failure for an otherwise valid request.
@@ -1751,7 +1713,7 @@ impl Executor {
         Allocation::new(&self.core, len, bytes, usage)
     }
 
-    /// One normalized native sampler owns its exact physical count until packet destruction.
+    /// The native sampler holds its exact physical count until final destruction.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
         let desc = source.desc();
         let [min_lod, max_lod] = source.lod_bounds();
@@ -1774,10 +1736,7 @@ impl Executor {
             info
         };
         let native = self.core.sampler(&info)?;
-        Ok(Rc::new(Sampler {
-            owner: Some(SamplerAllocation { native, _charge: source.receipt() }),
-            retired: self.retired_tx.clone(),
-        }))
+        Ok(Rc::new(Sampler { native, _charge: source.receipt() }))
     }
     /// A fresh copy destination follows the normal native upload path.
     pub(in crate::gpu::backends::vulkan) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
@@ -1806,14 +1765,11 @@ impl Executor {
     /// Host snapshots retain their logical encoding across native ownership changes.
     pub(super) fn own_color(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>, _format: GpuTextureFormat) -> Rc<Texture> {
         Rc::new(Texture {
-            owner: Some(TextureAllocation {
-                format: _format,
-                native,
-                size,
-                _charge: charge,
-                upload: None,
-            }),
-            retired: self.retired_tx.clone(),
+            format: _format,
+            native,
+            size,
+            _charge: charge,
+            upload: None,
         })
     }
     /// Ordinary and generic images share explicit initialized uploads with no renderer-global map.
@@ -1845,16 +1801,13 @@ impl Executor {
         let staging = Rc::new(Allocation::new(&self.core, pixels.len(), Some(pixels), vk::BufferUsageFlags::TRANSFER_SRC)?);
         self.upload_image_storage(native.clone(), staging.clone(), desc, false, charge.clone(), None)?;
         Ok(Rc::new(Texture {
-            owner: Some(TextureAllocation {
-                format: desc.format,
-                native,
-                size,
-                _charge: charge,
-                // The pending upload owns staging until the fence. Only
-                // CPU-patched slots reuse it after the initial transfer.
-                upload: matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed).then_some(staging),
-            }),
-            retired: self.retired_tx.clone(),
+            format: desc.format,
+            native,
+            size,
+            _charge: charge,
+            // The pending upload owns staging until the fence. Only
+            // CPU-patched slots reuse it after the initial transfer.
+            upload: matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed).then_some(staging),
         }))
     }
 
@@ -1868,26 +1821,6 @@ impl Executor {
         let (desc, pixels) = source.upload_pixels()?;
         upload.overwrite(pixels.len(), Some(&pixels))?;
         self.upload_image_storage(native.native.clone(), upload.clone(), desc, true, Some(source.receipt()), Some(native.clone()))
-    }
-
-    /// Only actual native backings clone a producer; source versions and Core own none.
-    pub(in crate::gpu::backends::vulkan) fn sender(&self) -> Sender<Retirement> {
-        self.retired_tx.clone()
-    }
-    /// Final-owner packets have no remaining captured or submitted use. Destroy resource
-    /// storage before refunding its reservation; only descriptor pools retain idle capacity.
-    /// Failed executors destroy every packet and idle descriptor pool.
-    pub(super) fn drain(&mut self) {
-        let reuse = !self.unusable();
-        if !reuse {
-            self.pools.clear();
-        }
-        while let Ok(packet) = self.retired_rx.try_recv() {
-            match packet {
-                Retirement::Pool(pool) if reuse => self.pools.put(pool),
-                packet => packet.discard(),
-            }
-        }
     }
 
     /// Shared ordinary/generic initialization retains commands, source and destination before
@@ -2065,7 +1998,7 @@ impl Executor {
         self.upload_state.begin();
         // SAFETY: Transfer owns the recorded command, fence, staging and destination
         // before the queue can observe them, including an uncertain failure result.
-        let submission = unsafe { device.queue_submit(core.queue, &[vk::SubmitInfo::default().command_buffers(&[command])], fence) };
+        let submission = unsafe { device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[command])], fence) };
         #[cfg(test)]
         let failure = self.upload_failure.take();
         #[cfg(test)]
@@ -2316,7 +2249,7 @@ impl Executor {
         let groups: Vec<_> = groups.into_iter().map(ResourceGuard::into_inner).collect();
         // Exactly four layouts were created above, without foreign callbacks or count inputs.
         let groups: [vk::DescriptorSetLayout; 4] = groups.try_into().map_err(|_| "internal graphics layout count")?;
-        let owner = PipelineAllocation {
+        let owner = Pipeline {
             range: [state.depth.near, state.depth.far],
             _charges: source.receipts(),
             core: core.clone(),
@@ -2324,11 +2257,7 @@ impl Executor {
             groups,
             layout: layout.into_inner(),
         };
-        let value = Rc::new(Pipeline {
-            owner: Some(owner),
-            retired: self.retired_tx.clone(),
-        });
-        Ok(value)
+        Ok(Rc::new(owner))
     }
 
     /// The actual acquired target must remain compatible, even after an asynchronous WSI rebuild.
@@ -2462,6 +2391,9 @@ impl Executor {
 
     /// Reserves a submission entry for a nonempty batch before acquiring a swapchain image.
     pub(in crate::gpu::backends::vulkan) fn reserve_submission(&mut self) -> Result<(), String> {
+        if self.unusable() {
+            return Err("Vulkan graphics executor is unavailable".into());
+        }
         self.submitted.try_reserve(1).map_err(|error| error.to_string())
     }
 
@@ -2488,17 +2420,29 @@ impl Executor {
         }
     }
 }
-impl Drop for Executor {
-    /// All pending native uses end before descriptors, retirement packets and the upload pool are released.
-    fn drop(&mut self) {
-        self.core.wait_idle();
-        self.health = Health::Failed;
-        self.submitted.clear();
-        self.transfers.clear();
-        self.drain();
-        unsafe {
-            self.core.device.destroy_command_pool(self.uploads, None);
+impl Executor {
+    /// Called before the renderer drops any resources, and independently
+    /// by headless executors. Idempotence is per execution owner, never per
+    /// physical device, so a later executor must make its own observation.
+    pub(super) fn shutdown(&mut self) {
+        if self.closed {
+            return;
         }
+        self.health = Health::Failed;
+        self.core.wait_idle();
+        self.closed = true;
+        self.submitted.clear();
+        self.proofs.borrow_mut().clear();
+        self.transfers.clear();
+        self.pools.clear();
+        self.stencil.clear();
+    }
+}
+impl Drop for Executor {
+    fn drop(&mut self) {
+        self.shutdown();
+        // SAFETY: No live transfer or command from this pool remains.
+        unsafe { self.core.device.destroy_command_pool(self.uploads, None) };
     }
 }
 

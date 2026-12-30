@@ -254,6 +254,9 @@ pub struct Preparation<'a> {
     executor: &'a mut Executor,
 }
 impl crate::gpu::native::physical::Device for Core {
+    fn health(&self) -> Result<(), String> {
+        self.ensure_live()
+    }
     fn storage_available(&self) -> Result<(), String> {
         self.current()
     }

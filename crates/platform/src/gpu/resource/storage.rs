@@ -41,7 +41,7 @@ pub(super) struct VersionedStorage<T> {
     /// Index of the last successfully committed revision.
     current: usize,
     /// A device-authored head can have at most two older revisions. A weak
-    /// receipt observes both logical captures and native retirement packets
+    /// receipt observes both logical captures and native submission owners
     /// without keeping either one alive or preventing storage reclamation.
     previous: [Weak<ByteCharge>; STREAM_SLOTS - 1],
 }

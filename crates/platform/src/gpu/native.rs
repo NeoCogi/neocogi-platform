@@ -69,6 +69,10 @@ pub(crate) mod physical {
     pub trait Device {
         /// On GL this also selects the exact backing context.
         fn storage_available(&self) -> Result<(), String>;
+        /// Observe a failed finalizer without selecting a context or polling work.
+        fn health(&self) -> Result<(), String> {
+            Ok(())
+        }
     }
     /// Check the physical owner independently from public metadata.
     pub trait Image<C> {

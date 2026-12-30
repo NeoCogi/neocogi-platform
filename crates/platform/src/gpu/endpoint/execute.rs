@@ -333,11 +333,9 @@ impl Driver<Backend> for Renderer {
         image: &Rc<<Backend as NativeResources>::Image>,
         read: crate::gpu::readback::PixelRead,
     ) -> Result<Self::Fence, String> {
-        #[cfg(feature = "vulkan")]
-        self.ensure_usable()?;
-        #[cfg(feature = "wgpu")]
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
         return self.issue_read_pixels(state, image, read);
-        #[cfg(not(feature = "wgpu"))]
+        #[cfg(any(feature = "glow", feature = "webgl"))]
         CompletionFence::read_pixels(self.core_ref().clone(), image, read, state)
     }
     fn core_ref(&self) -> &Rc<<Backend as NativeResources>::Core> {
@@ -379,12 +377,8 @@ impl Driver<Backend> for Renderer {
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.initialize_linear(buffer)
     }
-    #[cfg(not(feature = "vulkan"))]
     fn shutdown(&mut self) {
         Renderer::shutdown(self);
-    }
-    fn drain_released(&mut self) -> Result<bool, String> {
-        self.drain_released()
     }
     fn retire(&mut self) -> Result<(), String> {
         self.select()?;

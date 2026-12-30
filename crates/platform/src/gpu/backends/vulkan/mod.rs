@@ -35,10 +35,7 @@
 //! and submitted blocks retain typed native owners through completion. GFX owns all UI
 //! shaders, vertex layouts, atlas selection and batching.
 
-use std::{
-    rc::Rc,
-    sync::mpsc::{Sender, SendError},
-};
+use std::{rc::Rc};
 use neocogi_platform::render::abi::{RenderError, Size};
 
 use ash::{khr, vk, Entry};
@@ -356,7 +353,8 @@ impl VulkanRenderer {
     }
 
     /// Retains only physical device lifetime; queued work and input remain with their existing owners.
-    pub fn core(&self) -> Rc<Core> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn core(&self) -> Rc<Core> {
         self.context.core.clone()
     }
     /// Borrow the physical owner without adding a second core to the device.
@@ -365,9 +363,20 @@ impl VulkanRenderer {
     }
     /// New queue submissions require the full renderer lifecycle to remain usable.
     /// Previously issued proofs can still be observed after a presentation failure.
-    pub(crate) fn insert_fence(&self, state: &mut crate::gpu::native::IssueState) -> Result<CompletionFence> {
+    pub(crate) fn insert_fence(&mut self, state: &mut crate::gpu::native::IssueState) -> Result<CompletionFence> {
         self.ensure_usable()?;
-        CompletionFence::insert(self.core_ref().clone(), state)
+        CompletionFence::insert(&mut self.generic, state)
+    }
+
+    /// Reserve the source, staging and synchronization before issuing the copy.
+    pub(crate) fn issue_read_pixels(
+        &mut self,
+        state: &mut crate::gpu::native::IssueState,
+        image: &Rc<Image>,
+        read: crate::gpu::readback::PixelRead,
+    ) -> Result<CompletionFence> {
+        self.ensure_usable()?;
+        CompletionFence::read_pixels(&mut self.generic, image, read, state)
     }
     /// Every public native-work entry checks the genuine retained lifecycle owners.
     /// Collection, diagnostics and destruction remain available after terminal failure.
@@ -448,13 +457,13 @@ impl VulkanRenderer {
     }
 
     /// Allocate staging against the selected generation before image acquisition.
-    pub(crate) fn prepare_capture<'a>(&self, out: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>> {
+    pub(crate) fn prepare_capture<'a>(&mut self, out: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>> {
         let bgra = presentation_bgra(self.context.swapchain_format).ok_or("unsupported presentation capture")?;
         let read = if bgra { out.read.blue_first() } else { out.read };
         let pixels = Rc::new(generic::readback::Readback::new(&self.context.core, read)?);
         Ok(Capture {
             pixels,
-            fence: completion::ReservedFence::new(self.context.core.clone())?,
+            fence: completion::ReservedFence::new(&mut self.generic)?,
             output: &mut out.fence,
         })
     }
@@ -570,22 +579,13 @@ impl VulkanRenderer {
         // SAFETY: the view array is in the exact order of the pass's
         // attachment descriptions. Raw allocations follow the framebuffer.
         let raw = unsafe { device.create_framebuffer(&info, None) }.map_err(|e| format!("color framebuffer: {e:?}"))?;
-        let framebuffer = Some(FramebufferAllocation {
+        let framebuffer = FramebufferAllocation {
             core: core.clone(),
             raw,
-            _native: image.native.clone(),
             pass: Some(pass.into_inner()),
-            _depth: set.depth.as_ref().map(|d| d.image.native.clone()),
-            _multisampled: set.multisampled.each_ref().map(|image| image.as_ref().map(|v| v.native.clone())),
-            _colors: set.images.each_ref().map(|image| image.as_ref().map(|v| v.native.clone())),
-        });
+        };
         Ok(Output {
-            state: Rc::new(OutputState {
-                image,
-                colors: Some(set),
-                framebuffer,
-                retired: self.generic.sender(),
-            }),
+            state: Rc::new(OutputState { image, colors: Some(set), framebuffer }),
         })
     }
 
@@ -622,12 +622,6 @@ impl VulkanRenderer {
         self.generic.prepare(block, self.context.render_pass, self.context.signature())
     }
 
-    /// Destroy only packets whose final native owner has gone away.
-    pub(crate) fn drain_released(&mut self) -> std::result::Result<bool, String> {
-        self.generic.drain();
-        // Destruction cannot invoke an application context provider.
-        Ok(false)
-    }
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.ensure_usable()?;
@@ -852,7 +846,7 @@ impl VulkanRenderer {
                 },
             )?;
             if let Some(capture) = capture {
-                *capture.output = Some(capture.fence.issue(Some(capture.pixels), &mut Default::default(), Ok)?);
+                *capture.output = Some(capture.fence.issue(&mut self.generic, Some(capture.pixels), &mut Default::default(), Ok)?);
             }
             Ok(())
         })();
@@ -881,10 +875,21 @@ impl VulkanRenderer {
     }
 }
 
+impl VulkanRenderer {
+    /// Disallow further submission before the final wait. Presentation,
+    /// independent proofs and every submitted owner are still live here.
+    pub(crate) fn shutdown(&mut self) {
+        self.context.presentation = PresentationState::Unavailable;
+        self.generic.shutdown();
+        if let Some(offscreen) = self.offscreen.take() {
+            offscreen.release_after_idle();
+        }
+        self.commands.clear();
+    }
+}
 impl Drop for VulkanRenderer {
-    /// Native quiescence precedes facade field teardown; escaped allocations retain only Core.
     fn drop(&mut self) {
-        self.context.core.wait_idle();
+        self.shutdown();
     }
 }
 
@@ -987,20 +992,11 @@ impl RendererBackend for VulkanRenderer {
         let framebuffer = FramebufferAllocation {
             core: self.context.core.clone(),
             raw,
-            _native: native.clone(),
             pass: None,
-            _colors: Default::default(),
-            _multisampled: Default::default(),
-            _depth: None,
         };
         let image = self.generic.own_image(native, size, None);
         Ok(Output {
-            state: Rc::new(OutputState {
-                image,
-                colors: None,
-                framebuffer: Some(framebuffer),
-                retired: self.generic.sender(),
-            }),
+            state: Rc::new(OutputState { image, colors: None, framebuffer }),
         })
     }
     /// Consumes one compatible unpublished destination; completed pixels cannot be retargeted.
@@ -1019,7 +1015,7 @@ impl RendererBackend for VulkanRenderer {
             target: Some(FrameTarget::Texture(output.state)),
         })
     }
-    /// Completion collection and owned packet destruction never acquire or clear a target.
+    /// Completion collection never acquires or clears a target.
     fn maintain(&mut self) -> std::result::Result<(), FrameError> {
         self.generic.collect().map_err(FrameError::new)
     }
@@ -1055,50 +1051,31 @@ impl Output {
 }
 /// Private completed/uncertain work shares the actual framebuffer/image aggregate.
 struct OutputState {
+    /// Field order destroys the framebuffer and pass before any attachment.
+    framebuffer: FramebufferAllocation,
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
     /// All locations for a sparse pass, including the first image.
     colors: Option<crate::gpu::blit::AttachmentSet<Image>>,
-    /// Attachment ownership follows uncertain use, including an empty host clear.
-    framebuffer: Option<FramebufferAllocation>,
-    /// Only this native target/backing clones the existing driver producer.
-    retired: Sender<generic::Retirement>,
 }
 impl OutputState {
     /// Sparse framebuffers own their compatible native render pass.
     fn color_pass(&self) -> Result<vk::RenderPass> {
-        self.framebuffer.as_ref().and_then(|fb| fb.pass).ok_or_else(|| "missing color pass".into())
+        self.framebuffer.pass.ok_or_else(|| "missing color pass".into())
     }
-    /// The private aggregate owns this handle until final retirement notification.
+    /// The private aggregate retains this handle through final native use.
     fn framebuffer(&self) -> vk::Framebuffer {
-        self.framebuffer.as_ref().expect("live framebuffer").raw
+        self.framebuffer.raw
     }
 }
-impl Drop for OutputState {
-    fn drop(&mut self) {
-        if let Some(framebuffer) = self.framebuffer.take()
-            && let Err(SendError(packet)) = self.retired.send(generic::Retirement::Framebuffer(framebuffer))
-        {
-            packet.discard();
-        }
-    }
-}
-/// Sender-free framebuffer packet retains its raw attachment until framebuffer destruction.
-pub(in crate::gpu::backends::vulkan) struct FramebufferAllocation {
-    /// Same native device remains alive independently of the renderer facade.
+/// OutputState retains the complete attachment set through this owner's drop.
+struct FramebufferAllocation {
+    /// Same device as every attached view.
     core: Rc<Core>,
-    /// One framebuffer is destroyed before releasing its raw attachment owner.
+    /// Destroy before the matching sparse pass.
     raw: vk::Framebuffer,
-    /// Raw attachment survives framebuffer destruction and contains no producer endpoint.
-    _native: Rc<generic::Image>,
-    /// Sparse render passes share the precise lifetime of this framebuffer.
+    /// Sparse framebuffers own their native render pass.
     pass: Option<vk::RenderPass>,
-    /// Retain view allocations without creating a cycle with the retirement sender.
-    _colors: crate::gpu::blit::Images<generic::Image>,
-    /// Keep every multisampled view alive until framebuffer retirement.
-    _multisampled: crate::gpu::blit::Images<generic::Image>,
-    /// Retain the raw depth view until the framebuffer is destroyed.
-    _depth: Option<Rc<generic::Image>>,
 }
 impl Drop for FramebufferAllocation {
     fn drop(&mut self) {
@@ -1218,11 +1195,10 @@ impl Drop for VulkanBootstrap {
 pub(in crate::gpu::backends::vulkan) struct VulkanContext {
     // `VulkanContext` owns the actual Vulkan objects and implements the frame graph used by the
     // example renderer: acquire -> upload/record -> submit -> present -> recreate on demand.
-    /// Cache-free native owner can outlive presentation through escaped prepared blocks.
+    /// Native image and output owners can outlive presentation.
     core: Rc<generic::Core>,
     device: ash::Device,
     queue_indices: QueueFamilyIndices,
-    graphics_queue: vk::Queue,
     present_queue: vk::Queue,
     swapchain_loader: Swapchain,
     swapchain: vk::SwapchainKHR,
@@ -1310,7 +1286,6 @@ impl VulkanContext {
         let feedback = generic::feedback::Support::probe(bootstrap.instance(), physical_device);
         let device = Self::create_logical_device(&entry, bootstrap.instance(), physical_device, &queue_indices, &features, feedback)?;
         bootstrap.device = Some(device);
-        let graphics_queue = unsafe { bootstrap.device().get_device_queue(queue_indices.graphics_family, 0) };
         let present_queue = unsafe { bootstrap.device().get_device_queue(queue_indices.present_family, 0) };
 
         let depth_format = Self::find_depth_format(bootstrap.instance(), physical_device)?;
@@ -1338,7 +1313,6 @@ impl VulkanContext {
             core,
             device,
             queue_indices,
-            graphics_queue,
             present_queue,
             swapchain_loader,
             swapchain: vk::SwapchainKHR::null(),
@@ -1942,7 +1916,7 @@ impl VulkanContext {
             generic.submitted(fence, std::mem::take(commands), work.capture.take(), work.batch.take());
             #[cfg(feature = "test-support")]
             crate::gpu::testing::submitting();
-            self.device.queue_submit(self.graphics_queue, &submit_infos, fence)
+            self.device.queue_submit(generic.queue, &submit_infos, fence)
         };
         #[cfg(test)]
         let submit_result = surface_tests::submit_result(submit_result);
@@ -2177,11 +2151,9 @@ impl VulkanContext {
 impl Drop for VulkanContext {
     fn drop(&mut self) {
         unsafe {
-            // The drop order mirrors creation order in reverse: wait for the device to go idle,
-            // destroy per-frame sync/swapchain resources, then tear down the command pool.
-            // The shared surface and device owners release their own parents afterward.
-            self.core.wait_idle();
-
+            // Construction issues no queue work. Once installed, only the
+            // renderer can submit and its shutdown has already waited for
+            // every graphics and presentation queue before releasing fields.
             for &fence in &self.in_flight_fences {
                 self.device.destroy_fence(fence, None);
             }
