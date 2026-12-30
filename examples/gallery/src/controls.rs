@@ -1,7 +1,6 @@
 //! Input and hit testing use the very same integer layout as the overlay.
 //! A frame consumes at most one window event per synchronous sink call.
 use super::*;
-use std::{cell::Cell, rc::Rc};
 
 /// A selectable, live demonstration. Names are stable across both hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,21 +74,16 @@ impl Scene {
     }
 }
 
-/// A shared input sink cannot borrow the exclusive renderer. This single
-/// mailbox is emptied after every synchronous poll, before the next event.
-#[com_object(persist = false, interfaces(IInputSink))]
-pub(crate) struct Input {
-    /// Only normalized value events cross this boundary. No borrowed text survives.
-    pub(crate) event: Rc<Cell<Option<UiInput>>>,
-}
-impl IInputSink for Input {
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            event.validate(text)?;
-            self.event.set(Some(event));
-            Ok(())
+/// Stop polling at this exact position so a veto leaves later input queued.
+pub(super) fn requests_close(event: UiInput) -> bool {
+    matches!(
+        event,
+        UiInput::Key(KeyStroke {
+            key: KeyCode::Escape,
+            action: KeyAction::Pressed { repeat: false },
+            ..
         })
-    }
+    )
 }
 
 /// Logical canvas units. Smaller windows scale the whole interface and
@@ -202,8 +196,6 @@ pub(crate) struct Controls {
     pub(crate) hover: Option<Action>,
     /// Pending selection in normalized top-left image coordinates.
     pub(crate) pick: Option<[f32; 2]>,
-    /// Whether the user requested termination.
-    pub(crate) closed: bool,
     /// Incremented on reset, even when the same scene stays selected.
     pub(crate) generation: u64,
     /// Held pointer, if any.
@@ -221,7 +213,6 @@ impl Controls {
             paused: false,
             hover: None,
             pick: None,
-            closed: false,
             generation: 0,
             drag: None,
         }
@@ -288,7 +279,6 @@ impl Controls {
                 KeyCode::ArrowDown | KeyCode::Tab => self.select(self.scene.next(1)),
                 KeyCode::ArrowRight => self.value = (self.value + 0.05).min(1.),
                 KeyCode::ArrowLeft => self.value = (self.value - 0.05).max(0.),
-                KeyCode::Escape => self.closed = true,
                 KeyCode::Space if !repeat => self.paused = !self.paused,
                 KeyCode::Enter if !repeat => self.alternate = !self.alternate,
                 KeyCode::Character(k) if !repeat => match char::from_u32(k) {
@@ -408,7 +398,8 @@ mod shortcuts {
             c.handle(key(KeyCode::ArrowLeft, true), layout);
         }
         assert_eq!(c.value, 0.);
-        c.handle(key(KeyCode::Escape, false), layout);
-        assert!(c.closed);
+        assert!(requests_close(key(KeyCode::Escape, false)));
+        assert!(!requests_close(key(KeyCode::Escape, true)));
+        assert!(!requests_close(UiInput::Cancel));
     }
 }

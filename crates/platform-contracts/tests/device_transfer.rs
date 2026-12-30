@@ -569,3 +569,6 @@ fn abandonment_and_failed_extraction_preserve_ownership() {
         assert_eq!(check_outcome(&failed, "open").unwrap_err().message, "no device");
     }
 }
+
+#[path = "device_transfer/runner.rs"]
+mod runner;

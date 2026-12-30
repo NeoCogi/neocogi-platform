@@ -9,11 +9,8 @@ use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
 use neocogi_platform_contracts::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
-use std::{
-    cell::Cell,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use neocogi_platform_contracts::render::app::{Application as WindowApp, CloseDecision, SingleWindow, Step, Update, WindowInput};
+use std::time::{Duration, Instant};
 
 /// Initial physical viewport. Subsequent frames always query the current drawable extent.
 const SIZE: Size = Size { width: 960, height: 720 };
@@ -32,38 +29,6 @@ impl IRenderStream for Stream {
             ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG)
         }
     }
-}
-
-#[com_object(persist = false, interfaces(IInputSink))]
-/// Synchronous platform callback adapter; it never mutates the camera or renders reentrantly.
-struct InputSink {
-    /// One callback per synchronous poll. The shared COM receiver must
-    /// publish without borrowing the camera or the window across dispatch.
-    event: Rc<Cell<Option<UiInput>>>,
-}
-impl IInputSink for InputSink {
-    /// Validate before publishing even when the viewer will ignore the text payload.
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        if let Err(status) = event.validate(text) {
-            return ComResult::Err(status);
-        }
-        if self.event.get().is_some() {
-            return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG);
-        }
-        self.event.set(Some(event));
-        ComResult::Ok(())
-    }
-}
-
-/// Empty the callback slot even when polling fails. An oversized text
-/// event is consumed without a callback, just like a non-input transition.
-fn finish_poll(slot: &Cell<Option<UiInput>>, result: ComResult<PollStatus, NcStatus>) -> Result<(PollStatus, Option<UiInput>), NcStatus> {
-    let event = slot.take();
-    let status = match result {
-        ComResult::Err(PLATFORM_E_INPUT_LIMIT) if event.is_none() => PollStatus::Event,
-        other => other.into_result()?,
-    };
-    Ok((status, event))
 }
 
 /// Exclusive GPU owners for a primitive; geometry remains immutable during animation.
@@ -574,57 +539,72 @@ fn texture(mut encoder: ComMut<'_, IRenderEncoderAbi>, size: Size, pixels: Vec<u
         .into_result()
 }
 
-/// The window and its registered framebuffer target.
+/// The registered framebuffer target, independent of the runner's window borrow.
 struct Target {
-    /// Owns input and the only rendering device for this session.
-    window: ComBox<IPlatformWindowAbi>,
     /// Identifies the exact destination of recorded views.
     surface: ComArc<IRenderSurfaceAbi>,
 }
 impl Target {
     /// Select the framebuffer once for this session.
-    fn new(mut window: ComBox<IPlatformWindowAbi>) -> Result<Self, NcStatus> {
+    fn new(window: &mut IPlatformWindowWrapper) -> Result<Self, NcStatus> {
         let mut device = window.device().into_result()?;
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        Ok(Self { window, surface })
+        Ok(Self { surface })
     }
 
     /// Validate the camera before maintenance, recording or upload.
-    fn render(&mut self, graphics: &mut Graphics, camera: &Camera, seconds: f32, lighting: &Lighting, invocation: u64) -> Result<(), RenderError> {
+    fn render(
+        &self,
+        window: &mut IPlatformWindowWrapper,
+        graphics: &mut Graphics,
+        camera: &Camera,
+        seconds: f32,
+        lighting: &Lighting,
+        invocation: u64,
+    ) -> Result<(), RenderError> {
         let camera = camera.frame()?;
-        self.submit(camera.drawable_size(), invocation, |encoder, view| {
+        self.submit(window, camera.drawable_size(), invocation, |encoder, view| {
             graphics.record(encoder, &camera, seconds, lighting, view)
         })
     }
 
     /// Owns the complete recording/sealing boundary for either a scene or a sky-only probe.
     fn submit(
-        &mut self,
+        &self,
+        window: &mut IPlatformWindowWrapper,
         size: Size,
         invocation: u64,
         record: impl FnOnce(ComMut<'_, IRenderEncoderAbi>, ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus>,
     ) -> Result<(), RenderError> {
-        let mut device = self.window.device().into_result()?;
+        let mut device = window.device().into_result()?;
         device.maintain()?;
         let mut frame = device.begin_frame().into_result()?;
-        let mut encoder = self.window.encoder().into_result()?;
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-        };
-        let mut view = encoder
-            .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
-            .into_result()?;
-        encoder.clear_depth(view.as_com_mut(), 1.0).into_result()?;
-        record(encoder.as_com_mut(), view.as_com_mut())?;
-        encoder.end_view(view.as_com_mut()).into_result()?;
-        let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
-            block: encoder.take_block(frame.as_com_mut()).into_result()?,
+        let recording = (|| -> Result<_, NcStatus> {
+            let mut encoder = window.encoder().into_result()?;
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            };
+            let mut view = encoder
+                .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
+                .into_result()?;
+            encoder.clear_depth(view.as_com_mut(), 1.0).into_result()?;
+            record(encoder.as_com_mut(), view.as_com_mut())?;
+            encoder.end_view(view.as_com_mut()).into_result()?;
+            let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
+                block: encoder.take_block(frame.as_com_mut()).into_result()?,
+            })?;
+            encoder.end_frame(frame.as_com_mut()).into_result()?;
+            Ok(stream)
+        })();
+        let stream = recording.inspect_err(|_| {
+            if let Ok(mut device) = window.device().into_result() {
+                let _ = device.abort_frame(frame.as_com_mut());
+            }
         })?;
-        encoder.end_frame(frame.as_com_mut()).into_result()?;
-        self.window.device().into_result()?.render_window(
+        window.device().into_result()?.render_window(
             RenderInfo {
                 size,
                 clear: 0xff202631,
@@ -646,102 +626,148 @@ fn present(
     options: ViewerOptions,
 ) -> scene::Result<u64> {
     let materials = prepare_materials(&scene)?;
-    let (mut lighting, atlas_size, pixels) = Lighting::prepare(
+    let (lighting, atlas_size, pixels) = Lighting::prepare(
         Environment::load(environment)?,
         options.exposure,
         1.0,
         if options.skybox { Background::Environment } else { Background::Hidden },
     );
 
-    // Keep the scene alive through layout consumption. Only the independent pose,
-    // GPU owners, material factors and bounds are needed for the render loop.
-    let (mut target, mut graphics) = (|| -> Result<_, RenderError> {
-        let window = platform.create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)?;
-        let mut target = Target::new(window)?;
-        let graphics = Graphics::new(target.window.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.surface)?;
-        Ok((target, graphics))
-    })()
+    let window = platform
+        .create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)
+        .map_err(|error| error.to_string())?;
+    let mut runner = SingleWindow::new(window, |window| {
+        let target = Target::new(window)?;
+        let graphics = Graphics::new(window.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.surface)?;
+        let (center, radius) = scene.bounds();
+        let camera = Camera::new(center, radius, window.device().into_result()?.synchronize_size().into_result()?);
+        Ok(Presentation {
+            target,
+            graphics,
+            camera,
+            lighting,
+            input: WindowInput::new()?,
+            rendered: 0,
+            seconds: 0.,
+            paused: false,
+        })
+    })
     .map_err(|error| error.to_string())?;
-    let (center, radius) = scene.bounds();
+    // The independent pose and GPU owners no longer borrow the decoded scene.
     drop(scene);
-
-    let result = (|| -> Result<u64, RenderError> {
-        let mut camera = Camera::new(center, radius, target.window.device().into_result()?.synchronize_size().into_result()?);
-        let slot = Rc::new(Cell::new(None));
-        let sink: ComArc<IInputSinkAbi> = ComArc::try_new(InputSink { event: slot.clone() })?;
-        let mut previous = Instant::now();
-        let mut seconds = 0.;
-        let mut paused = false;
-        let mut rendered = 0;
-        'frames: loop {
-            let tick = Instant::now();
-            if !paused {
-                seconds += tick.duration_since(previous).as_secs_f32();
-            }
-            previous = tick;
-            camera.resize(target.window.device().into_result()?.synchronize_size().into_result()?);
-            loop {
-                let (status, event) = finish_poll(&slot, target.window.poll(sink.as_com_ref()))?;
-                if let Some(event) = event {
-                    if let UiInput::Key(key) = &event
-                        && matches!(key.action, KeyAction::Pressed { repeat: false })
-                    {
-                        match key.key {
-                            KeyCode::Escape => break 'frames,
-                            KeyCode::Space => paused = !paused,
-                            KeyCode::Character(scalar) if scalar == u32::from('b') || scalar == u32::from('B') => {
-                                lighting.background = match lighting.background {
-                                    Background::Hidden => Background::Environment,
-                                    Background::Environment => Background::Hidden,
-                                }
-                            }
-                            KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => {
-                                // Polling may have changed the drawable since the start of the frame.
-                                camera.resize(target.window.device().into_result()?.synchronize_size().into_result()?);
-                                camera.reset();
-                            }
-                            _ => {}
-                        }
-                    }
-                    camera.input(event);
-                }
-                if status == PollStatus::Close {
-                    break 'frames;
-                }
-                if status == PollStatus::Idle {
-                    break;
-                }
-            }
-            let size = target.window.device().into_result()?.synchronize_size().into_result()?;
-            camera.resize(size);
-            if size.width > 0 && size.height > 0 {
-                match target.render(
-                    &mut graphics,
-                    &camera,
-                    match options.playback {
-                        Playback::Live => seconds,
-                        Playback::Fixed(time) => time,
-                    },
-                    &lighting,
-                    rendered + 1,
-                ) {
-                    Ok(()) => {
-                        rendered += 1;
-                        if options.frames != 0 && rendered >= options.frames {
-                            break;
-                        }
-                        if options.no_frame_cap {
-                            continue;
-                        }
-                    }
-                    Err(error) if error.status == RENDER_E_WINDOW_RETRY => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            // Always back off on suspension or retry, even during an uncapped run.
-            std::thread::sleep(Duration::from_millis(8));
+    let mut previous = Instant::now();
+    loop {
+        let now = Instant::now();
+        let elapsed = now.duration_since(previous).as_secs_f32();
+        previous = now;
+        match runner
+            .tick(|app, window| app.update(window, elapsed, &options))
+            .map_err(|error| error.to_string())?
+        {
+            Step::Closed(count) => return Ok(count),
+            Step::Running(()) | Step::Cancelled => {}
+            Step::Draining => std::thread::yield_now(),
         }
-        Ok(rendered)
-    })();
-    result.map_err(|error| error.to_string())
+    }
+}
+
+/// One viewer session keeps its resources inside the plugin and lends the
+/// host only a final count. No Rust lifecycle callback crosses the ABI.
+struct Presentation {
+    /// The current run's registered output.
+    target: Target,
+    /// Immutable and per-frame scene resources.
+    graphics: Graphics,
+    /// Pointer gestures and drawable geometry.
+    camera: Camera,
+    /// Shared material lighting and optional sky.
+    lighting: Lighting,
+    /// One validated event per poll.
+    input: WindowInput,
+    /// Successful presentations only.
+    rendered: u64,
+    /// Elapsed unpaused playback time.
+    seconds: f32,
+    /// The Space key freezes animation independently of rendering.
+    paused: bool,
+}
+
+impl WindowApp for Presentation {
+    type Output = u64;
+
+    fn on_close_requested(&mut self) -> CloseDecision {
+        CloseDecision::Accept
+    }
+
+    fn shutdown(&mut self) -> Result<u64, RenderError> {
+        Ok(self.rendered)
+    }
+}
+
+impl Presentation {
+    /// Consume ordered input before painting. Resize can arrive during a poll.
+    fn update(&mut self, window: &mut IPlatformWindowWrapper, elapsed: f32, options: &ViewerOptions) -> Result<Update<()>, RenderError> {
+        if !self.paused {
+            self.seconds += elapsed;
+        }
+        self.camera.resize(window.device().into_result()?.synchronize_size().into_result()?);
+        loop {
+            let (status, event) = self.input.poll(window)?;
+            if let Some(event) = event {
+                if let UiInput::Key(key) = &event
+                    && matches!(key.action, KeyAction::Pressed { repeat: false })
+                {
+                    match key.key {
+                        KeyCode::Escape => return Ok(Update::RequestClose),
+                        KeyCode::Space => self.paused = !self.paused,
+                        KeyCode::Character(scalar) if scalar == u32::from('b') || scalar == u32::from('B') => {
+                            self.lighting.background = match self.lighting.background {
+                                Background::Hidden => Background::Environment,
+                                Background::Environment => Background::Hidden,
+                            }
+                        }
+                        KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => {
+                            self.camera.resize(window.device().into_result()?.synchronize_size().into_result()?);
+                            self.camera.reset();
+                        }
+                        _ => {}
+                    }
+                }
+                self.camera.input(event);
+            }
+            if status == PollStatus::Close {
+                return Ok(Update::RequestClose);
+            }
+            if status == PollStatus::Idle {
+                break;
+            }
+        }
+        let size = window.device().into_result()?.synchronize_size().into_result()?;
+        self.camera.resize(size);
+        if size.width > 0 && size.height > 0 {
+            let time = match options.playback {
+                Playback::Live => self.seconds,
+                Playback::Fixed(time) => time,
+            };
+            match self
+                .target
+                .render(window, &mut self.graphics, &self.camera, time, &self.lighting, self.rendered + 1)
+            {
+                Ok(()) => {
+                    self.rendered += 1;
+                    if options.frames != 0 && self.rendered >= options.frames {
+                        return Ok(Update::Complete);
+                    }
+                    if options.no_frame_cap {
+                        return Ok(Update::Continue(()));
+                    }
+                }
+                Err(error) if error.status == RENDER_E_WINDOW_RETRY => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // Always back off on suspension or retry, even during an uncapped run.
+        std::thread::sleep(Duration::from_millis(8));
+        Ok(Update::Continue(()))
+    }
 }

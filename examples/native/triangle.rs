@@ -2,6 +2,7 @@
 use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_examples::sdk::render::abi::*;
 use neocogi_platform_examples::sdk::render::platform::*;
+use neocogi_platform_examples::sdk::render::app::{Application, CloseDecision, SingleWindow, Step, Update, WindowInput};
 
 /// Initial OS window request; actual drawable pixels may differ through scaling or later resize.
 pub const INITIAL_SIZE: Size = Size { width: 320, height: 240 };
@@ -23,16 +24,6 @@ impl IRenderStream for Stream {
     }
 }
 
-#[com_object(persist = false, interfaces(IInputSink))]
-/// Triangle has no interactive controls. Validate each transition before discarding it.
-struct Input {}
-impl IInputSink for Input {
-    /// Consume one borrowed event without retaining text or reentering the window.
-    fn input(&self, event: UiInput, text: NcCopyFromBufferOffset<'_, u8>) -> ComResult<(), NcStatus> {
-        event.validate(text).into()
-    }
-}
-
 /// Keep rendering responsive even if a producer never becomes idle.
 const POLL_BUDGET: usize = 256;
 
@@ -48,29 +39,75 @@ pub fn run(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<(), Render
 /// Query physical pixels before each recording, using that one value for both view bounds and submission.
 /// Zero dimensions suspend the loop without counting a frame. Negative dimensions are invalid.
 /// Close ends the run successfully with the number of accepted submissions.
-pub fn render_frames(mut window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<u32, RenderError> {
-    use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
-    let mut device = window.device().into_result()?;
-    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-    let source = Bytes::source(neocogi_platform_examples::shaders::TRIANGLE.as_bytes().to_vec());
-    let vertex = device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
-    let fragment = device.create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
-    let description = PipelineDesc::default().source()?;
-    let pipeline = device
-        .create_pipeline(surface.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
-        .into_result()?;
-    let input: ComArc<IInputSinkAbi> = ComArc::try_new(Input {})?;
-    let mut rendered = 0;
-    while rendered < frames {
-        // Resume draining in order after each submission, suspension or retry.
-        // An over-limit transition was consumed and costs one poll too.
+pub fn render_frames(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<u32, RenderError> {
+    let mut runner = SingleWindow::new(window, Triangle::new)?;
+    loop {
+        match runner.tick(|app, window| app.update(window, frames))? {
+            Step::Closed(count) => return Ok(count),
+            Step::Running(()) | Step::Cancelled => {}
+            Step::Draining => std::thread::yield_now(),
+        }
+    }
+}
+
+/// Application resources are released before the runner's window.
+struct Triangle {
+    /// Validated events have no effect on this example.
+    input: WindowInput,
+    /// Destination and pipeline belong to this run.
+    surface: ComArc<IRenderSurfaceAbi>,
+    /// Shared between all recordings.
+    pipeline: ComBox<IGpuPipelineAbi>,
+    /// Only accepted frames count toward completion.
+    rendered: u32,
+}
+
+impl Application for Triangle {
+    type Output = u32;
+
+    fn on_close_requested(&mut self) -> CloseDecision {
+        CloseDecision::Accept
+    }
+
+    fn shutdown(&mut self) -> Result<u32, RenderError> {
+        Ok(self.rendered)
+    }
+}
+
+impl Triangle {
+    /// Create all fixed resources using the same device as subsequent updates.
+    fn new(window: &mut IPlatformWindowWrapper) -> Result<Self, RenderError> {
+        use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
+        let mut device = window.device().into_result()?;
+        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+        let source = Bytes::source(neocogi_platform_examples::shaders::TRIANGLE.as_bytes().to_vec());
+        let vertex = device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
+        let fragment = device.create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
+        let description = PipelineDesc::default().source()?;
+        let pipeline = device
+            .create_pipeline(surface.as_com_ref(), description.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
+            .into_result()?;
+
+        Ok(Self {
+            input: WindowInput::new()?,
+            surface,
+            pipeline,
+            rendered: 0,
+        })
+    }
+
+    /// Stop polling as soon as a close is delivered, before querying size.
+    fn update(&mut self, window: &mut IPlatformWindowWrapper, frames: u32) -> Result<Update<()>, RenderError> {
+        if self.rendered == frames {
+            return Ok(Update::Complete);
+        }
         for _ in 0..POLL_BUDGET {
-            match window.poll(input.as_com_ref()).into_result() {
-                Ok(PollStatus::Close) => return Ok(rendered),
-                Ok(PollStatus::Idle) => break,
-                Ok(PollStatus::Event) | Err(PLATFORM_E_INPUT_LIMIT) => {}
-                Ok(_) => return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into()),
-                Err(status) => return Err(status.into()),
+            let (status, _) = self.input.poll(window)?;
+            if status == PollStatus::Close {
+                return Ok(Update::RequestClose);
+            }
+            if status == PollStatus::Idle {
+                break;
             }
         }
         let mut device = window.device().into_result()?;
@@ -81,39 +118,45 @@ pub fn render_frames(mut window: ComBox<IPlatformWindowAbi>, frames: u32) -> Res
         if size.width == 0 || size.height == 0 {
             // Suspension submits no native frame and receives no presentation pacing.
             std::thread::sleep(std::time::Duration::from_millis(16));
-            continue;
+            return Ok(Update::Continue(()));
         }
         let mut frame = device.begin_frame().into_result()?;
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-        };
-        let mut view = device
-            .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
-            .into_result()?;
-        device.clear_depth(view.as_com_mut(), 1.0).into_result()?;
-        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
-        device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
-        device.end_view(view.as_com_mut()).into_result()?;
-        let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
-            block: device.take_block(frame.as_com_mut()).into_result()?,
+        let recording = (|| -> Result<_, NcStatus> {
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            };
+            let mut view = device
+                .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
+                .into_result()?;
+            device.clear_depth(view.as_com_mut(), 1.0).into_result()?;
+            device.bind_pipeline(view.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
+            device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
+            device.end_view(view.as_com_mut()).into_result()?;
+            let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
+                block: device.take_block(frame.as_com_mut()).into_result()?,
+            })?;
+            device.end_frame(frame.as_com_mut()).into_result()?;
+            Ok(stream)
+        })();
+        let stream = recording.inspect_err(|_| {
+            let _ = device.abort_frame(frame.as_com_mut());
         })?;
-        device.end_frame(frame.as_com_mut()).into_result()?;
         match device.render_window(
             RenderInfo {
                 size,
                 clear: 0xff181818,
-                invocation: u64::from(rendered) + 1,
+                invocation: u64::from(self.rendered) + 1,
                 block_count: 1,
             },
             stream.as_com_ref(),
         ) {
-            Ok(()) => rendered += 1,
+            Ok(()) => self.rendered += 1,
             Err(error) if error.status == RENDER_E_WINDOW_RETRY => std::thread::sleep(std::time::Duration::from_millis(16)),
             Err(error) => return Err(error),
         }
+        Ok(if self.rendered == frames { Update::Complete } else { Update::Continue(()) })
     }
-    Ok(rendered)
 }

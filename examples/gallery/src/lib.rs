@@ -3,7 +3,8 @@
 #![deny(missing_docs)]
 use neocogi_com_sdk::{com_object, ComBox, ComArc, ComRef, ComOption, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_INVALID_ARG};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
-use std::{cell::Cell, rc::Rc, collections::VecDeque};
+use neocogi_platform_contracts::render::app::{Application, CloseDecision, Update, WindowInput};
+use std::{collections::VecDeque, task::Poll};
 
 mod controls;
 mod gpu;
@@ -12,7 +13,7 @@ mod scenes;
 mod work;
 #[cfg(feature = "test-support")]
 pub use work::Probe;
-use work::{GalleryWork, Attempt, Purpose};
+use work::{GalleryWork, Attempt, Purpose, Delivery};
 /// Unsubmitted operations live only for one frame attempt.
 type Batch = ComBox<IRenderBatchAbi>;
 
@@ -38,22 +39,25 @@ type Work = ComBox<IGpuSubmissionAbi>;
 
 /// The host should yield between attempts when rendering is suspended.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Step {
+pub enum Frame {
     /// A new frame was accepted.
     Presented,
     /// Window minimized, in-flight limit reached or swapchain recovering.
     Idle,
-    /// Close or Escape from the input queue.
-    Closed,
-}
-impl Step {
-    /// Whether an animation host should release the application.
-    pub fn closed(&self) -> bool {
-        *self == Self::Closed
-    }
 }
 
-/// Shared application. Drops commands and scene handles before its window.
+/// Detached terminal results. No scene or window authority escapes.
+#[derive(Debug)]
+pub struct Summary {
+    /// Last selected scene.
+    pub scene: Scene,
+    /// Last display or completion diagnostic.
+    pub detail: String,
+    /// Optional final native screenshot in top-left RGBA order.
+    pub image: Option<(Size, Vec<u8>)>,
+}
+
+/// Shared application. The standalone runner owns its window.
 pub struct Gallery {
     /// Own every receipt through completion, even across navigation.
     work: GalleryWork,
@@ -65,10 +69,12 @@ pub struct Gallery {
     surface: Surface,
     /// Current user choices.
     controls: Controls,
-    /// Platform callback and single-value mailbox.
-    sink: ComArc<IInputSinkAbi>,
-    /// Receives one value per synchronous poll.
-    event: Rc<Cell<Option<UiInput>>>,
+    /// Validate and consume a single event at a time.
+    input: WindowInput,
+    /// Reuse the bounded event prefix until we know the post-poll layout.
+    events: Vec<UiInput>,
+    /// Application-local policy, called only after the update releases the window.
+    close: Box<dyn FnMut() -> CloseDecision>,
     /// Actual backend determined during host assembly.
     backend: &'static str,
     /// Immutable device capabilities for scene selection.
@@ -78,23 +84,19 @@ pub struct Gallery {
     /// Test-only request consumed after recording, before the window submission.
     #[cfg(feature = "test-support")]
     stale_window: bool,
-    /// The window and device created by this exact platform.
-    window: ComBox<IPlatformWindowAbi>,
 }
 impl Gallery {
     /// Initial request. Every subsequent frame uses the actual drawable extent.
     pub const SIZE: Size = Size { width: 1280, height: 800 };
 
     /// Open the controls once. Individual demonstrations allocate on selection.
-    pub fn new(mut window: ComBox<IPlatformWindowAbi>, backend: &'static str, scene: Scene) -> Result<Self> {
+    pub fn new(window: &mut Window, backend: &'static str, scene: Scene, close: impl FnMut() -> CloseDecision + 'static) -> Result<Self> {
         let mut device = window.device().into_result()?;
         let caps = device.capabilities().into_result()?;
         if caps.feature(GpuFeature::RenderBatch).into_result()? == GpuSupport::Unsupported {
             return Err(RenderError::new(RENDER_E_UNSUPPORTED, "Gallery requires ordered render batches"));
         }
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        let event = Rc::new(Cell::new(None));
-        let sink = ComArc::try_new(controls::Input { event: event.clone() })?;
         let overlay = overlay::Overlay::new(&mut window.encoder().into_result()?, &surface)?;
         Ok(Self {
             work: GalleryWork::default(),
@@ -102,14 +104,14 @@ impl Gallery {
             overlay,
             surface,
             controls: Controls::new(scene),
-            sink,
-            event,
+            input: WindowInput::new()?,
+            events: Vec::new(),
+            close: Box::new(close),
             backend,
             caps,
             invocation: 0,
             #[cfg(feature = "test-support")]
             stale_window: false,
-            window,
         })
     }
     /// Keyboard, pointer and deterministic native tour selection share this path.
@@ -139,10 +141,10 @@ impl Gallery {
         self.active.as_ref().map_or("", |(_, s)| s.detail())
     }
 
-    /// Drain every accepted native operation, including setup-only attempts.
+    /// Observe intermediate tour and capture results while future frames are still allowed.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn finish(&mut self) -> Result<Option<(Size, Vec<u8>)>> {
-        self.work.finish(&mut self.window, &mut self.active)
+    pub fn finish(&mut self, window: &mut Window) -> Result<Option<(Size, Vec<u8>)>> {
+        self.work.finish(window, &mut self.active)
     }
 
     /// Configure a deterministic observation fault around real GPU work.
@@ -166,68 +168,44 @@ impl Gallery {
     /// Force a stale final extent after recording the offscreen prefix.
     /// False means a previous operation must complete before attempting this frame.
     #[cfg(feature = "test-support")]
-    pub fn tick_stale_window(&mut self, seconds: f32) -> Result<bool> {
+    pub fn tick_stale_window(&mut self, window: &mut Window, seconds: f32) -> Result<bool> {
         self.stale_window = true;
         let time = self.controls.time;
-        let step = self.tick(seconds, false);
+        let step = self.update(window, seconds, false);
         let submitted = !std::mem::take(&mut self.stale_window);
-        assert_eq!(step?, Step::Idle);
+        assert_eq!(step?, Update::Continue(Frame::Idle));
         assert_eq!(self.controls.time, time);
         Ok(submitted)
     }
 
-    /// Accept a bounded input batch, animate and submit at most one frame.
-    /// A requested native capture is drained by finish before rendering again.
-    pub fn tick(&mut self, seconds: f32, capture: bool) -> Result<Step> {
+    /// Process ordered input even while suspended or GPU-busy. A veto
+    /// resumes at the next event. A close never advances the scene clock.
+    pub fn update(&mut self, device: &mut Window, seconds: f32, capture: bool) -> Result<Update<Frame>> {
         if !seconds.is_finite() || seconds < 0. || (cfg!(target_arch = "wasm32") && capture) {
             return Err(NC_E_INVALID_ARG.into());
         }
-        self.work.progress(&mut self.window, &mut self.active)?;
-        if self.controls.closed {
-            return Ok(self.close_step());
-        }
-        match self.try_tick(seconds, capture) {
-            Ok(step) => Ok(step),
-            Err(error) => {
-                let first = self.work.fail(error);
-                // A native host can drain immediately. In the browser keep
-                // scheduling ticks until the accepted prefix has retired.
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let _ = self.work.finish(&mut self.window, &mut self.active);
-                    Err(first)
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    if self.work.empty() { Err(first) } else { Ok(Step::Idle) }
-                }
-            }
-        }
-    }
-    /// Yield on close until the final reports have been consumed.
-    fn close_step(&mut self) -> Step {
-        self.controls.closed = true;
-        if self.work.empty() { Step::Closed } else { Step::Idle }
-    }
-    /// Poll even if the in-flight limit prevents recording this tick.
-    fn try_tick(&mut self, seconds: f32, capture: bool) -> Result<Step> {
-        // Native input polling also pumps resize events. Defer hit testing
-        // until the drawable reflects the whole bounded batch.
-        let mut events = Vec::new();
+        // Polling may pump resize events. Apply the buffered prefix with
+        // the post-poll layout before requesting a decision.
+        self.events.clear();
+        let mut close = false;
         for _ in 0..256 {
-            match self.window.poll(self.sink.as_com_ref()).into_result() {
-                Ok(PollStatus::Idle) => break,
-                Ok(PollStatus::Close) => return Ok(self.close_step()),
-                Ok(PollStatus::Event) | Err(PLATFORM_E_INPUT_LIMIT) => {
-                    if let Some(event) = self.event.take() {
-                        events.push(event);
-                    }
-                }
-                Ok(_) => return Err(NC_E_INVALID_ARG.into()),
-                Err(e) => return Err(e.into()),
+            let (status, event) = self.input.poll(device)?;
+            if let Some(event) = event {
+                close = controls::requests_close(event);
+                self.events.try_reserve(1).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
+                self.events.push(event);
+            }
+            if status == PollStatus::Close || close {
+                close = true;
+                break;
+            }
+            if status == PollStatus::Idle {
+                break;
             }
         }
-        let device = &mut *self.window;
+        if close && self.events.is_empty() {
+            return Ok(Update::RequestClose);
+        }
         let size = device.device().into_result()?.synchronize_size().into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(NC_E_INVALID_ARG.into());
@@ -236,30 +214,36 @@ impl Gallery {
             width: size.width.max(1),
             height: size.height.max(1),
         });
-        for event in events {
+        for event in self.events.drain(..) {
             self.controls.handle(event, layout);
             if self.active.as_ref().is_some_and(|(g, _)| *g != self.controls.generation) {
                 self.active = None;
             }
-            if self.controls.closed {
-                return Ok(self.close_step());
-            }
         }
+        if close {
+            return Ok(Update::RequestClose);
+        }
+        self.work.progress(device, &mut self.active)?;
+        self.render(device, size, layout, seconds, capture).map(Update::Continue)
+    }
+
+    /// Submit at most one visible frame, tracking setup and readback separately.
+    fn render(&mut self, device: &mut Window, size: Size, layout: Layout, seconds: f32, capture: bool) -> Result<Frame> {
         let generation = self.controls.generation;
         if size.width < 2 || size.height < 2 || self.work.blocked(generation, self.controls.scene == Scene::Picking) {
-            return Ok(Step::Idle);
+            return Ok(Frame::Idle);
         }
         let attempt = self.work.reserve(generation)?;
         let previous_time = self.controls.time;
 
-        let result = (|| -> Result<Step> {
+        let result = (|| -> Result<Frame> {
             if self.active.is_none() {
                 let exhibit = Exhibit::new(device, &self.surface, &self.caps, self.controls.scene, attempt)?;
                 self.active = Some((generation, exhibit));
             }
             let (_, scene) = self.active.as_mut().ok_or(RENDER_E_STATE)?;
             if !scene.ready_to_prepare(device, &mut self.controls, attempt)? {
-                return Ok(Step::Idle);
+                return Ok(Frame::Idle);
             }
             if !self.controls.paused {
                 self.controls.time += seconds.min(0.1);
@@ -302,7 +286,7 @@ impl Gallery {
             )?;
 
             scene.window_accepted(device)?;
-            Ok(Step::Presented)
+            Ok(Frame::Presented)
         })();
         // An unfinished constructor that already issued setup must never be
         // replayed. A completed one stays resident after a rejected frame.
@@ -315,9 +299,29 @@ impl Gallery {
                 if error.status == RENDER_E_BUSY {
                     device.device().into_result()?.maintain()?;
                 }
-                Ok(Step::Idle)
+                Ok(Frame::Idle)
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+impl Application for Gallery {
+    type Output = Summary;
+
+    fn on_close_requested(&mut self) -> CloseDecision {
+        (self.close)()
+    }
+
+    fn drain(&mut self, window: &mut Window) -> Result<Poll<()>> {
+        self.work.retire(window, &mut self.active)
+    }
+
+    fn shutdown(&mut self) -> Result<Summary> {
+        Ok(Summary {
+            scene: self.scene(),
+            detail: self.detail().to_owned(),
+            image: self.work.take_capture(),
+        })
     }
 }

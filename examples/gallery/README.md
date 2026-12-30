@@ -20,7 +20,7 @@ The dynamic launch checks the installed provider's descriptor. The executable ca
 
 ## Controls and techniques
 
-Click a row, use **1–8**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** closes the gallery.
+Click a row, use **1–8**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** requests close once per press.
 
 | Key and launch name | Try this | Rendering techniques |
 |---|---|---|
@@ -41,9 +41,11 @@ Ring Light takes inspiration from NVIDIA's [Shiny Sprites Using Quads](https://d
 
 ### Ownership and timing
 
+The [standalone runner](../../docs/architecture/COMPONENTS.md#standalone-application-lifetime) owns one window for the whole tour. Gallery processes input through the close request in order. A veto keeps the active canvas and queued input. Acceptance stops polling and recording. The last native capture and any pending query are still read. Star Trails validates the primitive count and feedback shape without creating replay geometry during teardown. Intermediate waits still prepare the next frame.
+
 The window owns one device. Each frame uses one ordered render batch with a final window pass and optional capture. Garden samples its earlier depth pass. Ring Light samples one color pass from both shader stages. Print draws to multisampled paper, resolves, crops and displays the resulting plane. Each binding names the operation index returned by the batch, its attachment and its point. If the drawable changes before issue, the whole batch is rejected and the animation clock rolls back.
 
-[GalleryWork](src/work.rs) keeps up to two attempts and three reports per attempt. Print registers its two startup transfers individually before any subsequent work can fail. After a resize the scene reuses that setup. Every accepted submission remains in the queue through terminal observation, including a failed submission or one from a previous scene. The host polls in order, keeps the first failure and delivers successful results only to the matching scene generation. A native capture prevents another draw until `finish` consumes the image. Browser ticks yield while work is pending.
+[GalleryWork](src/work.rs) keeps up to two attempts and three reports per attempt. Print registers its two startup transfers individually before any subsequent work can fail. After a resize the scene reuses that setup. Every accepted submission remains in the queue through terminal observation, including a failed submission or one from a previous scene. The host polls in order, keeps the first failure and delivers successful results only to the matching scene generation. A native capture prevents another draw until an intermediate `finish` or terminal drain consumes the image. Browser ticks yield while work is pending.
 
 Picking stores color and integer IDs together and samples them in the same batch. It exports the ID texture only after registering a successful presentation. A rejected window leaves the last accepted IDs selectable. One outstanding attempt per Picking generation keeps a click tied to that version. A click before the first accepted frame waits for it. While a one-pixel read is pending, the latest new click is queued and input polling continues.
 
@@ -72,3 +74,11 @@ wasm-bindgen --target web --out-dir target/gallery-web/pkg target/wasm32-unknown
 ```
 
 Serve `target/gallery-web` as static files with the correct WebAssembly MIME type. Add `?scene=glitter` to the page URL to open Ring Light. WebGL progress requires returning control to the browser between frames. The native blocking capture loop is excluded from the Wasm build.
+
+The [page](web/index.html) can request the same exit as Escape by dispatching
+`window.dispatchEvent(new Event("neocogi-gallery-request-close"))`. A listener
+for `neocogi-gallery-close` can call `preventDefault()` synchronously, display a
+save dialog and request close again when ready. Never call into the Wasm
+wrapper from that listener. The host schedules completion ticks, then clears
+its reference and frees the wrapper once outside the callback. Browser tab
+closure, navigation and page termination provide no guaranteed final tick or veto.

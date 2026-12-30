@@ -101,9 +101,9 @@ impl Trails {
             label: label.into(),
         })
     }
-    /// Reuse captured output directly, without copying it through the client.
-    /// A partial primitive count or incorrect stride is a real failure.
-    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32) -> Result<()> {
+    /// Always validate the captured shape. Only an active run can register
+    /// the buffer and prepare replay geometry for a subsequent draw.
+    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
         let Some(capture) = &mut self.capture else {
             return Ok(());
         };
@@ -117,6 +117,10 @@ impl Trails {
         let info = completion.feedback_info(work.as_com_ref(), index(0), 0).into_result()?;
         if primitives != u64::from(RECORDS / 3) || info.stride != 32 || info.element_count != RECORDS {
             return Err(RenderError::new(RENDER_E_STATE, "Unexpected particle feedback result"));
+        }
+        if delivery == Delivery::Terminal {
+            self.label = format!("{primitives} TRIANGLES CAPTURED");
+            return Ok(());
         }
         let buffer = completion.feedback_buffer(work.as_com_ref(), index(0), 0).into_result()?;
         capture.echo = Some(gpu::geometry(

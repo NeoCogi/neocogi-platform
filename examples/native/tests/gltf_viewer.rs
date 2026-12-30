@@ -24,6 +24,7 @@ mod shaders;
 mod snapshot;
 #[path = "support/triangle_asset.rs"]
 mod triangle_asset;
+use std::{cell::Cell, rc::Rc};
 include!("../../viewer/implementation/src/presentation.rs");
 #[path = "support/session.rs"]
 mod session;

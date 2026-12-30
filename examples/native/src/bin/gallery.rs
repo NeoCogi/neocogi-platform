@@ -3,7 +3,8 @@
 mod native {
     use neocogi_com_sdk::{NC_E_INVALID_ARG, NcCopyFromBufferOffset};
     use neocogi_platform_examples::{Application, Assembly, Backend, parse_backend, sdk::render::abi::RenderError};
-    use neocogi_render_gallery::{Gallery, Scene, Step};
+    use neocogi_platform_examples::sdk::render::app::{CloseDecision, SingleWindow, Step, Update};
+    use neocogi_render_gallery::{Frame, Gallery, Scene};
     use std::{
         io::{self, Write},
         path::{PathBuf, Path},
@@ -57,42 +58,64 @@ mod native {
         let window = platform.create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi rendering gallery"), Gallery::SIZE)?;
         let single = [scene.unwrap_or(Scene::Orbit)];
         let scenes = if tour { &Scene::ALL[..] } else { &single };
-        let mut app = Gallery::new(window, backend.name(), scenes[0])?;
-        for &scene in scenes {
-            app.select(scene);
-            app.set_alternate(alternate);
-            let mut previous = Instant::now();
-            let mut count = 0u64;
-            loop {
+        let mut runner = SingleWindow::new(window, |window| Gallery::new(window, backend.name(), scenes[0], || CloseDecision::Accept))?;
+        let mut index = 0;
+        let mut select = true;
+        let mut previous = Instant::now();
+        let mut count = 0u64;
+        loop {
+            let step = runner.tick(|app, window| {
+                if select {
+                    app.select(scenes[index]);
+                    app.set_alternate(alternate);
+                    select = false;
+                    count = 0;
+                    previous = Instant::now();
+                }
                 let now = Instant::now();
                 let seconds = if frames.is_some() { 1. / 60. } else { (now - previous).as_secs_f32() };
                 let last = frames.is_some_and(|n| count + 1 == u64::from(n));
-                match app.tick(seconds, last && output.is_some())? {
-                    Step::Closed => return Ok(()),
-                    Step::Idle => std::thread::sleep(Duration::from_millis(2)),
-                    Step::Presented => {
-                        previous = now;
-                        count += 1;
-                        if tour && count == 1 && app.scene() == Scene::Picking {
-                            // Select the center of flower 15 for repeatable one-pixel readback.
-                            app.pick([2.5 / 6., 2.5 / 4.])?;
+                let step = app.update(window, seconds, last && output.is_some())?;
+                if !matches!(step, Update::Continue(Frame::Presented)) {
+                    return Ok(step);
+                }
+                previous = now;
+                count += 1;
+                if tour && count == 1 && app.scene() == Scene::Picking {
+                    // Select the center of flower 15 for repeatable one-pixel readback.
+                    app.pick([2.5 / 6., 2.5 / 4.])?;
+                }
+                if last && index + 1 == scenes.len() {
+                    // Final captures are copied by drain, without preparing replay.
+                    return Ok(Update::Complete);
+                }
+                if frames.is_some() {
+                    let image = app.finish(window)?;
+                    if last {
+                        println!("{} {} {}", backend.name(), app.scene().name(), app.detail());
+                        if let (Some(dir), Some((size, rgba))) = (&output, image) {
+                            save(dir, app.scene(), size.width, size.height, &rgba).map_err(|e| RenderError::new(NC_E_INVALID_ARG, e.to_string()))?;
                         }
-                        if frames.is_some() && !last {
-                            app.finish()?;
-                        }
-                        if last {
-                            break;
-                        }
+                        index += 1;
+                        select = true;
                     }
                 }
-            }
-            let image = app.finish()?;
-            println!("{} {} {}", backend.name(), app.scene().name(), app.detail());
-            if let (Some(dir), Some((size, rgba))) = (&output, image) {
-                save(dir, app.scene(), size.width, size.height, &rgba).map_err(|e| RenderError::new(NC_E_INVALID_ARG, e.to_string()))?;
+                Ok(step)
+            })?;
+            match step {
+                Step::Running(Frame::Presented) | Step::Cancelled => {}
+                Step::Running(Frame::Idle) | Step::Draining => std::thread::sleep(Duration::from_millis(2)),
+                Step::Closed(summary) => {
+                    if frames.is_some_and(|n| count == u64::from(n)) {
+                        println!("{} {} {}", backend.name(), summary.scene.name(), summary.detail);
+                        if let (Some(dir), Some((size, rgba))) = (&output, summary.image) {
+                            save(dir, summary.scene, size.width, size.height, &rgba).map_err(|e| RenderError::new(NC_E_INVALID_ARG, e.to_string()))?;
+                        }
+                    }
+                    return Ok(());
+                }
             }
         }
-        Ok(())
     }
 }
 /// Use the same provider assembly as the other native examples.

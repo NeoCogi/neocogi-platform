@@ -2,7 +2,9 @@
 //! Inspect the actual default framebuffer before the browser composites it.
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
 use neocogi_platform::render::platform::PlatformAbi;
-use neocogi_render_gallery::{Gallery, Scene, Step};
+use neocogi_render_gallery::{Frame, Gallery, Scene};
+use neocogi_platform::render::app::{CloseDecision, SingleWindow, Step, Update};
+use neocogi_platform::render::platform::IPlatformWindowWrapper;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -17,6 +19,16 @@ export function toggleGallery() {
     for (const kind of ['keydown', 'keyup']) {
         canvas().dispatchEvent(new KeyboardEvent(kind, {key:'Enter', code:'Enter', bubbles:true, cancelable:true}));
     }
+}
+export function closeGallery(first) {
+    const press = (key, code) => {
+        for (const kind of ["keydown", "keyup"]) {
+            canvas().dispatchEvent(new KeyboardEvent(kind, {key, code, bubbles:true, cancelable:true}));
+        }
+    };
+    if (first) press("1", "Digit1");
+    press("Escape", "Escape");
+    if (first) press("7", "Digit7");
 }
 export function nextGalleryTask() { return new Promise(resolve => setTimeout(resolve, 0)); }
 export function stagePixels() {
@@ -53,6 +65,8 @@ extern "C" {
     fn resize(width: u32, height: u32);
     #[wasm_bindgen(js_name = toggleGallery)]
     fn toggle();
+    #[wasm_bindgen(js_name = closeGallery)]
+    fn close_gallery(first: bool);
     #[wasm_bindgen(js_name = nextGalleryTask)]
     fn next_task() -> js_sys::Promise;
     #[wasm_bindgen(catch, js_name = stagePixels)]
@@ -63,29 +77,41 @@ fn error(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
 
+/// Inspect or configure the current scene only while the runner is live.
+fn command<T>(run: &mut SingleWindow<Gallery>, f: impl FnOnce(&mut Gallery, &mut IPlatformWindowWrapper) -> T) -> Result<T, JsValue> {
+    match run.tick(|app, window| Ok(Update::Continue(f(app, window)))).map_err(error)? {
+        Step::Running(value) => Ok(value),
+        _ => Err(error("Gallery closed before a test command")),
+    }
+}
+
 /// A fence or query can become available only after control returns to
 /// the browser. Keep the simulation clock frozen between comparisons.
-async fn frame(app: &mut Gallery, expect: &str) -> Result<Vec<u8>, JsValue> {
+async fn frame(run: &mut SingleWindow<Gallery>, expect: &str) -> Result<Vec<u8>, JsValue> {
     for _ in 0..120 {
         JsFuture::from(next_task()).await?;
-        match app.tick(0., false).map_err(|e| error(format!("{:?} {e}", app.scene())))? {
-            Step::Closed => return Err(error("Gallery closed early")),
-            Step::Idle => continue,
-            Step::Presented => {}
+        match run.tick(|app, window| app.update(window, 0., false)).map_err(error)? {
+            Step::Running(Frame::Idle) => continue,
+            Step::Running(Frame::Presented) => {}
+            _ => return Err(error("Gallery closed early")),
         }
-        if app.detail().contains("UNAVAILABLE") {
-            return Err(error(app.detail()));
+        let (scene, detail) = command(run, |app, _| (app.scene(), app.detail().to_owned()))?;
+        if detail.contains("UNAVAILABLE") {
+            return Err(error(detail));
         }
-        if app.detail().contains(expect) {
+        if detail.contains(expect) {
             let image = pixels()?;
             let (rgba, tail) = image.as_chunks::<4>();
             if !tail.is_empty() || rgba.len() < 100 || rgba.iter().all(|c| c == &rgba[0]) {
-                return Err(error(format!("Empty gallery stage in {:?}", app.scene())));
+                return Err(error(format!("Empty gallery stage in {scene:?}")));
             }
             return Ok(image);
         }
     }
-    Err(error(format!("Timed out in {:?} waiting for {expect}, got {}", app.scene(), app.detail())))
+    let message = command(run, |app, _| {
+        format!("Timed out in {:?} waiting for {expect}, got {}", app.scene(), app.detail())
+    })?;
+    Err(error(message))
 }
 
 /// Navigate with outstanding work. Require actual picking and feedback
@@ -95,11 +121,21 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
     let window = platform
         .create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi gallery fixture"), Gallery::SIZE)
         .map_err(error)?;
-    let mut app = Gallery::new(window, "WEBGL 2", Scene::Orbit).map_err(error)?;
+    let mut first = true;
+    let mut app = SingleWindow::new(window, |window| {
+        Gallery::new(window, "WEBGL 2", Scene::Orbit, move || {
+            if std::mem::take(&mut first) {
+                CloseDecision::Cancel
+            } else {
+                CloseDecision::Accept
+            }
+        })
+    })
+    .map_err(error)?;
     assert!(mounted());
     resize(560, 370);
     for scene in Scene::ALL {
-        app.select(scene);
+        command(&mut app, |app, _| app.select(scene))?;
         let expected = if scene == Scene::Trails { "4704 TRIANGLES" } else { "" };
         let mut observed = frame(&mut app, expected).await?;
         if scene == Scene::Picking {
@@ -108,15 +144,15 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
             let mut rejected = false;
             for _ in 0..120 {
                 JsFuture::from(next_task()).await?;
-                if app.tick_stale_window(0.1).map_err(error)? {
+                if command(&mut app, |app, window| app.tick_stale_window(window, 0.1))?.map_err(error)? {
                     rejected = true;
                     break;
                 }
             }
             assert!(rejected, "timed out waiting for a stale picking frame");
-            app.pick([97.5 / 768., 75.5 / 512.]).map_err(error)?;
+            command(&mut app, |app, _| app.pick([97.5 / 768., 75.5 / 512.]))?.map_err(error)?;
             frame(&mut app, "ID 01").await?;
-            app.pick([2.5 / 6., 2.5 / 4.]).map_err(error)?;
+            command(&mut app, |app, _| app.pick([2.5 / 6., 2.5 / 4.]))?.map_err(error)?;
             observed = frame(&mut app, "ID 15").await?;
         }
         // Every mode has to change the artwork, even with animation paused.
@@ -133,7 +169,34 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
             assert!(frame(&mut app, "").await?.len() > observed.len());
         }
     }
-    drop(app);
-    assert!(!mounted());
-    Ok(())
+    // Input A precedes Escape. Input B must survive the veto and select
+    // Trails on the following update, without remounting the canvas.
+    close_gallery(true);
+    let step = app.tick(|app, window| app.update(window, 0., false)).map_err(error)?;
+    assert!(matches!(step, Step::Cancelled));
+    assert!(mounted());
+    assert_eq!(command(&mut app, |app, _| app.scene())?, Scene::Orbit);
+    frame(&mut app, "4704 TRIANGLES").await?;
+    assert_eq!(command(&mut app, |app, _| app.scene())?, Scene::Trails);
+    // Request exit in the same task as a real presentation. The new
+    // feedback result can take several browser tasks to become available.
+    close_gallery(false);
+    let mut step = app.tick(|app, window| app.update(window, 0., false)).map_err(error)?;
+    for _ in 0..120 {
+        match step {
+            Step::Closed(summary) => {
+                assert_eq!(summary.detail, "4704 TRIANGLES CAPTURED");
+                assert!(!mounted());
+                assert!(app.tick::<()>(|_, _| panic!("stale update")).is_err());
+                return Ok(());
+            }
+            Step::Draining => {
+                assert!(mounted());
+                JsFuture::from(next_task()).await?;
+                step = app.tick(|_, _| panic!("update during drain")).map_err(error)?;
+            }
+            _ => return Err(error("Second Escape did not close the gallery")),
+        }
+    }
+    Err(error("Gallery drain timed out"))
 }

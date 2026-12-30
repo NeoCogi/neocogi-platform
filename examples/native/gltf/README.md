@@ -217,6 +217,12 @@ uses the bytes embedded during conversion.
 
 ### Scene and viewer lifetimes
 
+The plugin drives a local [single-window session](../../../docs/architecture/COMPONENTS.md#standalone-application-lifetime).
+It accepts native close and nonrepeated Escape after input delivery returns.
+A finite run ends at its requested presentation count. Shutdown returns only
+the completed count and releases graphics before the window. The blocking
+viewer interface and caller ownership of Platform stay unchanged.
+
 `ISceneLoader` accepts a local UTF-8 path. Each load owns its diagnostic or a
 shared `IScene`. Meshes, materials and images borrow from that scene. The
 [viewer contract](../../viewer/contracts/schemas/neocogi/viewer/viewer.ncidl)

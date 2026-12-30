@@ -128,6 +128,15 @@ impl Attempt {
             .all(|entry| entry.state == State::Pending && matches!(entry.purpose, Purpose::PosterUpload | Purpose::PosterMips))
     }
 }
+/// Terminal delivery still validates results but must not prepare more work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivery {
+    /// Ordinary updates and intermediate tour or screenshot waits.
+    Running,
+    /// No future recording is permitted, including after a fatal diagnostic.
+    Terminal,
+}
+
 /// Bounded application-side admission, independent of native retirement.
 #[derive(Default)]
 pub(super) struct GalleryWork {
@@ -187,7 +196,7 @@ impl GalleryWork {
     }
     /// Drain in issue order. A poll or classification transport failure
     /// leaves the front intact for the next drain or device teardown.
-    fn drain(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>, timeout: u64) -> Result<()> {
+    fn drain(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>, timeout: u64, mode: Delivery) -> Result<()> {
         while let Some(attempt) = self.attempts.front_mut() {
             let Some(entry) = attempt.pending.front_mut() else {
                 self.attempts.pop_front();
@@ -212,6 +221,7 @@ impl GalleryWork {
                 _ => return Err(RENDER_E_STATE.into()),
             }
             let report = queue.completion_result(work).into_result()?;
+            let delivery = if self.error.is_some() { Delivery::Terminal } else { mode };
             let result = check_outcome(&report, entry.purpose.name()).and_then(|()| {
                 if state != GpuCompletion::Complete {
                     return Err(RENDER_E_BACKEND.into());
@@ -227,12 +237,12 @@ impl GalleryWork {
                             self.image = Some((size, gpu::readback(d, &entry.work, rgba_bytes(size)?)?));
                         }
                         if let Some(scene) = scene {
-                            scene.completed(d, &entry.work, pass)?;
+                            scene.completed(d, &entry.work, pass, delivery)?;
                         }
                     }
                     Purpose::PickRead => {
                         if let Some(Exhibit::Picking(scene)) = scene {
-                            scene.picked(d, &entry.work)?;
+                            scene.picked(d, &entry.work, delivery)?;
                         }
                     }
                     Purpose::PosterUpload | Purpose::PosterMips => {}
@@ -246,14 +256,12 @@ impl GalleryWork {
         }
         Ok(())
     }
-    /// Browsers keep yielding while a prior failure still has pending work.
+    /// An observed failure transfers control to terminal drain immediately.
     pub(super) fn progress(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>) -> Result<()> {
-        if let Err(e) = self.drain(d, active, 0) {
+        if let Err(e) = self.drain(d, active, 0, Delivery::Running) {
             return Err(self.fail(e));
         }
-        if self.attempts.is_empty()
-            && let Some(error) = &self.error
-        {
+        if let Some(error) = &self.error {
             return Err(error.clone());
         }
         Ok(())
@@ -261,13 +269,32 @@ impl GalleryWork {
     /// Wait at most five seconds per item. Keep all unproven owners on timeout.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn finish(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>) -> Result<Option<(Size, Vec<u8>)>> {
-        if let Err(e) = self.drain(d, active, 5_000_000_000) {
+        if let Err(e) = self.drain(d, active, 5_000_000_000, Delivery::Running) {
             return Err(self.fail(e));
         }
         if let Some(e) = &self.error {
             return Err(e.clone());
         }
         Ok(self.image.take())
+    }
+    /// Native teardown has a bounded wait per receipt. A browser must get
+    /// back to the event loop before its fence or query can make progress.
+    pub(super) fn retire(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>) -> Result<Poll<()>> {
+        let timeout = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };
+        if let Err(error) = self.drain(d, active, timeout, Delivery::Terminal) {
+            return Err(self.fail(error));
+        }
+        if !self.empty() {
+            return Ok(Poll::Pending);
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        Ok(Poll::Ready(()))
+    }
+    /// Only the detached bytes can escape the running session.
+    pub(super) fn take_capture(&mut self) -> Option<(Size, Vec<u8>)> {
+        self.image.take()
     }
     /// Include setup-only and read-only attempts in the test count.
     #[cfg(feature = "test-support")]

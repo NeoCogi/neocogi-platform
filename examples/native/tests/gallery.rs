@@ -2,79 +2,111 @@
 //! provider. The deployed dynamic tour uses the same application entry points.
 #![cfg(all(not(target_arch = "wasm32"), feature = "static"))]
 use neocogi_platform_examples::{Application, Assembly};
-use neocogi_render_gallery::Gallery;
+use neocogi_render_gallery::{Frame, Gallery, Scene};
+use neocogi_platform_examples::sdk::render::{
+    abi::{RenderError, Size, RENDER_E_STATE},
+    app::{CloseDecision, SingleWindow, Step, Update},
+    platform::IPlatformWindowWrapper,
+};
 use neocogi_com_sdk::NcCopyFromBufferOffset;
+
+/// Test-only commands use the same live closure as the capture tour.
+struct Fixture(SingleWindow<Gallery>);
+
+impl Fixture {
+    fn inspect<T>(&mut self, read: impl FnOnce(&mut Gallery, &mut IPlatformWindowWrapper) -> T) -> T {
+        let Step::Running(value) = self.0.tick(|app, window| Ok(Update::Continue(read(app, window)))).unwrap() else {
+            panic!("no live Gallery")
+        };
+        value
+    }
+
+    fn detail(&mut self) -> String {
+        self.inspect(|app, _| app.detail().to_owned())
+    }
+
+    fn finish(&mut self) -> Result<Option<(Size, Vec<u8>)>, RenderError> {
+        self.inspect(|app, window| app.finish(window))
+    }
+
+    fn tick(&mut self, seconds: f32, capture: bool) -> Result<Frame, RenderError> {
+        let Step::Running(frame) = self.0.tick(|app, window| app.update(window, seconds, capture))? else {
+            panic!("gallery closed early")
+        };
+        Ok(frame)
+    }
+}
 
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
-    use neocogi_render_gallery::{Scene, Step};
     use std::time::{Instant, Duration};
     let mut assembly = Assembly::installed().unwrap();
     let (platform, backend) = assembly.platform_with_backend(None, Application::Standalone).unwrap();
-    let open = || {
+    let open_with = |close: fn() -> CloseDecision| {
         let window = platform
             .create_window(NcCopyFromBufferOffset::new(0, b"Gallery smoke test"), Gallery::SIZE)
             .unwrap();
-        Gallery::new(window, backend.name(), Scene::Glitter).unwrap()
+        Fixture(SingleWindow::new(window, |window| Gallery::new(window, backend.name(), Scene::Glitter, close)).unwrap())
     };
-    let advance = |app: &mut Gallery, seconds, capture| {
+    let open = || open_with(|| CloseDecision::Accept);
+    let advance = |app: &mut Fixture, seconds, capture| {
         let start = Instant::now();
         loop {
             match app.tick(seconds, capture).unwrap() {
-                Step::Presented => return,
-                Step::Idle => {
+                Frame::Presented => return,
+                Frame::Idle => {
                     assert!(start.elapsed() < Duration::from_secs(10), "receipt did not retire");
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                Step::Closed => panic!("gallery closed early"),
             }
         }
     };
-    let present = |app: &mut Gallery, capture| advance(app, 1. / 60., capture);
+    let present = |app: &mut Fixture, capture| advance(app, 1. / 60., capture);
     #[cfg(feature = "test-support")]
     {
         use neocogi_render_gallery::Probe;
+        use neocogi_platform_examples::sdk::render::app::Application as _;
         // A rejected window never issues the offscreen prefix. The first
         // Print attempt alone has two independent, accepted setup reports.
         for scene in [Scene::Garden, Scene::Glitter, Scene::Print, Scene::Picking] {
             let mut app = open();
-            app.select(scene);
+            app.inspect(|g, _| g.select(scene));
             for attempt in 0..6 {
-                assert!(app.tick_stale_window(0.1).unwrap());
+                assert!(app.inspect(|g, window| g.tick_stale_window(window, 0.1)).unwrap());
                 assert!(!app.detail().contains("UNAVAILABLE"), "{}", app.detail());
                 let setup = scene == Scene::Print && attempt == 0;
-                assert_eq!(app.outstanding_attempts(), usize::from(setup));
-                assert_eq!(app.outstanding_reports(), 2 * usize::from(setup));
+                assert_eq!(app.inspect(|g, _| g.outstanding_attempts()), usize::from(setup));
+                assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 2 * usize::from(setup));
                 assert!(app.finish().unwrap().is_none());
             }
             advance(&mut app, 0.1, false);
-            assert_eq!(app.outstanding_reports(), 1);
+            assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 1);
             app.finish().unwrap();
-            app.set_alternate(true);
+            app.inspect(|g, _| g.set_alternate(true));
             advance(&mut app, 0.1, false);
             app.finish().unwrap();
         }
         // Changing scenes retires the consumer immediately, even if the
         // next call only drains a screenshot and a feedback query.
         let mut previous = open();
-        previous.select(Scene::Trails);
+        previous.inspect(|g, _| g.select(Scene::Trails));
         advance(&mut previous, 0., true);
-        previous.select(Scene::Orbit);
+        previous.inspect(|g, _| g.select(Scene::Orbit));
         assert!(previous.detail().is_empty());
         assert!(previous.finish().unwrap().is_some());
         assert!(previous.detail().is_empty());
         drop(previous);
         // Force two attempts to remain outstanding through a scene change.
         let mut stalled = open();
-        stalled.set_probe(Probe::Pending);
+        stalled.inspect(|g, _| g.set_probe(Probe::Pending));
         advance(&mut stalled, 0., false);
-        stalled.select(Scene::Garden);
+        stalled.inspect(|g, _| g.select(Scene::Garden));
         advance(&mut stalled, 0., false);
-        assert_eq!(stalled.outstanding_attempts(), 2);
-        assert_eq!(stalled.tick(0.1, false).unwrap(), Step::Idle);
-        assert_eq!(stalled.outstanding_reports(), 2);
-        stalled.set_probe(Probe::Normal);
+        assert_eq!(stalled.inspect(|g, _| g.outstanding_attempts()), 2);
+        assert_eq!(stalled.tick(0.1, false).unwrap(), Frame::Idle);
+        assert_eq!(stalled.inspect(|g, _| g.outstanding_reports()), 2);
+        stalled.inspect(|g, _| g.set_probe(Probe::Normal));
         advance(&mut stalled, 0., false);
         stalled.finish().unwrap();
         drop(stalled);
@@ -87,53 +119,65 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
             (Probe::AbortPoster, "constructor"),
         ] {
             let mut app = open();
-            app.select(Scene::Print);
-            app.set_probe(probe);
-            let e = app.tick(0., false).unwrap_err();
-            assert_eq!(e.message, diagnostic);
-            assert_eq!(app.outstanding_reports(), 0);
-            assert_eq!(app.finish().unwrap_err(), e);
-            assert_eq!(app.tick(0., false).unwrap_err(), e);
+            app.inspect(|g, _| g.select(Scene::Print));
+            app.inspect(|g, _| g.set_probe(probe));
+            // Inspect before teardown once, then repeat through the actual
+            // terminal path. No reinvocation of update can retry this work.
+            app.inspect(|app, window| {
+                assert_eq!(app.update(window, 0., false).unwrap_err().message, diagnostic);
+                assert_eq!(app.outstanding_reports(), 1);
+                assert!(app.drain(window).unwrap().is_ready());
+                assert_eq!(app.outstanding_reports(), 0);
+            });
+            drop(app);
+            let mut app = open();
+            app.inspect(|g, _| g.select(Scene::Print));
+            app.inspect(|g, _| g.set_probe(probe));
+            assert_eq!(app.tick(0., false).unwrap_err().message, diagnostic);
+            assert_eq!(app.tick(0., false).unwrap_err().status, RENDER_E_STATE);
         }
         // An old-generation upload failure wins even if a later capture
         // succeeds. A timeout must retain its report until a subsequent wait.
         let mut app = open();
-        app.select(Scene::Print);
-        assert!(app.tick_stale_window(0.).unwrap());
-        app.select(Scene::Garden);
-        app.set_probe(Probe::Pending);
+        app.inspect(|g, _| g.select(Scene::Print));
+        assert!(app.inspect(|g, window| g.tick_stale_window(window, 0.)).unwrap());
+        app.inspect(|g, _| g.select(Scene::Garden));
+        app.inspect(|g, _| g.set_probe(Probe::Pending));
         advance(&mut app, 0., true);
-        assert_eq!(app.outstanding_reports(), 3);
-        app.set_probe(Probe::FailUpload);
+        assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 3);
+        app.inspect(|g, _| g.set_probe(Probe::FailUpload));
         assert_eq!(app.finish().unwrap_err().message, "delayed upload");
-        assert_eq!(app.outstanding_reports(), 0);
+        assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 0);
         drop(app);
         let mut app = open();
         advance(&mut app, 0., true);
-        app.set_probe(Probe::Pending);
+        app.inspect(|g, _| g.set_probe(Probe::Pending));
         let timeout = app.finish().unwrap_err();
         assert!(timeout.message.contains("timed out"));
-        assert_eq!(app.outstanding_reports(), 1);
-        app.set_probe(Probe::Normal);
+        assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 1);
+        app.inspect(|g, _| g.set_probe(Probe::Normal));
         assert_eq!(app.finish().unwrap_err(), timeout);
-        assert_eq!(app.outstanding_reports(), 0);
+        assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 0);
+    }
+    for delta in [f32::NAN, -1.] {
+        let mut app = open();
+        assert!(app.tick(delta, false).is_err());
+        assert_eq!(app.tick(0., false).unwrap_err().status, RENDER_E_STATE);
     }
     let mut app = open();
-    assert!(app.tick(f32::NAN, false).is_err());
-    assert!(app.tick(-1., false).is_err());
-    assert!(app.pick([0.5; 2]).is_err());
+    assert!(app.inspect(|g, _| g.pick([0.5; 2])).is_err());
     // Deliberately change generation without an intervening finish.
     for scene in Scene::ALL.into_iter().chain([Scene::Trails, Scene::Picking]) {
-        app.select(scene);
+        app.inspect(|g, _| g.select(scene));
         present(&mut app, false);
-        assert_eq!(app.scene(), scene);
+        assert_eq!(app.inspect(|g, _| g.scene()), scene);
     }
-    assert!(app.pick([f32::NAN, 0.]).is_err());
-    assert!(app.pick([1., 0.]).is_err());
+    assert!(app.inspect(|g, _| g.pick([f32::NAN, 0.])).is_err());
+    assert!(app.inspect(|g, _| g.pick([1., 0.])).is_err());
     #[cfg(feature = "test-support")]
     assert!(!app.detail().contains("UNAVAILABLE"), "Picking regression requires R32Uint and stencil");
     if !app.detail().contains("UNAVAILABLE") {
-        app.pick([2.5 / 6., 2.5 / 4.]).unwrap();
+        app.inspect(|g, _| g.pick([2.5 / 6., 2.5 / 4.])).unwrap();
         present(&mut app, false);
         app.finish().unwrap();
         present(&mut app, true);
@@ -143,18 +187,52 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         #[cfg(feature = "test-support")]
         check_picking_versions(&mut app, advance);
     }
-    app.select(Scene::Trails);
+    app.inspect(|g, _| g.select(Scene::Trails));
     for _ in 0..7 {
         present(&mut app, false);
     }
     app.finish().unwrap();
     assert!(app.detail().contains("4704 TRIANGLES") || app.detail().contains("FEEDBACK UNAVAILABLE"));
     drop(app);
+
+    // A veto permits the next ordinary completion to build replay geometry.
+    // A terminal completion validates the same capture and delivers pixels
+    // without registering any new vertex input.
+    let mut veto = open_with(|| CloseDecision::Cancel);
+    veto.inspect(|g, _| g.select(Scene::Trails));
+    present(&mut veto, true);
+    assert!(matches!(veto.0.tick::<()>(|_, _| Ok(Update::RequestClose)).unwrap(), Step::Cancelled));
+    assert!(veto.finish().unwrap().is_some());
+    assert!(veto.detail().contains("LIVE REPLAY") || veto.detail().contains("FEEDBACK UNAVAILABLE"));
+    present(&mut veto, false);
+    assert!(matches!(veto.0.tick::<()>(|_, _| Ok(Update::Complete)).unwrap(), Step::Closed(_)));
+    drop(veto);
+    let mut terminal = open();
+    terminal.inspect(|g, _| g.select(Scene::Trails));
+    present(&mut terminal, true);
+    let close = || terminal.0.tick::<()>(|_, _| Ok(Update::RequestClose)).unwrap();
+    #[cfg(feature = "test-support")]
+    let step = {
+        let (step, events) = neocogi_platform_examples::sdk::gpu::testing::trace_vertices(close);
+        assert!(events.is_empty(), "terminal Trails replayed: {events:?}");
+        step
+    };
+    #[cfg(not(feature = "test-support"))]
+    let step = {
+        let mut close = close;
+        close()
+    };
+    let Step::Closed(summary) = step else {
+        panic!("native close should drain bounded waits");
+    };
+    assert!(summary.image.is_some());
+    assert!(summary.detail == "4704 TRIANGLES CAPTURED" || summary.detail.contains("FEEDBACK UNAVAILABLE"));
+    assert_eq!(terminal.tick(0., false).unwrap_err().status, RENDER_E_STATE);
     let mut app = open();
     let mut pixels = Vec::new();
     for alternate in [false, true] {
-        app.select(Scene::Glitter);
-        app.set_alternate(alternate);
+        app.inspect(|g, _| g.select(Scene::Glitter));
+        app.inspect(|g, _| g.set_alternate(alternate));
         present(&mut app, true);
         let (size, rgba) = app.finish().unwrap().unwrap();
         // Compare only the center of the viewport. This excludes all
@@ -175,7 +253,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
 
     // Four seconds puts the sun nearly parallel to the left faces of the
     // orange trees. Use the largest allowed time step to reach that angle.
-    app.select(Scene::Garden);
+    app.inspect(|g, _| g.select(Scene::Garden));
     #[cfg(feature = "test-support")]
     check_garden_stream(&mut app, advance);
     #[cfg(not(feature = "test-support"))]
@@ -189,7 +267,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     let (size, rgba) = app.finish().unwrap().unwrap();
     if !app.detail().contains("UNAVAILABLE") {
         check_garden_shadows(size.width as usize, size.height as usize, &rgba);
-        app.set_alternate(true);
+        app.inspect(|g, _| g.set_alternate(true));
         advance(&mut app, 0., true);
         let (raw_size, raw) = app.finish().unwrap().unwrap();
         assert_eq!(size, raw_size);
@@ -216,7 +294,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
 /// The screen triangle has no vertex stream. Visiting the scene registers
 /// the grove once. Its local buffer handle has gone away before either draw.
 #[cfg(feature = "test-support")]
-fn check_garden_stream(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bool)) {
+fn check_garden_stream(app: &mut Fixture, advance: impl Fn(&mut Fixture, f32, bool)) {
     use neocogi_platform_examples::sdk::gpu::testing::{trace_vertices, VertexEvent::*};
     let (_, mut events) = trace_vertices(|| {
         advance(app, 0.1, false);
@@ -252,13 +330,12 @@ fn check_garden_stream(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bo
 /// At this texel flower 1 moves off the pixel between t=0 and t=0.1.
 /// Rejecting the entire presentation must leave the previous pick intact.
 #[cfg(feature = "test-support")]
-fn check_picking_versions(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32, bool)) {
-    use neocogi_render_gallery::{Scene, Step};
+fn check_picking_versions(app: &mut Fixture, advance: impl Fn(&mut Fixture, f32, bool)) {
     use std::time::{Duration, Instant};
     let edge = [97.5 / 768., 75.5 / 512.];
     let center = [2.5 / 6., 2.5 / 4.];
-    app.select(Scene::Picking);
-    app.pick(center).unwrap();
+    app.inspect(|g, _| g.select(Scene::Picking));
+    app.inspect(|g, _| g.pick(center)).unwrap();
     advance(app, 0., false);
     advance(app, 0., false);
     assert!(app.detail().ends_with("ID 15"));
@@ -266,37 +343,37 @@ fn check_picking_versions(app: &mut Gallery, advance: impl Fn(&mut Gallery, f32,
     // More retries than attachment slots. The original accepted ID must survive.
     for _ in 0..5 {
         let start = Instant::now();
-        while !app.tick_stale_window(0.1).unwrap() {
+        while !app.inspect(|g, window| g.tick_stale_window(window, 0.1)).unwrap() {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    app.pick(edge).unwrap();
+    app.inspect(|g, _| g.pick(edge)).unwrap();
     advance(app, 0., false);
     assert!(app.detail().ends_with("ID 01"), "{}", app.detail());
 
     // Accept the moving frame this time. The very same pixel is now background.
     advance(app, 0.1, false);
-    app.pick(edge).unwrap();
+    app.inspect(|g, _| g.pick(edge)).unwrap();
     advance(app, 0., false);
     assert!(app.detail().ends_with("ID 00"), "{}", app.detail());
 
     // Submit a read, then queue another click before the first is consumed.
     app.finish().unwrap();
-    app.pick(edge).unwrap();
-    assert_eq!(app.tick(0., false).unwrap(), Step::Idle);
-    app.pick(center).unwrap();
+    app.inspect(|g, _| g.pick(edge)).unwrap();
+    assert_eq!(app.tick(0., false).unwrap(), Frame::Idle);
+    app.inspect(|g, _| g.pick(center)).unwrap();
     advance(app, 0., false);
     assert!(app.detail().ends_with("ID 15"));
     for navigate in [false, true] {
         app.finish().unwrap();
-        app.pick(edge).unwrap();
-        assert_eq!(app.tick(0., false).unwrap(), Step::Idle);
+        app.inspect(|g, _| g.pick(edge)).unwrap();
+        assert_eq!(app.tick(0., false).unwrap(), Frame::Idle);
         if navigate {
-            app.select(Scene::Orbit);
+            app.inspect(|g, _| g.select(Scene::Orbit));
             advance(app, 0., false);
         }
-        app.select(Scene::Picking);
+        app.inspect(|g, _| g.select(Scene::Picking));
         advance(app, 0., false);
         advance(app, 0., false);
         assert!(app.detail().ends_with("ID 10"), "a stale read crossed a scene reset");

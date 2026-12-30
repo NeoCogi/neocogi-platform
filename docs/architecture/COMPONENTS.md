@@ -100,6 +100,34 @@ retain snapshots through retirement. A handle alone can never extend native
 execution beyond device teardown. Texture size and identity remain readable.
 This also applies to graphics-only attachments.
 
+### Standalone application lifetime
+
+Triangle, Gallery and the viewer use [`render::app::SingleWindow`](../../crates/platform-contracts/src/render/app.rs).
+One application owns one full window or canvas for its run. Its host owns the
+service and loader. Embedders and hosts with independent windows keep the
+low-level ownership contract above. The lifecycle hooks stay inside their plugin or executable.
+
+* Initialize with a short window borrow. Each tick lends the app and the
+  window to one update while the session is running. Apply input in order.
+  [`WindowInput`](../../crates/platform-contracts/src/render/app.rs) validates
+  each event for apps that ignore text. Editors copy validated text in
+  their own sink. A gesture cancellation never requests shutdown.
+* Stop polling at a native close, quit command or bound Escape. End or abort
+  recording, release window projections and return `Update::RequestClose`.
+  The app's `on_close_requested` decides once. A veto keeps the same window,
+  later input and receipts. An editor can cancel, save asynchronously and
+  request close again. A controlled frame limit returns `Update::Complete`.
+* Acceptance, normal completion and fatal errors enter completion-only
+  drain. While `Step::Draining`, keep scheduling ticks without issuing new
+  work. The browser host must yield. Once ready or on drain failure, the
+  runner calls `shutdown` once, drops the app then the window, and returns
+  detached output or the first error. Further ticks return `RENDER_E_STATE`.
+  Device teardown protects work whose completion could not be proven.
+* Initialization failure, forced release and browser unload do not promise
+  lifecycle callbacks. Destructors never call application hooks. Invalidate
+  app-owned completion destinations on close so late clipboard replies cannot
+  reach another run. The SDK never exits the host process.
+
 ### Device resources and drawing targets
 
 There is one application budget per device. Select it when creating a

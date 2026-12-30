@@ -243,9 +243,9 @@ impl Exhibit {
         }
     }
     /// Results belong to the scene generation that submitted them.
-    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
         if let Self::Trails(s) = self {
-            s.completed(d, work, pass)?;
+            s.completed(d, work, pass, delivery)?;
         }
         Ok(())
     }

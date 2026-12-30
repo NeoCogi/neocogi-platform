@@ -5,6 +5,8 @@
 #![deny(missing_docs)]
 
 extern crate alloc;
+/// Standalone window ownership, close decisions and cooperative completion.
+pub mod app;
 /// Frame traits and generated backend construction interfaces.
 pub mod backend;
 mod color;

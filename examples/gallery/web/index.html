@@ -10,25 +10,45 @@ canvas {touch-action:none} p {margin:2rem; max-width:45em}
 </head><body>
 <script type="module">
 import init, {BrowserGallery} from "./pkg/neocogi_render_gallery_web.js";
-let app;
+// Page code can request an exit without accessing a borrowed Wasm object.
+// A listener for neocogi-gallery-close may preventDefault() and ask again later.
+let app, scheduled, last;
+let requested = false;
+function requestClose() { requested = true; }
+function release() {
+    const owner = app;
+    app = undefined;
+    window.removeEventListener("neocogi-gallery-request-close", requestClose);
+    if (scheduled !== undefined) cancelAnimationFrame(scheduled);
+    scheduled = undefined;
+    owner?.free();
+}
 function fail(reason) {
-    app?.free();
+    release();
     const message = document.createElement("p");
     message.textContent = String(reason);
     document.body.replaceChildren(message);
 }
+function schedule(owner) {
+    scheduled = requestAnimationFrame(now => {
+        if (app !== owner) return;
+        scheduled = undefined;
+        const close = requested;
+        requested = false;
+        try {
+            const dt = last === undefined ? 0 : Math.min(.1, (now - last) / 1000);
+            last = now;
+            // DOM callbacks during removal can only post another request.
+            // Free outside tick, once, after severing the host reference.
+            if (owner.tick(dt, close)) schedule(owner);
+            else release();
+        } catch (error) { fail(error); }
+    });
+}
 try {
     await init();
     app = new BrowserGallery(new URLSearchParams(location.search).get("scene") || "orbit");
-    let last;
-    function frame(now) {
-        try {
-            const dt = last === undefined ? 0 : Math.min(.1,(now-last)/1000);
-            last = now;
-            if (app.tick(dt)) requestAnimationFrame(frame);
-            else app.free();
-        } catch(error) { fail(error) }
-    }
-    requestAnimationFrame(frame);
-} catch(error) { fail(error) }
+    window.addEventListener("neocogi-gallery-request-close", requestClose);
+    schedule(app);
+} catch (error) { fail(error); }
 </script></body></html>

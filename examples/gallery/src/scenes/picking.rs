@@ -179,8 +179,11 @@ impl Picking {
     }
 
     /// Only the owning generation receives a successful one-pixel read.
-    pub(crate) fn picked(&mut self, d: &mut Window, read: &Work) -> Result<()> {
-        self.selected = u32::from_le_bytes(gpu::readback(d, read, 4)?.try_into().map_err(|_| NC_E_INVALID_ARG)?);
+    pub(crate) fn picked(&mut self, d: &mut Window, read: &Work, delivery: Delivery) -> Result<()> {
+        let selected = u32::from_le_bytes(gpu::readback(d, read, 4)?.try_into().map_err(|_| NC_E_INVALID_ARG)?);
+        if delivery == Delivery::Running {
+            self.selected = selected;
+        }
         Ok(())
     }
     /// Application admission waits for the previous window and any click.

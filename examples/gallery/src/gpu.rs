@@ -100,14 +100,13 @@ pub(crate) fn record(
         draw(device, &mut view)?;
         device.end_view(view.as_com_mut()).into_result()?;
         let block = device.take_block(frame.as_com_mut()).into_result()?;
-        Ok(ComArc::try_new(Stream { block })?)
-    })();
-    if result.is_err() {
-        let _ = device.abort_frame(frame.as_com_mut());
-    } else {
+        let stream = ComArc::try_new(Stream { block })?;
         device.end_frame(frame.as_com_mut()).into_result()?;
-    }
-    result
+        Ok(stream)
+    })();
+    result.inspect_err(|_| {
+        let _ = device.abort_frame(frame.as_com_mut());
+    })
 }
 /// Rectangle in renderer top-left pixel coordinates.
 pub(crate) fn rect(size: Size) -> Rect {
