@@ -430,7 +430,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 });
                 if fence.is_ok() {
                     target.install_copy(slot, &previous, candidate.clone());
-                    self.resources.invalidate_vertices(previous.key);
                 }
                 let inputs = Inputs::Feedback {
                     written: candidate,
@@ -546,7 +545,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         });
                         if proof.is_ok() {
                             target.install_copy(slot, old, candidate.clone());
-                            self.resources.invalidate_vertices(old.key);
                         }
                         (proof, Capture::Buffer(candidate))
                     }

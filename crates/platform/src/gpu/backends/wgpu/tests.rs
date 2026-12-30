@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// A larger grant retains the same public profile. No other large limit
+/// can compensate for a missing slot, location, byte or combined resource.
+#[test]
+fn vertex_input_requires_every_limit() {
+    let full = wgpu::Limits {
+        max_vertex_buffers: 8,
+        max_vertex_attributes: 16,
+        max_vertex_buffer_array_stride: 252,
+        max_bind_groups_plus_vertex_buffers: 12,
+        ..Default::default()
+    };
+    assert!(supports_vertex_input(&full));
+    let larger = wgpu::Limits {
+        max_vertex_buffers: 16,
+        max_vertex_attributes: 32,
+        ..Default::default()
+    };
+    assert!(supports_vertex_input(&larger));
+    for short in [
+        wgpu::Limits { max_vertex_buffers: 7, ..larger.clone() },
+        wgpu::Limits {
+            max_vertex_attributes: 15,
+            ..larger.clone()
+        },
+        wgpu::Limits {
+            max_vertex_buffer_array_stride: 251,
+            ..larger.clone()
+        },
+        wgpu::Limits {
+            max_bind_groups_plus_vertex_buffers: 11,
+            ..larger
+        },
+    ] {
+        assert!(!supports_vertex_input(&short));
+    }
+}
+
 /// Ordered capability lists must never manufacture an unadvertised presentation format.
 #[test]
 fn presentation_format_chooses_an_advertised_non_srgb_format() {
@@ -187,7 +224,6 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     assert_eq!(pixels(&renderer, &empty), [0; 4]);
     let source = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(renderer.core()).unwrap();
-    gpu.set_stream_limit(renderer.core_ref().max_streams());
     compressed_limits(&mut gpu, renderer.core_ref().device.features());
     depth_limits(&mut gpu, renderer._adapter.get_downlevel_capabilities().flags);
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 };
@@ -306,7 +342,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         }
     }
     // Defined None contents and later updates are observed through real vertex/index fetches.
-    let outputs = [(); 2].map(|_| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+    let outputs = [(); 3].map(|_| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
     let surfaces = outputs.each_ref().map(|output| output.recording(&mut gpu));
     let cases = sampled::storage_cases_on(&mut gpu, surfaces.each_ref());
     for ((owner, check_pixels), output) in cases.into_iter().zip(outputs) {

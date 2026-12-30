@@ -160,7 +160,9 @@ impl<'a> Context<'a> {
         let ty = self.ty(id).clone();
         let binding = binding.map(|b| match b {
             ProgramBinding::Builtin(io) => Binding::Builtin(BuiltinIo::from_tag(io)),
-            ProgramBinding::Location { location, qualifier } => Binding::Location(ty.location(location, Some(qualifier)).expect("checked location")),
+            ProgramBinding::Location { location, qualifier, vertex_format } => {
+                Binding::Location(ty.location(location, Some(qualifier), vertex_format.into()).expect("checked location"))
+            }
         });
         Field { ty, binding }
     }

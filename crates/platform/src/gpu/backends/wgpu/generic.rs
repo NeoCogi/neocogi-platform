@@ -999,7 +999,7 @@ impl Executor {
         Ok(())
     }
 
-    /// Ephemeral converted inputs and ordered transfer candidates arrive initialized.
+    /// Ordered transfer candidates arrive initialized.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         self.allocate_buffer(source, Some(source.bytes().as_slice()))
     }
@@ -1299,7 +1299,7 @@ impl Executor {
             label: Some("neocogi.gpu.fragment"),
             source: wgpu::ShaderSource::Wgsl(source.fragment_code().wgsl().ok_or("WGPU requires validated WGSL")?.to_owned().into()),
         });
-        let mut attributes: [Vec<wgpu::VertexAttribute>; 16] = std::array::from_fn(|_| Vec::new());
+        let mut attributes: [Vec<wgpu::VertexAttribute>; MAX_VERTEX_STREAMS] = std::array::from_fn(|_| Vec::new());
         for attribute in source.attributes() {
             attributes[attribute.slot as usize].push(wgpu::VertexAttribute {
                 format: vertex_format(attribute.format),
@@ -1316,7 +1316,7 @@ impl Executor {
                     .find(|layout| layout.slot == slot)
                     .map(|layout| wgpu::VertexBufferLayout {
                         array_stride: u64::from(layout.stride),
-                        step_mode: if matches!(layout.step, GpuStepMode::Instance { .. }) {
+                        step_mode: if layout.step == GpuStepMode::Instance {
                             wgpu::VertexStepMode::Instance
                         } else {
                             wgpu::VertexStepMode::Vertex
@@ -1682,22 +1682,51 @@ fn filter(value: GpuFilter) -> wgpu::FilterMode {
         wgpu::FilterMode::Linear
     }
 }
-/// Converts every admitted explicit byte format, preserving unsigned integer interpretation.
-fn vertex_format(value: crate::gpu::vertex::Format) -> wgpu::VertexFormat {
+/// Map a checked input directly to the matching native fetch encoding.
+fn vertex_format(value: GpuVertexFormat) -> wgpu::VertexFormat {
+    use GpuVertexFormat as F;
     match value {
-        crate::gpu::vertex::Format::Float32 => wgpu::VertexFormat::Float32,
-        crate::gpu::vertex::Format::Float32x2 => wgpu::VertexFormat::Float32x2,
-        crate::gpu::vertex::Format::Float32x3 => wgpu::VertexFormat::Float32x3,
-        crate::gpu::vertex::Format::Float32x4 => wgpu::VertexFormat::Float32x4,
-        crate::gpu::vertex::Format::Uint32 => wgpu::VertexFormat::Uint32,
-        crate::gpu::vertex::Format::Uint32x2 => wgpu::VertexFormat::Uint32x2,
-        crate::gpu::vertex::Format::Uint32x3 => wgpu::VertexFormat::Uint32x3,
-        crate::gpu::vertex::Format::Uint32x4 => wgpu::VertexFormat::Uint32x4,
-        crate::gpu::vertex::Format::Sint32 => wgpu::VertexFormat::Sint32,
-        crate::gpu::vertex::Format::Sint32x2 => wgpu::VertexFormat::Sint32x2,
-        crate::gpu::vertex::Format::Sint32x3 => wgpu::VertexFormat::Sint32x3,
-        crate::gpu::vertex::Format::Sint32x4 => wgpu::VertexFormat::Sint32x4,
-        crate::gpu::vertex::Format::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
+        F::Uint8 => wgpu::VertexFormat::Uint8,
+        F::Uint8x2 => wgpu::VertexFormat::Uint8x2,
+        F::Uint8x4 => wgpu::VertexFormat::Uint8x4,
+        F::Sint8 => wgpu::VertexFormat::Sint8,
+        F::Sint8x2 => wgpu::VertexFormat::Sint8x2,
+        F::Sint8x4 => wgpu::VertexFormat::Sint8x4,
+        F::Unorm8 => wgpu::VertexFormat::Unorm8,
+        F::Unorm8x2 => wgpu::VertexFormat::Unorm8x2,
+        F::Unorm8x4 => wgpu::VertexFormat::Unorm8x4,
+        F::Snorm8 => wgpu::VertexFormat::Snorm8,
+        F::Snorm8x2 => wgpu::VertexFormat::Snorm8x2,
+        F::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
+        F::Uint16 => wgpu::VertexFormat::Uint16,
+        F::Uint16x2 => wgpu::VertexFormat::Uint16x2,
+        F::Uint16x4 => wgpu::VertexFormat::Uint16x4,
+        F::Sint16 => wgpu::VertexFormat::Sint16,
+        F::Sint16x2 => wgpu::VertexFormat::Sint16x2,
+        F::Sint16x4 => wgpu::VertexFormat::Sint16x4,
+        F::Unorm16 => wgpu::VertexFormat::Unorm16,
+        F::Unorm16x2 => wgpu::VertexFormat::Unorm16x2,
+        F::Unorm16x4 => wgpu::VertexFormat::Unorm16x4,
+        F::Snorm16 => wgpu::VertexFormat::Snorm16,
+        F::Snorm16x2 => wgpu::VertexFormat::Snorm16x2,
+        F::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
+        F::Float16 => wgpu::VertexFormat::Float16,
+        F::Float16x2 => wgpu::VertexFormat::Float16x2,
+        F::Float16x4 => wgpu::VertexFormat::Float16x4,
+        F::Uint32 => wgpu::VertexFormat::Uint32,
+        F::Uint32x2 => wgpu::VertexFormat::Uint32x2,
+        F::Uint32x3 => wgpu::VertexFormat::Uint32x3,
+        F::Uint32x4 => wgpu::VertexFormat::Uint32x4,
+        F::Sint32 => wgpu::VertexFormat::Sint32,
+        F::Sint32x2 => wgpu::VertexFormat::Sint32x2,
+        F::Sint32x3 => wgpu::VertexFormat::Sint32x3,
+        F::Sint32x4 => wgpu::VertexFormat::Sint32x4,
+        F::Float32 => wgpu::VertexFormat::Float32,
+        F::Float32x2 => wgpu::VertexFormat::Float32x2,
+        F::Float32x3 => wgpu::VertexFormat::Float32x3,
+        F::Float32x4 => wgpu::VertexFormat::Float32x4,
+        F::Unorm10_10_10_2 => wgpu::VertexFormat::Unorm10_10_10_2,
+        _ => unreachable!("validated vertex format"),
     }
 }
 /// Converts the validated complete depth predicate.

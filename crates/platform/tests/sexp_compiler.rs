@@ -943,7 +943,7 @@ fn selected_fragment_builtins_survive_report_import() {
     }
 }
 
-/// Exercise both profiles through static and generated V2 writers. The
+/// Exercise both profiles through static and generated V3 writers. The
 /// original module declares both stages in reverse slot order.
 #[test]
 fn binding_namespaces_admit_exactly_the_profile() {
@@ -1013,7 +1013,7 @@ fn image_operation_flags_track_calls_without_leaking_to_other_slots_or_entries()
 }
 
 /// Validate complete binding spans before reachability and preserve
-/// inactive members of a live array through selected V2 serialization.
+/// inactive members of a live array through selected V3 serialization.
 #[test]
 fn paired_arrays_require_disjoint_ranges_and_constant_indices() {
     use neocogi_platform_contracts::render::shader::testing::array_source;
@@ -1618,7 +1618,7 @@ fn writable_parameters_require_assignment_on_every_surviving_exit() {
     }
 }
 
-/// Exercise each signature through V2, including overloads where an edge
+/// Exercise each signature through V3, including overloads where an edge
 /// or the divisor is scalar. Extra arguments must never be ignored.
 #[test]
 fn extended_math_signatures_and_native_validation() {

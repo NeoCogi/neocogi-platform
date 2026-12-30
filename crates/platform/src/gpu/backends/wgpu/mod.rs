@@ -35,7 +35,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use neocogi_platform::render::{abi::Size};
+use neocogi_platform::render::abi::{MAX_VERTEX_STREAMS, MAX_VERTEX_STRIDE, Size};
 use crate::gpu::resource::batch::ChargedList;
 use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
@@ -75,6 +75,16 @@ fn first_provoking(backend: wgpu::Backend) -> bool {
     backend != wgpu::Backend::Gl
 }
 
+/// The four bind groups for vertex and fragment textures and uniforms
+/// count alongside sparse vertex slots, including any holes. Every
+/// selected format is a core wgpu encoding without an optional feature.
+fn supports_vertex_input(limits: &wgpu::Limits) -> bool {
+    limits.max_vertex_buffers >= MAX_VERTEX_STREAMS as u32
+        && limits.max_vertex_attributes >= 16
+        && limits.max_vertex_buffer_array_stride >= MAX_VERTEX_STRIDE
+        && limits.max_bind_groups_plus_vertex_buffers >= 4 + MAX_VERTEX_STREAMS as u32
+}
+
 /// Reserve binding 12 and its buffer budget in both stage-local uniform
 /// groups. Texture pairs occupy two successive binding indices.
 fn binding_limits(l: &wgpu::Limits, backend: wgpu::Backend) -> crate::render::shader::BindingLimits {
@@ -99,11 +109,6 @@ impl Core {
     /// Read the granted device limits, which can be lower than the adapter maximum.
     pub(crate) fn max_texture_side(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
-    }
-
-    /// Only slots enabled when requesting this device can be used by its pipelines.
-    pub(crate) fn max_streams(&self) -> u32 {
-        self.device.limits().max_vertex_buffers.min(16)
     }
 
     /// Tests without an adapter have no optional downlevel capabilities.
@@ -474,7 +479,10 @@ impl WgpuRenderer {
             required_features: adapter.features() & (wgpu::Features::TEXTURE_COMPRESSION_ETC2 | wgpu::Features::DEPTH32FLOAT_STENCIL8),
             required_limits: wgpu::Limits {
                 min_uniform_buffer_offset_alignment: crate::gpu::UNIFORM_ALIGNMENT,
-                max_vertex_buffers: adapter.limits().max_vertex_buffers.min(16),
+                max_vertex_buffers: MAX_VERTEX_STREAMS as u32,
+                max_vertex_attributes: 16,
+                max_vertex_buffer_array_stride: MAX_VERTEX_STRIDE,
+                max_bind_groups_plus_vertex_buffers: 4 + MAX_VERTEX_STREAMS as u32,
                 max_uniform_buffers_per_shader_stage: adapter.limits().max_uniform_buffers_per_shader_stage.min(13),
                 ..wgpu::Limits::default()
             },
@@ -484,6 +492,9 @@ impl WgpuRenderer {
         }))
         .map_err(|err| format!("failed to request wgpu device: {err}"))?;
 
+        if !supports_vertex_input(&device.limits()) {
+            return Err("insufficient wgpu vertex input limits".into());
+        }
         let core = Core::with_flags(device, adapter.get_downlevel_capabilities().flags);
         core.extent(width, height)?;
         // Surface configuration defines the swapchain textures wgpu will present into.

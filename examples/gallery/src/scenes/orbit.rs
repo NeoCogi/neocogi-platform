@@ -45,15 +45,15 @@ impl Shape {
                 GpuVertexBufferLayout {
                     slot: 1,
                     stride: STRIDE,
-                    step: GpuStepMode::Instance { divisor: 1 },
+                    step: GpuStepMode::Instance,
                 },
             ],
             attributes: vec![
-                gpu::attr(0, 0, 0, 3),
+                GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3),
                 gpu::rgba(1, 0, 12),
-                gpu::attr(2, 1, 0, 4),
-                gpu::attr(3, 1, 16, 4),
-                gpu::attr(4, 1, 32, 4),
+                GpuVertexAttribute::stream(2, 1, 0, GpuVertexFormat::Float32x4),
+                GpuVertexAttribute::stream(3, 1, 16, GpuVertexFormat::Float32x4),
+                GpuVertexAttribute::stream(4, 1, 32, GpuVertexFormat::Float32x4),
                 gpu::rgba(5, 1, 48),
             ],
             ..Default::default()

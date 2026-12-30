@@ -391,15 +391,7 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
                 Empty,
                 Empty,
                 Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                [GpuVertexStreamInfo::EMPTY; 16],
+                [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS],
                 ranges,
                 update,
                 indices,
@@ -416,15 +408,7 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
                 Empty,
                 Empty,
                 Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                Empty,
-                [GpuVertexStreamInfo::EMPTY; 16],
+                [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS],
                 ranges,
                 update,
                 indices,
@@ -449,20 +433,12 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
     let account = gpu.account().unwrap();
     let prior = account.live_bytes();
     let mut attempt = |buffer, offset: u64, ranges, indices, update| {
-        let mut streams = [GpuVertexStreamInfo::EMPTY; 16];
+        let mut streams = [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS];
         streams[0] = GpuVertexStreamInfo { offset: 0, stride: 4, element_count: 3 };
         streams[1].offset = offset;
         gpu.create_indexed_geometry_u16(
             Default::default(),
             Stream(buffer),
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
-            Empty,
             Empty,
             Empty,
             Empty,
@@ -487,7 +463,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
         assert_eq!(attempt(v.as_com_ref(), first, range_offset, data_offset, mode), Some(NC_E_INVALID_ARG));
     }
     assert_eq!(attempt(v.as_com_ref(), 0, 0, 0, u32::MAX), Some(NC_E_OUT_OF_RANGE));
-    let streams = [None; 17];
+    let streams = [None; MAX_VERTEX_STREAMS + 1];
     assert!(matches!(
         create_geometry(
             &mut gpu.encoder(),
@@ -530,7 +506,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
 /// from the target architecture instead of hard-coding a pointer size.
 #[test]
 fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget() {
-    let metadata = (size_of::<[Option<Stream<Backend>>; 16]>() + std::mem::size_of_val(TRIANGLE)) as u64;
+    let metadata = (size_of::<[Option<Stream<Backend>>; MAX_VERTEX_STREAMS]>() + std::mem::size_of_val(TRIANGLE)) as u64;
     for limit in [metadata - 1, metadata + 5, metadata + 11, metadata + 23, metadata + 24] {
         let mut device = Fixture::with_budget(
             Core::new(),
@@ -626,7 +602,7 @@ fn geometry_requires_registration_even_with_the_matching_driver_identity() {
 fn dynamic_slots_are_charged_before_first_use() {
     for indices in [false, true] {
         let metadata = if indices {
-            size_of::<[Option<Stream<Backend>>; 16]>() + std::mem::size_of_val(TRIANGLE)
+            size_of::<[Option<Stream<Backend>>; MAX_VERTEX_STREAMS]>() + std::mem::size_of_val(TRIANGLE)
         } else {
             0
         };
@@ -687,8 +663,8 @@ fn byte_indices_and_sparse_metadata_use_source_units() {
     use crate::render::geometry::append_indices;
     let mut gpu = setup();
     let v = records(&mut gpu, GpuBufferUsage::VERTEX, 1028);
-    let mut streams = [None; 16];
-    streams[15] = Some(GpuVertexStream {
+    let mut streams = [None; MAX_VERTEX_STREAMS];
+    streams[7] = Some(GpuVertexStream {
         page: v.as_com_ref(),
         offset: 4,
         stride: 4,
@@ -709,7 +685,7 @@ fn byte_indices_and_sparse_metadata_use_source_units() {
     .unwrap();
     drop(v);
     let meta = gpu.geometry_info(mesh.as_com_ref()).into_result().unwrap();
-    assert_eq!(meta.stream_mask, 1 << 15);
+    assert_eq!(meta.stream_mask, 1 << 7);
     assert_eq!(meta.primitive.topology, GpuPrimitiveTopology::Triangles);
     assert!(!meta.primitive.restart);
     assert_eq!(meta.range_count, 2);
@@ -718,10 +694,10 @@ fn byte_indices_and_sparse_metadata_use_source_units() {
     assert_eq!(info.format, GpuIndexFormat::U8);
     assert_eq!(info.sets_per_page, 1);
     assert_eq!(info.element_count, 4);
-    let span = gpu.geometry_stream(mesh.as_com_ref(), 15).into_result().unwrap();
+    let span = gpu.geometry_stream(mesh.as_com_ref(), 7).into_result().unwrap();
     assert_eq!((span.offset, span.stride, span.element_count), (4, 4, 256));
-    assert_eq!(gpu.geometry_stream(mesh.as_com_ref(), 14).into_result().err(), Some(NC_E_INVALID_ARG));
-    assert_eq!(gpu.geometry_stream(mesh.as_com_ref(), 16).into_result().err(), Some(NC_E_OUT_OF_RANGE));
+    assert_eq!(gpu.geometry_stream(mesh.as_com_ref(), 6).into_result().err(), Some(NC_E_INVALID_ARG));
+    assert_eq!(gpu.geometry_stream(mesh.as_com_ref(), 8).into_result().err(), Some(NC_E_OUT_OF_RANGE));
     let range = gpu.geometry_range(mesh.as_com_ref(), 1).into_result().unwrap();
     assert_eq!((range.first, range.count), (0, 2));
     assert_eq!(gpu.geometry_range(mesh.as_com_ref(), 2).into_result().err(), Some(NC_E_OUT_OF_RANGE));

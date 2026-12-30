@@ -144,7 +144,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         &mut self,
         primitive: GpuPrimitiveState,
         inputs: VertexBuffers<'_>,
-        streams: [GpuVertexStreamInfo; 16],
+        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         indices: Option<(u32, u64, IndexData<'_>)>,
     ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
@@ -563,8 +563,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
                     .geometries
                     .get_mut(geometry.as_com_ref())?
                     .set_stream(slot, self.resources.pages.get(page)?, &self.resources.writers, stream)?;
-            self.resources.invalidate_vertices(previous);
-            Ok(())
+            drop(previous);
+            self.collect_storage()
         })
     }
     fn create_geometry(
@@ -578,21 +578,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        streams: [GpuVertexStreamInfo; 16],
+        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [
-            slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11, slot12, slot13, slot14, slot15,
-        ]
-        .map(Option::from);
+        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
         self.make_geometry(primitive, inputs, streams, ranges, None).into()
     }
     fn create_indexed_geometry_u8(
@@ -606,23 +595,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        streams: [GpuVertexStreamInfo; 16],
+        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         update: u32,
         indices: NcCopyFromBufferOffset<'_, u8>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [
-            slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11, slot12, slot13, slot14, slot15,
-        ]
-        .map(Option::from);
+        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
         let data = IndexData::U8(indices.as_slice());
         self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
             .into()
@@ -638,23 +616,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        streams: [GpuVertexStreamInfo; 16],
+        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         update: u32,
         indices: NcCopyFromBufferOffset<'_, u16>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [
-            slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11, slot12, slot13, slot14, slot15,
-        ]
-        .map(Option::from);
+        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
         let data = IndexData::U16(indices.as_slice());
         self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
             .into()
@@ -670,23 +637,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
         slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        streams: [GpuVertexStreamInfo; 16],
+        streams: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         update: u32,
         indices: NcCopyFromBufferOffset<'_, u32>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
-        let inputs = [
-            slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7, slot8, slot9, slot10, slot11, slot12, slot13, slot14, slot15,
-        ]
-        .map(Option::from);
+        let inputs = [slot0, slot1, slot2, slot3, slot4, slot5, slot6, slot7].map(Option::from);
         let data = IndexData::U32(indices.as_slice());
         self.make_geometry(primitive, inputs, streams, ranges, Some((update, indices.offset(), data)))
             .into()

@@ -89,60 +89,96 @@ enum GpuShaderStage: u8 {
     Fragment,
 }
 
-/// Component encoding in a vertex record, independent of Rust record layout.
+/// A direct vertex field. The format fixes the byte footprint, lane count and shader interpretation.
 enum GpuVertexFormat: u8 {
-    /// IEEE binary32.
-    Float32,
-    /// IEEE binary16.
-    Float16,
-    /// Signed 16.16 fixed point.
-    Fixed16x16,
-    /// Signed byte.
-    Sint8,
-    /// Unsigned byte.
+    /// 1 8-bit unsigned integer lane.
     Uint8,
-    /// Signed half word.
-    Sint16,
-    /// Unsigned half word.
+    /// 2 8-bit unsigned integer lanes.
+    Uint8x2,
+    /// 4 8-bit unsigned integer lanes.
+    Uint8x4,
+    /// 1 8-bit signed integer lane.
+    Sint8,
+    /// 2 8-bit signed integer lanes.
+    Sint8x2,
+    /// 4 8-bit signed integer lanes.
+    Sint8x4,
+    /// 1 8-bit unsigned normalized lane.
+    Unorm8,
+    /// 2 8-bit unsigned normalized lanes.
+    Unorm8x2,
+    /// 4 8-bit unsigned normalized lanes.
+    Unorm8x4,
+    /// 1 8-bit signed normalized lane.
+    Snorm8,
+    /// 2 8-bit signed normalized lanes.
+    Snorm8x2,
+    /// 4 8-bit signed normalized lanes.
+    Snorm8x4,
+    /// 1 16-bit unsigned integer lane.
     Uint16,
-    /// Signed word.
-    Sint32,
-    /// Unsigned word.
+    /// 2 16-bit unsigned integer lanes.
+    Uint16x2,
+    /// 4 16-bit unsigned integer lanes.
+    Uint16x4,
+    /// 1 16-bit signed integer lane.
+    Sint16,
+    /// 2 16-bit signed integer lanes.
+    Sint16x2,
+    /// 4 16-bit signed integer lanes.
+    Sint16x4,
+    /// 1 16-bit unsigned normalized lane.
+    Unorm16,
+    /// 2 16-bit unsigned normalized lanes.
+    Unorm16x2,
+    /// 4 16-bit unsigned normalized lanes.
+    Unorm16x4,
+    /// 1 16-bit signed normalized lane.
+    Snorm16,
+    /// 2 16-bit signed normalized lanes.
+    Snorm16x2,
+    /// 4 16-bit signed normalized lanes.
+    Snorm16x4,
+    /// 1 16-bit floating-point lane.
+    Float16,
+    /// 2 16-bit floating-point lanes.
+    Float16x2,
+    /// 4 16-bit floating-point lanes.
+    Float16x4,
+    /// 1 32-bit floating-point lane.
+    Float32,
+    /// 2 32-bit floating-point lanes.
+    Float32x2,
+    /// 3 32-bit floating-point lanes.
+    Float32x3,
+    /// 4 32-bit floating-point lanes.
+    Float32x4,
+    /// 1 32-bit unsigned integer lane.
     Uint32,
-    /// Four signed fields, x in the low ten bits and w in the high two bits.
-    Sint2101010Rev,
-    /// Four unsigned fields, x in the low ten bits and w in the high two bits.
-    Uint2101010Rev,
-}
-
-/// Shader interpretation of the encoded components.
-enum GpuVertexConversion: u8 {
-    /// Preserve integer values and signedness for integer inputs.
-    Integer,
-    /// Convert each component to its floating-point value.
-    Float,
-    /// Map integer fields to the unit or signed unit interval.
-    Normalized,
-}
-
-/// Each location reads one record field or one constant vector. Missing lanes default to (0,0,0,1).
-enum GpuVertexSource: u8 {
-    /// Record-relative byte offset, with one to four components or exactly four for packed formats.
-    Stream { slot: u32, offset: u32, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion },
-    /// Floating-point value for every invocation.
-    ConstantFloat([f32; 4]),
-    /// Signed integer value for every invocation.
-    ConstantSint([i32; 4]),
-    /// Unsigned integer value for every invocation.
-    ConstantUint([u32; 4]),
+    /// 2 32-bit unsigned integer lanes.
+    Uint32x2,
+    /// 3 32-bit unsigned integer lanes.
+    Uint32x3,
+    /// 4 32-bit unsigned integer lanes.
+    Uint32x4,
+    /// 1 32-bit signed integer lane.
+    Sint32,
+    /// 2 32-bit signed integer lanes.
+    Sint32x2,
+    /// 3 32-bit signed integer lanes.
+    Sint32x3,
+    /// 4 32-bit signed integer lanes.
+    Sint32x4,
+    /// Four unsigned normalized fields, x in the low ten bits and w in the high two.
+    Unorm1010102,
 }
 
 /// Which draw index advances an attribute stream.
 enum GpuStepMode: u8 {
     /// Advance for each vertex.
     Vertex,
-    /// Advance after this positive number of instances, starting at record zero.
-    Instance { divisor: u32 },
+    /// Advance once per instance, starting at record zero.
+    Instance,
 }
 
 /// Canonical texel and block encodings. Device support is checked separately.
@@ -476,9 +512,9 @@ struct GpuBufferDesc {
 
 /// A checked span of complete vertex or instance records.
 struct GpuVertexStreamInfo {
-    /// Start within the linear allocation in bytes.
+    /// Four-byte aligned start within the linear allocation in bytes.
     offset: u64,
-    /// Byte distance between records including padding.
+    /// Byte distance between records including padding, a multiple of four from 4 through 252.
     stride: u32,
     /// Number of complete records available from this offset.
     element_count: u32,
@@ -807,7 +843,7 @@ struct GpuPipelineInfo {
     multisample: GpuMultisampleState,
     /// Optional transform feedback declaration.
     feedback: ComOption<GpuFeedbackState>,
-    /// At most sixteen distinct stream slots, subject to the device limit.
+    /// At most eight distinct stream slots, subject to the device limit.
     vertex_buffer_count: u32,
     /// At most sixteen distinct attribute locations.
     attribute_count: u32,
@@ -819,7 +855,7 @@ struct GpuPipelineInfo {
 struct GpuVertexBufferLayout {
     /// Stream slot below the reported stream count.
     slot: u32,
-    /// Positive record size within the reported stride limit.
+    /// Record size in bytes, a multiple of four from 4 through 252 inclusive.
     stride: u32,
     /// Vertex or instance advancement.
     step: GpuStepMode,
@@ -829,8 +865,12 @@ struct GpuVertexBufferLayout {
 struct GpuVertexAttribute {
     /// Shader input location below sixteen.
     location: u32,
-    /// Element in a declared layout or a per-pipeline value.
-    source: GpuVertexSource,
+    /// Binding of the stream supplying this field.
+    slot: u32,
+    /// Byte offset within a record, aligned to the smaller of four and the field size.
+    offset: u32,
+    /// Exact storage and native fetch interpretation.
+    format: GpuVertexFormat,
 }
 
 /// Expected stage/slot resource class and reflected byte count.
@@ -1030,11 +1070,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot2: ComOption<&IGpuBufferPage>, slot3: ComOption<&IGpuBufferPage>,
         slot4: ComOption<&IGpuBufferPage>, slot5: ComOption<&IGpuBufferPage>,
         slot6: ComOption<&IGpuBufferPage>, slot7: ComOption<&IGpuBufferPage>,
-        slot8: ComOption<&IGpuBufferPage>, slot9: ComOption<&IGpuBufferPage>,
-        slot10: ComOption<&IGpuBufferPage>, slot11: ComOption<&IGpuBufferPage>,
-        slot12: ComOption<&IGpuBufferPage>, slot13: ComOption<&IGpuBufferPage>,
-        slot14: ComOption<&IGpuBufferPage>, slot15: ComOption<&IGpuBufferPage>,
-        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange])
+        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// The chosen method fixes the source width. Index update is independent
     /// of every vertex buffer. Zero sets per page selects immutable indices.
@@ -1043,11 +1079,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot2: ComOption<&IGpuBufferPage>, slot3: ComOption<&IGpuBufferPage>,
         slot4: ComOption<&IGpuBufferPage>, slot5: ComOption<&IGpuBufferPage>,
         slot6: ComOption<&IGpuBufferPage>, slot7: ComOption<&IGpuBufferPage>,
-        slot8: ComOption<&IGpuBufferPage>, slot9: ComOption<&IGpuBufferPage>,
-        slot10: ComOption<&IGpuBufferPage>, slot11: ComOption<&IGpuBufferPage>,
-        slot12: ComOption<&IGpuBufferPage>, slot13: ComOption<&IGpuBufferPage>,
-        slot14: ComOption<&IGpuBufferPage>, slot15: ComOption<&IGpuBufferPage>,
-        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange],
+        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange],
         sets_per_page: u32, indices: &[u8])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Build geometry with private unsigned short indices.
@@ -1056,11 +1088,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot2: ComOption<&IGpuBufferPage>, slot3: ComOption<&IGpuBufferPage>,
         slot4: ComOption<&IGpuBufferPage>, slot5: ComOption<&IGpuBufferPage>,
         slot6: ComOption<&IGpuBufferPage>, slot7: ComOption<&IGpuBufferPage>,
-        slot8: ComOption<&IGpuBufferPage>, slot9: ComOption<&IGpuBufferPage>,
-        slot10: ComOption<&IGpuBufferPage>, slot11: ComOption<&IGpuBufferPage>,
-        slot12: ComOption<&IGpuBufferPage>, slot13: ComOption<&IGpuBufferPage>,
-        slot14: ComOption<&IGpuBufferPage>, slot15: ComOption<&IGpuBufferPage>,
-        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange],
+        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange],
         sets_per_page: u32, indices: &[u16])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Build geometry with private unsigned int indices.
@@ -1069,11 +1097,7 @@ interface IRenderEncoder: IRenderDriverBound {
         slot2: ComOption<&IGpuBufferPage>, slot3: ComOption<&IGpuBufferPage>,
         slot4: ComOption<&IGpuBufferPage>, slot5: ComOption<&IGpuBufferPage>,
         slot6: ComOption<&IGpuBufferPage>, slot7: ComOption<&IGpuBufferPage>,
-        slot8: ComOption<&IGpuBufferPage>, slot9: ComOption<&IGpuBufferPage>,
-        slot10: ComOption<&IGpuBufferPage>, slot11: ComOption<&IGpuBufferPage>,
-        slot12: ComOption<&IGpuBufferPage>, slot13: ComOption<&IGpuBufferPage>,
-        slot14: ComOption<&IGpuBufferPage>, slot15: ComOption<&IGpuBufferPage>,
-        streams: [GpuVertexStreamInfo; 16], ranges: &[GpuDrawRange],
+        streams: [GpuVertexStreamInfo; 8], ranges: &[GpuDrawRange],
         sets_per_page: u32, indices: &[u32])
         -> ComResult<ComBox<IGpuGeometry>, Status>;
     /// Logical values only. No getter exposes an index allocation.
@@ -1504,8 +1528,6 @@ enum GpuSupport: u8 {
 enum GpuFeature: u8 {
     /// Fixed-index restart for indexed primitives.
     PrimitiveRestart,
-    /// Per-instance advancement with an arbitrary divisor.
-    Divisor,
     /// Shader-selected point diameter.
     PointSize,
     /// User-selected line width.
@@ -1695,9 +1717,7 @@ interface IGpuCapabilities {
     fn limits(&self) -> ComResult<GpuLimits, Status>;
     /// Unknown tags return NC_E_INVALID_TAG. Known omitted operations return Unsupported.
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, Status>;
-    /// Fetch support for an aligned record and a matching input. A binding can require repacking.
-    fn vertex_format(&self, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> ComResult<GpuSupport, Status>;
-    /// Primitive support independent of a particular vertex layout.
+    /// Support for the selected topology and restart policy.
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, Status>;
     /// Validate an allocation independently of quotas and initial data.
     fn buffer_support(&self, desc: GpuBufferDesc) -> ComResult<GpuSupport, Status>;

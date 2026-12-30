@@ -844,8 +844,9 @@ A point list uses one additional producer row and front facing consumes
 one consumer row. [Shader linking](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
 describes the per-stage packing checks.
 
-Current layouts allow 16 attributes, up to 16 streams and a highest
-element index of 0x00ff_ffff. The maximum logical stride is 2048 bytes.
+The [portable layout](../architecture/RENDERER_LIMITS.md#portable-vertex-layouts)
+supports 16 attributes across eight vertex and instance streams, a highest
+element index of 0x00ff_ffff and strides of 4–252 bytes in multiples of four.
 Devices expose up to 16 texture and sampler pairs and 12 uniform blocks
 per stage. Query `textures_per_stage` and `uniform_blocks_per_stage`
 on the actual device before choosing slots. Each block can bind up to
@@ -1868,9 +1869,8 @@ Create one `IGpuGeometry` for a mesh or a collection of submeshes with the
 same vertex streams. Pass a `GpuGeometryDesc` to
 [create_geometry](../../crates/platform-contracts/src/render/geometry.rs).
 Its `streams` slice uses the slot number as the subscript. Leave a hole
-with `None`. The helper expands up to sixteen entries into separate
-authenticated page borrows in a single call. Use slots below `GpuLimits.streams`. Native wgpu requests up to sixteen
-and reports the number granted by its device.
+with `None`. The helper expands up to eight entries into authenticated
+page borrows in a single call. Slot numbers range from 0 to 7 on every device.
 Omit `indices` for direct ranges or supply a `GpuIndexDesc` with
 `GpuIndexData::U8`, `U16` or `U32` and an independent write policy.
 The default primitive is independent triangles with restart disabled.
@@ -1904,7 +1904,7 @@ widens to U16. On a target with mandatory fixed restart, U16 widens to
 U32 when the stream capacity allows index 65,535, including future
 updates. Read `geometry_info`, `geometry_range` and `geometry_stream`
 to inspect the original descriptor. A hole returns `NC_E_INVALID_ARG`
-and a slot outside the sixteen-entry table returns `NC_E_OUT_OF_RANGE`.
+and a slot outside the eight-entry table returns `NC_E_OUT_OF_RANGE`.
 The original and widened index data and the range table
 each have a 64 MiB limit. Geometry creation reserves all native index slots.
 
@@ -1919,62 +1919,36 @@ remain independent.
 
 ### Vertex input
 
-A pipeline assigns each reflected location one `GpuVertexSource`. For
-example, a 16-byte record with a position and normalized color uses
+Each reflected location requires one field from the
+[40 direct formats](../architecture/RENDERER_LIMITS.md#direct-vertex-formats).
+For example, a 16-byte record can supply position and normalized color.
 
 ```rust
 let attributes = [
-    GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float),
-    GpuVertexAttribute::stream(1, 0, 12, GpuVertexFormat::Uint8, 4, GpuVertexConversion::Normalized),
+    GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3),
+    GpuVertexAttribute::stream(1, 0, 12, GpuVertexFormat::Unorm8x4),
 ];
 ```
 
-`format.packed_stride(components)` gives the size of a tightly packed
-field. Its byte offset plus this size must fit the record. Query
-`capabilities.vertex_format(format, components, conversion)` for a matching,
-aligned field. Direct formats are one through four `Float32` lanes with `Float` conversion,
-`Sint32` or `Uint32` lanes with `Integer` conversion, and four normalized
-`Uint8` lanes. Each field must match the shader width.
+`format.info()?` gives the byte size, lane count and shader scalar family.
+The latter two must match the shader exactly. A [format-specific vertex input](SHADER_COMPILATION.md#vertex-input-types)
+also requires the same storage encoding. For example, a `vec4` accepts both
+`Snorm8x4` and `Unorm8x4`, while `snorm8x4` requires `Snorm8x4`. Use
+uniforms or shader literals for constants and construct extra lanes in the shader.
 
-The provider also converts fields using these rules.
+Declare every used layout once. Align the page offset and stride to four bytes
+and each relative field offset to `min(4, field_bytes)`. The field must end
+within its stride. Binding checks the end of the last complete record, including
+padding, against initialized bytes. Invalid layouts fail before pipeline publication.
+The renderer never repacks vertex data. Draws retain each original page revision
+and its byte offset until the last consumer releases them.
 
-| Encoding | Conversion |
-| --- | --- |
-| `Float16`, `Float32`, signed `Fixed16x16` | `Float`. Fixed point divides by 65,536. |
-| `Uint8`, `Uint16`, `Uint32` | `Integer` for a uint shader input, `Float` for the numeric value, `Normalized` for [0,1]. |
-| `Sint8`, `Sint16`, `Sint32` | `Integer` for a signed shader input, `Float` for the numeric value, `Normalized` for [−1,1]. |
-| `Uint2101010Rev`, `Sint2101010Rev` | `Float` or `Normalized`. Require exactly four components in one little-endian word. X occupies the low ten bits and W the high two bits. |
-
-Signed normalization divides by the largest positive value of the field
-and clamps the minimum to −1. Unsigned normalization divides by the largest
-unsigned value. A shorter field takes missing lanes from (0,0,0,1). A
-longer field drops excess lanes. `ConstantFloat`, `ConstantSint` and
-`ConstantUint` take four lanes and require no public stream. The scalar
-family, including signedness, must match the reflected shader input. GLES restores
-the constant values after disabling attribute arrays on every replay.
-Vulkan and wgpu use a private per-instance record in a free stream slot.
-A pipeline requiring a private slot when none is available is unsupported.
-
-`GpuStepMode::Vertex` advances per vertex. `Instance { divisor: d }` requires
-a positive divisor. Binding checks the entire declared span. A nonempty
-source range drawing N instances needs `N.div_ceil(d)` records. For N = 5
-and d = 2, the records are 0, 0, 1, 1, 2 and shader instance IDs are
-0 through 4. GL passes the divisor
-to the driver. Vulkan and wgpu expand the necessary prefix, with
-divisor one on the resulting physical stream.
-
-Converted streams and unaligned bases use private aligned storage. The
-device caches up to 64 entries by pipeline generation, slot, source storage
-and revision, byte offset and declared record count. The immutable pipeline
-fixes stride, fields and divisor. An expanded prefix can serve shorter
-draws, and growth copies previous records before converting the suffix.
-Each allocation is limited to 64 MiB and charged against live device bytes.
-Only a draw that passes every conversion installs cache entries.
-Recycling a slot invalidates its previous generation. Replacing a
-geometry stream or releasing a geometry, page, buffer or pipeline
-discards conversions for the affected content. A surviving geometry
-may recompute them. Recorded commands retain both the original page
-and any converted data until their final use ends.
+`GpuStepMode::Vertex` advances per vertex. `GpuStepMode::Instance` advances
+once per instance starting at record zero. A nonempty range drawing N instances
+requires N records in each instance stream. To share data across instances,
+repeat a record during asset preparation or index shader data explicitly.
+A 256-byte interleaved feedback record exceeds the vertex stride limit even
+when capture itself is supported. Use separate outputs or select fewer components.
 
 ### Depth state
 
@@ -2090,7 +2064,7 @@ range. Replay never follows a public geometry handle or reads indices to
 validate the draw.
 
 One logical vertex buffer, each public page and each geometry count once toward `resources`.
-Private indices require no extra resource. The sixteen stream entries, range
+Private indices require no extra resource. The eight stream entries, range
 table and every private index slot count toward `live_bytes`. Captured
 versions retain their charges through completion. The range table can be
 released as soon as the device collects the geometry.
@@ -2203,7 +2177,7 @@ completed image, including its identity and contents.
 `IRenderHost::prepare_texture` completes fallible native preparation before a
 compositor publishes a candidate asset revision.
 
-## Portable shader profile, revision 2
+## Portable shader profile, revision 3
 
 Canonical fragment/texture coordinates have their origin at the top left; signed
 Y derivatives increase downwards on both window and offscreen targets. GL/WebGL
@@ -2525,9 +2499,7 @@ conversion. Upload restores the original texture binding, pixel-unpack buffer
 and unpack parameters while the generation remains live. Refresh retains
 the native name and the existing version and completion ownership.
 WebGL 2 caps stride at 255 bytes, while WebGPU requires four-byte stride
-alignment. Providers repack wide and unaligned records into the
-words consumed by the shader. A single WebGL stream that still requires
-256 physical bytes after conversion is unsupported.
+alignment. The common stride limit is 252 bytes.
 See the [WebGL 2 attribute rules](https://registry.khronos.org/webgl/specs/latest/2.0/#5.3)
 and [WebGPU vertex layout validation](https://gpuweb.github.io/gpuweb/#validating-gpuvertexbufferlayout).
 

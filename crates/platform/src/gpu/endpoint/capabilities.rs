@@ -10,8 +10,8 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
     let bindings = crate::render::shader::BindingLimits::MAX;
     GpuLimits {
         attributes: 16,
-        streams: 16,
-        max_stride: crate::gpu::vertex::MAX_STRIDE,
+        streams: MAX_VERTEX_STREAMS as u32,
+        max_stride: MAX_VERTEX_STRIDE,
         max_element_index: (1 << 24) - 1,
         vertex_output_components: 64,
         feedback_buffers: 0,
@@ -359,13 +359,6 @@ impl IGpuCapabilities for Capabilities {
         if crate::gpu::pipeline::REVERSED_DEPTH && feature == GpuFeature::ReversedDepthRange {
             return ComResult::Ok(GpuSupport::Native);
         }
-        if feature == GpuFeature::Divisor {
-            return ComResult::Ok(if crate::gpu::vertex::DIRECT_INSTANCE {
-                GpuSupport::Native
-            } else {
-                GpuSupport::Emulated
-            });
-        }
         if matches!(
             feature,
             GpuFeature::Fence | GpuFeature::BlendConstant | GpuFeature::Discard | GpuFeature::FragmentDepth | GpuFeature::DepthRange | GpuFeature::DepthBias
@@ -377,12 +370,6 @@ impl IGpuCapabilities for Capabilities {
             return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_TAG);
         }
         ComResult::Ok(GpuSupport::Unsupported)
-    }
-
-    fn vertex_format(&self, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> ComResult<GpuSupport, NcStatus> {
-        crate::gpu::vertex::Field::new(format, components, conversion)
-            .map(|field| field.support())
-            .into()
     }
 
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, NcStatus> {

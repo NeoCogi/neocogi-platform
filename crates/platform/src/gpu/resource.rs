@@ -2,7 +2,6 @@
 //! Final handle release queues a stable slot. The manager owns its storage.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
-mod fetch;
 mod link;
 pub(crate) mod metadata;
 mod page;
@@ -98,8 +97,6 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
     pub(crate) blits: Vec<Rc<BlitResources<B>>>,
-    /// Bounded converted streams identified by immutable pipeline and source revision.
-    converted: Vec<fetch::Converted<B>>,
     /// Public registrations may expire while captures still hold a page.
     pub(crate) buffers: Table<IGpuBufferAbi, BufferObject<B>>,
     /// Registered generation snapshots, including independent upload writers.
@@ -225,7 +222,6 @@ impl<B: NativeResources> ResourceManager<B> {
         Self {
             last_storage: 0,
             blits: Vec::new(),
-            converted: Vec::new(),
             buffers: Table::default(),
             gpu_textures: Table::default(),
             pages: Table::default(),
@@ -251,9 +247,7 @@ impl<B: NativeResources> ResourceManager<B> {
         self.last_storage = self.last_storage.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
         Ok(ContentKey { storage: self.last_storage, revision: 0 })
     }
-    /// Draws can allocate selected mip images and converted
-    /// streams. Check the tables that can release live byte charges
-    /// before walking mappings or converted streams on the draw path.
+    /// A draw may need to reclaim released storage before selecting mip images.
     pub(crate) fn has_resource_releases(&self) -> bool {
         self.blocks.has_releases()
             || self.textures.has_releases()
@@ -281,7 +275,6 @@ impl<B: NativeResources> ResourceManager<B> {
         self.samplers.drain();
         self.shaders.drain();
         self.pipelines.drain();
-        self.converted.retain(fetch::Converted::live);
         self.surfaces.drain();
         {
             self.attachments.drain();
@@ -293,28 +286,15 @@ impl<B: NativeResources> ResourceManager<B> {
         self.frames.drain();
         self.views.drain();
     }
-    /// Release both kinds of logical owner before looking for orphaned storage.
+    /// Seal open pages before dropping their owners. Recorded draws can still refer to the version.
     fn collect_buffers(&mut self) {
-        // Either a surviving geometry or a page can recreate a conversion after
-        // its parent was replaced. Invalidate conservatively on each release.
-        // Captured draws retain their own exact source and converted versions.
         self.geometries.drain_with(|mesh| {
-            for key in mesh.source_keys() {
-                fetch::discard(&mut self.converted, key);
-            }
             if let Some(version) = mesh.index_version() {
                 self.writers.seal(version);
             }
         });
-        self.pages.drain_with(|page| {
-            self.writers.seal(&page.version);
-            fetch::discard(&mut self.converted, page.version.key);
-        });
-        self.buffers.drain_with(|buffer| {
-            for slot in buffer.slots() {
-                fetch::discard(&mut self.converted, slot.key);
-            }
-        });
+        self.pages.drain_with(|page| self.writers.seal(&page.version));
+        self.buffers.drain();
     }
 
     /// Authenticate the shader registration and the selected physical device.
@@ -944,7 +924,7 @@ impl<B: crate::gpu::native::NativeResources> PipelineVersion<B> {
         &self.input.layouts
     }
     /// Reads the admitted attributes without granting mutation authority.
-    pub fn attributes(&self) -> &[crate::gpu::vertex::Attribute] {
+    pub fn attributes(&self) -> &[GpuVertexAttribute] {
         &self.input.attributes
     }
     /// Reads the admitted bindings without granting mutation authority.

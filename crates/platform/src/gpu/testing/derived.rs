@@ -11,14 +11,6 @@ pub struct Counts {
     pub metadata_hits: u64,
     /// Bytes copied into new private uniform blocks.
     pub metadata_bytes: u64,
-    /// Whole converted spans reused without expanding any more records.
-    pub conversion_hits: u64,
-    /// New streams, including replacements with a longer prefix.
-    pub conversions: u64,
-    /// Bytes generated from input records, excluding reused prefixes.
-    pub converted_bytes: u64,
-    /// Bytes copied from an earlier, shorter converted prefix.
-    pub conversion_prefix_bytes: u64,
     /// Actual derived index ranges processed, including procedural work.
     pub assembled_ranges: u64,
     /// Bytes of generated indices, excluding reserved but unwritten tails.

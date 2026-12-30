@@ -13,14 +13,16 @@ fn round(value: u32, alignment: u32) -> u32 {
     value.div_ceil(alignment) * alignment
 }
 
-/// For each declared type, track whether a block can use it directly or
-/// nested inside another uniform. A root block may have short final padding.
+/// Usage constraints accumulated in type order. A root uniform block may
+/// have short final padding. A fetch annotation makes a record input-only.
 #[derive(Clone, Copy, Default)]
-struct Uniform {
+struct Eligibility {
     /// Eligible as a top-level uniform block.
     root: bool,
     /// Valid as a field or array element under both layout conventions.
     nested: bool,
+    /// Only valid as a direct vertex entry parameter.
+    vertex_record: bool,
 }
 
 /// A previous type row has already had its own layout and dependencies checked.
@@ -40,7 +42,7 @@ fn scalar(value: S) -> Result<()> {
 /// Verify interned type identity, byte offsets, strides, ordered declarations,
 /// stage-local storage and all direct bindings before checking expressions.
 pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
-    let mut eligible = filled(t.types.len(), Uniform::default())?;
+    let mut eligible = filled(t.types.len(), Eligibility::default())?;
     let mut keys = Vec::new();
     keys.try_reserve_exact(t.types.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
     let mut fields = 0usize;
@@ -69,6 +71,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
             }
             T::Array { element_type, count, stride } => {
                 let element = earlier(t, element_type, i)?;
+                require(!eligible[element_type.index as usize].vertex_record)?;
                 require(!matches!(element.kind, T::Array { .. }) && (1..=4096).contains(&count))?;
                 require(stride == round(element.byte_len, element.alignment))?;
                 (
@@ -87,13 +90,26 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
                 let mut offset = 0;
                 let mut uniform = true;
                 let mut bindings = Interface::default();
-                for field in t.fields.get(fields..end).ok_or(NC_E_INVALID_ARG)? {
+                let members = t.fields.get(fields..end).ok_or(NC_E_INVALID_ARG)?;
+                let vertex_record = members.iter().any(ProgramField::has_vertex_format);
+                if vertex_record {
+                    // Selection retains only reachable declarations. Do not let
+                    // an orphaned type avoid the entry's stage and slot checks.
+                    let entry = &t.functions[h.entry.index as usize];
+                    let params = &t.declarations(entry.locals)[..entry.parameter_count as usize];
+                    require(h.stage == GpuShaderStage::Vertex && params.iter().any(|param| param.type_id.index as usize == i))?;
+                }
+                eligible[i].vertex_record = vertex_record;
+                for field in members {
                     let child = earlier(t, field.type_id, i)?;
+                    require(!eligible[field.type_id.index as usize].vertex_record)?;
                     let pos = round(offset, child.alignment);
                     require(field.byte_offset == pos)?;
                     if let Some(binding) = Option::<ProgramBinding>::from(field.binding) {
-                        bindings.add(t, child.kind, binding, None)?;
+                        bindings.add(t, child.kind, binding, vertex_record.then_some((GpuShaderStage::Vertex, true)))?;
                         uniform = false;
+                    } else {
+                        require(!vertex_record)?;
                     }
                     let block_align = if matches!(child.kind, T::Array { .. } | T::Struct { .. }) {
                         child.alignment.max(16)
@@ -154,6 +170,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
     for (i, f) in t.functions.iter().enumerate() {
         let entry = i == h.entry.index as usize;
         require(!matches!(t.kind(f.result_type), T::Texture { .. }))?;
+        require(!eligible[f.result_type.index as usize].vertex_record)?;
         let mut input = Interface::default();
         let mut previous = None;
         for (index, local) in t.declarations(f.locals).iter().enumerate() {
@@ -164,6 +181,7 @@ pub(super) fn validate(t: &ProgramTables, h: &ProgramHeader) -> Result<()> {
             if entry && parameter {
                 input.field(t, local.type_id, local.binding.into(), h.stage, true)?;
             } else {
+                require(!eligible[local.type_id.index as usize].vertex_record)?;
                 require(Option::<ProgramBinding>::from(local.binding).is_none())?;
             }
         }
@@ -277,7 +295,7 @@ impl Interface {
     /// Validate direct binding shape even when the structure is only used locally.
     fn add(&mut self, t: &ProgramTables, ty: T, binding: ProgramBinding, direction: Option<(GpuShaderStage, bool)>) -> Result<()> {
         match binding {
-            ProgramBinding::Location { location, qualifier } => {
+            ProgramBinding::Location { location, qualifier, vertex_format } => {
                 let (element, elements) = match ty {
                     T::Array { element_type, count, .. } => (t.kind(element_type), u8::try_from(count).map_err(|_| NC_E_INVALID_ARG)?),
                     _ => (ty, 1),
@@ -301,7 +319,12 @@ impl Interface {
                     elements,
                     shape: IoShape { kind, components },
                     qualifier,
+                    vertex_format: vertex_format.into(),
                 };
+                if io.vertex_format.is_some() {
+                    // Even a one-element array looks like a single leaf in reflection.
+                    require(ty.width().is_some() && direction == Some((GpuShaderStage::Vertex, true)))?;
+                }
                 if direction == Some((GpuShaderStage::Fragment, false)) {
                     require(columns == 1)?;
                 }

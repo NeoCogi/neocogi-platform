@@ -1106,7 +1106,7 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     unsafe {
         renderer.gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
     }
-    let outputs = [(); 2].map(|_| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+    let outputs = [(); 3].map(|_| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
     let surfaces = outputs.each_ref().map(|output| output.recording(&mut gpu));
     let cases = sampled::storage_cases_on(&mut gpu, surfaces.each_ref());
     for ((owner, check_pixels), output) in cases.into_iter().zip(outputs) {

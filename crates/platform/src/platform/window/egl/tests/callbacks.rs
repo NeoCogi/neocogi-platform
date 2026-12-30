@@ -477,12 +477,12 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
             GpuVertexBufferLayout {
                 slot: 7,
                 stride: 12,
-                step: GpuStepMode::Instance { divisor: 1 },
+                step: GpuStepMode::Instance,
             },
         ],
         attributes: vec![
-            GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float),
-            GpuVertexAttribute::stream(1, 7, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float),
+            GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3),
+            GpuVertexAttribute::stream(1, 7, 0, GpuVertexFormat::Float32x3),
         ],
         ..Default::default()
     }

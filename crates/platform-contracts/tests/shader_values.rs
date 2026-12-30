@@ -20,6 +20,8 @@ enum Fault {
     None,
     /// Report more input than this revision permits before any read.
     Overflow,
+    /// Last generation before exact vertex input encodings.
+    OldRevision,
     /// Report an incorrect ABI size.
     Size,
     /// Return success after initializing only a prefix.
@@ -31,7 +33,7 @@ enum Fault {
 /// A strict table producer used only for ABI tests. All storage stays live
 /// until the last program reference drops, including during conversion.
 #[derive(Clone, Default)]
-#[com_object(persist = false, interfaces(IShaderProgramV2))]
+#[com_object(persist = false, interfaces(IShaderProgramV3))]
 struct Tables {
     /// The initialized rows whose encoded values will cross the boundary.
     rows: ProgramTables,
@@ -83,7 +85,7 @@ impl Tables {
 
     /// Compare every caller-owned row after releasing the producing interface.
     fn round_trip(self) {
-        let program: ComArc<IShaderProgramV2Abi> = ComArc::new(self.clone());
+        let program: ComArc<IShaderProgramV3Abi> = ComArc::new(self.clone());
         let header = program.header().into_result().unwrap();
         assert_eq!(header, self.describe());
         macro_rules! read {
@@ -125,18 +127,19 @@ fn copy<T: ComInlineValue>(mut dest: NcOutputWriter<'_, T>, rows: &[T]) -> ComRe
     dest.extend_from_slice(rows).into()
 }
 
-impl IShaderProgramV2 for Tables {
+impl IShaderProgramV3 for Tables {
     fn header(&self) -> ComResult<ProgramHeader, NcStatus> {
         let mut header = self.describe();
         match self.fault {
             Fault::Overflow => header.expression_count = u32::MAX,
+            Fault::OldRevision => header.revision = 2,
             Fault::Size => header.table_bytes += 1,
             _ => {}
         }
         ComResult::Ok(header)
     }
     fn types(&self, out: NcOutputWriter<'_, ProgramTypeInfo>) -> ComResult<(), NcStatus> {
-        if matches!(self.fault, Fault::Overflow | Fault::Size | Fault::Transport) {
+        if matches!(self.fault, Fault::OldRevision | Fault::Overflow | Fault::Size | Fault::Transport) {
             return ComResult::Err(neocogi_com_sdk::NC_E_OUT_OF_MEMORY);
         }
         copy(out, &self.types)
@@ -181,6 +184,7 @@ fn worked() -> ProgramTables {
     let binding = |location| ProgramBinding::Location {
         location,
         qualifier: ShaderQualifier::PerspectiveCenter,
+        vertex_format: None.into(),
     };
     use ProgramExprKind::*;
     let float = |kind, r: Option<u8>| ProgramExpression {
@@ -450,6 +454,18 @@ fn every_variant_crosses_the_generated_method_buffers() {
         byte_offset: 8,
     })
     .into();
+    rows.fields.extend(GpuVertexFormat::ALL.map(|format| {
+        ProgramField {
+            type_id,
+            binding: Some(ProgramBinding::Location {
+                location: 15,
+                qualifier: ShaderQualifier::Flat,
+                vertex_format: Some(format).into(),
+            })
+            .into(),
+            byte_offset: 0,
+        }
+    }));
     rows.resources.push(ProgramResource {
         type_id,
         stage: GpuShaderStage::Vertex,
@@ -472,6 +488,19 @@ fn invalid_tags_and_partial_requests() {
         operand: ExprId { index: 1 },
     };
     assert_eq!(encode_inline(&bad).err(), Some(NC_E_INVALID_TAG));
+    let mut wire = encode_inline(&ProgramBinding::Location {
+        location: 3,
+        qualifier: ShaderQualifier::Flat,
+        vertex_format: Some(GpuVertexFormat::Uint8x4).into(),
+    })
+    .unwrap();
+    // SAFETY: the encoder initialized Location (case 0) with Some(u8).
+    // Only the nested format byte changes, leaving both discriminants intact.
+    unsafe {
+        let location = &mut wire.payload.case_0;
+        location.vertex_format.payload.some = u8::MAX;
+        assert_eq!(decode_inline::<ProgramBinding>(&wire), Err(NC_E_INVALID_TAG));
+    }
     let tables = Tables {
         rows: ProgramTables {
             operands: vec![ExprId { index: 2 }],
@@ -480,7 +509,7 @@ fn invalid_tags_and_partial_requests() {
         ..Default::default()
     };
 
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(tables);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(tables);
     let mut out = NcOutputBuffer::new();
     for (offset, capacity) in [(1, 1), (0, 0), (0, 2)] {
         assert_eq!(program.operands(out.output(offset, capacity)).into_result(), Err(NC_E_INVALID_ARG));
@@ -597,7 +626,7 @@ fn worked_expression() {
     let expected = direct.header();
     let owner = Tables { rows: rows.clone(), ..Default::default() };
     assert_eq!(owner.describe(), expected);
-    let arc: ComArc<IShaderProgramV2Abi> = ComArc::new(owner);
+    let arc: ComArc<IShaderProgramV3Abi> = ComArc::new(owner);
     let (header, copy) = ProgramTables::read(&arc).unwrap();
     drop(arc);
     let imported = ProgramView::new(header, &copy).unwrap();
@@ -621,11 +650,12 @@ fn advertised_dimensions_precede_allocation_and_exact_table_reads() {
     use neocogi_com_sdk::{NC_E_OUT_OF_RANGE, NC_E_OUT_OF_MEMORY};
     for (fault, status) in [
         (Fault::Overflow, NC_E_OUT_OF_RANGE),
+        (Fault::OldRevision, NC_E_INVALID_ARG),
         (Fault::Size, NC_E_INVALID_ARG),
         (Fault::Short, NC_E_INVALID_ARG),
         (Fault::Transport, NC_E_OUT_OF_MEMORY),
     ] {
-        let arc: ComArc<IShaderProgramV2Abi> = ComArc::new(Tables { rows: worked(), fault });
+        let arc: ComArc<IShaderProgramV3Abi> = ComArc::new(Tables { rows: worked(), fault });
         assert_eq!(ProgramTables::read(&arc).unwrap_err(), status);
     }
     let rows = worked();
@@ -979,6 +1009,7 @@ fn helper_calls_and_sibling_scopes() {
         binding: Some(ProgramBinding::Location {
             location: 0,
             qualifier: ShaderQualifier::PerspectiveCenter,
+            vertex_format: None.into(),
         })
         .into(),
         ..t.locals[0]

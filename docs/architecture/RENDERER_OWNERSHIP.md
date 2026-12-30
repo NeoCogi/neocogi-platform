@@ -1,6 +1,6 @@
 # What keeps a rendered frame alive?
 
-**Renderer at `73b7f06`** · [All objects and their owners](RENDERER_OBJECTS.md) · [Explore incoming and outgoing references offline](RENDERER_OWNERSHIP.html) · [GLES 3 and WebGL 2 limits](RENDERER_LIMITS.md)
+**Renderer at `73b7f06`** · [All objects and their owners](RENDERER_OBJECTS.md) · [Explore incoming and outgoing references offline](RENDERER_OWNERSHIP.html) · [Renderer design limits](RENDERER_LIMITS.md)
 
 Start with the **one window, one device** tree. Then follow a single set of vertex bytes through the second diagram. The tree explains who can issue commands. The second diagram explains who can prevent reuse. These are different questions.
 

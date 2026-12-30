@@ -56,7 +56,7 @@ macro_rules! texture_samples {
                 })
             }
 
-            /// Encode the checked operation for the V2 program.
+            /// Encode the checked operation for the V3 program.
             pub fn tag(self) -> ProgramBuiltin {
                 match self {
                     Self::Load => ProgramBuiltin::Load,

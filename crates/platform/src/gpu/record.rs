@@ -171,9 +171,6 @@ impl<B: NativeResources> ResourceManager<B> {
         }
         for vertex in &block.bindings.vertices {
             self.writers.seal(&vertex.buffer);
-            if let Some(source) = &vertex.source {
-                self.writers.seal(source);
-            }
         }
         for uniform in &block.bindings.uniforms {
             self.writers.seal(&uniform.data.buffer);
@@ -609,7 +606,7 @@ struct ActiveView<'a, B: NativeResources> {
 struct RecorderScratch {
     /// Checked single viewport/clip stack.
     stack: ViewStack,
-    /// Fixed sixteen slots, indexed by physical pipeline slot.
+    /// Eight shared slots, indexed by physical pipeline slot.
     instances: Vec<Option<BoundInstance>>,
     /// One weak sampled binding per available stage slot.
     textures: Vec<BoundTexture>,
@@ -633,8 +630,8 @@ impl RecorderScratch {
         if self.instances.is_empty() {
             #[cfg(test)]
             crate::gpu::testing::reservation()?;
-            self.instances.try_reserve_exact(16).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            self.instances.resize_with(16, || None);
+            self.instances.try_reserve_exact(MAX_VERTEX_STREAMS).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            self.instances.resize_with(MAX_VERTEX_STREAMS, || None);
         }
         #[cfg(test)]
         crate::gpu::testing::reservation()?;
@@ -701,7 +698,7 @@ impl<B: NativeResources> ViewData<B> {
         let bytes = std::mem::size_of::<Self>()
             + std::mem::size_of::<RecorderScratch>()
             + account.limits.stack_depth as usize * std::mem::size_of::<crate::gpu::scope::ViewState>()
-            + 16 * std::mem::size_of::<Option<BoundInstance>>()
+            + MAX_VERTEX_STREAMS * std::mem::size_of::<Option<BoundInstance>>()
             + texture_slots * std::mem::size_of::<BoundTexture>()
             + uniform_slots * std::mem::size_of::<BoundUniform>();
         let base = account.pending(bytes)?;
@@ -759,11 +756,9 @@ impl<B: NativeResources> Recorder<'_, B> {
             return Ok(None);
         }
         Ok(Some(VertexBinding {
-            source: None,
             slot: layout.slot,
             buffer: object.version.clone(),
             offset: bound.stream.offset,
-            records: bound.stream.element_count,
         }))
     }
 
@@ -811,7 +806,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         let primitive = pipeline.info().primitive;
         let (geometry, range, index) = match request {
             DrawRequest::Procedural { first, count, instances } => {
-                if !pipeline.input.bindings().is_empty() || primitive.restart {
+                if !pipeline.vertex_buffers().is_empty() || primitive.restart {
                     return Err(RENDER_E_STATE);
                 }
                 if first.checked_add(count).is_none_or(|end| end > i32::MAX as u32) {
@@ -856,7 +851,7 @@ impl<B: NativeResources> Recorder<'_, B> {
             return Err(NC_E_OUT_OF_RANGE);
         }
         // Each stage has its own sampled and uniform limits. Include private
-        // metadata uniforms and the physical layout's optional constant stream.
+        // metadata uniforms when reserving command storage.
         let (mut uniform_count, mut texture_count) = (0, 0);
         for binding in pipeline.native_bindings() {
             match binding.kind {
@@ -885,15 +880,14 @@ impl<B: NativeResources> Recorder<'_, B> {
             // Validated pipeline layouts use unique slots. Equal counts after
             // finding all required slots rule out additional vertex inputs.
             let mut matched = 0;
-            for layout in pipeline.input.bindings() {
+            for layout in pipeline.vertex_buffers() {
                 if let Some(stream) = match layout.step {
                     GpuStepMode::Vertex => {
                         matched += 1;
                         mesh.vertex(layout.slot, layout.stride, empty)?
                     }
-                    GpuStepMode::Instance { divisor } => {
-                        self.instance(&resources.pages, layout, if source_count == 0 { 0 } else { instances.div_ceil(divisor) }, empty)?
-                    }
+                    GpuStepMode::Instance => self.instance(&resources.pages, layout, if source_count == 0 { 0 } else { instances }, empty)?,
+                    _ => return Err(NC_E_INVALID_ARG),
                 } {
                     self.data.bindings.vertices.push(stream);
                 }
@@ -982,16 +976,6 @@ impl<B: NativeResources> Recorder<'_, B> {
                 stage,
                 &mut self.data.metadata[stage.0 as usize],
             )?);
-        }
-        if let Some(constant) = resources.prepare_vertices(
-            &self.data.target.core,
-            &self.data.account,
-            self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?,
-            &pipeline.input,
-            &mut bindings.vertices[start[0]..],
-            instances,
-        )? {
-            bindings.vertices.push(constant);
         }
         #[cfg(any(test, feature = "test-support"))]
         for stream in &bindings.vertices[start[0]..] {

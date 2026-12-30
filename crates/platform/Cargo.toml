@@ -25,7 +25,6 @@ shader-python = []
 test-support = ["neocogi-platform-contracts/test-support", "wgpu?/counters"]
 
 [dependencies]
-half = { version = "2.7.1", default-features = false }
 neocogi-platform-contracts.workspace = true
 neocogi-com-sdk = { workspace = true, features = ["alloc", "std", "macros", "runtime"] }
 rs-math3d.workspace = true
@@ -75,6 +74,7 @@ web-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+half = { version = "2.7.1", default-features = false }
 neocogi-platform-contracts = { workspace = true, features = ["test-support"] }
 neocogi-com-host.workspace = true
 tempfile.workspace = true

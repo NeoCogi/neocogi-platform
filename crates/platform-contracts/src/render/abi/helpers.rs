@@ -89,38 +89,110 @@ impl GpuBufferDesc {
     }
 }
 
-impl GpuVertexFormat {
-    /// Byte stride of one tightly packed attribute. Packed formats occupy a single word.
-    pub fn packed_stride(self, components: u8) -> Result<u32, NcStatus> {
-        use GpuVertexFormat as F;
-        let width = match self {
-            F::Sint8 | F::Uint8 => 1,
-            F::Float16 | F::Sint16 | F::Uint16 => 2,
-            F::Float32 | F::Fixed16x16 | F::Sint32 | F::Uint32 => 4,
-            F::Sint2101010Rev | F::Uint2101010Rev if components == 4 => return Ok(4),
-            F::Sint2101010Rev | F::Uint2101010Rev => return Err(NC_E_INVALID_ARG),
-            _ => return Err(neocogi_com_sdk::NC_E_INVALID_TAG),
-        };
-        if !(1..=4).contains(&components) {
-            return Err(NC_E_INVALID_ARG);
+/// Shared limit for vertex and instance slots. A sparse binding still uses its numbered position.
+pub const MAX_VERTEX_STREAMS: usize = 8;
+/// Largest four-byte multiple that fits the WebGL 2 stride limit.
+pub const MAX_VERTEX_STRIDE: u32 = 252;
+
+/// Byte footprint and shader value produced by a single direct vertex fetch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VertexFormatInfo {
+    /// Size in bytes before native widening or normalization.
+    pub bytes: u32,
+    /// Number of lanes delivered at this location.
+    pub components: u8,
+    /// Scalar family after native fetch.
+    pub scalar: ShaderScalar,
+}
+
+/// Define format reflection and both shader frontends' type spellings together.
+/// Matching associated constants also rejects unknown raw ABI tags.
+macro_rules! vertex_formats {
+    ($($format:ident $name:literal $bytes:literal $lanes:literal $scalar:ident),+ $(,)?) => {
+        impl GpuVertexFormat {
+            /// All directly supported vertex formats in wire order.
+            pub const ALL: [Self; 40] = [$(Self::$format),+];
+
+            /// Describe a format without consulting a device.
+            pub fn info(self) -> Result<VertexFormatInfo, NcStatus> {
+                match self {
+                    $(Self::$format => Ok(VertexFormatInfo { bytes: $bytes, components: $lanes, scalar: ShaderScalar::$scalar }),)+
+                    _ => Err(neocogi_com_sdk::NC_E_INVALID_TAG),
+                }
+            }
+
+            /// The vertex-only type spelling shared by both shader languages.
+            pub fn shader_name(self) -> Result<&'static str, NcStatus> {
+                match self {
+                    $(Self::$format => Ok($name),)+
+                    _ => Err(neocogi_com_sdk::NC_E_INVALID_TAG),
+                }
+            }
+
+            /// Resolve a case-sensitive vertex input annotation.
+            pub fn from_shader_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$format),)+
+                    _ => None,
+                }
+            }
         }
-        Ok(width * u32::from(components))
     }
+}
+
+impl GpuVertexFormat {
+    /// Packed X10 Y10 Z10 W2 spelling. NCIDL identifiers cannot contain underscores.
+    #[allow(non_upper_case_globals)]
+    pub const Unorm10_10_10_2: Self = Self::Unorm1010102;
+}
+
+vertex_formats! {
+    Uint8 "uint8" 1 1 Uint32,
+    Uint8x2 "uint8x2" 2 2 Uint32,
+    Uint8x4 "uint8x4" 4 4 Uint32,
+    Sint8 "sint8" 1 1 Sint32,
+    Sint8x2 "sint8x2" 2 2 Sint32,
+    Sint8x4 "sint8x4" 4 4 Sint32,
+    Unorm8 "unorm8" 1 1 Float32,
+    Unorm8x2 "unorm8x2" 2 2 Float32,
+    Unorm8x4 "unorm8x4" 4 4 Float32,
+    Snorm8 "snorm8" 1 1 Float32,
+    Snorm8x2 "snorm8x2" 2 2 Float32,
+    Snorm8x4 "snorm8x4" 4 4 Float32,
+    Uint16 "uint16" 2 1 Uint32,
+    Uint16x2 "uint16x2" 4 2 Uint32,
+    Uint16x4 "uint16x4" 8 4 Uint32,
+    Sint16 "sint16" 2 1 Sint32,
+    Sint16x2 "sint16x2" 4 2 Sint32,
+    Sint16x4 "sint16x4" 8 4 Sint32,
+    Unorm16 "unorm16" 2 1 Float32,
+    Unorm16x2 "unorm16x2" 4 2 Float32,
+    Unorm16x4 "unorm16x4" 8 4 Float32,
+    Snorm16 "snorm16" 2 1 Float32,
+    Snorm16x2 "snorm16x2" 4 2 Float32,
+    Snorm16x4 "snorm16x4" 8 4 Float32,
+    Float16 "float16" 2 1 Float32,
+    Float16x2 "float16x2" 4 2 Float32,
+    Float16x4 "float16x4" 8 4 Float32,
+    Float32 "float32" 4 1 Float32,
+    Float32x2 "float32x2" 8 2 Float32,
+    Float32x3 "float32x3" 12 3 Float32,
+    Float32x4 "float32x4" 16 4 Float32,
+    Uint32 "uint32" 4 1 Uint32,
+    Uint32x2 "uint32x2" 8 2 Uint32,
+    Uint32x3 "uint32x3" 12 3 Uint32,
+    Uint32x4 "uint32x4" 16 4 Uint32,
+    Sint32 "sint32" 4 1 Sint32,
+    Sint32x2 "sint32x2" 8 2 Sint32,
+    Sint32x3 "sint32x3" 12 3 Sint32,
+    Sint32x4 "sint32x4" 16 4 Sint32,
+    Unorm10_10_10_2 "unorm10_10_10_2" 4 4 Float32,
 }
 
 impl GpuVertexAttribute {
     /// Read a field in a declared stream. Validation occurs against the layout and reflected input.
-    pub fn stream(location: u32, slot: u32, offset: u32, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> Self {
-        Self {
-            location,
-            source: GpuVertexSource::Stream {
-                slot,
-                offset,
-                format,
-                components,
-                conversion,
-            },
-        }
+    pub const fn stream(location: u32, slot: u32, offset: u32, format: GpuVertexFormat) -> Self {
+        Self { location, slot, offset, format }
     }
 }
 
@@ -130,13 +202,13 @@ impl GpuVertexStreamInfo {
 
     /// Validate a complete final record, independently of which attributes the shader consumes.
     pub fn checked_end(self, buffer: GpuBufferDesc, max_stride: u32) -> Result<u64, NcStatus> {
-        if !buffer.usage.valid() || self.stride == 0 || self.element_count == 0 {
+        if !buffer.usage.valid() || self.stride == 0 || self.element_count == 0 || !self.offset.is_multiple_of(4) || !self.stride.is_multiple_of(4) {
             return Err(NC_E_INVALID_ARG);
         }
         if !buffer.usage.contains(GpuBufferUsage::VERTEX) {
             return Err(RENDER_E_PERMISSION);
         }
-        if self.stride > max_stride {
+        if self.stride > max_stride.min(MAX_VERTEX_STRIDE) {
             return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
         }
         self.offset

@@ -14,6 +14,7 @@ fn core() -> Rc<Core> {
     let (physical, family) = unsafe { instance.enumerate_physical_devices() }
         .unwrap()
         .into_iter()
+        .filter(|&physical| supports_inputs(&instance, physical))
         .find_map(|physical| {
             unsafe { instance.get_physical_device_queue_family_properties(physical) }
                 .iter()
@@ -541,6 +542,64 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
     assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
+/// Every direct format must support vertex buffers independently of
+/// texture support. No larger table can stand in for one missing encoding.
+#[test]
+fn vertex_input_requires_every_format_and_limit() {
+    let limits = vk::PhysicalDeviceLimits {
+        max_vertex_input_bindings: 8,
+        max_vertex_input_attributes: 16,
+        max_vertex_input_binding_stride: 252,
+        max_vertex_input_attribute_offset: 251,
+        ..Default::default()
+    };
+    let full = |_| vk::FormatFeatureFlags::VERTEX_BUFFER;
+    assert!(supports_vertex_input(&limits, full));
+    for short in [
+        vk::PhysicalDeviceLimits { max_vertex_input_bindings: 7, ..limits },
+        vk::PhysicalDeviceLimits {
+            max_vertex_input_attributes: 15,
+            ..limits
+        },
+        vk::PhysicalDeviceLimits {
+            max_vertex_input_binding_stride: 251,
+            ..limits
+        },
+        vk::PhysicalDeviceLimits {
+            max_vertex_input_attribute_offset: 250,
+            ..limits
+        },
+    ] {
+        assert!(!supports_vertex_input(&short, full));
+    }
+    let formats = GpuVertexFormat::ALL.map(vertex_format);
+    for (index, &missing) in formats.iter().enumerate() {
+        assert!(!formats[..index].contains(&missing));
+        assert!(!supports_vertex_input(&limits, |format| if format == missing {
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+        } else {
+            full(format)
+        }));
+    }
+}
+
+/// Exercise direct vertex fetch on a real Vulkan graphics queue without a window.
+#[test]
+#[ignore = "requires a native Vulkan graphics device, including a software device"]
+fn all_direct_vertex_formats_reach_native_pixels() {
+    let core = core();
+    let mut target = Target::new(core.clone(), 8, 8);
+    let mut executor = Executor::new(core).unwrap();
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    let resources = gpu.framebuffer().unwrap();
+    let owner = sampled::direct_fetch::block(&mut gpu, &resources);
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let prepared = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
+    target.render(&mut executor, vec![prepared], Size { width: 8, height: 8 });
+    sampled::direct_fetch::assert_pixels(&target.read(&target.pixels));
+    executor.collect().unwrap();
+}
+
 /// Untrusted dynamic indices cannot read outside uniform storage or write past private arrays.
 #[test]
 #[ignore = "requires a native Vulkan graphics device, including a software device"]
@@ -662,8 +721,8 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             step: GpuStepMode::Vertex,
         }],
         attributes: vec![
-            GpuVertexAttribute::stream(0, 3, 0, GpuVertexFormat::Float32, 2, GpuVertexConversion::Float),
-            GpuVertexAttribute::stream(1, 3, 8, GpuVertexFormat::Uint8, 4, GpuVertexConversion::Normalized),
+            GpuVertexAttribute::stream(0, 3, 0, GpuVertexFormat::Float32x2),
+            GpuVertexAttribute::stream(1, 3, 8, GpuVertexFormat::Unorm8x4),
         ],
         bindings: vec![
             GpuShaderBinding {

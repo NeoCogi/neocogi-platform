@@ -213,8 +213,7 @@ impl<B: NativeResources> ResourceManager<B> {
         if upload {
             self.writers.reserve()?;
             let storage = &mut buffer.storage;
-            let (slot, old) = storage.fresh(false)?;
-            fetch::discard(&mut self.converted, old);
+            let slot = storage.fresh(false)?;
             self.writers.open(storage, slot, 0);
         }
         let value = Page {

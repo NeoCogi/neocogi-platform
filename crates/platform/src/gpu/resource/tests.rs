@@ -717,7 +717,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
             stride: 12,
             step: GpuStepMode::Vertex,
         }],
-        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float)],
+        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3)],
         bindings: Vec::new(),
     });
     let pipeline = device
@@ -730,7 +730,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     let captured = device.pipeline_snapshot(pipeline.as_com_ref()).unwrap();
     assert_eq!(captured.vertex.artifact.entry, "vs");
     assert_eq!(captured.fragment.artifact.entry, "fs");
-    assert_eq!(captured.attributes()[0].format, crate::gpu::vertex::Format::Float32x3);
+    assert_eq!(captured.attributes()[0].format, GpuVertexFormat::Float32x3);
     assert!(captured.vertex.artifact.code.wgsl().unwrap().contains("@vertex"));
     let reports = [&captured.vertex, &captured.fragment].map(|stage| {
         use neocogi_com_sdk::{ComBytesExt, NC_OK};
@@ -808,11 +808,11 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
     let surface = device.framebuffer().unwrap();
     let vertex = shader(&mut device, GpuShaderStage::Vertex, b"vs");
     let fragment = shader(&mut device, GpuShaderStage::Fragment, b"fs");
-    for (stride, format, conversion, offset) in [
-        (8, GpuVertexFormat::Float32, GpuVertexConversion::Float, 0),
-        (12, GpuVertexFormat::Uint32, GpuVertexConversion::Integer, 0),
-        (12, GpuVertexFormat::Float32, GpuVertexConversion::Float, 1),
-        (u32::MAX, GpuVertexFormat::Float32, GpuVertexConversion::Float, 0),
+    for (stride, format, offset) in [
+        (8, GpuVertexFormat::Float32x3, 0),
+        (12, GpuVertexFormat::Uint32x3, 0),
+        (12, GpuVertexFormat::Float32x3, 1),
+        (u32::MAX, GpuVertexFormat::Float32x3, 0),
     ] {
         let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
             info: GpuPipelineInfo {
@@ -825,7 +825,7 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
                 stride,
                 step: GpuStepMode::Vertex,
             }],
-            attributes: vec![GpuVertexAttribute::stream(0, 0, offset, format, 3, conversion)],
+            attributes: vec![GpuVertexAttribute::stream(0, 0, offset, format)],
             bindings: Vec::new(),
         });
         assert!(
@@ -837,7 +837,7 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
     }
 }
 
-/// Providers repack fields whose relative offset prevents native fetch.
+/// A packed four-byte field must start on a word boundary, even inside the stride.
 #[test]
 fn packed_color_footprint_uses_webgpu_alignment() {
     let mut device = new_device(ComArc::new(
@@ -855,7 +855,7 @@ fn packed_color_footprint_uses_webgpu_alignment() {
     let fragment = device
         .create_shader(GpuShaderStage::Fragment, input.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
         .unwrap();
-    for offset in [0, 1] {
+    for offset in 0..=4 {
         let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
             info: GpuPipelineInfo {
                 vertex_buffer_count: 1,
@@ -867,21 +867,15 @@ fn packed_color_footprint_uses_webgpu_alignment() {
                 stride: 8,
                 step: GpuStepMode::Vertex,
             }],
-            attributes: vec![GpuVertexAttribute::stream(
-                0,
-                0,
-                offset,
-                GpuVertexFormat::Uint8,
-                4,
-                GpuVertexConversion::Normalized,
-            )],
+            attributes: vec![GpuVertexAttribute::stream(0, 0, offset, GpuVertexFormat::Unorm8x4)],
             bindings: Vec::new(),
         });
-        assert!(
+        assert_eq!(
             device
                 .create_pipeline(surface.as_com_ref(), layout.as_com_ref(), vertex.as_com_ref(), fragment.as_com_ref())
                 .into_result()
-                .is_ok()
+                .is_ok(),
+            offset.is_multiple_of(4)
         );
     }
 }
@@ -915,7 +909,7 @@ fn signed_locations_reject_unsigned_aliases() {
                     stride: 4,
                     step: GpuStepMode::Vertex,
                 }],
-                attributes: vec![GpuVertexAttribute::stream(0, 0, 0, format, 1, GpuVertexConversion::Integer)],
+                attributes: vec![GpuVertexAttribute::stream(0, 0, 0, format)],
                 ..Default::default()
             }
             .source()
@@ -1443,12 +1437,13 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
 fn pipeline_preserves_descriptor_failure_after_surface_release() {
     #[com_object(persist = false, interfaces(IGpuPipelineSource))]
     struct Layout {
+        count: Cell<u32>,
         owner: Cell<Option<ComArc<IRenderSurfaceAbi>>>,
     }
     impl IGpuPipelineSource for Layout {
         fn info(&self) -> ComResult<GpuPipelineInfo, NcStatus> {
             ComResult::Ok(GpuPipelineInfo {
-                vertex_buffer_count: 9,
+                vertex_buffer_count: self.count.replace(8),
                 ..Default::default()
             })
         }
@@ -1473,10 +1468,12 @@ fn pipeline_preserves_descriptor_failure_after_surface_release() {
     let vs = shader(&mut device, GpuShaderStage::Vertex, b"vs");
     let fs = shader(&mut device, GpuShaderStage::Fragment, b"fs");
     let before = account.live_bytes();
-    let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(Layout { owner: Cell::new(Some(owner)) });
-    // A reduced device limit rejects the declared count before invoking
+    let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(Layout {
+        count: Cell::new(9),
+        owner: Cell::new(Some(owner)),
+    });
+    // The portable limit rejects the declared count before invoking
     // the callback that releases the second reference.
-    device.set_stream_limit(8);
     assert_eq!(
         device
             .create_pipeline(r.as_com_ref(), layout.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
@@ -1485,7 +1482,7 @@ fn pipeline_preserves_descriptor_failure_after_surface_release() {
         Some(NC_E_OUT_OF_RANGE)
     );
     assert_eq!(account.live_bytes(), before);
-    device.set_stream_limit(16);
+    // Eight buffers reach the callback and expose its short write.
     let err = device
         .create_pipeline(r.as_com_ref(), layout.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()

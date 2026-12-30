@@ -39,7 +39,7 @@ fn selected_occurrences_survive_bulk_transfer() {
     assert_eq!(header.original_function_count, 4);
     assert_eq!(header.entry.index, 1);
     assert_eq!(header.resource_count, 1);
-    let arc: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
+    let arc: ComArc<IShaderProgramV3Abi> = ComArc::new(program);
     let mut buffer = NcOutputBuffer::new();
     let n = header.expression_count as usize;
     for (offset, capacity) in [(0, n - 1), (1, n), (0, n + 1)] {
@@ -233,7 +233,7 @@ fn texture_array_admission_checks_declarations_and_every_element() {
     let parsed = syntax::parse(&source).unwrap();
     let checked = Module::validate(&parsed).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 2, GpuShaderStage::Fragment, "fs").unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(selected);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     drop(program);
     assert_eq!(header.resource_count, 3);
@@ -336,7 +336,7 @@ fn opaque_formals_leave_only_concrete_references_in_program_tables() {
     let stage = GpuShaderStage::Fragment;
     let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, stage, "fs").unwrap();
     program.admit(stage, "fs", 1, active).unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(program);
     let (header, t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
     assert_eq!(t.functions.len(), 1);
@@ -362,7 +362,7 @@ fn texture_offset_cannot_be_replaced_by_a_dynamic_or_out_of_bounds_lane() {
           (return (sample-offset image uv (+ o (ivec2 0))))))";
     let module = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&module.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(selected);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
     let args = t
@@ -389,7 +389,7 @@ fn texture_offset_cannot_be_replaced_by_a_dynamic_or_out_of_bounds_lane() {
     ProgramView::new(header, &t).unwrap();
 }
 
-/// A separately supplied V2 table cannot enable implicit LOD in a
+/// A separately supplied V3 table cannot enable implicit LOD in a
 /// divergent branch, fabricate gradient types or bypass profile checks.
 #[test]
 fn texture_operands_and_fragment_control_are_rechecked_at_import() {
@@ -399,7 +399,7 @@ fn texture_operands_and_fragment_control_are_rechecked_at_import() {
             (return (sample-grad image xy xy xy))))";
     let module = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&module.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(selected);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
     let mut probes = 0;
@@ -427,7 +427,7 @@ fn texture_operands_and_fragment_control_are_rechecked_at_import() {
 }
 
 /// Resolve declarations before validating expressions. Source diagnostics and
-/// independent V2 admission must agree on the operands and literal constraints.
+/// independent V3 admission must agree on the operands and literal constraints.
 #[test]
 fn checked_and_imported_operation_signatures_agree() {
     let s = "(module (texture image fragment 0)
@@ -444,7 +444,7 @@ fn checked_and_imported_operation_signatures_agree() {
             (return (sample-level image choice 0.0))))";
     let checked = Module::validate(&syntax::parse(s).unwrap()).unwrap();
     let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(program);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
 
@@ -498,7 +498,7 @@ fn void_statement_calls_check_each_structural_and_type_edge() {
         (fn flag ((x bool)) (returns void) (return)))";
     let checked = Module::validate(&syntax::parse(s).unwrap()).unwrap();
     let program = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(program);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(program);
     let (header, mut t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
     let entry = t.functions[header.entry.index as usize];
@@ -534,7 +534,7 @@ fn void_statement_calls_check_each_structural_and_type_edge() {
     t.functions[header.entry.index as usize].result_binding = None.into();
     ProgramView::new(header, &t).unwrap();
 
-    // Legal source fallthrough must already be normalized in V2. Remove
+    // Legal source fallthrough must already be normalized in V3. Remove
     // exactly the final return without leaving any unclaimed table rows.
     let entry = &mut t.functions[header.entry.index as usize];
     entry.body.count -= 1;
@@ -576,7 +576,7 @@ fn imported_discard_changes_control_after_the_call() {
         let source = format!("(module (fn cut ((x f32)) (returns void) (if (< x 0.5) (then (return)))) {body})");
         let checked = Module::validate(&syntax::parse(&source).unwrap()).unwrap();
         let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, stage, "fs").unwrap();
-        let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+        let program: ComArc<IShaderProgramV3Abi> = ComArc::new(selected);
         let (header, mut t) = ProgramTables::read(&program).unwrap();
         assert!(!ProgramView::new(header, &t).unwrap().uses_discard());
         let i = t.functions[0].statements.first.index as usize;
@@ -600,7 +600,7 @@ fn imported_uniform_control_depends_on_actual_arguments() {
         (fragment fs ((x f32 (location 0))) (returns void)
             (call use_derivative 1.0 x)))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(select::freeze(&optimize::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "fs").unwrap());
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(select::freeze(&optimize::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "fs").unwrap());
     let (header, mut rows) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &rows).unwrap();
     let f = rows.functions[header.entry.index as usize];
@@ -628,7 +628,7 @@ fn switch_selector_and_iteration_actions_have_one_occurrence() {
                     (default (switch i (case 4 (continue)) (case 5 (break))))))))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 3, GpuShaderStage::Fragment, "fs").unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(selected);
     let (header, rows) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &rows).unwrap();
     let mut calls = [0; 3];
@@ -656,7 +656,7 @@ fn output_arguments_are_snapshots_and_ordered_stores() {
             (return (vec4 r))))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 2, GpuShaderStage::Fragment, "fs").unwrap();
-    let program: ComArc<IShaderProgramV2Abi> = ComArc::new(selected);
+    let program: ComArc<IShaderProgramV3Abi> = ComArc::new(selected);
     let (header, t) = ProgramTables::read(&program).unwrap();
     ProgramView::new(header, &t).unwrap();
     assert_eq!(t.functions.len(), 3);
@@ -718,7 +718,7 @@ fn output_arguments_use_only_their_owners_reserved_structure() {
         (fragment fs () (returns vec4 (location 0)) (var v vec4) (call init v) (return v)))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 1, GpuShaderStage::Fragment, "fs").unwrap();
-    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV3Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
     let result = t.functions[0].result_type;
     let i = result.index as usize;
@@ -744,7 +744,7 @@ fn extended_math_rechecks_the_wire_contract() {
     let source = "(module (fragment fs () (returns vec4 (location 0)) (return (sinh (vec4 1.0)))))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV3Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
     let i = t.expressions.iter().position(|e| matches!(e.kind, ProgramExprKind::Builtin { .. })).unwrap();
     let ProgramExprKind::Builtin { args, .. } = t.expressions[i].kind else {
@@ -772,7 +772,7 @@ fn modf_result_requires_the_exact_private_type() {
             (return (vec4 (. b fraction) (. b whole)))))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV3Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
     let i = t
         .expressions
@@ -795,7 +795,7 @@ fn modf_result_requires_the_exact_private_type() {
     ProgramView::new(header, &t).unwrap();
 }
 
-/// The V2 reader must protect writers independently of source validation.
+/// The V3 reader must protect writers independently of source validation.
 /// Keep the two unbound float fields intact and change only the nominal type.
 #[test]
 fn imported_arrays_cannot_contain_private_results() {
@@ -807,7 +807,7 @@ fn imported_arrays_cannot_contain_private_results() {
             (return (vec4 (. (index xs 0) whole)))))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV3Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
     let element = t
         .types
@@ -832,7 +832,7 @@ fn fragment_depth_is_recomputed_from_selected_bindings() {
     let source = "(module (fragment fs ((x f32 (location 0))) (returns f32 (builtin frag_depth)) (return x)))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV3Abi>::new(selected)).unwrap();
     let view = ProgramView::new(header, &t).unwrap();
     assert!(view.writes_builtin(ProgramBuiltinIo::FragDepth));
     assert!(!view.writes_builtin(ProgramBuiltinIo::Position));
@@ -848,7 +848,7 @@ fn fragment_depth_is_recomputed_from_selected_bindings() {
     assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
 }
 
-/// Recheck occupied output spans on the independent V2 reader. The
+/// Recheck occupied output spans on the independent V3 reader. The
 /// tag and type are valid, only the end of the range is out of bounds.
 #[test]
 fn sparse_fragment_colors_reject_an_array_past_the_last_attachment() {
@@ -857,7 +857,7 @@ fn sparse_fragment_colors_reject_an_array_past_the_last_attachment() {
             (return ((array vec4 2) (vec4 1.0) (vec4 2.0)))))";
     let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
     let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, GpuShaderStage::Fragment, "fs").unwrap();
-    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV2Abi>::new(selected)).unwrap();
+    let (header, mut t) = ProgramTables::read(&ComArc::<IShaderProgramV3Abi>::new(selected)).unwrap();
     ProgramView::new(header, &t).unwrap();
     let mut binding = Option::<ProgramBinding>::from(t.functions[0].result_binding).unwrap();
     let ProgramBinding::Location { ref mut location, .. } = binding else {
@@ -866,4 +866,78 @@ fn sparse_fragment_colors_reject_an_array_past_the_last_attachment() {
     *location = 3;
     t.functions[0].result_binding = Some(binding).into();
     assert_eq!(ProgramView::new(header, &t).err(), Some(NC_E_INVALID_ARG));
+}
+
+/// Project real selected programs across the generated ABI, then change
+/// the received constraints independently of the frontend's type choices.
+#[test]
+fn writer_revalidates_format_shape_and_direction() {
+    use GpuVertexFormat as F;
+    let load = |stage, source: &str| {
+        let checked = Module::validate(&syntax::parse(source).unwrap()).unwrap();
+        let selected = select::freeze(&optimize::run(&checked.rows).unwrap(), 0, stage, "main").unwrap();
+        let (header, rows) = ProgramTables::read(&ComArc::<IShaderProgramV3Abi>::new(selected)).unwrap();
+        ProgramView::new(header, &rows).unwrap();
+        (header, rows)
+    };
+    let binding = |location, format| {
+        Some(ProgramBinding::Location {
+            location,
+            qualifier: ShaderQualifier::Flat,
+            vertex_format: Some(format).into(),
+        })
+        .into()
+    };
+    let (header, rows) = load(
+        GpuShaderStage::Vertex,
+        "(module
+            (struct Input (ids uint8x4 (location 2)))
+            (vertex main ((v Input) (p snorm8x4 (location 3)) (q (array vec4 1) (location 4)))
+                (returns vec4 (builtin position))
+                (return (+ (+ (vec4 (. v ids)) p) (index q 0)))))",
+    );
+    assert_eq!(rows.fields[0].binding, binding(2, F::Uint8x4));
+    for format in [F::Sint8x4, F::Uint8x2, F::from_raw(u8::MAX)] {
+        let mut malformed = rows.clone();
+        malformed.fields[0].binding = binding(2, format);
+        assert_eq!(ProgramView::new(header, &malformed).err(), Some(NC_E_INVALID_ARG));
+    }
+    // A one-element array occupies just one location but still cannot
+    // acquire a scalar or vector storage annotation through a raw program.
+    for (index, format) in [(1, F::Uint8x4), (1, F::Float16x2), (2, F::Float16x4)] {
+        let mut malformed = rows.clone();
+        malformed.locals[index].binding = binding(2 + index as u32, format);
+        assert_eq!(ProgramView::new(header, &malformed).err(), Some(NC_E_INVALID_ARG));
+    }
+    let (header, mut rows) = load(
+        GpuShaderStage::Fragment,
+        "(module (fragment main ((p vec4 (location 0))) (returns vec4 (location 0)) (return p)))",
+    );
+    let input = rows.locals[0].binding;
+    rows.locals[0].binding = binding(0, F::Unorm8x4);
+    assert_eq!(ProgramView::new(header, &rows).err(), Some(NC_E_INVALID_ARG));
+    rows.locals[0].binding = input;
+    rows.functions[0].result_binding = binding(0, F::Unorm8x4);
+    assert_eq!(ProgramView::new(header, &rows).err(), Some(NC_E_INVALID_ARG));
+
+    // A well-formed record cannot smuggle an unused fetch annotation
+    // into a selected fragment program.
+    rows.functions[0].result_binding = input;
+    let value = rows.types[rows.locals[0].type_id.index as usize];
+    rows.fields.push(ProgramField {
+        type_id: rows.locals[0].type_id,
+        binding: binding(0, F::Snorm8x4),
+        byte_offset: 0,
+    });
+    rows.types.push(ProgramTypeInfo {
+        kind: ProgramType::Struct {
+            fields: FieldSpan { first: 0, count: 1 },
+            symbol_ordinal: 0,
+        },
+        ..value
+    });
+    let header = rows.header(header.stage, header.entry, header.original_function_count).unwrap();
+    assert_eq!(ProgramView::new(header, &rows).err(), Some(NC_E_INVALID_ARG));
+    rows.fields[0].binding = input;
+    ProgramView::new(header, &rows).unwrap();
 }

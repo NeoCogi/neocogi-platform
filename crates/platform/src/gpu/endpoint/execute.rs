@@ -154,12 +154,6 @@ impl NativeDevice {
             account: Account::new(budget).map_err(|s| OpenError::Rejected(s.into()))?,
             blit_account: Account::blits(),
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
-            #[cfg(feature = "wgpu")]
-            limits: GpuLimits {
-                streams: driver.core_ref().max_streams(),
-                ..capabilities::limits(max_side)
-            },
-            #[cfg(not(feature = "wgpu"))]
             limits: capabilities::limits(max_side),
             work: completion::Queue::new(),
             staging: None,

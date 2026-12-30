@@ -46,7 +46,7 @@ fn push_sdl_text(window_id: u32, value: &str) {
 
 /// Application-facing identities cannot recover construction authority.
 pub(super) fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
-    use crate::render::{backend::abi::*, platform::assembly::*, shader::ir::IShaderWriterV2Abi};
+    use crate::render::{backend::abi::*, platform::assembly::*, shader::ir::IShaderWriterV3Abi};
     assert!(owner.query::<IRenderBackendAbi>().is_err());
     assert!(owner.query::<IDrawableAbi>().is_err());
     assert!(owner.query::<IDrawableSourceAbi>().is_err());
@@ -55,7 +55,7 @@ pub(super) fn assert_no_bootstrap(owner: &ComArc<IUnknown>) {
     assert!(owner.query::<IPlatformAssemblyAbi>().is_err());
     assert!(owner.query::<IWindowAttachmentFactoryAbi>().is_err());
     assert!(owner.query::<IHostWindowAbi>().is_err());
-    assert!(owner.query::<IShaderWriterV2Abi>().is_err());
+    assert!(owner.query::<IShaderWriterV3Abi>().is_err());
     assert!(owner.query::<IRenderDeviceAbi>().is_err());
     assert!(owner.query::<IRenderHostAbi>().is_err());
     assert!(owner.query::<IRenderEncoderAbi>().is_err());

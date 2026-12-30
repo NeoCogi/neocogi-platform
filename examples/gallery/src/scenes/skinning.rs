@@ -177,11 +177,11 @@ impl Skinning {
                 step: GpuStepMode::Vertex,
             }],
             attributes: vec![
-                gpu::attr(0, 0, 0, 3),
-                gpu::attr(1, 0, 12, 3),
-                gpu::attr(2, 0, 24, 3),
-                GpuVertexAttribute::stream(3, 0, 36, GpuVertexFormat::Uint8, 4, GpuVertexConversion::Integer),
-                gpu::attr(4, 0, 40, 4),
+                GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3),
+                GpuVertexAttribute::stream(1, 0, 12, GpuVertexFormat::Float32x3),
+                GpuVertexAttribute::stream(2, 0, 24, GpuVertexFormat::Float32x3),
+                GpuVertexAttribute::stream(3, 0, 36, GpuVertexFormat::Uint8x4),
+                GpuVertexAttribute::stream(4, 0, 40, GpuVertexFormat::Float32x4),
             ],
             bindings: vec![palette.binding()],
             ..Default::default()

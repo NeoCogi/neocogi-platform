@@ -37,6 +37,9 @@ pub struct IoLocation {
     pub shape: IoShape,
     /// Normalized interpolation must agree at both ends of a varying.
     pub qualifier: ShaderQualifier,
+    /// Optional exact storage encoding for one scalar or vector vertex input.
+    /// The expression type and interpolation always describe the delivered value.
+    pub vertex_format: Option<abi::GpuVertexFormat>,
 }
 
 impl IoLocation {
@@ -92,6 +95,13 @@ impl IoLocation {
             && self.count() <= 64 - self.first_location
             && (self.columns == 1 || (self.columns <= 4 && self.shape.components >= 2 && self.shape.kind == ShaderScalar::Float32))
             && (1..=4).contains(&self.shape.components)
+            && self.vertex_format.is_none_or(|format| {
+                self.count() == 1
+                    && self.location < Self::limit(GpuShaderStage::Vertex, true)
+                    && format
+                        .info()
+                        .is_ok_and(|info| info.scalar == self.shape.kind && info.components == self.shape.components)
+            })
             && match self.shape.kind {
                 ShaderScalar::Float32 => matches!(self.qualifier, Q::Flat | Q::PerspectiveCenter | Q::PerspectiveCentroid),
                 ShaderScalar::Uint32 | ShaderScalar::Sint32 => self.qualifier == Q::Flat,

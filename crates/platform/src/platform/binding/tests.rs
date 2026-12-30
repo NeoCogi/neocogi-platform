@@ -3,7 +3,7 @@ use super::*;
 use neocogi_com_sdk::{NC_E_DROPPED, NC_OK};
 
 /// Offers a plausible profile with independently controlled writer responses.
-#[com_object(persist = false, interfaces(IRenderBackend, IShaderWriterV2))]
+#[com_object(persist = false, interfaces(IRenderBackend, IShaderWriterV3))]
 struct Probe {
     /// Deliberately separate declarations expose disagreement before native work.
     backend: BackendProfile,
@@ -30,13 +30,13 @@ impl IRenderBackend for Probe {
         panic!("native setup during activation")
     }
 }
-impl IShaderWriterV2 for Probe {
+impl IShaderWriterV3 for Probe {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         self.writer.into()
     }
     fn emit_result(
         &self,
-        _: ComRef<'_, IShaderProgramV2Abi>,
+        _: ComRef<'_, IShaderProgramV3Abi>,
         _: ShaderVariantRequest,
         _: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
         _: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
@@ -80,7 +80,8 @@ fn independent_profiles_and_identity_precede_any_native_calls() {
         revision: PROGRAM_REVISION + 1,
         ..expected.writer
     };
-    for writer in [wrong_target, wrong_revision] {
+    let obsolete = ShaderWriterProfile { revision: 2, ..expected.writer };
+    for writer in [wrong_target, wrong_revision, obsolete] {
         for (backend, writer) in [(expected, writer), (BackendProfile { writer, ..expected }, expected.writer)] {
             let offered: ComArc<IRenderBackendAbi> = ComArc::new(Probe { backend, writer: Ok(writer) });
             rejects(offered.clone(), &offered, NC_E_INVALID_ARG);
@@ -124,13 +125,13 @@ fn registered_and_direct_roots_keep_their_factory_private() {
         assert!(root.query::<IRenderBackendAbi>().is_err());
         assert!(root.query::<IPlatformAssemblyAbi>().is_err());
         assert!(root.query::<IWindowAttachmentFactoryAbi>().is_err());
-        assert!(root.query::<IShaderWriterV2Abi>().is_err());
+        assert!(root.query::<IShaderWriterV3Abi>().is_err());
         let factory = root.query::<ShaderCompilerFactoryAbi>().unwrap();
         let target = profile().writer.target;
         let compiler = factory.create(target).into_result().unwrap();
         drop((root, factory));
         assert!(compiler.query::<IRenderBackendAbi>().is_err());
-        assert!(compiler.query::<IShaderWriterV2Abi>().is_err());
+        assert!(compiler.query::<IShaderWriterV3Abi>().is_err());
         let result = compiler
             .compile(
                 ShaderCompileRequest {

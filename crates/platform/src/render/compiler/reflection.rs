@@ -38,10 +38,12 @@ fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>,
     let t = view.tables();
     match binding {
         Some(ProgramBinding::Builtin(b)) => *builtins |= 1 << b.raw(),
-        Some(ProgramBinding::Location { location, qualifier }) => {
+        Some(ProgramBinding::Location { location, qualifier, vertex_format }) => {
             let ty = crate::render::semantics::semantic(t, ty);
             aggregate = matches!(ty, crate::render::semantics::Ty::Array(..) | crate::render::semantics::Ty::Matrix(..));
-            let io = ty.location(location, Some(qualifier)).expect("checked location declaration");
+            let io = ty
+                .location(location, Some(qualifier), vertex_format.into())
+                .expect("checked location declaration");
             out.try_reserve(io.count() as usize).map_err(|_| CompileError::Allocation)?;
             out.extend(io.leaves());
         }

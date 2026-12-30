@@ -408,7 +408,7 @@ fn discard_propagates_from_a_statement_helper() {
 }
 
 /// A call to a later helper is enough to make an otherwise immutable
-/// local writable. Both source forms must deliver identical V2 artifacts.
+/// local writable. Both source forms must deliver identical V3 artifacts.
 #[test]
 fn writable_parameter_annotations_resolve_forward_and_nested_calls() {
     let source = r#"
@@ -805,7 +805,7 @@ fn constant_texture_offsets_are_checked_and_folded_before_selection() {
     }
 }
 
-/// The explicit LOD survives source resolution and V2 projection.
+/// The explicit LOD survives source resolution and V3 projection.
 #[test]
 fn explicit_sample_level_uses_the_float_expression() {
     let python = r#"image: texture[fragment, 0]
@@ -835,7 +835,7 @@ def fs(uv: location[vec2, 0]) -> location[vec4, 0]:
 }
 
 /// Explicit integer levels are an overload in both
-/// frontends. The V2 schema uses the existing Load and Dimensions tags.
+/// frontends. The V3 schema uses the existing Load and Dimensions tags.
 #[test]
 fn explicit_fetch_levels_match_across_frontends() {
     let python = r#"img: texture[fragment, 0]

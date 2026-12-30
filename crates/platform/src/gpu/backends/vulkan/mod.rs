@@ -1386,16 +1386,12 @@ impl VulkanContext {
         Ok(ctx)
     }
 
-    /// Picks the first physical device that exposes both graphics and present queue families.
+    /// Pick a physical device with the complete input profile and both queue families.
     fn select_physical_device(instance: &ash::Instance, surface_loader: &Surface, surface: vk::SurfaceKHR) -> Result<(vk::PhysicalDevice, QueueFamilyIndices)> {
         let devices = unsafe { instance.enumerate_physical_devices() }.map_err(|err| format!("enumerate_physical_devices failed: {err:?}"))?;
 
         for device in devices {
-            // SAFETY: the handle was just enumerated from this live instance.
-            let required = unsafe { instance.get_physical_device_properties(device) }
-                .limits
-                .min_uniform_buffer_offset_alignment;
-            if required == 0 || !u64::from(crate::gpu::UNIFORM_ALIGNMENT).is_multiple_of(required) {
+            if !generic::supports_inputs(instance, device) {
                 continue;
             }
             if let Some(indices) = Self::find_queue_families(instance, surface_loader, surface, device) {

@@ -18,14 +18,14 @@ pub(crate) fn validate_primitive(primitive: GpuPrimitiveState) -> Result<(), NcS
 }
 
 /// One entry per physical slot. Borrowed only during construction.
-pub(crate) type VertexBuffers<'a> = [Option<ComRef<'a, IGpuBufferPageAbi>>; 16];
+pub(crate) type VertexBuffers<'a> = [Option<ComRef<'a, IGpuBufferPageAbi>>; MAX_VERTEX_STREAMS];
 
 /// Parallel arrays from the ABI, indexed by the same physical slot.
 pub(crate) struct VertexInputs<'a> {
     /// Borrowed public registrations. Holes have no corresponding span.
     pub(crate) buffers: VertexBuffers<'a>,
     /// Offset, stride and capacity checked before the geometry retains storage.
-    pub(crate) spans: [GpuVertexStreamInfo; 16],
+    pub(crate) spans: [GpuVertexStreamInfo; MAX_VERTEX_STREAMS],
 }
 
 /// A logical vertex stream, independent of the current upload version.
@@ -41,7 +41,7 @@ pub(crate) struct Geometry<B: NativeResources> {
     /// Logical order independent of physical assembly.
     pub(crate) primitive: GpuPrimitiveState,
     /// Physical slots are stable across all compatible pipelines.
-    streams: [Option<Stream<B>>; 16],
+    streams: [Option<Stream<B>>; MAX_VERTEX_STREAMS],
     /// Exclusive upper bound. Vertex-ID shaders can omit all streams.
     capacity: Option<u32>,
     /// Caller order defines stable range numbers for this handle.
@@ -77,7 +77,7 @@ impl<B: NativeResources> Geometry<B> {
         if range_bytes > MAX_BUFFER_BYTES {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let mut streams = [const { None }; 16];
+        let mut streams = [const { None }; MAX_VERTEX_STREAMS];
         let mut capacity: Option<u32> = None;
         for (slot, (input, span)) in inputs.buffers.into_iter().zip(inputs.spans).enumerate() {
             let Some(input) = input else {
@@ -137,14 +137,8 @@ impl<B: NativeResources> Geometry<B> {
         self.indices.as_ref().map(|i| i.storage.capture())
     }
 
-    /// Dropping a geometry can orphan a conversion recorded after the parent buffer died.
-    pub(super) fn source_keys(&self) -> impl Iterator<Item = ContentKey> + '_ {
-        self.streams.iter().flatten().map(|stream| stream.buffer.key)
-    }
-
     /// Retargeting preserves every vertex bound proved at creation.
-    /// Return the replaced revision so the device can invalidate derived data.
-    pub(crate) fn set_stream(&mut self, slot: u32, page: &Page<B>, writers: &Writers<B>, span: GpuVertexStreamInfo) -> Result<ContentKey, NcStatus> {
+    pub(crate) fn set_stream(&mut self, slot: u32, page: &Page<B>, writers: &Writers<B>, span: GpuVertexStreamInfo) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let old = self.stream(slot)?;
         if old.stride != span.stride || old.element_count != span.element_count {
             return Err(NC_E_INVALID_ARG);
@@ -153,7 +147,7 @@ impl<B: NativeResources> Geometry<B> {
         let previous = self.streams[slot as usize]
             .replace(Stream { buffer: page.version.clone(), span })
             .expect("validated source slot");
-        Ok(previous.buffer.key)
+        Ok(previous.buffer)
     }
 
     /// Validate one complete set before touching the selected page or range table.
@@ -268,11 +262,9 @@ impl<B: NativeResources> Geometry<B> {
             return Ok(None);
         }
         Ok(Some(VertexBinding {
-            source: None,
             slot,
             buffer: stream.buffer.clone(),
             offset: stream.span.offset,
-            records: stream.span.element_count,
         }))
     }
 }
@@ -474,7 +466,7 @@ impl<B: NativeResources> IndexBuffer<B> {
         if writers.active(old).is_none_or(|bytes| bytes.len() == self.storage.len) {
             writers.reserve()?;
             let old = old.clone();
-            let (slot, _) = self.storage.fresh(true)?;
+            let slot = self.storage.fresh(true)?;
             writers.seal(&old);
             writers.open(&mut self.storage, slot, 0);
         }

@@ -128,13 +128,9 @@ pub(crate) fn upload(device: &mut Encoder<'_>, buffer: &mut Buffer, data: &[u8])
 pub(crate) fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
     values.into_iter().flat_map(f32::to_le_bytes).collect()
 }
-/// One shader location in a tightly packed f32 stream.
-pub(crate) fn attr(location: u32, slot: u32, offset: u32, components: u8) -> GpuVertexAttribute {
-    GpuVertexAttribute::stream(location, slot, offset, GpuVertexFormat::Float32, components, GpuVertexConversion::Float)
-}
 /// One normalized RGBA field in a compact vertex.
 pub(crate) fn rgba(location: u32, slot: u32, offset: u32) -> GpuVertexAttribute {
-    GpuVertexAttribute::stream(location, slot, offset, GpuVertexFormat::Uint8, 4, GpuVertexConversion::Normalized)
+    GpuVertexAttribute::stream(location, slot, offset, GpuVertexFormat::Unorm8x4)
 }
 /// Resolve the application-facing readback only after observing completion.
 pub(crate) fn readback(device: &mut Window, work: &Work, len: usize) -> Result<Vec<u8>> {

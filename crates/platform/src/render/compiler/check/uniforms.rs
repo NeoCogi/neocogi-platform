@@ -1,5 +1,5 @@
 //! Stage-local value uniforms share one explicit block per slot. Their
-//! source names are resolved before the V2 boundary so native writers see
+//! source names are resolved before the V3 boundary so native writers see
 //! only ordinary structure fields, column projections and typed conversions.
 use super::*;
 use ProgramExprKind as E;
@@ -63,7 +63,7 @@ impl Blocks {
         Ok(())
     }
 
-    /// One structure and one binding per slot enter the existing V2 domain.
+    /// One structure and one binding per slot enter the existing V3 domain.
     /// Unused members stay in place so different entries agree on offsets.
     pub(super) fn finish(self, module: &mut Module, root: &Node<'_>) -> Result<(), CheckError> {
         if module.structures.len() + module.resources.len() + module.functions.len() + self.0.len() * 2 > MAX_DECLARATIONS {

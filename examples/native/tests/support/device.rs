@@ -212,9 +212,6 @@ impl IGpuCapabilities for ObservedCapabilities {
         }
         self.inner.feature(feature)
     }
-    fn vertex_format(&self, format: GpuVertexFormat, components: u8, conversion: GpuVertexConversion) -> ComResult<GpuSupport, NcStatus> {
-        self.inner.vertex_format(format, components, conversion)
-    }
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, NcStatus> {
         self.inner.topology(topology)
     }
@@ -301,15 +298,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
                 slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                streams: [GpuVertexStreamInfo; 16],
+                streams: [GpuVertexStreamInfo; 8],
                 ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
             ) -> ComBox<IGpuGeometryAbi>;
             create_indexed_geometry_u8(
@@ -322,15 +311,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
                 slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                streams: [GpuVertexStreamInfo; 16],
+                streams: [GpuVertexStreamInfo; 8],
                 ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
                 sets_per_page:u32,
                 indices: NcCopyFromBufferOffset<'_, u8>,
@@ -345,15 +326,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
                 slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                streams: [GpuVertexStreamInfo; 16],
+                streams: [GpuVertexStreamInfo; 8],
                 ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
                 sets_per_page:u32,
                 indices: NcCopyFromBufferOffset<'_, u16>,
@@ -368,15 +341,7 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
                 slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
                 slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot8: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot9: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot10: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot11: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot12: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot13: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot14: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                slot15: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-                streams: [GpuVertexStreamInfo; 16],
+                streams: [GpuVertexStreamInfo; 8],
                 ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
                 sets_per_page:u32,
                 indices: NcCopyFromBufferOffset<'_, u32>,

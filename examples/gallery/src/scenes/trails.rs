@@ -85,7 +85,10 @@ impl Trails {
                         stride: 32,
                         step: GpuStepMode::Vertex,
                     }],
-                    attributes: vec![gpu::attr(0, 0, 0, 4), gpu::attr(1, 0, 16, 4)],
+                    attributes: vec![
+                        GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x4),
+                        GpuVertexAttribute::stream(1, 0, 16, GpuVertexFormat::Float32x4),
+                    ],
                     ..Default::default()
                 },
             )?;

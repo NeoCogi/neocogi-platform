@@ -95,7 +95,11 @@ pub fn valid_constructor(t: &ProgramTables, ty: T, ids: &[ExprId]) -> bool {
         T::Matrix { columns, rows, .. } => ids.len() == columns as usize && ids.iter().all(|id| t.result(*id) == lanes(S::Float, rows)),
         T::Array { element_type, count, .. } => ids.len() == count as usize && ids.iter().all(|id| t.expression(*id).type_id == element_type),
         T::Struct { fields, .. } => {
-            ids.len() == fields.count as usize && ids.iter().zip(t.members(fields)).all(|(id, f)| t.expression(*id).type_id == f.type_id)
+            ids.len() == fields.count as usize
+                && ids
+                    .iter()
+                    .zip(t.members(fields))
+                    .all(|(id, f)| t.expression(*id).type_id == f.type_id && !f.has_vertex_format())
         }
         T::Void | T::Texture { .. } => false,
     }

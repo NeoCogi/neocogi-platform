@@ -412,9 +412,7 @@ fn replay_positions(
             0,
             0,
             offset,
-            GpuVertexFormat::Float32,
-            4,
-            GpuVertexConversion::Float,
+            GpuVertexFormat::Float32x4,
         )],
         ..Default::default()
     };

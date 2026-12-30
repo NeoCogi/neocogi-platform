@@ -234,6 +234,7 @@ mod tests {
                 columns: 1,
                 elements: 1,
                 qualifier: ShaderQualifier::PerspectiveCenter,
+                vertex_format: None,
                 shape: IoShape {
                     kind: ShaderScalar::Float32,
                     components: 1,

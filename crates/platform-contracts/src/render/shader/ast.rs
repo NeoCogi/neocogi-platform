@@ -7,7 +7,7 @@ use super::ir::*;
 use neocogi_com_sdk::{ComValue, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE, NC_E_OUT_OF_MEMORY};
 
 /// Wire format of the selected arena. Writers advertise this before accepting a program.
-pub const PROGRAM_REVISION: u32 = 2;
+pub const PROGRAM_REVISION: u32 = 3;
 /// Source validation admits 256 structures, functions and resources combined.
 const DECLARATIONS: u32 = 256;
 
@@ -17,7 +17,7 @@ pub const MODF_BASE: u32 = DECLARATIONS;
 /// Size of the nominal structure index used by writers in this profile.
 pub const STRUCTURE_LIMIT: usize = (MODF_BASE + 4) as usize;
 
-/// V2 reserves the top nominal structure ordinals for helper
+/// V3 reserves the top nominal structure ordinals for helper
 /// result types in source function order. Every such structure replaces
 /// the declaration slot of its helper in this namespace.
 pub fn output_structure_base(original_function_count: u32) -> Option<u32> {
@@ -91,7 +91,7 @@ pub struct ProgramTables {
     pub expressions: Vec<ProgramExpression>,
     /// Contiguous lists of direct argument IDs in evaluation order.
     pub operands: Vec<ExprId>,
-    /// In revision two the selected entry is the only retained string.
+    /// The selected entry is the only retained string.
     pub strings: Vec<u8>,
 }
 
@@ -155,7 +155,7 @@ impl ProgramTables {
     /// Import a single immutable generation without retaining the producer.
     /// A failed getter discards every prior row. Structural and semantic
     /// validation still precede use of this storage by a writer.
-    pub fn read(program: &IShaderProgramV2Wrapper) -> Result<(ProgramHeader, Self)> {
+    pub fn read(program: &IShaderProgramV3Wrapper) -> Result<(ProgramHeader, Self)> {
         let header = program.header().into_result()?;
         header.storage()?;
         // The SDK reserves both native and wire storage fallibly. Transfer
@@ -207,6 +207,19 @@ pub use expression::{
     binary_type, builtin_type, modf_ordinal, valid_constructor,
 };
 mod layout;
+
+impl ProgramField {
+    /// An exact encoding on any member restricts the record to vertex inputs.
+    fn has_vertex_format(&self) -> bool {
+        matches!(
+            Option::<ProgramBinding>::from(self.binding),
+            Some(ProgramBinding::Location {
+                vertex_format: neocogi_com_sdk::ComOption::Some(_),
+                ..
+            })
+        )
+    }
+}
 
 /// Immutable, validated program borrowed for one emission. Both the direct
 /// compiler and a COM writer use this constructor on their own native storage.

@@ -218,6 +218,8 @@ jobs:
           xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib -- \
             surface_targets \
             unsubmitted_target_variants_release_the_source_and_all_charges \
+            all_direct_vertex_formats_reach_native_pixels \
+            gl_adapter_preserves_flat_primitive_order \
             unsubmitted_variants_reuse_native_objects_and_reject_other_cores \
             exact_texel_reads_keep_coordinate_bounds_on_both_targets \
             indexed_textures_and_uniform_versions_execute_without_public_owners \

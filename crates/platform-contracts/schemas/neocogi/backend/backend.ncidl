@@ -6,7 +6,7 @@ struct BackendProfile {
     writer: ShaderWriterProfile,
 }
 
-/// Private device factory. The same identity also projects IShaderWriterV2.
+/// Private device factory. The same identity also projects IShaderWriterV3.
 interface IRenderBackend {
     /// Available without a display, a current context or a device.
     fn profile(&self) -> ComResult<BackendProfile, Status>;

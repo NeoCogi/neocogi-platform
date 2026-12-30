@@ -17,7 +17,7 @@
                   (- (* level (. p y)) (* pitch z))
                   (+ (* pitch (. p y)) (* level z)))))
   (vertex vs ((p vec3 (location 0)) (n vec3 (location 1)) (uv vec3 (location 2))
-              (ids uvec4 (location 3)) (w vec4 (location 4))) (returns Surface)
+              (ids uint8x4 (location 3)) (w vec4 (location 4))) (returns Surface)
     (let m (+ (+ (* (index (. pose bones) (. ids x)) (. w x)) (* (index (. pose bones) (. ids y)) (. w y)))
               (+ (* (index (. pose bones) (. ids z)) (. w z)) (* (index (. pose bones) (. ids w)) (. w w)))))
     (let paint (+ (+ (* (dye (. ids x)) (. w x)) (* (dye (. ids y)) (. w y)))

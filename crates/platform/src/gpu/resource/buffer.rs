@@ -225,7 +225,7 @@ impl<B: NativeResources> LinearStorage<B> {
 
     /// Select only idle pages. A private index selection and a copy destination
     /// must preserve their previous value through all fallible preparation.
-    pub(super) fn fresh(&mut self, preserve: bool) -> Result<(usize, ContentKey), NcStatus> {
+    pub(super) fn fresh(&mut self, preserve: bool) -> Result<usize, NcStatus> {
         let slot = self
             .slots
             .iter()
@@ -234,12 +234,11 @@ impl<B: NativeResources> LinearStorage<B> {
             .ok_or(RENDER_E_BUSY)?;
         let v = Rc::get_mut(&mut self.slots[slot]).expect("exclusive idle slot");
         self.revision = self.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-        let old = v.key;
         v.key.revision = self.revision;
         #[cfg(any(feature = "glow", feature = "webgl"))]
         v.native.clear_uniforms();
         *v.dirty.get_mut() = None;
-        Ok((slot, old))
+        Ok(slot)
     }
     /// Pin the selected contents for recording or transfer.
     pub(super) fn capture(&self) -> &Rc<BufferVersion<B>> {
@@ -330,7 +329,7 @@ impl<B: NativeResources> BufferObject<B> {
         if written != self.storage.len {
             self.storage.capture().ready()?;
         }
-        let (slot, _) = self.storage.fresh(true)?;
+        let slot = self.storage.fresh(true)?;
         let current = self.storage.capture().clone();
         let value = Rc::get_mut(&mut self.storage.slots[slot]).expect("idle destination");
         let bytes = value.bytes.writable()?;

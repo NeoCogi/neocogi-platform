@@ -3,7 +3,7 @@ use super::*;
 use crate::render::{
     backend::abi::{IDrawableAbi, IDrawableSourceAbi, INativeWindowTargetAbi, IGlesContextAbi, IRenderBackendAbi},
     platform::assembly::{IHostWindowAbi, IWindowAttachmentFactoryAbi, IPlatformAssemblyAbi, IWindowExtentAbi},
-    shader::ir::IShaderWriterV2Abi,
+    shader::ir::IShaderWriterV3Abi,
 };
 use neocogi_com_sdk::{ComBox, ComInterface, NcInterfaceId, NC_E_NOINTERFACE};
 
@@ -22,7 +22,7 @@ pub(super) fn check_observer<T: ComInterface>(owner: &ComArc<T>, extra: &[&NcInt
         &IWindowAttachmentFactoryAbi::INTERFACE_ID,
         &IPlatformAssemblyAbi::INTERFACE_ID,
         &IRenderBackendAbi::INTERFACE_ID,
-        &IShaderWriterV2Abi::INTERFACE_ID,
+        &IShaderWriterV3Abi::INTERFACE_ID,
         &PlatformAbi::INTERFACE_ID,
         &IPlatformWindowAbi::INTERFACE_ID,
         &IRenderDeviceAbi::INTERFACE_ID,

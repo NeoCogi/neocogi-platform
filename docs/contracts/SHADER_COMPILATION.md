@@ -67,6 +67,47 @@ Allocation failures in infallible parser/IR/SDK allocations
 may abort; the quota is an exported-artifact bound, not a total scratch-memory or
 shader-execution-time guarantee.
 
+## Vertex input types
+
+Both frontends accept all [40 direct formats](../architecture/RENDERER_LIMITS.md#direct-vertex-formats)
+as types at vertex input locations. Use the lowercase format name, keeping
+lane counts and underscores. The type requires that exact storage encoding
+in the pipeline. The shader operates on the value delivered by native fetch.
+
+| S-expression parameter | Python-like parameter | Value in the shader |
+| --- | --- | --- |
+| `(normal snorm8x4 (location 0))` | `normal: location[snorm8x4, 0]` | `vec4` in [−1, 1] |
+| `(uv float16x2 (location 1))` | `uv: location[float16x2, 1]` | `vec2` |
+| `(delta sint16x2 (location 2))` | `delta: location[sint16x2, 2]` | `ivec2` |
+| `(joints uint8x4 (location 3))` | `joints: location[uint8x4, 3]` | `uvec4` |
+| `(color unorm10_10_10_2 (location 4))` | `color: location[unorm10_10_10_2, 4]` | `vec4` in [0, 1] |
+
+An ordinary `uvec4` input accepts `Uint8x4`, `Uint16x4` or `Uint32x4`. The `uint8x4` declaration accepts only `Uint8x4`. Likewise `snorm8x4` rejects `Unorm8x4` even though both yield `vec4`. An application can use the ordinary type when the pipeline should choose the encoding.
+
+These spellings reserve type and helper names. Each one requires a single
+location on a vertex entry parameter or a directly bound member of its
+input record. Use ordinary value types for matrices and arrays. The
+compiler rejects unsupported widths such as `snorm8x3`, annotations on
+builtins and other stage interfaces, and uses as uniforms, local types or
+constructors. It checks every declaration, including unselected entries.
+
+Several vertex entries may share an input record. When any member
+specifies an exact format, the record can only serve as a vertex input.
+All its fields require direct vertex input bindings. Pass the delivered
+fields to helpers and use them in expressions or locals. For example,
+`(. normal xyz)` selects three lanes of a `snorm8x4` input. Interpolation,
+uniform layout and feedback keep their existing 32-bit value types.
+
+`ProgramBinding::Location` and `ShaderLocationInfo` carry the optional
+`vertex_format` as `ComOption<GpuVertexFormat>`. The Rust snapshot uses
+`IoLocation::vertex_format`. The writer checks imported bindings against
+the declared type, stage and direction, including the distinction between
+a scalar and a one-element array. Reflection import checks direction,
+stage, width, scalar family and both metadata traversals. Pipeline creation
+checks each reflected input against its storage before publication.
+All writers emit the delivered value type. The GPU fetch unit performs
+normalization once.
+
 ## S-expression frontend
 
 The parser accepts exactly one `(module ...)`, ASCII atoms, parentheses, whitespace,
@@ -144,7 +185,7 @@ Every surviving path must return the entire typed value. The wrapper
 writes depth on every such exit. A depth-only result uses no color
 location and requires a zero channel mask. `ShaderHeader.writes_depth`
 and `Shader.writes_depth` distinguish that entry from a void fragment.
-The V2 reader checks the stage, direction, type and uniqueness. The
+The V3 reader checks the stage, direction, type and uniqueness. The
 writers use `gl_FragDepth`, WGSL `@builtin(frag_depth)` and SPIR-V
 `FragDepth` with `DepthReplacing`. Use `builtin[f32, frag_depth]` for
 the Python-like result annotation. Pipeline creation requires a depth
@@ -347,7 +388,7 @@ The S-expression frontend also accepts these structured statements.
   or discard in its final arm.
 
 The compiler lowers these forms into typed locals, conditionals and loops
-before V2 serialization. The selector, test, step and arm bodies each have
+before V3 serialization. The selector, test, step and arm bodies each have
 one occurrence. Generated locals count against the same 1,024-local limit
 as other function locals. Short-circuit `&&` and `||` use a conditional
 assignment in the text writers and branch with `OpPhi` in SPIR-V. When
@@ -368,7 +409,7 @@ form is a bare invocation such as `consume(p)`.
 For void helpers without writable parameters and for void entries, every
 surviving path ends in an explicit `Return(None)` after lowering fallthrough.
 A statement call evaluates its arguments once from left to right. When the
-callee remains void in V2, its `ProgramStatement::Call` owns a range in
+callee remains void in V3, its `ProgramStatement::Call` owns a range in
 the caller's operand table. Both kinds of calls contribute to resource use, stage restrictions
 and reachability. The reader checks the callee comes first, each operand
 belongs to this call, types match, and the result is void for a statement
@@ -420,7 +461,7 @@ overlap. A single destination swizzle must have distinct lanes.
 
 <a id="private-result-records"></a>
 
-In V2, let `base = 256 - original_function_count`. Source
+In V3, let `base = 256 - original_function_count`. Source
 structures occupy the low ordinals. The return structure of a writable
 helper uses `base + original_function_ordinal`. This charges each
 source declaration once within the first 256 ordinals. Writers
@@ -449,7 +490,7 @@ below 0.5.
 
 `ShaderHeader.uses_discard` and `Shader.uses_discard` describe reachable
 code in the selected entry. Vertex shaders reject
-the flag. The compiler and V2 reader compute effects independently with
+the flag. The compiler and V3 reader compute effects independently with
 `shader::ast::UniformControl`. Callee summaries precede
 callers. An ordinary return rejoins the caller, while discard also removes
 the invocation from the caller's subsequent operations. Ordered evaluation
@@ -477,7 +518,7 @@ extends the sign bit and unsigned right shift fills with zero. Numeric scalar/ve
 broadcasts scalars explicitly during lowering. Matrix multiplication uses column
 semantics. Intrinsics include min/max/clamp, rounding, trigonometry, exponential
 functions, vector products, normalize/reflect, mix/select, all/any, and graphics
-derivatives. Source checking and V2 program admission both use
+derivatives. Source checking and V3 program admission both use
 `shader::ast::{binary_type, builtin_type, valid_constructor}`. Each pass
 resolves the ordered argument IDs in its own tables. This checks nominal
 structure identity, scalar families, lane counts, arity and required literals
@@ -487,7 +528,7 @@ the table structure, scopes, effects and declared result of each operation.
 ### Extended arithmetic
 
 Both source languages use [GLSL ES 3.00 built-in names](https://registry.khronos.org/OpenGL/specs/es/3.0/GLSL_ES_Specification_3.00.pdf#page=87).
-The shared `shader::ast::Math` table maps each name to one V2 operation.
+The shared `shader::ast::Math` table maps each name to one V3 operation.
 All rows are available in both stages without derivative restrictions.
 Each argument is evaluated once. The first operand crosses a runtime
 boundary in WGSL so out-of-domain literals follow runtime shader rules.
@@ -570,7 +611,7 @@ arguments, fifteen track writes to mutable locals and one means unknown
 or varying. Loop-carried updates include data, destination indices and
 controlling conditions. All writes to a local contribute, including writes
 to other members or later in the same function. Remaining mutable locals,
-a reference preceding its initializer in V2 expression table order, entry
+a reference preceding its initializer in V3 expression table order, entry
 inputs, texture reads and derivative results are conservatively varying.
 Literal values and uniform bindings start uniform. Unproven control produces
 a diagnostic. Explicit `sample-level` and `sample-grad` remain usable under varying control.
@@ -646,7 +687,7 @@ Use `sample-offset`, `sample-bias-offset`, `sample-level-offset`,
 `sample-grad-offset` or `load-offset`. The offset is always last,
 after the optional level for a load. Python uses underscores. Both
 frontends fold pure integer expressions into signed literal components.
-Imported V2 programs must provide the resulting vector constructor.
+Imported V3 programs must provide the resulting vector constructor.
 `GpuLimits.min_texel_offset` and `max_texel_offset` report the inclusive
 range from −8 through 7 on each axis.
 
@@ -839,7 +880,7 @@ include unused arguments. Reflection includes a texture only if an image
 operation consumes it, directly or through forwarding. An unused numeric
 argument such as `(load image p)` still evaluates and keeps its binding.
 
-The V2 table has one `ProgramResource` per declaration. Its opaque
+The V3 table has one `ProgramResource` per declaration. Its opaque
 `ProgramType::Texture { count }` records the span. A `ResourceId` holds
 the declaration index and a validated constant element. Blocks require
 element zero. Selection remaps declaration indices and preserves element
@@ -864,6 +905,8 @@ unbounded syntax expansion. Only the requested entry and reachable helpers and
 resources are emitted or reflected.
 
 ## Python-like frontend
+
+The [vertex input types](#vertex-input-types) use the same `location` annotation as other inputs.
 
 Enable `shader-python` explicitly on `neocogi-platform` for linked applications or
 CPU tools, or on `neocogi-platform-dylib` for a loaded platform. Without it the
@@ -1054,7 +1097,7 @@ tests and `test-support` supplies WGSL fixtures alongside the selected renderer.
 binds the exact compiled backend through a private `IPlatformAssembly`.
 The drawable requirement and writer target and revision must match the
 build. The same backend identity must also supply an independently checked
-`IShaderWriterV2` projection. A mismatch rejects the one-shot binding.
+`IShaderWriterV3` projection. A mismatch rejects the one-shot binding.
 A failed profile call propagates its outer status. Successful activation
 takes the root once, before exposing it to the runtime.
 
@@ -1161,7 +1204,7 @@ the provider. Build and qualify this single library with the repository's
 ```sh
 cargo build --locked -p neocogi-platform-dylib --no-default-features \
   --features vulkan --profile min-size
-NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" \
+NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/lib/libnc_platform.so" \
 NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_PLATFORM_SIZE_LIMIT=786432 \
   cargo test --locked -p neocogi-platform --features test-support,glow \
   --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
@@ -1175,8 +1218,12 @@ Both configurations must stay strictly below 768 KiB (786,432 bytes).
 The renderer is the same in both. Python syntax is opt-in.
 
 The dynamic probe loads the actual platform library, checks its requested size
-limit, queries the built-in COM factory, compiles its native output, and checks
-code/diagnostic ownership after root release. Use the target's `.dll`/`.dylib`
+limit, queries the built-in COM factory and checks revision 3, exact
+`Snorm8x4` input reflection and code/diagnostic ownership after root release.
+Set `NEOCOGI_PRE_DIRECT_DYLIB` to a trusted Vulkan provider from `0736dd9`
+and run the ignored `compiler_plugin` test
+`pre_direct_platform_is_rejected_before_root_acquisition` to verify rejection
+of the previous platform signature. Use the target's `.dll`/`.dylib`
 filename on Windows/macOS. Numeric emission uses Display/explicit bits rather
 than Debug so min-size formatting cannot erase literals or symbol identity.
 
@@ -1574,12 +1621,13 @@ and returns one owned outcome. GLSL link names use a bounded output of at most
 eight or 28 records keyed by stage, kind and slot. For example, vertex
 texture 13 is `nc_vs_tex_13` and fragment block 0 is `nc_fs_ubo_0`.
 Other encodings return zero names.
-The COM compiler binds one `IShaderWriterV2` after checking both target
+The COM compiler binds one `IShaderWriterV3` after checking both target
 and program revision. It repeats this check before every emission, including
-later compilations on the same instance. `IShaderProgramV2`, the writer
-profile and the
-exported `ShaderHeader` all require revision 2. A consumer checks the
-revision, stage and target before reading code. The first emission uses
+later compilations on the same instance. `IShaderProgramV3`, the writer
+profile and the exported `ShaderHeader` all require revision 3. Rebuild
+static and dynamic consumers together. The changed generated interface
+identities exclude old signatures. A consumer checks the revision, stage
+and target before reading code. The first emission uses
 `ShaderVariantKind::Standalone` with empty assignment and capture slices.
 The writer imports every nonempty table, validates the received generation
 and invokes the same CPU emitter as the Rust compiler.
@@ -1667,7 +1715,7 @@ integration. Decoding a record confers no authority to use its addresses.
 
 ### Reader admission
 
-`ProgramTables::read` checks the V2 header and advertised storage before any
+`ProgramTables::read` checks the V3 header and advertised storage before any
 COM table call. A nonempty table requires one successful, exact-length copy.
 The caller owns the returned storage. Both locally built and imported rows
 must pass `ProgramView::new` before traversal. Neither the COM producer nor
@@ -1675,7 +1723,7 @@ any conversion buffer is retained by the view.
 
 Wire bytes and decoded rows are each limited to 64 MiB. Conversion scratch
 is bounded separately by the largest table's ABI payload. These limits
-exclude allocator overhead, validation workspace and emitted code. V2 accepts
+exclude allocator overhead, validation workspace and emitted code. V3 accepts
 at most 100,000 types, 256 original declarations, 64 fields per structure,
 28 selected resources,
 and 128 entry bytes. Selection remaps up to 56 module resources before

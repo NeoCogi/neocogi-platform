@@ -144,8 +144,13 @@ fn resolve(context: &ComArc<IGlesContextAbi>, name: &str) -> Result<*const std::
 }
 
 impl Core {
-    /// Reject contexts whose UBO binding requirement the public stride cannot satisfy.
-    fn check_alignment(gl: &glow::Context) -> Result<(), &'static str> {
+    /// Require the complete attribute table, including slots disabled on
+    /// replay. ES 3 and WebGL 2 provide all direct fetch encodings in core.
+    fn check_input_limits(gl: &glow::Context) -> Result<(), &'static str> {
+        // SAFETY: the selected ES3 or WebGL2 context exposes this scalar query.
+        if unsafe { gl.get_parameter_i32(glow::MAX_VERTEX_ATTRIBS) } < 16 {
+            return Err("insufficient vertex attribute locations");
+        }
         // SAFETY: the owning ES3 or WebGL2 context is current, the limit is scalar.
         let alignment = unsafe { gl.get_parameter_i32(glow::UNIFORM_BUFFER_OFFSET_ALIGNMENT) };
         if alignment <= 0 || !crate::gpu::UNIFORM_ALIGNMENT.is_multiple_of(alignment as u32) {
@@ -254,7 +259,7 @@ impl Core {
             // dispatch. GLenum is u32 and GLboolean is an unsigned byte.
             unsafe { std::mem::transmute::<*const std::ffi::c_void, unsafe extern "system" fn(u32) -> u8>(ptr) }
         };
-        Self::check_alignment(&gl)?;
+        Self::check_input_limits(&gl)?;
         Ok(Rc::new(Self {
             unmap_buffer,
             interstage: Self::interstage_limits(&gl),
@@ -307,9 +312,6 @@ impl Core {
             ("glVertexAttribIPointer", std::ptr::null()),
             ("glEnableVertexAttribArray", std::ptr::null()),
             ("glDisableVertexAttribArray", std::ptr::null()),
-            ("glVertexAttrib4f", std::ptr::null()),
-            ("glVertexAttribI4i", std::ptr::null()),
-            ("glVertexAttribI4ui", std::ptr::null()),
             ("glFenceSync", std::ptr::null()),
             ("glClientWaitSync", std::ptr::null()),
             ("glWaitSync", std::ptr::null()),
@@ -490,7 +492,7 @@ impl Core {
         }
         let loss = CanvasLoss::register(canvas)?;
         let gl = Rc::new(glow::Context::from_webgl2_context(context.clone()));
-        Self::check_alignment(&gl)?;
+        Self::check_input_limits(&gl)?;
         let core = Rc::new(Self {
             interstage: Self::interstage_limits(&gl),
             // SAFETY: these are scalar limits in the selected ES3 or WebGL2 context.

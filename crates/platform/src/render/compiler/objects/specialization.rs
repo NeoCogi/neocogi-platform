@@ -7,7 +7,7 @@ pub(super) struct Retained {
     /// Exact program and limit passed to the first emission.
     selected: Selected,
     /// The original CPU writer may belong to a separately supplied backend.
-    writer: ComArc<IShaderWriterV2Abi>,
+    writer: ComArc<IShaderWriterV3Abi>,
     /// Source entry retained alongside the program for artifact agreement.
     entry: String,
     /// Original linkage including previously accepted native binding names.
@@ -15,7 +15,7 @@ pub(super) struct Retained {
 }
 impl Retained {
     /// Capture metadata only after validating the complete standalone output.
-    pub(super) fn new(selected: Selected, writer: ComArc<IShaderWriterV2Abi>, shader: &Shader) -> Box<Self> {
+    pub(super) fn new(selected: Selected, writer: ComArc<IShaderWriterV3Abi>, shader: &Shader) -> Box<Self> {
         Box::new(Self {
             selected,
             writer,

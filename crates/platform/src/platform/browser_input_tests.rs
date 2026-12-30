@@ -847,7 +847,7 @@ async fn canonical_browser_derivatives() {
         }
     }
     // Upload and defined-zero storage cross the same actual WebGL fetch boundary.
-    let outputs = [(); 3].map(|_| renderer.create_render_texture(size).unwrap());
+    let outputs = [(); 4].map(|_| renderer.create_render_texture(size).unwrap());
     let surfaces = outputs.each_ref().map(|output| output.recording(&mut gpu));
     let resources = surfaces[0].clone();
     let white = sampled::block(
@@ -858,7 +858,7 @@ async fn canonical_browser_derivatives() {
         &[255; 4],
     );
     let solid: sampled::StorageCase = (white, |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255; 4])));
-    let cases = sampled::storage_cases_on(&mut gpu, [&surfaces[1], &surfaces[2]]);
+    let cases = sampled::storage_cases_on(&mut gpu, [&surfaces[1], &surfaces[2], &surfaces[3]]);
     for ((owner, check_pixels), output) in std::iter::once(solid).chain(cases).zip(outputs) {
         check_pixels(&render(&mut renderer, &mut gpu, output, owner, 255));
     }

@@ -1,4 +1,4 @@
-//! Extended arithmetic signatures shared by the source checker and V2 reader.
+//! Extended arithmetic signatures shared by the source checker and V3 reader.
 //! All are eager, derivative-free operations in either stage with no required
 //! constant arguments. Operand zero crosses a runtime boundary so literal-only
 //! subexpressions obey the same domain rules as ordinary shader values.
@@ -24,7 +24,7 @@ macro_rules! operations {
             pub fn name(self) -> &'static str {
                 match self { $(Self::$op => $name,)* }
             }
-            /// Convert a checked operation to its V2 wire tag.
+            /// Convert a checked operation to its V3 wire tag.
             pub fn tag(self) -> I {
                 match self { $(Self::$op => I::$op,)* }
             }

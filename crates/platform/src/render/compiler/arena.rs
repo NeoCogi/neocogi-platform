@@ -13,6 +13,7 @@ pub(super) fn binding(value: &Option<Binding>) -> Option<ProgramBinding> {
         Binding::Location(io) => ProgramBinding::Location {
             location: io.location,
             qualifier: io.qualifier,
+            vertex_format: io.vertex_format.into(),
         },
     })
 }

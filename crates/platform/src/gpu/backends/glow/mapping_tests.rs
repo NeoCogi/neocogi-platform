@@ -356,7 +356,7 @@ fn verify_shared_uniform(
             stride: 8,
             step: GpuStepMode::Vertex,
         }],
-        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 2, GpuVertexConversion::Float)],
+        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x2)],
         bindings: vec![GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
             slot: 0,

@@ -124,8 +124,8 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
         // The loaded library's features are independent of this test executable's.
         let python_enabled = std::env::var("NEOCOGI_TEST_SHADER_PYTHON").is_ok_and(|value| value == "1");
         for source in [
-            "(module (vertex vs ((p vec4 (location 0))) (returns vec4 (builtin position)) (return (+ p (vec4 0.25 0.5 0.75 1.0)))))",
-            "@vertex\ndef vs() -> builtin[vec4, position]:\n    return vec4(0.25, 0.5, 0.75, 1.0)\n",
+            "(module (vertex vs ((p snorm8x4 (location 0))) (returns vec4 (builtin position)) (return (+ p (vec4 0.25 0.5 0.75 1.0)))))",
+            "@vertex\ndef vs(p: location[snorm8x4, 0]) -> builtin[vec4, position]:\n    return p + vec4(0.25, 0.5, 0.75, 1.0)\n",
         ] {
             let result = compiler.compile(
                 ShaderCompileRequest {
@@ -150,10 +150,10 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
                 .unwrap()
                 .copy()
                 .unwrap();
-            if source.starts_with('(') {
-                assert_eq!(shader.inputs.len(), 1);
-                assert_eq!(shader.inputs[0].qualifier, ShaderQualifier::PerspectiveCenter);
-            }
+            assert_eq!(header.revision, 3);
+            assert_eq!(shader.inputs.len(), 1);
+            assert_eq!(shader.inputs[0].qualifier, ShaderQualifier::PerspectiveCenter);
+            assert_eq!(shader.inputs[0].vertex_format, Some(GpuVertexFormat::Snorm8x4));
             match shader.code {
                 neocogi_platform_contracts::render::shader::ShaderCode::Wgsl(s) | neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(s) => {
                     assert!(s.contains("0.25"))
@@ -293,6 +293,18 @@ fn pre_budget_platform_is_rejected_before_root_acquisition() {
     reject_old_renderer(
         "pre_budget_platform_is_rejected_before_root_acquisition",
         "NEOCOGI_PRE_BUDGET_DYLIB",
+        "neocogi.platform.vulkan",
+    );
+}
+
+/// The previous renderer and shader schemas share the discovery protocol
+/// but expose incompatible layout, reflection and provider signatures.
+#[test]
+#[ignore = "set NEOCOGI_PRE_DIRECT_DYLIB to the trusted Vulkan library built from 0736dd9"]
+fn pre_direct_platform_is_rejected_before_root_acquisition() {
+    reject_old_renderer(
+        "pre_direct_platform_is_rejected_before_root_acquisition",
+        "NEOCOGI_PRE_DIRECT_DYLIB",
         "neocogi.platform.vulkan",
     );
 }

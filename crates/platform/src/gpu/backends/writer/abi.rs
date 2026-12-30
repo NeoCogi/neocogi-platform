@@ -15,7 +15,7 @@ use neocogi_platform_contracts::render::{
 
 /// A backend-owned fixed CPU profile. Stateless emitters can be acquired
 /// even if the selected video driver cannot create a drawable.
-#[com_object(persist = false, interfaces(IShaderWriterV2))]
+#[com_object(persist = false, interfaces(IShaderWriterV3))]
 pub(crate) struct Provider {
     /// Immutable native output format.
     target: ShaderTarget,
@@ -59,7 +59,7 @@ impl Provider {
     }
 }
 
-impl IShaderWriterV2 for Provider {
+impl IShaderWriterV3 for Provider {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         ComResult::Ok(ShaderWriterProfile {
             target: self.target,
@@ -68,7 +68,7 @@ impl IShaderWriterV2 for Provider {
     }
     fn emit_result(
         &self,
-        program: ComRef<'_, IShaderProgramV2Abi>,
+        program: ComRef<'_, IShaderProgramV3Abi>,
         request: ShaderVariantRequest,
         assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
         captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,

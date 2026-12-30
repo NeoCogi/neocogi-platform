@@ -1,5 +1,5 @@
 //! Lower calls with writable arguments before normal expansion. Only
-//! value parameters and a single owned result reach V2 or native writers.
+//! value parameters and a single owned result reach V3 or native writers.
 use super::*;
 
 /// One saved writable place. The root and every dynamic subscript have

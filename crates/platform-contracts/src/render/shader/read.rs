@@ -308,8 +308,14 @@ fn locations(list: ComArc<IShaderLocationsAbi>, stage: GpuShaderStage, direction
             elements: v.elements,
             shape: IoShape { kind: v.scalar, components: v.components },
             qualifier: v.qualifier,
+            vertex_format: v.vertex_format.into(),
         };
-        if v.stage != stage || v.direction != direction || v.location >= limit || !location.is_valid() {
+        if v.stage != stage
+            || v.direction != direction
+            || v.location >= limit
+            || !location.is_valid()
+            || (location.vertex_format.is_some() && (stage, direction) != (GpuShaderStage::Vertex, ShaderDirection::Input))
+        {
             return Err(NC_E_INVALID_ARG);
         }
         let again = item.info().into_result()?;

@@ -122,7 +122,7 @@ impl Paths {
     }
 }
 
-/// Local sources are indexed by semantic ID. V2 expression trees can
+/// Local sources are indexed by semantic ID. V3 expression trees can
 /// appear in any order relative to one another.
 #[derive(Clone, Copy)]
 enum Binding {

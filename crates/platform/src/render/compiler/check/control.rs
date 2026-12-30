@@ -47,7 +47,7 @@ impl Checker<'_, '_> {
     }
 
     /// A guard has an empty alternative. Both child ranges are allocated
-    /// before their owning statement, as required by the V2 reader.
+    /// before their owning statement, as required by the V3 reader.
     fn guard(&mut self, condition: ExprId, body: Vec<S>) -> Result<S, CheckError> {
         Ok(S::If {
             condition,

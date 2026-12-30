@@ -2,7 +2,7 @@
 
 [Ownership and lifetime guide](RENDERER_OWNERSHIP.md) · [Object matrices](RENDERER_OBJECTS.md)
 
-**Decision for the design exercise.** Use core OpenGL ES 3.0 and WebGL 2 without optional extensions as the reference. Use the values in the **Common** column to size public binding tables and design portable content. Keep existing NeoCogi budgets where neither standard sets a value. This document sets the design baseline. Runtime behavior below is the implementation at `73b7f06`.
+**Design baseline.** The portable vertex profile below covers GLES 3.0, WebGL 2, Vulkan and native wgpu. The other common limits use core ES 3.0 and WebGL 2 as their reference, with NeoCogi policy for budgets. Use the common values to design content. The [vertex contract](../contracts/GPU_RENDERING.md#vertex-input) applies to every device. Historical implementation links describe `73b7f06`.
 
 Three kinds of number answer different questions.
 
@@ -10,7 +10,7 @@ Three kinds of number answer different questions.
 2. **Capability** determines whether a particular operation works on this device, for example the sample counts for an RGBA8 target at a given size.
 3. **Occupancy** determines how many live owners or bytes the device can currently afford, for example three outstanding versions of one plane.
 
-A standard's minimum value for a maximum specifies what a conforming implementation must support in that dimension. We choose it as the common content ceiling. A maximum alignment requirement works in the other direction. The standards do not set an application frame count, number of cached pipelines, GPU memory budget or submission queue length.
+A standard's minimum value for a maximum specifies what a conforming implementation must support in that dimension. Use the tightest applicable limit when several APIs constrain a field. A maximum alignment requirement works in the other direction. The standards do not set an application frame count, number of cached pipelines, GPU memory budget or submission queue length.
 
 ## 1. Common graphics limits
 
@@ -18,23 +18,54 @@ All 32 fields of [`GpuLimits`](https://github.com/NeoCogi/neocogi-platform/blob/
 
 ### Vertex input, varyings and capture
 
-The principal references are [ES 3.0.6 implementation limits](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=286), [shader limits](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=289), [transform feedback](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=292) and the [WebGL 2 editor's draft, vertex attributes](https://registry.khronos.org/webgl/specs/latest/2.0/#5.3).
+The principal references are [ES 3.0.6 implementation limits](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=286), [shader limits](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=289), [transform feedback](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=292) and the [WebGL 2 attribute rules](https://registry.khronos.org/webgl/specs/latest/2.0/#WEBGLRENDERINGCONTEXT).
 
 | Field | Common | Meaning and implementation at `73b7f06` |
 | --- | ---: | --- |
-| `attributes` | 16 | Locations 0–15. A matrix consumes several locations. Current fixed 16 |
-| `streams` | 16 | Platform vertex and instance slots **together**. ES 3.0 specifies attribute locations, with a source per location. wgpu can grant fewer buffers |
-| `max_stride` | 2048 logical, **255 physical** | Logical input in bytes is NeoCogi policy. WebGL requires a physical stride ≤255. Current code can repack. Use at most 252 for a four-byte-aligned portable physical stride |
-| `max_element_index` | 16,777,215 | Maximum actual vertex index, 0x00ff_ffff. Independent of index count, byte range, and the shortest vertex stream |
+| `attributes` | 16 | Locations 0–15 across all slots. A matrix takes one location per column |
+| `streams` | **8** | Slots 0–7 for vertex and instance data combined |
+| `max_stride` | **252 bytes** | The portable layout is fetched directly |
+| `max_element_index` | 16,777,215 | Each non-restart index must also fit the shortest bound vertex stream. This ceiling does not limit the number of indices |
 | `vertex_output_components` | 64 | Upper bound before writer-specific deductions. Current SPIR-V path subtracts 5 from device capacity before clamping to 64 |
 | `fragment_input_components` | 60 | Before entry-specific deductions. Current implementation caps at 64 when supported. Use 60 for this profile |
 | `feedback_buffers` | 4 | Separate capture mode, at most four separate attributes. Current provider may report zero |
 | `feedback_components` | 64 | Components per interleaved output record. Zero when unavailable |
 | `feedback_separate_components` | 4 | Components per separate output record. Zero when unavailable |
 
-The linked interface is bounded by both stages, varying packing, occupied built-ins and the common **60 varying components or 15 vec4 rows**. Counting only named variables is insufficient. A 16-column matrix of attributes does not imply any specific number of legal vertex buffers on a different API.
+The linked interface is bounded by both stages, varying packing, occupied built-ins and the common **60 varying components or 15 vec4 rows**. Counting only named variables is insufficient. A vertex buffer can supply multiple attribute locations.
 
-[WebGL 2 fixed-index restart](https://registry.khronos.org/webgl/specs/latest/2.0/) treats all-ones indices as restart tokens. For U8, U16 and U32 the reserved native values are 255, 65,535 and 4,294,967,295. NeoCogi can preserve ordinary 255 and 65,535 when restart is disabled by widening the private index representation. Validate logical indices once per new index set. Also check physical width, the widened byte count and the shortest remaining stream. See [geometry rules](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/docs/contracts/GPU_RENDERING.md?plain=1#L1762) and [vertex lowering](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/vertex.rs#L253).
+[WebGL 2 fixed-index restart](https://registry.khronos.org/webgl/specs/latest/2.0/) treats all-ones indices as restart tokens. For U8, U16 and U32 the reserved native values are 255, 65,535 and 4,294,967,295. NeoCogi can preserve ordinary 255 and 65,535 when restart is disabled by widening the private index representation. Validate logical indices once per new index set. Also check physical width, the widened byte count and the shortest remaining stream. See [geometry rules](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/docs/contracts/GPU_RENDERING.md?plain=1#L1762). This index handling is independent of vertex fetch.
+
+### Portable vertex layouts
+
+Use **one direct layout** across all four backends. [wgpu's default limits](https://docs.rs/wgpu/30.0.1/wgpu/struct.Limits.html#method.defaults) provide eight buffers and sixteen attributes. [Vulkan guarantees sixteen of each](https://docs.vulkan.org/spec/latest/chapters/limits.html#limits-minmax). [WebGL caps stride at 255 bytes](https://registry.khronos.org/webgl/specs/latest/1.0/#VERTEX_STRIDE). The largest multiple of four that fits is 252, satisfying [WebGPU layout](https://www.w3.org/TR/webgpu/#validating-gpuvertexbufferlayout) and [binding alignment](https://www.w3.org/TR/webgpu/#dom-gpurendercommandsmixin-setvertexbuffer) rules.
+
+| Layout property | Required behavior |
+| --- | --- |
+| Slots | One stride and step mode per used slot. Holes are allowed. Slot 8 is out of range even when it is the only slot. Several slots may reference the same page |
+| Record stride | 4–252 bytes inclusive in multiples of four. Match bound and declared strides at draw time |
+| Stream start | The effective byte offset into the page must be a multiple of four |
+| Field | Align its record-relative offset to `min(4, field_bytes)`. Require `offset + field_bytes ≤ stride`. Two `Snorm8x2` fields fit at offsets 0 and 2 |
+| Vertex rate | `Vertex` uses the vertex index, equivalent to GL divisor 0 |
+| Instance rate | `Instance` advances once per instance, equivalent to GL divisor 1. A nonempty range drawing N instances needs at least N records in every required instance slot |
+| Shader input | One attribute per reflected location. Match the shader value family and lane count. A [format-specific input](../contracts/SHADER_COMPILATION.md#vertex-input-types) also requires its exact encoding. Use uniforms or shader literals for constants |
+| Feedback reuse | A 64-word interleaved capture occupies 256 bytes per record. It can be captured where supported. Rebinding it as vertex data requires a layout of at most 252 bytes per record |
+
+[wgpu step modes](https://docs.rs/wgpu/30.0.1/wgpu/enum.VertexStepMode.html) and [Vulkan without optional divisor support](https://docs.vulkan.org/spec/latest/chapters/fxvertex.html#VkVertexInputBindingDivisorDescription) determine the two rates. There is no arbitrary divisor, CPU expansion, implicit lane fill or hidden constant stream.
+
+### Direct vertex formats
+
+The 40 encodings below use [GLES attribute types](https://registry.khronos.org/OpenGL/specs/es/3.0/es_spec_3.0.pdf#page=38), [required Vulkan vertex formats](https://docs.vulkan.org/spec/latest/chapters/formats.html#features-required-format-support) and [wgpu 30 vertex formats](https://docs.rs/wgpu/30.0.1/wgpu/enum.VertexFormat.html). For unpacked formats append `x2`, `x3` or `x4` for a listed vector width. `Unorm10_10_10_2` is the full packed name. Multibyte data is little-endian. The GPU fetch unit delivers the indicated value to the shader.
+
+| Storage format | Lanes | Shader scalar | Count |
+| --- | --- | --- | ---: |
+| `Uint8`, `Uint16` | 1, 2, 4 | `u32` | 6 |
+| `Sint8`, `Sint16` | 1, 2, 4 | `i32` | 6 |
+| `Unorm8`, `Unorm16` | 1, 2, 4 | `f32` in [0, 1] | 6 |
+| `Snorm8`, `Snorm16` | 1, 2, 4 | `f32` in [−1, 1] | 6 |
+| `Float16` | 1, 2, 4 | `f32` | 3 |
+| `Float32`, `Sint32`, `Uint32` | 1, 2, 3, 4 | `f32`, `i32`, `u32` respectively | 12 |
+| `Unorm10_10_10_2` | 4 packed in one word | `f32` in [0, 1], X in low ten bits and W in high two | 1 |
 
 ### Shader binding tables
 
@@ -89,14 +120,14 @@ Four outputs can require identical blend state or fewer active outputs depending
 
 ## 2. Object counts and lifetime limits
 
-These are NeoCogi rules and implementation choices. GLES and WebGL do not prescribe these counts. Keep their scope explicit when sizing a container.
+These are design limits. The geometry, pipeline and resource-budget rows include direct fetch and the proposed geometry ownership changes. The [runtime contract](../contracts/GPU_RENDERING.md#geometry-ranges-and-instances) describes how the current renderer handles them.
 
 | Scope | Set value | What consumes it and how capacity returns |
 | --- | --- | --- |
 | Window | 1 device | Created with the window. Teardown revokes execution before the host disappears |
 | Device | 1 active recording, 1 current view | Take or resolve each view before starting the next. End or abort the frame before batch execution |
 | View | 1 root included in stack limit | Push takes a slot. Pop returns it. A committed block keeps flattened values |
-| Geometry | 16 physical stream positions, 1 optional private index storage | Vertex and instance layout share the physical slots. Bindings can reference the same buffer multiple times |
+| Geometry | 8 stream positions, 1 optional private index store | Geometry owns vertex references and private indices. Instance data comes from the view and shares the eight-slot limit. Final release drops mesh ownership immediately. Device shutdown revokes surviving meshes. Draws retain the versions they captured |
 | Read-only Device buffer | 1 fixed slot | Initial data at creation. No public writable page |
 | Upload buffer | 3 fixed slots | Independent appendable generations. Multiple appends can use one open page until full or sealed |
 | Device buffer with copy destination or feedback usage, or Readback buffer | 3 fixed slots | Initial logical zero contents. A write uses an eligible destination, with earlier contents pinned as required |
@@ -113,7 +144,7 @@ These are NeoCogi rules and implementation choices. GLES and WebGL do not prescr
 | Vulkan window path | 2 in-flight command slots | A slot can be reused after its own completion. Presentation image count is negotiated independently |
 | Vulkan standalone offscreen path | 1 command buffer and fence per lazy session | Shared across successive standalone jobs. No bound of one on the number of color outputs or passes |
 | GL uniform copies | 16 per native buffer | Bounded cache of padded ranges |
-| Converted streams and pipeline variants | 64 conversions per device, 64 variants per pipeline | Different caches and owners. Evicting an entry does not destroy other references |
+| Pipeline variants | 64 per pipeline | The direct vertex profile removes the separate converted-stream cache. Eviction of a variant preserves references held by existing work |
 | Backend clear pipelines | 64 per Vulkan stencil cache or wgpu clear cache | Clear corresponding lookup on a miss at capacity |
 | Vulkan idle descriptor pools | 32 pools, 8192 sets, 8192 of each descriptor category | Counts idle retained capacity across pools. In-use pools follow native prepared owners |
 
@@ -125,7 +156,7 @@ Keep the [current defaults](https://github.com/NeoCogi/neocogi-platform/blob/73b
 
 | `RenderBudget` field | Set default | Allowed configuration | Charge lifetime |
 | --- | ---: | --- | --- |
-| `resources` | 1024 | 1–65,536 | Counted public registrations, including pages, geometries and builders, until collection |
+| `resources` | 1024 | 1–65,536 | Pages and builders count until collection. Standalone geometry counts until final release. Captures can keep backing bytes charged separately |
 | `live_bytes` | 256 MiB | 1 byte–1 GiB | Charged versions, metadata, inputs and results until corresponding owners release them |
 | `linear_backing_bytes` | 1 GiB | Positive u64 | Separate cumulative linear backing requests including CPU, native and staging allocations |
 | `pending_bytes` | 8 MiB | 1 byte–64 MiB | Live command, replay, uniform and temporary payload charges. Can span frames |
@@ -141,10 +172,10 @@ The [internal blit account](https://github.com/NeoCogi/neocogi-platform/blob/73b
 
 ## 4. Admission rules for the common profile
 
-1. Keep the common table shape stable. Freeze device capabilities after provider selection. For an ordinary numeric maximum, the usable common value is the smaller of the common ceiling and the reported device capability. Treat unavailable features, disabled budgets and the aggregate color sentinel according to the meaning of each field.
-2. For intervals, intersect the ranges. For offsets, require divisibility by the binding and data-type alignments. For masks and formats, intersect the supported sets. Validate the physical representation after conversion. Preserve the actual device report for applications intentionally using extra capability.
-3. Validate the entire byte span with checked arithmetic. For a nonempty vertex stream the last exclusive byte is `offset + (count − 1) × stride + fetched_record_bytes`. If the descriptor requires full stride-sized records, reserve `offset + count × stride`. Reject missing indexed vertices even if their integer type can represent the index. Empty spans need their own bounds check.
+1. Keep the common table shape stable. Freeze device capabilities after provider selection. Require the full portable vertex profile before admitting a device. For other ordinary numeric maxima, the usable common value is the smaller of the common ceiling and the reported device capability. Treat unavailable features, disabled budgets and the aggregate color sentinel according to the meaning of each field.
+2. For intervals, intersect the ranges. For offsets, require divisibility by the binding and data-type alignments. For masks and formats, intersect the supported sets. For vertex input use the declared bytes directly. Validate widened private indices separately.
+3. Validate the entire byte span with checked arithmetic. Each bound vertex or instance stream has a positive record count, `VERTEX` usage and `base + count × stride ≤ initialized_bytes`, including padding of the final record. Use an empty span only for an unbound slot. Match direct ranges to vertex capacity, indexed ranges to index count and each referenced vertex to vertex capacity.
 4. Check creation, update and replay against their own counts and bytes. Excessive size cannot be fixed by waiting. Temporary occupancy can clear only when the blocking owners release or the relevant work retires. Reporting unsupported hardware separately prevents useless retries.
-5. Use fixed arrays for small shape bounds where appropriate, such as four colors or sixteen stream positions. A 256-entry batch ceiling, a million possible block occurrences and an 8 MiB budget do not imply a requirement to allocate those maxima on every frame. Reuse reserved capacity where its owner and release point are known.
+5. Use fixed arrays for small shape bounds where appropriate, such as four colors, eight stream positions or sixteen attribute locations. A 256-entry batch ceiling, a million possible block occurrences and an 8 MiB budget do not imply a requirement to allocate those maxima on every frame. Reuse reserved capacity where its owner and release point are known.
 
 This profile establishes design values and their provenance. Applying new clamps to existing applications or changing backend allocation policy would be a separate implementation change.

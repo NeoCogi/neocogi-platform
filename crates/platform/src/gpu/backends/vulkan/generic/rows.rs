@@ -20,7 +20,7 @@ pub(crate) struct NativeRows {
     pub(crate) ordinal: usize,
     /// Clears and draws keep their original order, including query boundaries.
     pub(super) commands: Vec<PreparedCommand>,
-    /// Complete physical vertex streams, including generated streams.
+    /// Original vertex and instance bindings with their captured byte bases.
     pub(super) vertices: Vec<Vertex>,
     /// Sampled view owners, images, samplers and independent charges.
     pub(super) textures: Vec<SampledBinding>,

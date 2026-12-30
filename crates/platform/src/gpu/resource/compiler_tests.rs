@@ -169,7 +169,7 @@ enum Fault {
     ChangedDepthRange,
     /// Change revision after the importer has already copied the code.
     ChangedRevision,
-    /// Claim more decoded rows than a V2 program can contain.
+    /// Claim more decoded rows than a V3 program can contain.
     HugeProgram,
     /// Alter the retained size during the receiving copy.
     ChangedProgram,
@@ -193,6 +193,14 @@ enum Fault {
     LocationCount,
     /// Unknown scalar family crosses valid raw storage.
     LocationEnum,
+    /// A present format can have an unknown tag or conflict with a float pair.
+    VertexFormat(GpuVertexFormat),
+    /// Both encodings deliver the same shape but disagree across item reads.
+    ChangedVertexFormat,
+    /// Stable items disagree across the two collection traversals.
+    ChangedFormatList,
+    /// Vertex outputs cannot constrain vertex fetch.
+    OutputFormat,
     /// Exercise each normalized qualifier with initialized wire storage.
     Qualifier(ShaderScalar, ShaderQualifier),
     /// Both reads are legal individually, but their interpolation differs.
@@ -316,7 +324,7 @@ impl IShaderCompilation for ReportProxy {
             let repeat = self.header_seen.replace(true);
             match self.probe.fault {
                 Fault::Stage => header.stage = GpuShaderStage::Fragment,
-                Fault::OldRevision => header.revision = 1,
+                Fault::OldRevision => header.revision = 2,
                 Fault::FragmentFlag(false) => header.fragment_position = true,
                 Fault::FragmentFlag(true) if repeat => header.front_facing = true,
                 Fault::Discard(late) if !late || repeat => header.uses_discard = true,
@@ -327,7 +335,7 @@ impl IShaderCompilation for ReportProxy {
                 Fault::HugeProgram => header.program_bytes = u32::MAX,
                 Fault::ChangedProgram if repeat => header.program_bytes += 1,
                 Fault::MissingProgram => header.program_bytes = 0,
-                Fault::ChangedRevision if repeat => header.revision = 1,
+                Fault::ChangedRevision if repeat => header.revision = 2,
                 Fault::Target => header.target = ShaderTarget::Wgsl,
                 Fault::HeaderError => return Err(RENDER_E_BUSY),
                 Fault::HeaderTag => header.target = ShaderTarget::from_raw(255),
@@ -339,6 +347,10 @@ impl IShaderCompilation for ReportProxy {
         })
     }
     fn entry_point(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        // A distinct error would expose a read past the obsolete header.
+        if matches!(self.probe.fault, Fault::OldRevision) {
+            return ComResult::Err(RENDER_E_BUSY);
+        }
         self.inner.entry_point()
     }
     fn code(&self) -> ComResult<ComArc<INcBytesAbi>, NcStatus> {
@@ -367,12 +379,22 @@ impl IShaderCompilation for ReportProxy {
         })
     }
     fn inputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
+        if matches!(self.probe.fault, Fault::ChangedFormatList) {
+            let format = if self.inputs_seen.replace(true) {
+                GpuVertexFormat::Snorm8x2
+            } else {
+                GpuVertexFormat::Unorm8x2
+            };
+            return ComArc::try_new(LocationsProbe { fault: Fault::VertexFormat(format) }).into();
+        }
         if matches!(
             self.probe.fault,
             Fault::Aggregate(..)
                 | Fault::ChangedColumns
                 | Fault::LocationCount
                 | Fault::LocationEnum
+                | Fault::VertexFormat(_)
+                | Fault::ChangedVertexFormat
                 | Fault::DuplicateLocation
                 | Fault::LocationDirection
                 | Fault::Qualifier(..)
@@ -384,6 +406,9 @@ impl IShaderCompilation for ReportProxy {
         self.inner.inputs()
     }
     fn outputs(&self) -> ComResult<ComArc<IShaderLocationsAbi>, NcStatus> {
+        if matches!(self.probe.fault, Fault::OutputFormat) {
+            return ComArc::try_new(LocationsProbe { fault: self.probe.fault }).into();
+        }
         self.inner.outputs()
     }
     fn uniforms(&self) -> ComResult<ComArc<IShaderUniformsAbi>, NcStatus> {
@@ -455,6 +480,12 @@ fn transfer_failures_and_reentry_are_atomic() {
         (Fault::ChangedInputs, NC_E_INVALID_ARG),
         (Fault::LocationCount, NC_E_OUT_OF_RANGE),
         (Fault::LocationEnum, neocogi_com_sdk::NC_E_INVALID_TAG),
+        (Fault::VertexFormat(GpuVertexFormat::from_raw(255)), neocogi_com_sdk::NC_E_INVALID_TAG),
+        (Fault::VertexFormat(GpuVertexFormat::Float16x4), NC_E_INVALID_ARG),
+        (Fault::VertexFormat(GpuVertexFormat::Uint8x2), NC_E_INVALID_ARG),
+        (Fault::ChangedVertexFormat, NC_E_INVALID_ARG),
+        (Fault::ChangedFormatList, NC_E_INVALID_ARG),
+        (Fault::OutputFormat, NC_E_INVALID_ARG),
         (
             Fault::Qualifier(ShaderScalar::Float32, ShaderQualifier::from_raw(255)),
             neocogi_com_sdk::NC_E_INVALID_TAG,
@@ -723,7 +754,7 @@ impl IShaderLocation for LocationProbe {
         };
         ComResult::Ok(ShaderLocationInfo {
             stage: GpuShaderStage::Vertex,
-            direction: if matches!(self.fault, Fault::LocationDirection) {
+            direction: if matches!(self.fault, Fault::LocationDirection | Fault::OutputFormat) {
                 ShaderDirection::Output
             } else {
                 ShaderDirection::Input
@@ -738,6 +769,13 @@ impl IShaderLocation for LocationProbe {
                 _ => ShaderScalar::Float32,
             },
             components: 2,
+            vertex_format: match self.fault {
+                Fault::VertexFormat(format) => Some(format),
+                Fault::ChangedVertexFormat if self.seen.replace(true) => Some(GpuVertexFormat::Snorm8x2),
+                Fault::ChangedVertexFormat | Fault::OutputFormat => Some(GpuVertexFormat::Unorm8x2),
+                _ => None,
+            }
+            .into(),
             qualifier: match self.fault {
                 Fault::Qualifier(_, q) => q,
                 Fault::ChangedQualifier if self.seen.replace(true) => ShaderQualifier::Flat,

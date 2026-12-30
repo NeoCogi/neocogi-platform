@@ -53,7 +53,12 @@ impl Ty {
     }
     /// Normalize one location declaration before splitting it into logical
     /// leaves. Source checking and native lowering use the same column order.
-    pub(crate) fn location(&self, location: u32, qualifier: Option<ShaderQualifier>) -> Option<IoLocation> {
+    pub(crate) fn location(
+        &self,
+        location: u32,
+        qualifier: Option<ShaderQualifier>,
+        vertex_format: Option<crate::render::abi::GpuVertexFormat>,
+    ) -> Option<IoLocation> {
         let (element, elements) = match self {
             Self::Array(element, count) => (element.as_ref(), u8::try_from(*count).ok()?),
             _ => (self, 1),
@@ -77,6 +82,7 @@ impl Ty {
             elements,
             shape: IoShape { kind, components },
             qualifier: qualifier.unwrap_or(default),
+            vertex_format,
         })
     }
 

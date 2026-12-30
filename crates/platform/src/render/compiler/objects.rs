@@ -41,7 +41,7 @@ impl From<CompileError> for Failure {
 /// A validated program and its exact writer payload ceiling after entry deduction.
 struct Selected {
     /// CPU-only immutable program. No device or native resource depends on this report.
-    program: ComArc<IShaderProgramV2Abi>,
+    program: ComArc<IShaderProgramV3Abi>,
     /// Stage validated before the first writer call.
     stage: GpuShaderStage,
     /// Exact logical storage of decoded rows, excluding compiler scratch.
@@ -54,7 +54,7 @@ struct Selected {
 #[com_object(persist = false, interfaces(neocogi_platform_contracts::render::abi::ShaderCompiler))]
 pub struct CompilerObject {
     /// Retain a single profiled CPU writer, independent of device lifetime.
-    writer: ComArc<IShaderWriterV2Abi>,
+    writer: ComArc<IShaderWriterV3Abi>,
     /// Test builds can bind foreign mock encodings and extra CPU writers.
     #[cfg(any(test, feature = "test-support"))]
     target: ShaderTarget,
@@ -67,7 +67,7 @@ impl CompilerObject {
     }
 
     /// Reject a different encoding or program revision before accepting work.
-    pub(crate) fn bind(target: ShaderTarget, writer: ComArc<IShaderWriterV2Abi>) -> Result<Self, NcStatus> {
+    pub(crate) fn bind(target: ShaderTarget, writer: ComArc<IShaderWriterV3Abi>) -> Result<Self, NcStatus> {
         let compiler = Self {
             writer,
             #[cfg(any(test, feature = "test-support"))]
@@ -98,7 +98,7 @@ impl CompilerObject {
         let reflection = Reflection::read(view)?;
         let program_bytes = u32::try_from(view.header().storage()?.decoded_bytes).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let available = prepared.available;
-        let program: ComArc<IShaderProgramV2Abi> = ComArc::try_new(prepared.program)?;
+        let program: ComArc<IShaderProgramV3Abi> = ComArc::try_new(prepared.program)?;
         let selected = Selected { program, stage, available, program_bytes };
         let shader = self.emit(&selected, reflection, entry, Request::standalone(), available)?;
         let retained = Retained::new(selected, self.writer.clone(), &shader);
@@ -277,6 +277,7 @@ impl Exports {
                             scalar: value.shape.kind,
                             components: value.shape.components,
                             qualifier: value.qualifier,
+                            vertex_format: value.vertex_format.into(),
                         },
                     })
                 })

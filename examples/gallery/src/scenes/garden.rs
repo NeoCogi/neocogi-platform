@@ -124,7 +124,7 @@ fn grove_geometry(encoder: &mut Encoder<'_>) -> Result<Geometry> {
 fn grove_pipeline(d: &mut Window, surface: &Surface, params: &Params, lit: bool) -> Result<Pipeline> {
     let mut desc = PipelineDesc {
         bindings: vec![params.binding()],
-        attributes: vec![gpu::attr(0, 0, 0, 3)],
+        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3)],
         vertex_buffers: vec![GpuVertexBufferLayout {
             slot: 0,
             stride: STRIDE,
@@ -144,7 +144,7 @@ fn grove_pipeline(d: &mut Window, surface: &Surface, params: &Params, lit: bool)
             }),
         });
         desc.attributes.push(gpu::rgba(1, 0, 12));
-        desc.attributes.push(gpu::attr(2, 0, 16, 3));
+        desc.attributes.push(GpuVertexAttribute::stream(2, 0, 16, GpuVertexFormat::Float32x3));
         LIT
     } else {
         desc.state.blend = GpuBlendState::no_color();

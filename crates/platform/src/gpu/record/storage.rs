@@ -4,7 +4,7 @@ use super::*;
 
 /// Bindings in recorded command order. Each version is owned once per captured use.
 pub(super) struct Bindings<B: NativeResources> {
-    /// Includes converted and private constant streams.
+    /// Direct vertex and instance streams captured in pipeline declaration order.
     pub(super) vertices: Vec<VertexBinding<B>>,
     /// Exact source and sampler, in shader binding order.
     pub(super) textures: Vec<SampledBinding<B>>,

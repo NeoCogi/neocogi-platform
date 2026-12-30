@@ -37,7 +37,9 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Texture copy, linear-light mip generation and offset pack with readback after owner release | Emulated | Emulated | Emulated | Pitched upload and mip generation only |
 | `three_queued_texture_revisions_keep_their_pitched_readbacks`, reverse order after owner drop | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified |
 | Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Native pixels |
-| Unaligned binary16, signed and unsigned inputs, negative flat values, constant changes and five instances with divisor two | Native pixels | Native pixels | Native pixels on Vulkan and GL | Native pixels |
+| [Direct layouts](../architecture/RENDERER_LIMITS.md#portable-vertex-layouts), including slots 0 and 7, location 15, 252-byte records and per-instance stepping | GLES pixels | Vulkan pixels | Vulkan and GL pixels | WebGL pixels |
+| All [40 direct formats](../architecture/RENDERER_LIMITS.md#direct-vertex-formats) with typed readback or pixels and no CPU repacking | GLES pixels | Vulkan pixels | Vulkan and GL pixels | WebGL pixels |
+| Both [shader input syntaxes](SHADER_COMPILATION.md#vertex-input-types), exact format reflection, rejection of a same-shape mismatch | Compiler and CPU fixture | Compiler and CPU fixture | Compiler and CPU fixture | ES 300 fixture |
 | Directed lines consuming flat inputs | Native pixels | Unsupported | Native GL pixels, unsupported on Vulkan | Native pixels |
 | Discard through a void helper and 17 scalar varyings | Native pixels | Native pixels | Native pixels | Native pixels |
 | Mip guards with distinct min and mag filters and integer loads | Native pixels | Native pixels | Native pixels | Native pixels |
@@ -123,10 +125,21 @@ rendering. Require no source callback on a failed reservation or
 wait. Check submission counts, padding and a late callback after an
 uncertain submission. A ready native alias requires no queue call.
 
-Run `converted_pages_and_orphaned_geometry_release_each_exact_revision`
-on each backend configuration. It keeps the pipeline alive and checks
-quota recovery after geometry replacement, parent release and page
-expiry. A retained draw continues to own the bytes it captured.
+### Direct vertex fetch and geometry release checks
+
+Run `direct_draws_keep_exact_revisions_and_release_each_charge`
+and `instance_spans_share_the_source_and_pin_only_recorded_pages` with each
+backend. Check quota recovery after geometry replacement, parent release and
+page expiry. Verify that differently based draws share the original buffer revision. Exercise both [shader syntaxes](SHADER_COMPILATION.md#vertex-input-types)
+through compilation, reflection, import and execution. Require a `snorm8x4`
+declaration to reject `Unorm8x4` and a plain `vec4` to accept either encoding.
+
+When geometry becomes a standalone owner, read passive counters immediately
+after release, before any call that collects resources or seals pages. Verify
+that recorded draws retain their bytes, two views can share a private index
+page until submission preparation, and an old geometry handle cannot delay
+EGL reacquisition. Inject context loss while reclaiming a previous block and
+verify that the next block cannot be handed out.
 
 ## Same-frame buffer updates
 

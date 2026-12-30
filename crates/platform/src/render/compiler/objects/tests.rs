@@ -9,28 +9,28 @@ use std::{cell::Cell, rc::Rc};
 
 /// A reader in front of the native provider observes actual method buffers.
 /// The test retains the counter across these shared synchronous COM calls.
-#[com_object(persist = false, interfaces(IShaderWriterV2))]
+#[com_object(persist = false, interfaces(IShaderWriterV3))]
 struct InspectingWriter {
     /// Identity advertised before any program is offered.
     profile: ShaderWriterProfile,
     /// Simulate a provider changing its revision after standalone emission.
     change_profile: bool,
     /// Real native-free WGSL implementation.
-    inner: ComArc<IShaderWriterV2Abi>,
+    inner: ComArc<IShaderWriterV3Abi>,
     /// Total calls and most recent quota seen across the ABI.
     calls: Rc<Cell<(u32, u64)>>,
 }
-impl IShaderWriterV2 for InspectingWriter {
+impl IShaderWriterV3 for InspectingWriter {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         let mut profile = self.profile;
         if self.change_profile && self.calls.get().0 != 0 {
-            profile.revision = 1;
+            profile.revision = 2;
         }
         ComResult::Ok(profile)
     }
     fn emit_result(
         &self,
-        program: ComRef<'_, IShaderProgramV2Abi>,
+        program: ComRef<'_, IShaderProgramV3Abi>,
         request: ShaderVariantRequest,
         assignments: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
         captures: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
@@ -67,7 +67,7 @@ fn profiled_writer_observes_each_selected_program_once() {
     let target = ShaderTarget::Wgsl;
     let calls = Rc::new(Cell::new((0, 0)));
     let provider = |target, revision| {
-        ComArc::<IShaderWriterV2Abi>::new(InspectingWriter {
+        ComArc::<IShaderWriterV3Abi>::new(InspectingWriter {
             change_profile: false,
             profile: ShaderWriterProfile { target, revision },
             inner: crate::assembly::cpu_writer(ShaderTarget::Wgsl).unwrap(),
@@ -83,6 +83,7 @@ fn profiled_writer_observes_each_selected_program_once() {
         Err(NC_E_INVALID_ARG)
     ));
     assert!(matches!(CompilerObject::bind(target, provider(target, 1)), Err(NC_E_INVALID_ARG)));
+    assert!(matches!(CompilerObject::bind(target, provider(target, 2)), Err(NC_E_INVALID_ARG)));
     let compiler = ComArc::<ShaderCompilerAbi>::new(CompilerObject::bind(target, provider(target, PROGRAM_REVISION)).unwrap());
     let request = |source: &str, limit: u64| {
         compiler
@@ -175,7 +176,7 @@ fn emission_cannot_change_its_profile() {
         target: ShaderTarget::SpirV,
         revision: PROGRAM_REVISION,
     };
-    let writer = ComArc::<IShaderWriterV2Abi>::new(InspectingWriter {
+    let writer = ComArc::<IShaderWriterV3Abi>::new(InspectingWriter {
         profile,
         change_profile: false,
         inner: crate::assembly::cpu_writer(ShaderTarget::Wgsl).unwrap(),
@@ -194,9 +195,9 @@ fn emission_cannot_change_its_profile() {
 }
 
 /// A failed writer call has no readable operation report.
-#[com_object(persist = false, interfaces(IShaderWriterV2))]
+#[com_object(persist = false, interfaces(IShaderWriterV3))]
 struct Disconnected;
-impl IShaderWriterV2 for Disconnected {
+impl IShaderWriterV3 for Disconnected {
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, NcStatus> {
         ComResult::Ok(ShaderWriterProfile {
             target: ShaderTarget::Wgsl,
@@ -205,7 +206,7 @@ impl IShaderWriterV2 for Disconnected {
     }
     fn emit_result(
         &self,
-        _: ComRef<'_, IShaderProgramV2Abi>,
+        _: ComRef<'_, IShaderProgramV3Abi>,
         _: ShaderVariantRequest,
         _: NcCopyFromBufferOffset<'_, ShaderVaryingAssignment>,
         _: NcCopyFromBufferOffset<'_, GpuFeedbackVarying>,
@@ -236,7 +237,7 @@ fn failed_writer_call_propagates_outside_report() {
 #[test]
 fn writer_checks_requests_against_imported_programs() {
     let selected = super::super::prepare(GpuShaderStage::Fragment, SOURCE, "fs", 4096).unwrap();
-    let program = ComArc::<IShaderProgramV2Abi>::new(selected.program);
+    let program = ComArc::<IShaderProgramV3Abi>::new(selected.program);
     let writer = crate::assembly::cpu_writer(ShaderTarget::Wgsl).unwrap();
     let emit = |kind, offset, rows: &[ShaderVaryingAssignment], captures: &[GpuFeedbackVarying]| {
         writer
@@ -331,7 +332,7 @@ fn writer_validates_feedback_before_emitting_at_the_varying_limit() {
         "(vec4 0.5) ".repeat(16)
     );
     let selected = super::super::prepare(GpuShaderStage::Vertex, &source, "vs", 65536).unwrap();
-    let program = ComArc::<IShaderProgramV2Abi>::new(selected.program);
+    let program = ComArc::<IShaderProgramV3Abi>::new(selected.program);
     let target = if cfg!(feature = "vulkan") {
         ShaderTarget::SpirV
     } else {

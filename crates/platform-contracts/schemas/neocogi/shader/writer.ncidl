@@ -40,11 +40,11 @@ interface IShaderEmission: IRenderOutcome {
 }
 
 /// Offline writer projected by the selected backend before any native initialization.
-interface IShaderWriterV2 {
+interface IShaderWriterV3 {
     /// Describes the fixed writer independently of the backend's advertised profile.
     fn writer_profile(&self) -> ComResult<ShaderWriterProfile, Status>;
     /// Borrow the program for this call only. The caller already deducted the entry name.
-    fn emit_result(&self, program: &IShaderProgramV2, request: ShaderVariantRequest,
+    fn emit_result(&self, program: &IShaderProgramV3, request: ShaderVariantRequest,
                    assignments: &[ShaderVaryingAssignment], captures: &[GpuFeedbackVarying],
                    max_code_bytes: u64) -> ComResult<ComArc<IShaderEmission>, Status>;
 }

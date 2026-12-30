@@ -56,11 +56,11 @@ pub struct GpuGeometryDesc<'a> {
 /// Construct one complete geometry. The NCIDL roots stay separate so each buffer is authenticated
 /// by the receiving device. Holes retain their ordinal. No per-call heap allocation.
 pub fn create_geometry(encoder: &mut ComMut<'_, IRenderEncoderAbi>, desc: GpuGeometryDesc<'_>) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
-    if desc.streams.len() > 16 || desc.ranges.is_empty() {
+    if desc.streams.len() > MAX_VERTEX_STREAMS || desc.ranges.is_empty() {
         return Err(NC_E_INVALID_ARG);
     }
-    let mut roots = [ComOption::None; 16];
-    let mut rows = [GpuVertexStreamInfo::EMPTY; 16];
+    let mut roots = [ComOption::None; MAX_VERTEX_STREAMS];
+    let mut rows = [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS];
     for (slot, stream) in desc.streams.iter().enumerate() {
         if let Some(stream) = stream {
             roots[slot] = ComOption::Some(stream.page);
@@ -72,7 +72,6 @@ pub fn create_geometry(encoder: &mut ComMut<'_, IRenderEncoderAbi>, desc: GpuGeo
         ($method:ident $(, $arg:expr)*) => {
             encoder.$method(desc.primitive,
                 roots[0],roots[1],roots[2],roots[3],roots[4],roots[5],roots[6],roots[7],
-                roots[8],roots[9],roots[10],roots[11],roots[12],roots[13],roots[14],roots[15],
                 rows,ranges $(, $arg)*).into_result()
         };
     }

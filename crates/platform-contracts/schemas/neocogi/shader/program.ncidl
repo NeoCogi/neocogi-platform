@@ -48,7 +48,7 @@ struct ProgramFunction {
 
 /// Immutable table dimensions. Validate counts and budgets before importing any table.
 struct ProgramHeader {
-    /// Two for the V2 program and writer contract.
+    /// Three for the V3 program and writer contract.
     revision: u32,
     /// Graphics stage of the selected entry.
     stage: GpuShaderStage,
@@ -81,7 +81,7 @@ struct ProgramHeader {
 }
 
 /// Frozen selected program. Each table accepts its exact count at offset zero and initializes every row.
-interface IShaderProgramV2 {
+interface IShaderProgramV3 {
     /// Metadata for a complete immutable snapshot.
     fn header(&self) -> ComResult<ProgramHeader, Status>;
     /// Copy the complete types table in arena order.

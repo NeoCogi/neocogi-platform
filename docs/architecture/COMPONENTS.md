@@ -45,7 +45,7 @@ without importing window events or audio. The Rust
 languages and checks every body before optimization and entry selection.
 [Private result records](../contracts/SHADER_COMPILATION.md#private-result-records)
 can be local values. They cannot be array elements, even in unused functions.
-The V2 reader independently enforces the same rule for imported tables.
+The V3 reader independently enforces the same rule for imported tables.
 The compiler optimizes the typed arena, selects the entry point and computes
 reflection. The [backends](../../crates/platform/src/gpu/backends)
 own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and

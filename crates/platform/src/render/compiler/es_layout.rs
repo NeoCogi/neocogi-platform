@@ -207,6 +207,7 @@ mod tests {
                 elements,
                 shape: IoShape { kind: ShaderScalar::Float32, components },
                 qualifier: ShaderQualifier::PerspectiveCenter,
+                vertex_format: None,
             };
             items.extend(origin.leaves());
         }

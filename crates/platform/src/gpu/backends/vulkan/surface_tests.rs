@@ -836,7 +836,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         }
     }
     // Defined None contents and later updates are observed through real vertex/index fetches.
-    let outputs = [(); 2].map(|_| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+    let outputs = [(); 3].map(|_| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
     let surfaces = outputs.each_ref().map(|output| output.recording(&mut gpu));
     let cases = sampled::storage_cases_on(&mut gpu, surfaces.each_ref());
     for ((owner, check_pixels), output) in cases.into_iter().zip(outputs) {

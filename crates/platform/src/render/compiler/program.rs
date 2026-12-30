@@ -8,7 +8,7 @@ use neocogi_platform_contracts::render::shader::{
 
 /// No references into the source or earlier arena survive selection. Each
 /// successful bulk read initializes exactly one complete caller-owned table.
-#[com_object(persist = false, interfaces(IShaderProgramV2))]
+#[com_object(persist = false, interfaces(IShaderProgramV3))]
 pub(super) struct Program {
     /// Bound to the rows below once, before any publication.
     header: ProgramHeader,
@@ -102,7 +102,7 @@ macro_rules! tables {
         })*
     }
 }
-impl IShaderProgramV2 for Program {
+impl IShaderProgramV3 for Program {
     fn header(&self) -> ComResult<ProgramHeader, NcStatus> {
         ComResult::Ok(self.header)
     }

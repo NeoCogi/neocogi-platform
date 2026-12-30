@@ -365,13 +365,6 @@ impl<B: NativeResources> TestDevice<B> {
         unsafe { Device::<B, Cpu<B>>::borrow_abi_mut(object) }
     }
 
-    /// Model the enabled limit of a smaller native device.
-    #[cfg(test)]
-    pub(crate) fn set_stream_limit(&mut self, streams: u32) {
-        assert!((1..=16).contains(&streams));
-        self.local().unwrap().limits.streams = streams;
-    }
-
     /// Force the next generated buffer creation through the allocation
     /// failure path after all data and quota checks have succeeded.
     #[cfg(test)]
@@ -576,6 +569,96 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
     assert_eq!(report.limits().into_result().unwrap().max_2d, 4);
 }
 
+/// Layout validation has independent location and stream namespaces. The
+/// last field may end at the stride but cannot straddle two records.
+#[test]
+fn direct_layout_boundaries_and_exact_storage_constraints() {
+    use crate::gpu::vertex::Input;
+    use crate::render::shader::{IoLocation, IoShape};
+    use neocogi_com_sdk::NC_E_INVALID_TAG;
+    let limits = capabilities::limits(2048);
+    let layout = GpuVertexBufferLayout {
+        slot: 7,
+        stride: 252,
+        step: GpuStepMode::Instance,
+    };
+    let field = GpuVertexAttribute::stream(15, 7, 248, GpuVertexFormat::Snorm8x4);
+    let input = IoLocation {
+        location: 15,
+        first_location: 15,
+        columns: 1,
+        elements: 1,
+        qualifier: ShaderQualifier::Flat,
+        shape: IoShape {
+            kind: ShaderScalar::Float32,
+            components: 4,
+        },
+        vertex_format: Some(field.format),
+    };
+    let check = |layout, field, input| Input::new(vec![layout], vec![field], &[input], &limits).map(drop);
+    assert_eq!(check(layout, field, input), Ok(()));
+    for stride in [0, 2, 4, 252, 255, 256] {
+        let valid = matches!(stride, 4 | 252);
+        assert_eq!(
+            check(GpuVertexBufferLayout { stride, ..layout }, GpuVertexAttribute { offset: 0, ..field }, input).is_ok(),
+            valid
+        );
+    }
+    for offset in [1, 2, 249, 252, u32::MAX - 3] {
+        assert_eq!(check(layout, GpuVertexAttribute { offset, ..field }, input), Err(NC_E_INVALID_ARG));
+    }
+    let unsigned = GpuVertexAttribute {
+        format: GpuVertexFormat::Unorm8x4,
+        ..field
+    };
+    assert_eq!(check(layout, unsigned, input), Err(NC_E_INVALID_ARG));
+    for attr in [field, unsigned] {
+        assert_eq!(check(layout, attr, IoLocation { vertex_format: None, ..input }), Ok(()));
+    }
+    assert_eq!(
+        check(GpuVertexBufferLayout { step: GpuStepMode(255), ..layout }, field, input),
+        Err(NC_E_INVALID_TAG)
+    );
+    assert_eq!(
+        check(layout, GpuVertexAttribute { format: GpuVertexFormat(255), ..field }, input),
+        Err(NC_E_INVALID_TAG)
+    );
+    assert_eq!(
+        check(GpuVertexBufferLayout { slot: 8, ..layout }, GpuVertexAttribute { slot: 8, ..field }, input),
+        Err(NC_E_INVALID_ARG)
+    );
+    assert_eq!(
+        check(layout, GpuVertexAttribute { location: 16, ..field }, IoLocation { location: 16, ..input }),
+        Err(NC_E_INVALID_ARG)
+    );
+    for layouts in [vec![], vec![layout, layout], vec![layout, GpuVertexBufferLayout { slot: 0, ..layout }]] {
+        assert_eq!(Input::new(layouts, vec![field], &[input], &limits).err(), Some(NC_E_INVALID_ARG));
+    }
+    assert_eq!(
+        Input::new(vec![layout], vec![field, field], &[input, input], &limits).err(),
+        Some(NC_E_INVALID_ARG)
+    );
+}
+
+/// A bound page must contain all declared records including trailing padding.
+/// Oversized device grants cannot relax the portable alignment and byte limit.
+#[test]
+fn direct_stream_checks_whole_records_and_overflow() {
+    let buffer = GpuBufferDesc {
+        usage: GpuBufferUsage::VERTEX,
+        memory: GpuMemory::Device,
+        byte_len: 508,
+    };
+    let span = GpuVertexStreamInfo { offset: 4, stride: 252, element_count: 2 };
+    assert_eq!(span.checked_end(buffer, u32::MAX), Ok(508));
+    for offset in [1, 2, 3, 8, u64::MAX - 3] {
+        assert!(GpuVertexStreamInfo { offset, ..span }.checked_end(buffer, u32::MAX).is_err());
+    }
+    for stride in [0, 2, 255, 256] {
+        assert!(GpuVertexStreamInfo { stride, element_count: 1, ..span }.checked_end(buffer, u32::MAX).is_err());
+    }
+}
+
 /// Every known but omitted operation has an explicit answer. Unknown raw
 /// fixed-width tags exercise the generated ABI's rejection path.
 #[test]
@@ -586,18 +669,12 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     )
     .unwrap();
     let limits = report.limits().into_result().unwrap();
-    assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 16, crate::gpu::vertex::MAX_STRIDE));
+    assert_eq!((limits.attributes, limits.streams, limits.max_stride), (16, 8, 252));
     assert_eq!(limits.total_bindings, 2 * (limits.textures_per_stage + limits.uniform_blocks_per_stage));
     let sampling = (limits.max_lod_bias, limits.min_texel_offset, limits.max_texel_offset);
     assert_eq!(sampling, (2.0, -8, 7));
     for i in 0..=GpuFeature::BufferAppend.0 {
-        let expected = if i == GpuFeature::Divisor.0 {
-            if crate::gpu::vertex::DIRECT_INSTANCE {
-                GpuSupport::Native
-            } else {
-                GpuSupport::Emulated
-            }
-        } else if (i == GpuFeature::BufferAppend.0 && cfg!(any(feature = "wgpu", feature = "webgl")))
+        let expected = if (i == GpuFeature::BufferAppend.0 && cfg!(any(feature = "wgpu", feature = "webgl")))
             || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
             || i == GpuFeature::Blit.0
             || i == GpuFeature::PrimitiveQuery.0
@@ -644,61 +721,6 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
     }
     assert_eq!(report.feature(GpuFeature(255)).into_result(), Err(neocogi_com_sdk::NC_E_INVALID_TAG));
     assert_eq!(report.topology(GpuPrimitiveTopology(255)).into_result(), Err(neocogi_com_sdk::NC_E_INVALID_TAG));
-}
-
-/// Query all component widths and conversion rules through the generated
-/// vtable. Integer fetch preserves the source signedness.
-#[test]
-fn vertex_format_capabilities_cover_every_encoding_and_conversion() {
-    use GpuVertexConversion as C;
-    use GpuVertexFormat as F;
-    let report = capabilities::export(
-        capabilities::limits(512),
-        capabilities::SampledFormats::new(false, false, |_, _| Some([u32::MAX; 4])),
-    )
-    .unwrap();
-    let emulated = GpuSupport::Emulated;
-    for (format, width, integer, packed) in [
-        (F::Float32, 4, false, false),
-        (F::Float16, 2, false, false),
-        (F::Fixed16x16, 4, false, false),
-        (F::Uint8, 1, true, false),
-        (F::Sint8, 1, true, false),
-        (F::Uint16, 2, true, false),
-        (F::Sint16, 2, true, false),
-        (F::Uint32, 4, true, false),
-        (F::Sint32, 4, true, false),
-        (F::Uint2101010Rev, 1, true, true),
-        (F::Sint2101010Rev, 1, true, true),
-    ] {
-        for n in 0..=5 {
-            let valid = (1..=4).contains(&n) && (!packed || n == 4);
-            assert_eq!(format.packed_stride(n), if valid { Ok(u32::from(n) * width) } else { Err(NC_E_INVALID_ARG) });
-            for conversion in [C::Integer, C::Normalized, C::Float] {
-                let expected = if !valid || (!integer && conversion != C::Float) || (packed && conversion == C::Integer) {
-                    Err(NC_E_INVALID_ARG)
-                } else if format == F::Float32
-                    || (matches!(format, F::Uint32 | F::Sint32) && conversion == C::Integer)
-                    || (format == F::Uint8 && n == 4 && conversion == C::Normalized)
-                {
-                    Ok(GpuSupport::Native)
-                } else {
-                    Ok(emulated)
-                };
-                assert_eq!(
-                    report.vertex_format(format, n, conversion).into_result(),
-                    expected,
-                    "format {format:?} n={n} conversion {conversion:?}"
-                );
-            }
-        }
-    }
-    for (format, conversion) in [(F(255), C::Float), (F::Float32, C(255))] {
-        assert_eq!(
-            report.vertex_format(format, 4, conversion).into_result(),
-            Err(neocogi_com_sdk::NC_E_INVALID_TAG)
-        );
-    }
 }
 
 /// Descriptor checks stay usable after the device closes. Verify

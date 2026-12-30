@@ -33,7 +33,7 @@ Click a row or use **1–9**, **S**, **A** or the **↑** and **↓** keys to sw
 | 5 `picking` | Click a flower, adjust spacing and switch to ID colors | RGBA8 and R32Uint outputs, stencil masking, asynchronous one-pixel readback and integer neighbor fetches |
 | 6 `print` | Zoom, tilt the sheet and mirror the output | Padded buffer-to-image transfer, generated mip levels, 4× multisample resolve, scaling and flipped blit |
 | 7 `trails` | Vary spread and switch from comets to sparks | Transform feedback, primitives-written query, interleaved vertex input replay and additive blending |
-| 8 `glitter` | Compare occluded and X-ray views at the same time | 1,360 instanced billboard quads, divisor two, vertex texture sampling, occlusion and additive glints |
+| 8 `glitter` | Compare occluded and X-ray views at the same time | 1,360 instanced billboard quads, paired orbit seeds, vertex texture sampling, occlusion and additive glints |
 | 9 `meadow` | Slide the divider across a seed head, lift the camera and zoom in | Alpha test, 4× alpha-to-coverage, alpha blending and 2×2 supersampling |
 | S `skinning` | Orbit the koi, vary the bend and inspect joint weights | Four influences per vertex, nine joint matrices and indexed 3D geometry |
 | A `occlusion` | Watch the amber sphere pass under an arch and isolate the ambient shadows | Instanced shadow maps, a depth atlas and cosine-weighted visibility |

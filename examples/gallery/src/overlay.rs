@@ -267,10 +267,14 @@ impl Overlay {
                 GpuVertexBufferLayout {
                     slot: 1,
                     stride: 20,
-                    step: GpuStepMode::Instance { divisor: 1 },
+                    step: GpuStepMode::Instance,
                 },
             ],
-            attributes: vec![gpu::attr(0, 0, 0, 2), gpu::attr(1, 1, 0, 4), gpu::rgba(2, 1, 16)],
+            attributes: vec![
+                GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x2),
+                GpuVertexAttribute::stream(1, 1, 0, GpuVertexFormat::Float32x4),
+                gpu::rgba(2, 1, 16),
+            ],
             ..Default::default()
         };
         const PIXELS: &[u8; 216 * 216 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/neocogi.rgba"));

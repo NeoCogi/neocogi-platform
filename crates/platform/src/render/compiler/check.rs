@@ -103,6 +103,16 @@ pub(crate) fn type_name(value: &str) -> Option<Ty> {
     })
 }
 impl Module {
+    /// A fetch constraint on any field makes the whole record a flat
+    /// vertex input. Its individual fields still have ordinary value types.
+    fn vertex_record(&self, ty: &Ty) -> bool {
+        let Ty::Struct(index) = ty else { return false };
+        self.structures[*index]
+            .fields
+            .iter()
+            .any(|field| matches!(&field.binding, Some(Binding::Location(io)) if io.vertex_format.is_some()))
+    }
+
     /// Result records are private even when their fields match a source struct.
     /// Writable helpers own individual indices. The four modf records are
     /// appended last, after every source declaration and writable helper.
@@ -128,6 +138,9 @@ impl Module {
             if let Some(ty) = type_name(value) {
                 return Ok(ty);
             }
+            if GpuVertexFormat::from_shader_name(value).is_some() {
+                return Err(node.error("vertex formats require a vertex input location"));
+            }
             return self
                 .structures
                 .iter()
@@ -142,6 +155,9 @@ impl Module {
         arity(node, list, 3)?;
         let count = list[2].number()?;
         let base = self.ty(&list[1])?;
+        if self.vertex_record(&base) {
+            return Err(node.error("vertex input records cannot be array elements"));
+        }
         if matches!(base, Ty::Array(..)) {
             return Err(node.error("GLSL ES 3.00 does not support arrays of arrays; use a structure element"));
         }
@@ -281,6 +297,7 @@ impl Module {
                 || module.resources.iter().any(|r| r.name == id)
                 || module.functions.iter().any(|f| f.name == id)
                 || type_name(&id).is_some()
+                || (matches!(kind, "struct" | "fn") && GpuVertexFormat::from_shader_name(&id).is_some())
                 || builtin(&id).is_some()
             {
                 return Err(values[1].error("duplicate or reserved declaration name").into());
@@ -305,6 +322,9 @@ impl Module {
                             return Err(field.error("expected (FIELD TYPE [BINDING])").into());
                         }
                         let f = module.field(field, &v[0], &v[1], &v[2..])?;
+                        if module.vertex_record(&f.ty) {
+                            return Err(field.error("vertex input records cannot be nested").into());
+                        }
                         if f.ty == Ty::Void || fields.iter().any(|old: &Field| old.name == f.name) {
                             return Err(field.error("duplicate field or void member").into());
                         }
@@ -320,7 +340,16 @@ impl Module {
                         fields.push(f);
                     }
                     module.structures.push(Structure { name: id, fields });
-                    if module.layout(&Ty::Struct(module.structures.len() - 1)).1 > 65536 {
+                    let ty = Ty::Struct(module.structures.len() - 1);
+                    if module.vertex_record(&ty) {
+                        // Check the complete declaration even if no selected entry imports it.
+                        let members = &module.structures.last().unwrap().fields;
+                        if members.iter().any(|member| member.binding.is_none()) {
+                            return Err(node.error("vertex input records require direct bindings on every field").into());
+                        }
+                        module.io(members, GpuShaderStage::Vertex, true)?;
+                    }
+                    if module.layout(&ty).1 > 65536 {
                         return Err(node.error("structure exceeds 64 KiB value limit").into());
                     }
                 }
@@ -416,7 +445,12 @@ impl Module {
                     }
                     let result = module.field(&values[3], &result[0], &result[1], &result[2..])?;
                     let stage = if kind == "fn" { None } else { Some(parse_stage(&values[0])?) };
-                    if stage.is_none() && (result.binding.is_some() || params.iter().any(|field| field.binding.is_some())) {
+                    if stage.is_none()
+                        && params
+                            .iter()
+                            .chain([&result])
+                            .any(|field| field.binding.is_some() || module.vertex_record(&field.ty))
+                    {
                         return Err(node.error("helper signatures cannot declare graphics IO bindings").into());
                     }
                     module.functions.push(Function {
@@ -545,7 +579,25 @@ impl Module {
         let mut location = None;
         let mut builtin = None;
         let mut qualifier = None;
-        let ty = self.ty(ty)?;
+        // A format annotates this binding only. Intern the value delivered
+        // by native fetch so no arithmetic or writer sees a storage type.
+        let vertex_format = ty.atom().ok().and_then(GpuVertexFormat::from_shader_name);
+        let ty = if let Some(format) = vertex_format {
+            let info = format.info().map_err(|_| ty.error("unknown vertex format"))?;
+            let scalar = match info.scalar {
+                ShaderScalar::Float32 => Scalar::Float,
+                ShaderScalar::Sint32 => Scalar::Sint,
+                ShaderScalar::Uint32 => Scalar::Uint,
+                _ => return Err(ty.error("unknown vertex scalar")),
+            };
+            if info.components == 1 {
+                Ty::Scalar(scalar)
+            } else {
+                Ty::Vector(scalar, info.components)
+            }
+        } else {
+            self.ty(ty)?
+        };
         for attr in attrs {
             let a = attr.list()?;
             if a.is_empty() {
@@ -595,13 +647,16 @@ impl Module {
         }
         let binding = if let Some(location) = location {
             let value = ty
-                .location(location, qualifier)
+                .location(location, qualifier, vertex_format)
                 .ok_or_else(|| node.error("unsupported graphics location type"))?;
             if !value.is_valid() {
                 return Err(node.error("invalid location or integer interpolation"));
             }
             Some(Binding::Location(value))
         } else {
+            if vertex_format.is_some() {
+                return Err(node.error("vertex formats require a vertex input location"));
+            }
             if qualifier.is_some() {
                 return Err(node.error("interpolation requires a location binding"));
             }
@@ -667,6 +722,9 @@ impl Module {
             let error = |m: &str| Diagnostic { offset: field.offset, message: m.into() };
             match &field.binding {
                 Some(Binding::Location(value)) => {
+                    if value.vertex_format.is_some() && (stage, input) != (GpuShaderStage::Vertex, true) {
+                        return Err(error("vertex formats require a vertex input location"));
+                    }
                     if value.location + value.count() > IoLocation::limit(stage, input) {
                         return Err(error("location exceeds stage limit"));
                     }
@@ -982,6 +1040,9 @@ impl<'a, 'b> Checker<'a, 'b> {
     }
     /// Publish only after initializer resolution so shadowing reads the outer value.
     fn declare(&mut self, node: &Node<'_>, id: String, ty: Ty, mutable: bool, facts: Facts) -> Result<usize, CheckError> {
+        if self.module.vertex_record(&ty) {
+            return Err(node.error("vertex input records cannot be local values").into());
+        }
         let scope = self.scopes.last_mut().unwrap();
         let position = scope.binary_search_by(|&i| self.locals[i].name.cmp(&id));
         if self.module.value_uniform(&id).is_some() {
@@ -1458,6 +1519,9 @@ impl<'a, 'b> Checker<'a, 'b> {
             // entry selection can discard an unused helper or entry.
             if self.module.is_private_result(&first.ty) {
                 return Err(node.error("array elements cannot be private result records").into());
+            }
+            if self.module.vertex_record(&first.ty) {
+                return Err(node.error("vertex input records cannot be array elements").into());
             }
             let ty = Ty::Array(Box::new(first.ty.clone()), args.len() as u32);
             if args.len() > 4096 || matches!(first.ty, Ty::Array(..) | Ty::Void | Ty::Texture(..)) || self.module.layout(&ty).1 > 65536 {

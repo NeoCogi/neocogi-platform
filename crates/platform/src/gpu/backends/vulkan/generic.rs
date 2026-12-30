@@ -111,6 +111,32 @@ fn descriptor_limits(l: &vk::PhysicalDeviceLimits) -> crate::render::shader::Bin
     crate::render::shader::BindingLimits { textures, uniforms }
 }
 
+/// Check the public uniform and vertex requirements on the physical device
+/// before creating a logical device. The headless test route shares this probe.
+pub(super) fn supports_inputs(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    // SAFETY: the caller just enumerated this physical device on the live instance.
+    let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
+    let alignment = limits.min_uniform_buffer_offset_alignment;
+    alignment != 0
+        && u64::from(crate::gpu::UNIFORM_ALIGNMENT).is_multiple_of(alignment)
+        && supports_vertex_input(&limits, |format| {
+            // SAFETY: the physical device and instance still match.
+            unsafe { instance.get_physical_device_format_properties(physical, format) }.buffer_features
+        })
+}
+
+/// Reject incomplete profiles. A final single byte field can use the
+/// very last offset in a maximum-stride record.
+fn supports_vertex_input(limits: &vk::PhysicalDeviceLimits, features: impl Fn(vk::Format) -> vk::FormatFeatureFlags) -> bool {
+    limits.max_vertex_input_bindings >= MAX_VERTEX_STREAMS as u32
+        && limits.max_vertex_input_attributes >= 16
+        && limits.max_vertex_input_binding_stride >= MAX_VERTEX_STRIDE
+        && limits.max_vertex_input_attribute_offset >= MAX_VERTEX_STRIDE - 1
+        && GpuVertexFormat::ALL
+            .into_iter()
+            .all(|format| features(vertex_format(format)).contains(vk::FormatFeatureFlags::VERTEX_BUFFER))
+}
+
 /// Request only features used by the active rendering profile. Keep
 /// the selected bits with the device so limits reflect what was enabled.
 pub(super) fn device_features(_instance: &ash::Instance, _physical: vk::PhysicalDevice) -> vk::PhysicalDeviceFeatures {
@@ -2043,7 +2069,7 @@ impl Executor {
             .map(|value| vk::VertexInputBindingDescription {
                 binding: value.slot,
                 stride: value.stride,
-                input_rate: if matches!(value.step, GpuStepMode::Instance { .. }) {
+                input_rate: if value.step == GpuStepMode::Instance {
                     vk::VertexInputRate::INSTANCE
                 } else {
                     vk::VertexInputRate::VERTEX
@@ -2354,22 +2380,51 @@ fn texture_group(stage: GpuShaderStage) -> u32 {
 fn uniform_group(stage: GpuShaderStage) -> u32 {
     texture_group(stage) + 1
 }
-/// Explicit source bytes retain their integer/normalized interpretation.
-fn vertex_format(value: crate::gpu::vertex::Format) -> vk::Format {
+/// Map a checked input directly to the matching native fetch encoding.
+fn vertex_format(value: GpuVertexFormat) -> vk::Format {
+    use GpuVertexFormat as F;
     match value {
-        crate::gpu::vertex::Format::Float32 => vk::Format::R32_SFLOAT,
-        crate::gpu::vertex::Format::Float32x2 => vk::Format::R32G32_SFLOAT,
-        crate::gpu::vertex::Format::Float32x3 => vk::Format::R32G32B32_SFLOAT,
-        crate::gpu::vertex::Format::Float32x4 => vk::Format::R32G32B32A32_SFLOAT,
-        crate::gpu::vertex::Format::Uint32 => vk::Format::R32_UINT,
-        crate::gpu::vertex::Format::Uint32x2 => vk::Format::R32G32_UINT,
-        crate::gpu::vertex::Format::Uint32x3 => vk::Format::R32G32B32_UINT,
-        crate::gpu::vertex::Format::Uint32x4 => vk::Format::R32G32B32A32_UINT,
-        crate::gpu::vertex::Format::Sint32 => vk::Format::R32_SINT,
-        crate::gpu::vertex::Format::Sint32x2 => vk::Format::R32G32_SINT,
-        crate::gpu::vertex::Format::Sint32x3 => vk::Format::R32G32B32_SINT,
-        crate::gpu::vertex::Format::Sint32x4 => vk::Format::R32G32B32A32_SINT,
-        crate::gpu::vertex::Format::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
+        F::Uint8 => vk::Format::R8_UINT,
+        F::Uint8x2 => vk::Format::R8G8_UINT,
+        F::Uint8x4 => vk::Format::R8G8B8A8_UINT,
+        F::Sint8 => vk::Format::R8_SINT,
+        F::Sint8x2 => vk::Format::R8G8_SINT,
+        F::Sint8x4 => vk::Format::R8G8B8A8_SINT,
+        F::Unorm8 => vk::Format::R8_UNORM,
+        F::Unorm8x2 => vk::Format::R8G8_UNORM,
+        F::Unorm8x4 => vk::Format::R8G8B8A8_UNORM,
+        F::Snorm8 => vk::Format::R8_SNORM,
+        F::Snorm8x2 => vk::Format::R8G8_SNORM,
+        F::Snorm8x4 => vk::Format::R8G8B8A8_SNORM,
+        F::Uint16 => vk::Format::R16_UINT,
+        F::Uint16x2 => vk::Format::R16G16_UINT,
+        F::Uint16x4 => vk::Format::R16G16B16A16_UINT,
+        F::Sint16 => vk::Format::R16_SINT,
+        F::Sint16x2 => vk::Format::R16G16_SINT,
+        F::Sint16x4 => vk::Format::R16G16B16A16_SINT,
+        F::Unorm16 => vk::Format::R16_UNORM,
+        F::Unorm16x2 => vk::Format::R16G16_UNORM,
+        F::Unorm16x4 => vk::Format::R16G16B16A16_UNORM,
+        F::Snorm16 => vk::Format::R16_SNORM,
+        F::Snorm16x2 => vk::Format::R16G16_SNORM,
+        F::Snorm16x4 => vk::Format::R16G16B16A16_SNORM,
+        F::Float16 => vk::Format::R16_SFLOAT,
+        F::Float16x2 => vk::Format::R16G16_SFLOAT,
+        F::Float16x4 => vk::Format::R16G16B16A16_SFLOAT,
+        F::Uint32 => vk::Format::R32_UINT,
+        F::Uint32x2 => vk::Format::R32G32_UINT,
+        F::Uint32x3 => vk::Format::R32G32B32_UINT,
+        F::Uint32x4 => vk::Format::R32G32B32A32_UINT,
+        F::Sint32 => vk::Format::R32_SINT,
+        F::Sint32x2 => vk::Format::R32G32_SINT,
+        F::Sint32x3 => vk::Format::R32G32B32_SINT,
+        F::Sint32x4 => vk::Format::R32G32B32A32_SINT,
+        F::Float32 => vk::Format::R32_SFLOAT,
+        F::Float32x2 => vk::Format::R32G32_SFLOAT,
+        F::Float32x3 => vk::Format::R32G32B32_SFLOAT,
+        F::Float32x4 => vk::Format::R32G32B32A32_SFLOAT,
+        F::Unorm10_10_10_2 => vk::Format::A2B10G10R10_UNORM_PACK32,
+        _ => unreachable!("validated vertex format"),
     }
 }
 /// Converts one validated nonmipmapped filter.

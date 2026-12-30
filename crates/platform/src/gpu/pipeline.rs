@@ -1,6 +1,6 @@
 //! Complete copied pipeline validation; no semantic material or vertex type is imposed.
 use crate::gpu::{abi::*, resource, budget::Account, target::PipelineTarget};
-use crate::gpu::vertex::{Input, Attribute};
+use crate::gpu::vertex::Input;
 use neocogi_com_sdk::{ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
@@ -50,13 +50,8 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     let owner = account.resource()?;
     let byte_len = std::mem::size_of::<GpuPipelineInfo>()
         + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
-        + info.attribute_count as usize * (std::mem::size_of::<GpuVertexAttribute>() + std::mem::size_of::<Attribute>())
+        + info.attribute_count as usize * std::mem::size_of::<GpuVertexAttribute>()
         + info.binding_count as usize * std::mem::size_of::<GpuShaderBinding>();
-    // Lowering retains the logical declarations and the physical
-    // layouts. At most one extra stream holds non-GL constants.
-    let byte_len = byte_len
-        + (info.vertex_buffer_count as usize + usize::from(!crate::gpu::vertex::DIRECT_INSTANCE && info.attribute_count > 0))
-            * std::mem::size_of::<GpuVertexBufferLayout>();
     let charge = account.bytes(byte_len)?;
     let mut layouts = NcOutputBuffer::new();
     let mut attributes = NcOutputBuffer::new();

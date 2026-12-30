@@ -93,7 +93,7 @@ pub(crate) struct Local {
     pub mutable: bool,
 }
 /// Source-only helper parameter qualifiers. Each bit denotes one of
-/// sixteen source arguments. V2 receives only immutable inputs and
+/// sixteen source arguments. V3 receives only immutable inputs and
 /// returns one value containing the result and all output members.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Outputs {
@@ -114,7 +114,7 @@ impl Outputs {
     pub fn reads(self, i: usize) -> bool {
         self.out & (1 << i) == 0
     }
-    /// The V2 input prefix excludes pure out arguments.
+    /// The V3 input prefix excludes pure out arguments.
     pub fn input_count(self, count: usize) -> usize {
         count - self.out.count_ones() as usize
     }

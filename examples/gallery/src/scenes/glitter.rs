@@ -93,12 +93,14 @@ fn seeds() -> Vec<u8> {
     };
     gpu::floats((0..PAIRS).flat_map(|_| {
         let r = next();
-        [
+        let seed = [
             next() * std::f32::consts::TAU,
             0.414 + 0.204 * r + if r > 0.74 { 0.06 } else { 0. },
             next().powi(2),
             next(),
-        ]
+        ];
+        // Each instance fetches its own record. The shader offsets the second sprite by parity.
+        seed.into_iter().chain(seed)
     }))
 }
 
@@ -172,7 +174,10 @@ impl Glitter {
                     kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
                 },
             ],
-            attributes: vec![gpu::attr(0, 0, 0, 2), gpu::attr(1, 1, 0, 4)],
+            attributes: vec![
+                GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x2),
+                GpuVertexAttribute::stream(1, 1, 0, GpuVertexFormat::Float32x4),
+            ],
             vertex_buffers: vec![
                 GpuVertexBufferLayout {
                     slot: 0,
@@ -182,7 +187,7 @@ impl Glitter {
                 GpuVertexBufferLayout {
                     slot: 1,
                     stride: 16,
-                    step: GpuStepMode::Instance { divisor: 2 },
+                    step: GpuStepMode::Instance,
                 },
             ],
             ..Default::default()
@@ -226,11 +231,25 @@ impl Glitter {
             GpuVertexStreamInfo {
                 offset: 0,
                 stride: 16,
-                element_count: PAIRS,
+                element_count: PAIRS * 2,
             },
         )
         .into_result()?;
         d.draw_geometry(v.as_com_mut(), self.quad.as_com_ref(), 0, PAIRS * 2).into_result()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Each sprite pair consumes one random sample, with a full record per instance.
+    #[test]
+    fn instance_seeds_are_duplicated_once_per_orbit() {
+        let bytes = super::seeds();
+        assert_eq!(bytes.len(), 1360 * 16);
+        for pair in bytes.chunks_exact(32) {
+            assert_eq!(pair[..16], pair[16..]);
+        }
+        assert_ne!(bytes[..16], bytes[32..48]);
     }
 }

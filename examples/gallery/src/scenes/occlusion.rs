@@ -83,7 +83,7 @@ const STUDIO: &str = r#"
 fn pipeline(d: &mut Window, surface: &Surface, frame: &Uniform<8>, camera: bool) -> Result<Pipeline> {
     let mut desc = PipelineDesc {
         bindings: vec![frame.binding()],
-        attributes: vec![gpu::attr(0, 0, 0, 3), gpu::rgba(1, 0, 12)],
+        attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3), gpu::rgba(1, 0, 12)],
         vertex_buffers: vec![GpuVertexBufferLayout {
             slot: 0,
             stride: STRIDE,
@@ -94,7 +94,7 @@ fn pipeline(d: &mut Window, surface: &Surface, frame: &Uniform<8>, camera: bool)
     desc.state.depth.write = true;
     desc.state.depth.compare = GpuCompare::Less;
     let (stage, code) = if camera {
-        desc.attributes.push(gpu::attr(2, 0, 16, 3));
+        desc.attributes.push(GpuVertexAttribute::stream(2, 0, 16, GpuVertexFormat::Float32x3));
         desc.bindings.push(sky_binding(GpuShaderStage::Fragment));
         desc.bindings.push(GpuShaderBinding {
             stage: GpuShaderStage::Fragment,

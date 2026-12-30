@@ -45,7 +45,7 @@ impl IShaderVariant for Variant {
     }
 }
 
-/// Forward through the real V2 writer first. A trailing newline makes a
+/// Forward through the real V3 writer first. A trailing newline makes a
 /// distinct, still valid WGSL variant with a measurable reservation.
 pub(super) fn respond(
     report: &ReportProxy,

@@ -280,8 +280,8 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             step: GpuStepMode::Vertex,
         }],
         attributes: vec![
-            GpuVertexAttribute::stream(0, 3, 0, GpuVertexFormat::Float32, 2, GpuVertexConversion::Float),
-            GpuVertexAttribute::stream(1, 3, 8, GpuVertexFormat::Uint8, 4, GpuVertexConversion::Normalized),
+            GpuVertexAttribute::stream(0, 3, 0, GpuVertexFormat::Float32x2),
+            GpuVertexAttribute::stream(1, 3, 8, GpuVertexFormat::Unorm8x4),
         ],
         bindings: vec![
             GpuShaderBinding {
@@ -609,7 +609,7 @@ fn partial_preparation_failure_discards_tentative_uploads() {
                 stride: 12,
                 step: GpuStepMode::Vertex,
             }],
-            attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32, 3, GpuVertexConversion::Float)],
+            attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3)],
             bindings: vec![
                 GpuShaderBinding {
                     stage: GpuShaderStage::Fragment,
@@ -1160,6 +1160,30 @@ fn render_pixels(
     texture_pixels(native, queue, &target, Dimensioni::new(8, 8))
 }
 
+/// Check the provider's actual interpretation of all 40 storage formats.
+/// The default native adapter and an explicitly selected GL adapter share
+/// this exact pass so that GL coverage does not depend on adapter priority.
+fn check_direct_fetch(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wgpu::generic::Executor, native: &wgpu::Device, queue: &wgpu::Queue) {
+    eprintln!("Direct vertex fetch on {:?}", native.adapter_info());
+    assert!(supports_vertex_input(&native.limits()));
+    let resources = gpu.framebuffer().unwrap();
+    let owner = sampled::direct_fetch::block(gpu, &resources);
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
+    let pixels = render_pixels(executor, native, queue, prepared, wgpu::Color::GREEN);
+    sampled::direct_fetch::assert_pixels(&pixels);
+}
+
+/// The headless adapter exercises the same sparse vertex profile as presentation.
+#[test]
+#[ignore = "requires a native wgpu adapter, including a software adapter"]
+fn all_direct_vertex_formats_reach_native_pixels() {
+    let (native, queue) = device();
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue.clone());
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    check_direct_fetch(&mut gpu, &mut executor, &native, &queue);
+}
+
 /// A GL fallback uses the last vertex even when the default wgpu adapter
 /// on the same host uses Vulkan. Exercise the device selection and actual pixels.
 #[cfg(target_os = "linux")]
@@ -1192,7 +1216,7 @@ fn gl_adapter_preserves_flat_primitive_order() {
     assert!(!color(GpuTextureFormat::R32Uint));
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     gl_sample_coverage(&mut gpu, &mut executor);
-    gpu.set_stream_limit(executor.core.max_streams());
+    check_direct_fetch(&mut gpu, &mut executor, &native, &queue);
     let resources = gpu.framebuffer().unwrap();
     let owner = sampled::primitive_block(&mut gpu, &resources, false);
     let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();

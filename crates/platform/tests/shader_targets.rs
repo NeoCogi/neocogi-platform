@@ -8,6 +8,9 @@ use neocogi_platform::{
 };
 use neocogi_com_sdk::ComStringExt;
 
+#[path = "support/vertex_inputs.rs"]
+mod vertex_inputs;
+
 /// Portable layout with one selected uniform and one unused declaration.
 const SOURCE: &str = r#"(module
   (struct U (value vec4))

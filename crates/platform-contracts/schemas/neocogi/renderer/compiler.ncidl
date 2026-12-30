@@ -122,6 +122,8 @@ struct ShaderLocationInfo {
     components: u8,
     /// Normalized interpolation shared by both ends of a varying.
     qualifier: ShaderQualifier,
+    /// Exact storage encoding when the vertex input names a specific fetch format.
+    vertex_format: ComOption<GpuVertexFormat>,
 }
 
 /// One active read-only uniform block.
