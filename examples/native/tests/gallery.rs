@@ -69,7 +69,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         use neocogi_platform_examples::sdk::render::app::Application as _;
         // A rejected window never issues the offscreen prefix. The first
         // Print attempt alone has two independent, accepted setup reports.
-        for scene in [Scene::Garden, Scene::Glitter, Scene::Print, Scene::Picking] {
+        for scene in [Scene::Garden, Scene::Glitter, Scene::Print, Scene::Picking, Scene::Meadow] {
             let mut app = open();
             app.inspect(|g, _| g.select(scene));
             for attempt in 0..6 {
@@ -251,6 +251,9 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         "X-ray should expose particles behind the planet"
     );
 
+    #[cfg(feature = "test-support")]
+    check_meadow(&mut app, advance);
+
     // Four seconds puts the sun nearly parallel to the left faces of the
     // orange trees. Use the largest allowed time step to reach that angle.
     app.inspect(|g, _| g.select(Scene::Garden));
@@ -288,6 +291,32 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         }
         assert!(brightest.saturating_sub(darkest) >= 32, "flat shadow map {darkest}..{brightest}");
         assert!(changed > 1000, "depth inspection must replace the lit grove");
+    }
+}
+
+/// Freeze the camera and the wind. Changing modes must affect the grass
+/// on both sides, away from the divider, labels and transport controls.
+#[cfg(feature = "test-support")]
+fn check_meadow(app: &mut Fixture, advance: impl Fn(&mut Fixture, f32, bool)) {
+    app.inspect(|g, _| g.select(Scene::Meadow));
+    let mut capture = |alternate| {
+        app.inspect(|g, _| g.set_alternate(alternate));
+        advance(app, 0., true);
+        assert!(!app.detail().contains("UNAVAILABLE"), "{}", app.detail());
+        app.finish().unwrap().unwrap()
+    };
+    let (size, base) = capture(false);
+    let (other, alternate) = capture(true);
+    assert_eq!(size, other);
+    for (name, start, end) in [("test vs blend", 32, 51), ("coverage vs supersampling", 68, 85)] {
+        let mut changed = 0;
+        for y in size.height * 56 / 100..size.height * 78 / 100 {
+            for x in size.width * start / 100..size.width * end / 100 {
+                let i = ((x + y * size.width) * 4) as usize;
+                changed += usize::from((i..i + 3).any(|k| base[k].abs_diff(alternate[k]) >= 5));
+            }
+        }
+        assert!(changed > 100, "{name} changed only {changed} grass pixels");
     }
 }
 

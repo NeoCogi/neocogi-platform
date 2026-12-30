@@ -1,6 +1,6 @@
 # NeoCogi Render Gallery
 
-Eight interactive scenes use the same public rendering contracts, shaders, controls and procedural artwork in a native window and a WebGL 2 canvas. The application starts in Orbital. Choose **8** for Ring Light and press **Enter** to see the particles that the planet hides.
+Nine interactive scenes use the same public rendering contracts, shaders, controls and procedural artwork in a native window and a WebGL 2 canvas. The application starts in Orbital. Choose **9** for [Meadow](#meadow) or **8** for Ring Light. In Ring Light, press **Enter** to see the particles that the planet hides.
 
 ![Ring Light on native GLES, with the NeoCogi wordmark and the brightness control](assets/ring-light.png)
 
@@ -10,7 +10,7 @@ From the repository root, build a linked provider or deploy a shared library. Ch
 
 ```sh
 cargo xtask build --backend glow
-target/debug/gallery --scene glitter
+target/debug/gallery --scene meadow
 
 cargo xtask build --dynamic --backend vulkan --profile release
 target/release/gallery --backend vulkan
@@ -20,7 +20,7 @@ The dynamic launch checks the installed provider's descriptor. The executable ca
 
 ## Controls and techniques
 
-Click a row, use **1–8**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** requests close once per press.
+Click a row, use **1–9**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** requests close once per press.
 
 | Key and launch name | Try this | Rendering techniques |
 |---|---|---|
@@ -32,12 +32,28 @@ Click a row, use **1–8**, or press **↑** and **↓** to switch scenes. Drag 
 | 6 `print` | Zoom, tilt the sheet and mirror the output | Padded buffer-to-image transfer, generated mip levels, 4× multisample resolve, scaling and flipped blit |
 | 7 `trails` | Vary spread and switch from comets to sparks | Transform feedback, primitives-written query, interleaved vertex input replay and additive blending |
 | 8 `glitter` | Compare occluded and X-ray views at the same time | 1,360 instanced billboard quads, divisor two, vertex texture sampling, occlusion and additive glints |
+| 9 `meadow` | Slide the divider across a seed head, lift the camera and zoom in | Alpha test, 4× alpha-to-coverage, alpha blending and 2×2 supersampling |
 
 Sun Garden renders a 1024 × 1024 D16 shadow map. The [scene](src/scenes/garden.rs) creates one static vertex buffer and one geometry per visit. The geometry keeps the vertices alive after the temporary buffer handle drops. Both passes read the same 28-byte vertex records and the same light parameters, uploaded once per frame. The light pipeline reads position and writes depth. The camera pipeline also reads color and normals, then samples the stored depth. Switching to raw depth uses a screen triangle and leaves the grove intact.
 
 A slope-scaled bias in the light pass prevents steep faces from shadowing themselves. The camera pass uses the face normal to fade direct light at grazing angles and averages four linearly filtered depth comparisons for softer edges. Press **Enter** to inspect the same stored depth with a nearest sampler. D16 supports both paths across the gallery backends and uses 2 MiB per map.
 
 Ring Light takes inspiration from NVIDIA's [Shiny Sprites Using Quads](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#cg_ShinySprite). The planet pass stores normalized distance alongside RGB. The vertex shader samples the center and four neighboring locations for each particle, fading the whole billboard as it passes behind the planet. Its orbit generator, shaders and images are original to this example. The header uses the complete [NeoCogi artwork](assets/neocogi.png). The build resamples it to a 216-pixel square and embeds the resulting texels.
+
+### Meadow
+
+![Meadow on native GLES with alpha testing on the left and four-sample alpha-to-coverage on the right](assets/meadow.png)
+
+Press **Space** to freeze the wind and camera. Drag horizontally across the grass to compare the same blades on either side of the divider. Drag vertically to change camera height. The zoom slider magnifies the rendered pixels up to 6×. Press **Enter** to switch pairs or launch with `--alternate` to start with the second pair.
+
+| Pair | Left | Right |
+|---|---|---|
+| Test / A2C | Discard fragments below 50% alpha and write depth for the rest. | Convert alpha into a coverage mask on a 4× multisampled target. Covered samples write depth before the color resolve. The mask pattern depends on the device. |
+| Blend / SSAA | Blend back to front against the terrain without writing grass depth. Sorting by clump center can misorder crossing blades. | Run the cutout test at 1280 × 800 and average each 2 × 2 block into one 640 × 400 image pixel. |
+
+The [scene](src/scenes/meadow.rs) takes inspiration from NVIDIA’s [Antialiasing with Transparency](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#AntiAliasingWithTransparency). It uses portable, full-scene supersampling for the reference view. Both sides share one perspective camera, a depth-tested hillside and 280 clumps of grass. Each clump consists of two intersecting planes with a procedurally generated alpha texture. The sky and distant ridges form a procedural backdrop.
+
+The gallery allocates the targets once per visit. Both views, the optional resolve and the final comparison run in one ordered batch. Meadow reports unavailable if the device lacks the required color, depth, blending, filtering, 4× resolve or alpha-to-coverage support.
 
 ### Ownership and timing
 
@@ -73,7 +89,7 @@ cp examples/gallery/web/index.html target/gallery-web/
 wasm-bindgen --target web --out-dir target/gallery-web/pkg target/wasm32-unknown-unknown/release/neocogi_render_gallery_web.wasm
 ```
 
-Serve `target/gallery-web` as static files with the correct WebAssembly MIME type. Add `?scene=glitter` to the page URL to open Ring Light. WebGL progress requires returning control to the browser between frames. The native blocking capture loop is excluded from the Wasm build.
+Serve `target/gallery-web` as static files with the correct WebAssembly MIME type. Add `?scene=meadow` to the page URL to open Meadow or `?scene=glitter` for Ring Light. WebGL progress requires returning control to the browser between frames. The native blocking capture loop is excluded from the Wasm build.
 
 The [page](web/index.html) can request the same exit as Escape by dispatching
 `window.dispatchEvent(new Event("neocogi-gallery-request-close"))`. A listener

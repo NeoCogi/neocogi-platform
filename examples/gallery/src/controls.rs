@@ -21,10 +21,12 @@ pub enum Scene {
     Trails,
     /// Occlusion-mapped billboard particles circling a planet.
     Glitter,
+    /// Compare four ways to draw the edges of windblown grass.
+    Meadow,
 }
 impl Scene {
     /// Keyboard and list order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Orbit,
         Self::Coast,
         Self::Materials,
@@ -33,6 +35,7 @@ impl Scene {
         Self::Print,
         Self::Trails,
         Self::Glitter,
+        Self::Meadow,
     ];
     /// Parse a CLI or URL scene identifier.
     pub fn parse(name: &str) -> Option<Self> {
@@ -40,7 +43,7 @@ impl Scene {
     }
     /// Stable lowercase launch name.
     pub fn name(self) -> &'static str {
-        ["orbit", "coast", "materials", "garden", "picking", "print", "trails", "glitter"][self as usize]
+        ["orbit", "coast", "materials", "garden", "picking", "print", "trails", "glitter", "meadow"][self as usize]
     }
     /// Short visible label on the sidebar.
     pub(crate) fn title(self) -> &'static str {
@@ -53,6 +56,7 @@ impl Scene {
             "PRINT SHOP",
             "STAR TRAILS",
             "RING LIGHT",
+            "MEADOW",
         ][self as usize]
     }
     /// Technique, adjustable value and two alternate modes.
@@ -65,6 +69,7 @@ impl Scene {
             Self::Picking => ["MULTIPLE RENDER TARGETS", "SPACING", "COLOR", "IDS"],
             Self::Print => ["BLIT + MIPMAPS", "ZOOM", "ORIGINAL", "MIRROR"],
             Self::Glitter => ["SPARKLE BILLBOARDS", "BRIGHTNESS", "OCCLUDED", "X-RAY"],
+            Self::Meadow => ["TRANSPARENCY AA", "ZOOM", "TEST / A2C", "BLEND / SSAA"],
             Self::Trails => ["TRANSFORM FEEDBACK", "SPREAD", "COMETS", "SPARKS"],
         }
     }
@@ -115,9 +120,11 @@ impl Layout {
         };
         Self { scale, width, height, stage }
     }
-    /// First row starts here, each has an eight-unit gutter.
+    /// Keep the last row above the shortcut legend at minimum height.
+    pub(crate) const ROW_HEIGHT: f32 = 46.;
+    /// Each selectable row has an eight-unit gutter.
     pub(crate) fn row(scene: Scene) -> f32 {
-        120. + scene as u8 as f32 * 58.
+        120. + scene as u8 as f32 * (Self::ROW_HEIGHT + 8.)
     }
     /// Left and right edges of the live slider.
     pub(crate) fn track(&self) -> (f32, f32) {
@@ -130,7 +137,7 @@ impl Layout {
         if (16. ..228.).contains(&x) {
             for scene in Scene::ALL {
                 let top = Self::row(scene);
-                if (top..top + 50.).contains(&y) {
+                if (top..top + Self::ROW_HEIGHT).contains(&y) {
                     return Some(Action::Scene(scene));
                 }
             }
@@ -175,6 +182,8 @@ pub(crate) enum Action {
 enum Drag {
     /// Keep updating even outside the track.
     Track,
+    /// Horizontal movement places the line, vertical movement lifts the camera.
+    Divider(i32),
     /// Last physical x for relative orbit input.
     Camera(i32),
 }
@@ -186,6 +195,10 @@ pub(crate) struct Controls {
     pub(crate) time: f32,
     /// Angle supplied by a camera drag.
     pub(crate) angle: f32,
+    /// Fraction of the stage showing the left-hand Meadow technique.
+    pub(crate) split: f32,
+    /// Height of the Meadow camera above the terrain's reference plane.
+    pub(crate) eye_height: f32,
     /// Normalized slider value.
     pub(crate) value: f32,
     /// Toggle selected mode.
@@ -208,6 +221,8 @@ impl Controls {
             scene,
             time: 0.,
             angle: 0.,
+            split: 0.5,
+            eye_height: 0.88,
             value: 0.42,
             alternate: false,
             paused: false,
@@ -229,6 +244,10 @@ impl Controls {
         let (a, b) = layout.track();
         self.value = ((x as f32 / layout.scale - a) / (b - a)).clamp(0., 1.);
     }
+    /// Slide to either edge to inspect a single technique across the whole image.
+    fn divide(&mut self, x: i32, stage: Rect) {
+        self.split = ((x as f32 - stage.x as f32) / stage.width as f32).clamp(0., 1.);
+    }
     /// Press and release transitions use physical coordinates from the platform.
     pub(crate) fn handle(&mut self, event: UiInput, layout: Layout) {
         match event {
@@ -241,6 +260,11 @@ impl Controls {
                 self.hover = layout.hit(p);
                 match &mut self.drag {
                     Some(Drag::Track) => self.adjust(p.x, layout),
+                    Some(Drag::Divider(y)) => {
+                        self.eye_height = (self.eye_height + (*y as f32 - p.y as f32) * 3. / layout.stage.height as f32).clamp(0.55, 2.5);
+                        *y = p.y;
+                        self.divide(p.x, layout.stage);
+                    }
                     Some(Drag::Camera(x)) => {
                         self.angle += (p.x as f32 - *x as f32) * 5. / layout.stage.width as f32;
                         *x = p.x;
@@ -258,6 +282,10 @@ impl Controls {
                     Some(Action::Adjust) => {
                         self.adjust(p.x, layout);
                         self.drag = Some(Drag::Track);
+                    }
+                    Some(Action::Canvas) if self.scene == Scene::Meadow => {
+                        self.divide(p.x, layout.stage);
+                        self.drag = Some(Drag::Divider(p.y));
                     }
                     Some(Action::Canvas) if self.scene == Scene::Picking => {
                         let r = layout.stage;
@@ -282,7 +310,7 @@ impl Controls {
                 KeyCode::Space if !repeat => self.paused = !self.paused,
                 KeyCode::Enter if !repeat => self.alternate = !self.alternate,
                 KeyCode::Character(k) if !repeat => match char::from_u32(k) {
-                    Some('1'..='8') => self.select(Scene::ALL[(k - '1' as u32) as usize]),
+                    Some('1'..='9') => self.select(Scene::ALL[(k - '1' as u32) as usize]),
                     Some('r' | 'R') => self.select(self.scene),
                     _ => {}
                 },
@@ -319,8 +347,8 @@ mod tests {
         );
         assert_eq!(c.scene, Scene::Garden);
         assert_eq!(c.value, 0.42);
-        assert_eq!(Scene::Glitter.next(1), Scene::Orbit);
-        assert_eq!(Scene::Orbit.next(-1), Scene::Glitter);
+        assert_eq!(Scene::Meadow.next(1), Scene::Orbit);
+        assert_eq!(Scene::Orbit.next(-1), Scene::Meadow);
     }
 }
 
@@ -328,7 +356,7 @@ mod tests {
 mod shortcuts {
     use super::*;
 
-    /// The display and keyboard must agree even after the eighth scene was added.
+    /// The display, CLI and keyboard must agree at every scale.
     #[test]
     fn every_row_and_number_selects_the_same_scene_at_multiple_scales() {
         for size in [
@@ -346,6 +374,7 @@ mod shortcuts {
                 };
                 c.handle(UiInput::Down { position: p, buttons: 1 }, layout);
                 assert_eq!(c.scene, scene);
+                assert!(Layout::row(scene) + Layout::ROW_HEIGHT < layout.height - 134.);
                 assert_eq!(Scene::parse(scene.name()), Some(scene));
                 c.select(scene.next(1));
                 c.handle(key(KeyCode::Character('1' as u32 + index as u32), false), layout);
@@ -361,6 +390,37 @@ mod shortcuts {
             action: KeyAction::Pressed { repeat },
             modifiers: 0,
         })
+    }
+    /// Compare the same patch at both extremes, then raise the camera while
+    /// paused. Losing focus must stop both motions and reset restores the view.
+    #[test]
+    fn meadow_drag_separates_camera_and_divider() {
+        let layout = Layout::new(Gallery::SIZE);
+        let stage = layout.stage;
+        let p = Point {
+            x: stage.x + stage.width / 2,
+            y: stage.y + stage.height / 2,
+        };
+        let mut c = Controls::new(Scene::Meadow);
+        let height = c.eye_height;
+        c.handle(key(KeyCode::Space, false), layout);
+        c.handle(UiInput::Down { position: p, buttons: 1 }, layout);
+        c.handle(UiInput::Pointer(Point { x: 0, ..p }), layout);
+        assert_eq!((c.split, c.eye_height), (0., height));
+        let right = Point { x: stage.x + stage.width, ..p };
+        c.handle(UiInput::Pointer(right), layout);
+        assert_eq!((c.split, c.eye_height), (1., height));
+        c.handle(UiInput::Pointer(Point { y: p.y - 60, ..right }), layout);
+        assert!(c.eye_height > height);
+        let lifted = c.eye_height;
+        c.handle(UiInput::Cancel, layout);
+        c.handle(UiInput::Pointer(p), layout);
+        c.handle(key(KeyCode::Enter, false), layout);
+        assert!(c.paused && c.alternate);
+        assert_eq!((c.split, c.eye_height), (1., lifted));
+        c.handle(key(KeyCode::Character('r' as u32), false), layout);
+        assert_eq!((c.split, c.eye_height), (0.5, height));
+        assert!(!c.paused && !c.alternate);
     }
     /// Toggling, stale clicks, release and reset are independent of frame timing.
     #[test]

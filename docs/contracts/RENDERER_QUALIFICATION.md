@@ -62,7 +62,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Typed offscreen blits, channel expansion, signed and unsigned narrowing, integer filter rejection, partial preservation and one-pixel nearest at x = 4096 | Emulated, verified pixels | Emulated, verified pixels | Emulated on Vulkan, verified pixels | Pending |
 | All 15 RGBA8 target masks, per-slot loads, sparse shader outputs, regional clears and atomic rejection | Native pixels | Native pixels | Vulkan pixels, GL adapter limited to one slot | Pending |
 | Depth-only pass, regional clear, load with color, discard and sampling a retained snapshot | D16, D24, D32F | D16, D24, D32F | D16 on Vulkan | Garden D16 comparison and raw sampling only |
-| 4× coverage, inversion, alpha, sparse color resolve and clipped packed clears | 14 attachment formats, D24S8 and D32FS8 clears | 14 attachment formats, D24S8 and D32FS8 clears | 8 attachment formats, D32FS8 clears on Vulkan. GL adapter rejects fixed coverage and preserves both halves of a clipped resolve | Gallery 4× RGBA8 resolve only |
+| 4× coverage, inversion, alpha, sparse color resolve and clipped packed clears | 14 attachment formats, D24S8 and D32FS8 clears | 14 attachment formats, D24S8 and D32FS8 clears | 8 attachment formats, D32FS8 clears on Vulkan. GL adapter rejects fixed coverage and preserves both halves of a clipped resolve | Gallery 4× RGBA8 resolve and alpha-to-coverage with D16 |
 | Depth and stencil blits, retained regions, disjoint self copies, rejected packed sources and x = 4096 precision | Six formats with regions | Six formats with regions | Three whole-image formats on Vulkan, regional requests rejected | Pending |
 | Front and back stencil operations, masked regional clears and independent packed loads and discards | S8, D24S8, D32FS8 | S8, D24S8, D32FS8 | S8 and D32FS8 on Vulkan | Gallery stencil mask only |
 | Packed depth/stencil and window capture | Packed aspects tested separately from RGBA capture | Packed aspects tested separately from BGRA capture | D32FS8 aspects tested separately from BGRA capture | Pending |
@@ -70,7 +70,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Interleaved and separate feedback, pause, clipped and instanced draws, repeated blocks, stores and vertex reuse | Native counters and bytes | EXT counters and bytes | Unsupported | Interleaved replay, separate bytes, pause and counters only |
 | Canonical position with all 64 varying components live, one primitive, one visibility result, one blend and stencil update | Pass | Pass | Unsupported | Pending |
 | `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
-| [Interactive gallery](../../examples/gallery/README.md), eight scenes, two modes, public API | All eight | All eight | Eight scenes, Trails omits the feedback echo | All eight in both modes |
+| [Interactive gallery](../../examples/gallery/README.md), nine scenes, two modes, public API | All nine | All nine | Nine scenes, Trails omits the feedback echo | All nine in both modes |
 
 ## Resource creation and conversion
 
@@ -283,11 +283,17 @@ channel selection instructions, so this comparison measures both effects
 together. The final compact and extended providers each recorded zero
 `vkAllocateMemory` calls in the median steady-state frame of both models.
 
-The gallery tour compared the rendered stage in both modes of all eight
-scenes. Native static and dynamic captures agreed for each backend.
+The gallery tour compared the rendered stage in both modes of the original
+eight scenes. Native static and dynamic captures agreed for each backend.
 The Vulkan image-view change preserved every stage pixel in all 16 captures.
 The wgpu capability check deliberately omits transform feedback. On that
 backend Star Trails draws the primary particles and labels the missing echo.
+
+For [Meadow](../../examples/gallery/README.md#meadow), the linked native
+Gallery test runs on Glow, Vulkan and wgpu with Mesa software rendering
+under Xvfb. It retries stale windows, then compares grass pixels in both
+halves at a fixed camera position and time. The check excludes labels
+and the divider. It allows device-specific sample masks.
 
 ### WebGL 2 on Chromium
 
@@ -304,9 +310,12 @@ queued texture versions in reverse order after the owners are released.
 The separate feedback test checks the captured positions and varying
 bytes, an empty output, a zero visibility result and three written
 triangles. The [gallery test](../../tests/browser/src/gallery.rs) checks
-nonuniform pixels and a visible mode change in all eight scenes, flower ID 15, the 4,704-triangle
-replay count, increased brightness when hidden particles are revealed,
-resizing and canvas teardown. The DOM and audio checks share this run.
+nonuniform pixels and a visible mode change in all nine scenes, flower
+ID 15, the 4,704-triangle replay count, increased brightness when hidden
+particles are revealed, resizing and canvas teardown. In Meadow it drags
+the divider past both edges of the readback area for each pair, then
+raises the camera and checks that the view changes. The DOM and audio
+checks share this run.
 
 The local Snap Chromium returned an empty DOM when stdout went directly
 to the harness's capture file. For this run `--browser` selected a local

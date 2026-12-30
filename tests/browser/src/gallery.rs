@@ -20,6 +20,20 @@ export function toggleGallery() {
         canvas().dispatchEvent(new KeyboardEvent(kind, {key:'Enter', code:'Enter', bubbles:true, cancelable:true}));
     }
 }
+export function dragMeadow(x, y) {
+    const c = canvas(), r = c.getBoundingClientRect();
+    // Synthetic events cannot take native capture. Keep the production
+    // canvas listeners and coordinate conversion in the path under test.
+    c.setPointerCapture = () => {};
+    try {
+        for (const [kind, u, v, buttons] of [['pointerdown', .6, .5, 1], ['pointermove', x, y, 1], ['pointerup', x, y, 0]]) {
+            c.dispatchEvent(new PointerEvent(kind, {isPrimary:true, pointerId:9, buttons,
+                clientX:r.left + r.width * u, clientY:r.top + r.height * v, bubbles:true, cancelable:true}));
+        }
+    } finally {
+        delete c.setPointerCapture;
+    }
+}
 export function closeGallery(first) {
     const press = (key, code) => {
         for (const kind of ["keydown", "keyup"]) {
@@ -65,6 +79,9 @@ extern "C" {
     fn resize(width: u32, height: u32);
     #[wasm_bindgen(js_name = toggleGallery)]
     fn toggle();
+    /// Drag from the center of the artwork to a fraction of the canvas.
+    #[wasm_bindgen(js_name = dragMeadow)]
+    fn drag_meadow(x: f64, y: f64);
     #[wasm_bindgen(js_name = closeGallery)]
     fn close_gallery(first: bool);
     #[wasm_bindgen(js_name = nextGalleryTask)]
@@ -114,6 +131,25 @@ async fn frame(run: &mut SingleWindow<Gallery>, expect: &str) -> Result<Vec<u8>,
     Err(error(message))
 }
 
+/// Move the divider outside the readback rectangle in both directions.
+/// This compares the same patch of grass without counting the handle.
+async fn check_meadow(app: &mut SingleWindow<Gallery>) -> Result<(), JsValue> {
+    let changed = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) >= 5).count();
+    for pair in ["blend and supersampling", "test and alpha to coverage"] {
+        drag_meadow(0.25, 0.5);
+        let right = frame(app, "").await?;
+        drag_meadow(0.93, 0.5);
+        let left = frame(app, "").await?;
+        assert!(changed(&left, &right) > 1000, "Indistinguishable Meadow modes in {pair}");
+        toggle();
+    }
+    let low = frame(app, "").await?;
+    drag_meadow(0.93, 0.26);
+    let high = frame(app, "").await?;
+    assert!(changed(&low, &high) > 1000, "Lifting the camera left the Meadow unchanged");
+    Ok(())
+}
+
 /// Navigate with outstanding work. Require actual picking and feedback
 /// results, a resized canvas, and additional particles behind the planet.
 pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
@@ -160,6 +196,9 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
         let alternate = frame(&mut app, expected).await?;
         assert_eq!(alternate.len(), observed.len());
         assert!(alternate != observed, "Mode did not change the stage in {scene:?}");
+        if scene == Scene::Meadow {
+            check_meadow(&mut app).await?;
+        }
         if scene == Scene::Glitter {
             assert!(
                 alternate.iter().zip(&observed).filter(|(a, b)| a > b).count() > 50,

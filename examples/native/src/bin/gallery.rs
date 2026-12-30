@@ -45,7 +45,7 @@ mod native {
                 }
                 "--help" => {
                     println!(
-                        "gallery [--backend NAME] [--scene NAME | --tour] [--alternate] [--frames N] [--capture-dir DIR]\nScenes: orbit coast materials garden picking print trails glitter\n1-8 / up / down select, left / right adjust, Enter changes mode, Space pauses, R resets, Esc exits"
+                        "gallery [--backend NAME] [--scene NAME | --tour] [--alternate] [--frames N] [--capture-dir DIR]\nScenes: orbit coast materials garden picking print trails glitter meadow\n1-9 / up / down select, left / right adjust, Enter changes mode, Space pauses, R resets, Esc exits"
                     );
                     return Ok(());
                 }

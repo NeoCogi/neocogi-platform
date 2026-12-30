@@ -8,6 +8,7 @@ mod coast;
 mod garden;
 mod glitter;
 mod materials;
+mod meadow;
 mod orbit;
 mod picking;
 mod print;
@@ -157,6 +158,9 @@ pub(super) enum Exhibit {
     Print(print::Print),
     /// Occlusion-mapped billboard particles.
     Glitter(glitter::Glitter),
+    /// A movable comparison of cutout, coverage, blending and supersampling.
+    /// Allocate its four targets together on entry to keep other scenes small.
+    Meadow(Box<meadow::Meadow>),
     /// Live feedback capture and replay.
     Trails(trails::Trails),
     /// Capability rejected before drawing.
@@ -181,6 +185,8 @@ impl Exhibit {
             Scene::Print => Self::Unavailable("RGBA8 MIPMAPS OR 4X RESOLVE UNAVAILABLE"),
             Scene::Glitter if supports(GpuFeature::Divisor)? => Self::Glitter(glitter::Glitter::new(d, surface)?),
             Scene::Glitter => Self::Unavailable("INSTANCE DIVISORS UNAVAILABLE"),
+            Scene::Meadow if meadow::Meadow::supported(caps)? => Self::Meadow(Box::new(meadow::Meadow::new(d, surface)?)),
+            Scene::Meadow => Self::Unavailable("MEADOW TARGETS OR ALPHA COVERAGE UNAVAILABLE"),
             Scene::Trails => Self::Trails(trails::Trails::new(d, surface, supports(GpuFeature::TransformFeedback)?)?),
         })
     }
@@ -194,6 +200,7 @@ impl Exhibit {
             Self::Picking(s) => &s.label,
             Self::Print(_) => "PITCHED UPLOAD / 4X RESOLVE / DRAG TO TILT",
             Self::Glitter(_) => "1360 SPRITES / ENTER TO BYPASS OCCLUSION",
+            Self::Meadow(_) => "DRAG X TO COMPARE / Y TO LIFT CAMERA / ENTER MODES",
             Self::Trails(s) => &s.label,
             Self::Unavailable(reason) => reason,
         }
@@ -220,6 +227,7 @@ impl Exhibit {
             Self::Orbit(s) => s.prepare(d, c, stage),
             Self::Trails(s) => s.prepare(d, c, stage),
             Self::Glitter(s) => s.prepare(d, c, stage, invocation, batch),
+            Self::Meadow(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Print(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Picking(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Garden(s) => s.prepare(d, c, stage, invocation, batch),
@@ -234,6 +242,7 @@ impl Exhibit {
             Self::Orbit(s) => s.draw(d, v, c.alternate),
             Self::Trails(s) => s.draw(d, v),
             Self::Glitter(s) => s.draw(d, v),
+            Self::Meadow(s) => s.draw(d, v, c.alternate),
             Self::Print(s) => s.draw(d, v),
             Self::Picking(s) => s.draw(d, v),
             Self::Garden(s) => s.draw(d, v, c.alternate),
@@ -290,6 +299,18 @@ struct Target {
     size: Size,
 }
 impl Target {
+    /// Use the same storage and usage for capability queries and creation.
+    /// Multisample and stencil-only planes are never bound to a sampler.
+    fn plane(size: Size, format: GpuTextureFormat, samples: u32) -> GpuAttachmentDesc {
+        let mut desc = GpuAttachmentDesc::color(size);
+        desc.texture.format = format;
+        desc.samples = samples;
+        if samples > 1 || format == GpuTextureFormat::Stencil8 {
+            desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+        }
+        desc
+    }
+
     /// Attach full level-zero images in the supplied order.
     fn new(d: &mut Window, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32) -> Result<Self> {
         Self::with_copy_source(d, size, planes, samples, None)
@@ -313,12 +334,7 @@ impl Target {
         let mut attachments = Vec::new();
         let mut selection = Vec::new();
         for &(point, format) in planes {
-            let mut desc = GpuAttachmentDesc::color(size);
-            desc.texture.format = format;
-            desc.samples = samples;
-            if samples > 1 || format == GpuTextureFormat::Stencil8 {
-                desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
-            }
+            let mut desc = Self::plane(size, format, samples);
             if Some(point) == copy {
                 desc.texture.usage = desc.texture.usage | GpuTextureUsage::COPY_SRC;
             }

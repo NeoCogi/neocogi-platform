@@ -256,7 +256,7 @@ impl Gallery {
                 layout,
                 &self.controls,
                 self.backend,
-                scene.detail(),
+                scene,
                 self.caps.limits().into_result()?,
             )?;
             let stream = gpu::record(&mut device.device().into_result()?, self.surface.as_com_ref(), size, |device, view| {

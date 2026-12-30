@@ -108,8 +108,47 @@ impl Canvas {
             }
         }
     }
+    /// Match the exact split used by the display shader. Hide the label
+    /// for a side when its panel is too narrow to show the whole name.
+    fn comparison(&mut self, c: &Controls) {
+        let l = self.layout;
+        let x = l.stage.x as f32 / l.scale;
+        let y = l.stage.y as f32 / l.scale;
+        let width = l.stage.width as f32 / l.scale;
+        let height = l.stage.height as f32 / l.scale;
+        let split = x + width * c.split;
+        if c.split > 0. && c.split < 1. {
+            self.rect(split - 1.5, y, 3., height, PANEL);
+            self.rect(split - 0.5, y, 1., height, INK);
+            let center = y + height * 0.5;
+            self.rect(split - 16., center - 12., 32., 24., PANEL);
+            for i in 0..5 {
+                let offset = i as f32;
+                self.rect(split - 10. + offset, center - offset, 2., 2. * offset + 2., TEAL);
+                self.rect(split + 8. - offset, center - offset, 2., 2. * offset + 2., LIME);
+            }
+        }
+        let labels = if c.alternate {
+            ["ALPHA BLEND", "4X SUPERSAMPLING"]
+        } else {
+            ["ALPHA TEST", "4X ALPHA TO COVERAGE"]
+        };
+        for (i, label) in labels.into_iter().enumerate() {
+            let w = 26. + label.len() as f32 * 10.5;
+            let (left, space, ink) = if i == 0 {
+                (x + 14., split - x, TEAL)
+            } else {
+                (x + width - w - 14., x + width - split, LIME)
+            };
+            if space >= w + 28. {
+                self.rect(left, y + 14., w, 34., PANEL);
+                self.rect(left, y + 14., 3., 34., ink);
+                self.text(left + 14., y + 25., 1.75, label, ink);
+            }
+        }
+    }
     /// A title strip, numbered scene list, mode switch and parameter slider.
-    fn paint(&mut self, c: &Controls, backend: &str, detail: &str, limits: GpuLimits) {
+    fn paint(&mut self, c: &Controls, backend: &str, exhibit: &Exhibit, limits: GpuLimits) {
         let l = self.layout;
         let (w, h) = (l.width, l.height);
         let [technique, parameter, first, second] = c.scene.labels();
@@ -129,7 +168,7 @@ impl Canvas {
                 16.,
                 y,
                 212.,
-                50.,
+                Layout::ROW_HEIGHT,
                 if active {
                     LIME
                 } else if c.hover == Some(Action::Scene(scene)) {
@@ -138,18 +177,21 @@ impl Canvas {
                     PANEL
                 },
             );
-            self.text(28., y + 19., 1.65, &format!("0{}", i + 1), if active { PANEL } else { TEAL });
-            self.text(64., y + 18., 2., scene.title(), if active { PANEL } else { INK });
+            self.text(28., y + 17., 1.65, &format!("0{}", i + 1), if active { PANEL } else { TEAL });
+            self.text(64., y + 16., 2., scene.title(), if active { PANEL } else { INK });
             if active {
-                self.rect(215., y + 20., 5., 10., PANEL);
+                self.rect(215., y + 18., 5., 10., PANEL);
             }
         }
         self.rect(24., h - 134., 180., 1., FAINT);
-        for (i, s) in ["1-8   SCENE", "SPACE PAUSE", "ENTER MODE", "R     RESET"].iter().enumerate() {
+        for (i, s) in ["1-9   SCENE", "SPACE PAUSE", "ENTER MODE", "R     RESET"].iter().enumerate() {
             self.text(24., h - 110. + 22. * i as f32, 1.65, s, MUTED);
         }
         self.text(246., 17., 2.45, technique, INK);
-        self.text(246., 48., 1.6, detail, TEAL);
+        self.text(246., 48., 1.6, exhibit.detail(), TEAL);
+        if matches!(exhibit, Exhibit::Meadow(_)) {
+            self.comparison(c);
+        }
         self.text(w - 220., 19., 2., backend, LIME);
         self.text(
             w - 220.,
@@ -256,11 +298,11 @@ impl Overlay {
         layout: Layout,
         controls: &Controls,
         backend: &str,
-        detail: &str,
+        exhibit: &Exhibit,
         limits: GpuLimits,
     ) -> Result<()> {
         let mut canvas = Canvas { layout, bytes: Vec::with_capacity(64000) };
-        canvas.paint(controls, backend, detail, limits);
+        canvas.paint(controls, backend, exhibit, limits);
         self.page = Some(gpu::upload(device, &mut self.instances, &canvas.bytes)?);
         self.count = (canvas.bytes.len() / 20) as u32;
         Ok(())
