@@ -26,7 +26,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Derive prior aspect loads from committed or transaction-local heads.
     pub(in crate::gpu::endpoint) fn depth_init(
         &self,
-        heads: &attachment::Heads<B>,
+        heads: &impl attachment::Heads<B>,
         from: &attachment::Target,
         to: &attachment::Target,
         blit: GpuBlit,

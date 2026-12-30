@@ -8,11 +8,14 @@ use super::{
     command::Command,
     native::NativeResources,
     record::Block,
-    resource::{Binding as PipelineBinding},
+    resource::Handle,
     feedback,
 };
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_TAG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
-use std::{ops::Range, rc::Rc};
+use std::{
+    ops::Range,
+    rc::{Rc, Weak},
+};
 
 /// A render pass shares one set. This bound also fits wgpu's smallest set limit.
 const MAX_SEGMENTS: usize = 4096;
@@ -41,7 +44,7 @@ struct Active {
     /// Local operation number.
     operation: u32,
     /// Original pipeline, protected against address reuse.
-    pipeline: PipelineBinding<IGpuPipelineAbi>,
+    pipeline: Weak<Handle<IGpuPipelineAbi>>,
     /// Paused scopes allow arbitrary intervening draws.
     paused: bool,
 }
@@ -107,7 +110,7 @@ impl Scopes {
     pub(crate) fn begin_capture(
         &mut self,
         account: &Rc<Account>,
-        pipeline: PipelineBinding<IGpuPipelineAbi>,
+        pipeline: Weak<Handle<IGpuPipelineAbi>>,
         plan: feedback::Plan,
         start: usize,
     ) -> Result<u32, NcStatus> {
@@ -147,19 +150,19 @@ impl Scopes {
         Ok(())
     }
     /// Resume only the original, still-live registration.
-    pub(crate) fn resume(&mut self, pipeline: &PipelineBinding<IGpuPipelineAbi>) -> Result<(), NcStatus> {
+    pub(crate) fn resume(&mut self, pipeline: &Weak<Handle<IGpuPipelineAbi>>) -> Result<(), NcStatus> {
         let c = self.capture.as_mut().ok_or(RENDER_E_STATE)?;
-        if !c.paused || !c.pipeline.matches(pipeline) || !pipeline.live() {
+        if !c.paused || !c.pipeline.ptr_eq(pipeline) || pipeline.strong_count() == 0 {
             return Err(RENDER_E_STATE);
         }
         c.paused = false;
         Ok(())
     }
     /// Reject internal clear programs and pipeline changes during active capture.
-    pub(crate) fn check_binding(&self, pipeline: Option<&PipelineBinding<IGpuPipelineAbi>>) -> Result<(), NcStatus> {
+    pub(crate) fn check_binding(&self, pipeline: Option<&Weak<Handle<IGpuPipelineAbi>>>) -> Result<(), NcStatus> {
         if let Some(c) = &self.capture
             && !c.paused
-            && pipeline.is_none_or(|p| !c.pipeline.matches(p))
+            && pipeline.is_none_or(|p| !c.pipeline.ptr_eq(p))
         {
             return Err(RENDER_E_STATE);
         }

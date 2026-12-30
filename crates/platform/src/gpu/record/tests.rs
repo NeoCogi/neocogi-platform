@@ -1,5 +1,6 @@
 //! Actual generated recorder ABI tests cover admission, lifetime, ordering and immutable draws.
 use super::*;
+mod release;
 use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 use neocogi_com_sdk::ComArc;
 use crate::gpu::testing::{device as new_device, FAIL_AFTER};
@@ -346,21 +347,12 @@ fn vertex_pipeline(device: &mut Fixture, surface: &ComArc<IRenderSurfaceAbi>) ->
     )
 }
 
-/// Measure the actual ranges retained by one hundred draws, then ask
-/// the backend for each one twice. Only one prefix refresh may occur.
-#[test]
-fn hundred_draws_share_one_refresh_and_replay_without_uploading() {
-    use crate::gpu::testing::{Preparation, RefreshProbe};
-    use neocogi_com_sdk::ComOption;
-    let mut gpu = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let core = gpu.core();
-    let surface = gpu.framebuffer().unwrap();
+/// Shared 64-byte vertex uniform for capture and replay tests.
+fn transform_pipeline(gpu: &mut Fixture, surface: &ComArc<IRenderSurfaceAbi>) -> ComBox<IGpuPipelineAbi> {
     let stage = GpuShaderStage::Vertex;
-    let pipeline = make_pipeline(
-        &mut gpu,
-        &surface,
+    make_pipeline(
+        gpu,
+        surface,
         r#"(module
         (struct Transform (a vec4) (b vec4) (c vec4) (d vec4))
         (uniform transform Transform vertex 0)
@@ -375,7 +367,22 @@ fn hundred_draws_share_one_refresh_and_replay_without_uploading() {
             slot: 0,
             kind: GpuBindingKind::Uniform(64),
         }],
-    );
+    )
+}
+
+/// Measure the actual ranges retained by one hundred draws, then ask
+/// the backend for each one twice. Only one prefix refresh may occur.
+#[test]
+fn hundred_draws_share_one_refresh_and_replay_without_uploading() {
+    use crate::gpu::testing::{Preparation, RefreshProbe};
+    use neocogi_com_sdk::ComOption;
+    let mut gpu = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let core = gpu.core();
+    let surface = gpu.framebuffer().unwrap();
+    let stage = GpuShaderStage::Vertex;
+    let pipeline = transform_pipeline(&mut gpu, &surface);
     const LEN: u64 = 25_408;
     let mut upload = gpu
         .create_buffer(
@@ -3120,11 +3127,11 @@ fn registration_and_seal_faults_preserve_other_writers() {
         .into_result()
         .unwrap();
     let mut writer = gpu.acquire_upload_page(upload.as_com_mut()).into_result().unwrap();
-    gpu.tables().frames.fail_next_reservation = true;
+    gpu.tables().frames.fail_next_reservation();
     assert_eq!(gpu.begin_frame().into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     for fail_seal in [true, false] {
         let mut frame = gpu.begin_frame().into_result().unwrap();
-        gpu.tables().views.fail_next_reservation = true;
+        gpu.tables().views.fail_next_reservation();
         assert_eq!(
             gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().err(),
             Some(NC_E_OUT_OF_MEMORY)
@@ -3145,7 +3152,7 @@ fn registration_and_seal_faults_preserve_other_writers() {
         } else {
             gpu.end_view(view.as_com_mut()).into_result().unwrap();
             let retained = gpu.recording_usage().unwrap();
-            gpu.tables().blocks.fail_next_reservation = true;
+            gpu.tables().blocks.fail_next_reservation();
             assert_eq!(gpu.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
             assert_eq!(gpu.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Committed));
             assert_eq!(gpu.recording_usage().unwrap(), retained);

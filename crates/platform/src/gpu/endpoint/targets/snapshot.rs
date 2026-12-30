@@ -6,7 +6,7 @@ use crate::gpu::{
     native::Fence,
     readback::PixelRead,
     resource::{
-        Binding, zeroed,
+        Handle, zeroed,
         attachment::{Contents, Snapshot},
     },
 };
@@ -34,7 +34,7 @@ struct Strip<B: NativeResources, F> {
 /// need several event-loop turns for a large array or volume.
 pub(in crate::gpu::endpoint) struct Export<B: NativeResources, F> {
     /// None after a wait failure or abandonment. Only retirement remains.
-    owner: Option<Binding<IRenderAttachmentAbi>>,
+    owner: Option<Weak<Handle<IRenderAttachmentAbi>>>,
     /// First unissued plane and row.
     plane: usize,
     /// Row within `plane`, reset on each plane boundary.
@@ -156,7 +156,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
         slot: &mut Option<Self>,
         driver: &mut D,
         contents: &mut Contents<B>,
-        owner: Binding<IRenderAttachmentAbi>,
+        owner: Weak<Handle<IRenderAttachmentAbi>>,
         desc: GpuTextureDesc,
     ) -> Result<Rc<Snapshot>, NcStatus> {
         if contents.planes.iter().any(|p| p.image.is_none()) {
@@ -169,7 +169,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
         // attachment may still export a cached or single native image.
         if slot
             .as_ref()
-            .is_some_and(|old| old.snapshot.key != contents.key || old.owner.as_ref().is_none_or(|o| !o.matches(&owner)))
+            .is_some_and(|old| old.snapshot.key != contents.key || old.owner.as_ref().is_none_or(|o| !o.ptr_eq(&owner)))
         {
             return Err(RENDER_E_BUSY);
         }

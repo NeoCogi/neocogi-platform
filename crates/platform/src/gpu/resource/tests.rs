@@ -195,7 +195,7 @@ fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
         .into_result()
         .unwrap();
     let first = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[1, 2, 3, 4]).unwrap();
-    let weak = device.tables().buffers.binding(owner.as_com_ref()).unwrap();
+    let weak = device.tables().buffers.observe(owner.as_com_ref()).unwrap();
     let before = device.page_snapshot(first.as_com_ref()).unwrap();
     let second = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[9; 4]).unwrap();
     let after = device.page_snapshot(second.as_com_ref()).unwrap();
@@ -203,7 +203,7 @@ fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
     assert!(!Rc::ptr_eq(&before, &after));
     assert_eq!(device.live_bytes().unwrap(), 12);
     drop(owner);
-    assert!(!weak.live());
+    assert!(weak.strong_count() == 0);
     assert_eq!(before.bytes().as_slice(), &[1, 2, 3, 4]);
     assert_eq!(after.bytes().as_slice(), &[9; 4]);
     assert_eq!(device.live_bytes().unwrap(), 8);
@@ -228,7 +228,7 @@ fn page_registration_failure_does_not_consume_a_slot() {
         )
         .into_result()
         .unwrap();
-    device.tables().pages.fail_next_reservation = true;
+    device.tables().pages.fail_next_reservation();
     assert_eq!(device.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     let mut pages = (0..3)
         .map(|_| device.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap())
@@ -269,43 +269,9 @@ fn failed_vertex_registration_leaves_neither_entry() {
         assert_eq!(account.live_bytes(), 0);
         drop(account.resource().unwrap());
         let tables = device.tables();
-        assert!(tables.buffers.entries.is_empty());
-        assert!(tables.pages.entries.is_empty());
+        assert_eq!(tables.buffers.occupied(), 0);
+        assert_eq!(tables.pages.occupied(), 0);
     }
-}
-
-impl<T> Table<IGpuBufferPageAbi, T> {
-    /// Model the allocator assigning the replacement the expired buffer's address.
-    /// Only its public table key changes. The recorder's weak generation stays intact.
-    pub(crate) fn reuse_address(&mut self, expired: usize, replacement: ComRef<'_, IGpuBufferPageAbi>) {
-        let address = replacement.as_raw().object as usize;
-        let i = self.index.positions.remove(&address).unwrap();
-        assert_ne!(self.index.keys[i].1.strong_count(), 0);
-        assert!(self.index.positions.insert(expired, i).is_none());
-        self.index.keys[i].0 = expired;
-        assert!(self.contains(expired));
-    }
-}
-
-/// Simulate reuse deterministically without relying on an allocator to recycle an address.
-/// A binding resolves its original state, even when the next lookup finds a different one.
-#[test]
-fn reused_registry_slot_cannot_revive_an_expired_binding() {
-    let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-
-    let owner = buffer(&mut device, &[1; 4]);
-    let mut table = Table::<IGpuBufferAbi, u32>::default();
-    let first = table.registration();
-    let binding = table.insert(owner.as_com_ref(), Rc::downgrade(&first), 1).unwrap();
-    assert_eq!(table.resolve(&binding), Ok(&1));
-    drop(first);
-    assert_eq!(table.resolve(&binding), Err(NC_E_DROPPED));
-    let second = table.registration();
-    let replacement = table.insert(owner.as_com_ref(), Rc::downgrade(&second), 2).unwrap();
-    assert_eq!(table.resolve(&replacement), Ok(&2));
-    assert_eq!(table.resolve(&binding), Err(NC_E_DROPPED));
 }
 
 /// One byte short must reject before reading even a prefix. A failed construction
@@ -505,7 +471,7 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
     ));
 
     let owner = buffer(&mut device, &[1; 4]);
-    let weak = device.tables().buffers.binding(owner.as_com_ref()).unwrap();
+    let weak = device.tables().buffers.observe(owner.as_com_ref()).unwrap();
     let captured = device.buffer_snapshot(owner.as_com_ref()).unwrap();
     let owner = Rc::new(RefCell::new(Some(owner)));
     let (input, _, _) = source(vec![2; 4], ReadMode::DropBuffer(owner.clone()));
@@ -521,7 +487,7 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
         .into_result()
         .unwrap();
     assert!(owner.borrow().is_none());
-    assert!(!weak.live());
+    assert!(weak.strong_count() == 0);
     assert_eq!(captured.bytes.as_slice(), [1; 4]);
     assert_eq!(device.live_bytes().unwrap(), 8);
     drop(created);
@@ -739,7 +705,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     let surface = device.framebuffer().unwrap();
     let vertex = shader(&mut device, GpuShaderStage::Vertex, b"vs");
     let fragment = shader(&mut device, GpuShaderStage::Fragment, b"fs");
-    let weak_vertex = device.tables().shaders.binding(vertex.as_com_ref()).unwrap();
+    let weak_vertex = device.tables().shaders.observe(vertex.as_com_ref()).unwrap();
     let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
         info: GpuPipelineInfo {
             vertex_buffer_count: 1,
@@ -760,7 +726,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
         .unwrap();
     drop(vertex);
     drop(fragment);
-    assert!(!weak_vertex.live());
+    assert!(weak_vertex.strong_count() == 0);
     let captured = device.pipeline_snapshot(pipeline.as_com_ref()).unwrap();
     assert_eq!(captured.vertex.artifact.entry, "vs");
     assert_eq!(captured.fragment.artifact.entry, "fs");
@@ -830,7 +796,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     assert_eq!(account.live_bytes(), 0);
     assert_eq!(core.created(), MAX_PIPELINE_VARIANTS + 2);
     assert_eq!(core.destroyed(), core.created());
-    assert!(!weak_vertex.live());
+    assert!(weak_vertex.strong_count() == 0);
 }
 
 /// Correctly typed but inconsistent descriptors cannot defer validation to a native driver.
@@ -1528,45 +1494,6 @@ fn pipeline_preserves_descriptor_failure_after_surface_release() {
     assert_eq!(account.live_bytes(), before);
 }
 
-/// Removing a middle slot moves the tail. Its earlier binding must
-/// continue to name the same value. Reusing a dead address must not give
-/// the old generation access to the new payload.
-#[test]
-fn dense_registration_movement_preserves_weak_generation_identity() {
-    let mut table = Table::<IGpuBufferAbi, u32>::default();
-    let mut install = |id, value| {
-        table.reserve().unwrap();
-        let marker = table.registration();
-        table.install(id, Rc::downgrade(&marker), value);
-        let key = Binding {
-            object: id,
-            lifetime: Rc::downgrade(&marker),
-            interface: std::marker::PhantomData,
-        };
-        (marker, key)
-    };
-    let (_first, a) = install(7, 1);
-    let (middle, b) = install(8, 2);
-    let (tail, c) = install(9, 3);
-    drop(middle);
-    table.collect();
-    assert_eq!(table.resolve(&a), Ok(&1));
-    assert_eq!(table.resolve(&b), Err(NC_E_DROPPED));
-    assert_eq!(table.resolve(&c), Ok(&3));
-    drop(tail);
-    // A matching tail address alone cannot resurrect its expired owner.
-    assert_eq!(table.index.lookup(9), Err(RENDER_E_OWNER));
-    assert_eq!(table.resolve(&c), Err(NC_E_DROPPED));
-    table.reserve().unwrap();
-    let replacement = table.registration();
-    table.install(9, Rc::downgrade(&replacement), 4);
-    assert_eq!(table.resolve(&c), Err(NC_E_DROPPED));
-    assert_eq!(table.entries[table.index.lookup(9).unwrap()], 4);
-    drop(replacement);
-    table.collect();
-    assert_eq!(table.entries, [1]);
-}
-
 /// Exercise all paths through collection. An old drop can precede, follow
 /// or coincide with a temporary handle's release, even at the quota limit.
 #[test]
@@ -1594,7 +1521,7 @@ fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
     assert_eq!(device.buffer_snapshot(newest.as_com_ref()).unwrap().bytes().as_slice(), &[4; 4]);
     drop((middle, next));
     assert_eq!(device.live_bytes().unwrap(), 4);
-    assert_eq!(device.tables().buffers.entries.len(), 1);
+    assert_eq!(device.tables().buffers.occupied(), 1);
     drop(newest);
     assert_eq!(device.live_bytes().unwrap(), 0);
 }

@@ -410,7 +410,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.work
             .issue_result(&self.success, |_, failed| {
                 let (data, range) = authorization?;
-                self.resources.remove_dropped_handles();
+                self.resources.drain_releases();
                 self.driver.retire().map_err(failure)?;
                 Self::reclaim(&mut self.resources, &mut self.driver)?;
                 let target = self.resources.buffer_mut(dst)?;
@@ -472,7 +472,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 authorization?;
                 // An older proof may have released the last pinned version.
                 // Drain native retirement before reserving a new allocation.
-                self.resources.remove_dropped_handles();
+                self.resources.drain_releases();
                 self.driver.retire().map_err(failure)?;
                 Self::reclaim(&mut self.resources, &mut self.driver)?;
                 Staging::collect(&mut self.staging);
@@ -504,7 +504,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     let Handle::Texture(handle) = from else {
                         return Err(RENDER_E_PERMISSION.into());
                     };
-                    let binding = self.resources.gpu_textures.binding(handle)?;
+                    let binding = self.resources.gpu_textures.observe(handle)?;
                     staged = Staging::copy(&mut self.staging, &mut self.driver, &self.account, version, binding, read)?;
                     (staged.bytes.as_slice(), staged.transfer)
                 } else {

@@ -1,6 +1,6 @@
 //! Only the device and admitted work retain the contents of a public texture.
 use super::*;
-use crate::gpu::resource::Registration;
+use crate::gpu::resource::Handle;
 
 #[com_object(persist = false, interfaces(ITexture))]
 /// Metadata remains readable after the owning device has released the image.
@@ -10,7 +10,7 @@ struct Texture {
     /// Stable driver identity cannot be used to recover the device.
     identity: DriverIdentity,
     /// The table owns the record until this generation expires or the device closes.
-    _lifetime: Rc<Registration>,
+    _handle: Rc<Handle<ITextureAbi>>,
 }
 impl ITexture for Texture {
     fn size(&self) -> ComResult<Size, NcStatus> {
@@ -53,15 +53,13 @@ impl<B: NativeResources> ResourceManager<B> {
         identity: DriverIdentity,
         size: Size,
     ) -> Result<impl FnOnce(Rc<TextureRecord<B>>) -> ComArc<ITextureAbi> + '_, NcStatus> {
-        self.textures.collect();
-        let lifetime = self.textures.registration();
-        let marker = Rc::downgrade(&lifetime);
+        self.textures.drain();
         #[cfg(test)]
         if std::mem::take(&mut self.fail_export_handle) {
             return Err(NC_E_OUT_OF_MEMORY);
         }
-        let handle: ComArc<ITextureAbi> = ComArc::try_new(Texture { size, identity, _lifetime: lifetime })?;
-        self.textures.reserve_handle(handle, marker)
+        let pending = self.textures.prepare_shared(|_handle| ComArc::try_new(Texture { size, identity, _handle }))?;
+        Ok(move |record| self.textures.commit(pending, record))
     }
     /// Retaining the allocation cannot authenticate a later COM object.
     pub(super) fn texture_record(&self, image: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord<B>>, NcStatus> {

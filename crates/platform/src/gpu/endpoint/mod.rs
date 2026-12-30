@@ -234,8 +234,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// involved and the exclusive device prevents additions here.
     fn reclaim(resources: &mut ResourceManager<B>, driver: &mut D) -> Result<(), RenderError> {
         loop {
-            resources.remove_dropped_handles();
-            if !resources.has_dropped_resources() {
+            resources.drain_releases();
+            if !resources.has_resource_releases() {
                 return crate::gpu::native::physical::Device::health(&**driver.core_ref()).map_err(failure);
             }
         }
@@ -253,8 +253,18 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// A provider may abandon a frame during destruction, even on failure.
     fn collect_result(&mut self) -> Result<(), RenderError> {
         let result = self.reclaim_recording();
-        self.render.discard_dropped_frame();
-        result
+        self.finish_reclamation(result)
+    }
+
+    /// Discarding the last draw can itself release native storage. No new
+    /// recording can begin here, so one more drain and health check suffice.
+    /// Preserve the first failure even if this last cleanup also fails.
+    fn finish_reclamation(&mut self, result: Result<(), RenderError>) -> Result<(), RenderError> {
+        if self.render.discard_dropped_frame() {
+            result.and(Self::reclaim(&mut self.resources, &mut self.driver))
+        } else {
+            result
+        }
     }
 
     /// Encoder operations expose only the status of a failed selection.
@@ -282,11 +292,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         // A stream may release the last reader of a fixed-capacity slot,
         // including during selection. Reclaim it before a write chooses a slot.
-        self.resources.blocks.collect();
+        self.resources.blocks.drain();
         // A last native owner may have run another provider callback
         // during collection. Observe loss and reclaim earlier registrations.
         let result = result.and_then(|()| {
-            if self.resources.has_dropped_resources() {
+            if self.resources.has_resource_releases() {
                 Self::reclaim(&mut self.resources, &mut self.driver)
             } else {
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)
@@ -294,8 +304,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         });
         // Deletion can reselect the context after the first check. Even a
         // failed selection must refund an abandoned recording before return.
-        self.render.discard_dropped_frame();
-        result
+        self.finish_reclamation(result)
     }
 
     /// Mutable browser synchronization is a device operation, separate from observation.
@@ -417,7 +426,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // must no longer retain the provisional image after this call.
         let result = self.cleanup(result);
         if !window && result.is_err() {
-            self.resources.textures.collect();
+            self.resources.textures.drain();
         }
         result
     }
@@ -502,7 +511,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
             let len = rgba_bytes(size)?;
             self.check_texture_size(size)?;
             // Release dead exports before allocating another physical image.
-            self.resources.textures.collect();
+            self.resources.textures.drain();
             // Use the same bounded reader as device allocations.
             let bytes = match pixels {
                 InitialGpuData::None => None,
@@ -687,6 +696,10 @@ impl NativeDevice {
     pub(crate) fn creation_account(&self) -> Rc<Account> {
         self.account.clone()
     }
+    /// Inspect publication without a maintenance call masking delayed cleanup.
+    pub(crate) fn buffer_registrations(&self) -> (usize, bool) {
+        (self.resources.buffers.occupied(), self.resources.buffers.has_releases())
+    }
     /// Adapter-dependent lowering of direct triangle ranges.
     pub(crate) fn first_provoking(&self) -> bool {
         execute::Backend::first_provoking(self.driver.core_ref())
@@ -694,9 +707,9 @@ impl NativeDevice {
     /// Registration rejection must precede a queue call.
     pub(crate) fn fail_creation_registration(&mut self, geometry: bool) {
         if geometry {
-            self.resources.geometries.fail_next_reservation = true;
+            self.resources.geometries.fail_next_reservation();
         } else {
-            self.resources.buffers.fail_next_reservation = true;
+            self.resources.buffers.fail_next_reservation();
         }
     }
 }
@@ -709,7 +722,7 @@ impl NativeDevice {
     }
     /// Reject the first table reservation after physical storage was created.
     pub(crate) fn fail_next_buffer_registration(&mut self) {
-        self.resources.buffers.fail_next_reservation = true;
+        self.resources.buffers.fail_next_reservation();
     }
     /// Observe the account without retaining a public resource or running collection that
     /// would hide objects the failed operation should have drained.
@@ -752,6 +765,12 @@ impl NativeDevice {
         let value = self.resources.block_snapshot(block)?;
         self.resources.seal_block(&value);
         Ok(value)
+    }
+    /// A callback can observe final release without borrowing the device.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn page_expired(&self, page: ComRef<'_, IGpuBufferPageAbi>) -> impl Fn() -> bool + use<> {
+        let observer = self.resources.pages.observe(page).unwrap();
+        move || observer.strong_count() == 0
     }
     /// Observe pending commands without entering the device or triggering collection.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
@@ -819,7 +838,7 @@ impl NativeDevice {
     /// Fail one of the two recoverable image-registration boundaries.
     pub(crate) fn fail_image_registration(&mut self, table: bool) {
         if table {
-            self.resources.textures.fail_next_reservation = true;
+            self.resources.textures.fail_next_reservation();
         } else {
             self.resources.fail_export_handle = true;
         }

@@ -9,7 +9,7 @@ struct Surface {
     /// Immutable target class.
     kind: RenderSurfaceKind,
     /// Sole strong reference to the registration.
-    _lifetime: Rc<crate::gpu::resource::Registration>,
+    _handle: Rc<crate::gpu::resource::Handle<IRenderSurfaceAbi>>,
 }
 impl IRenderDriverBound for Surface {
     fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
@@ -63,11 +63,7 @@ impl<B: NativeResources> ResourceManager<B> {
         image_size: Option<Size>,
     ) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         let kind = target.kind();
-        let lifetime = self.surfaces.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let handle: ComArc<IRenderSurfaceAbi> = ComArc::try_new(Surface { identity, kind, _lifetime: lifetime })?;
-        self.surfaces
-            .insert(handle.as_com_ref(), marker, SurfaceRecord { target, image_size, completed: None })?;
-        Ok(handle)
+        let pending = self.surfaces.prepare_shared(|_handle| ComArc::try_new(Surface { identity, kind, _handle }))?;
+        Ok(self.surfaces.commit(pending, SurfaceRecord { target, image_size, completed: None }))
     }
 }

@@ -36,8 +36,15 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 Some(ReservationTest::Fail) => Err("injected buffer reservation failure".into()),
             };
             // A context provider can abandon the current recording during selection.
-            self.render.discard_dropped_frame();
+            let discarded = self.render.discard_dropped_frame();
             result.map_err(|_| RENDER_E_BACKEND)?;
+            // A provider can release another buffer while reserving even
+            // the last slot. Finish deletion before publishing the owner.
+            // Immediate initialization already holds a publication permit
+            // and cannot perform fallible cleanup after native issue.
+            if !initialize && (discarded || self.resources.has_resource_releases()) {
+                self.collect_storage()?;
+            }
         }
         Ok(())
     }
@@ -72,7 +79,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             },
         };
         // A failed source read skips the second storage selection.
-        let buffer = BufferObject::create(&core, &mut creation, key, desc, source).inspect_err(|_| self.render.discard_dropped_frame())?;
+        let buffer = BufferObject::create(&core, &mut creation, key, desc, source).inspect_err(|_| {
+            self.render.discard_dropped_frame();
+        })?;
         if matches!(source, Some(BufferSource::Data(_))) {
             self.select_storage()?;
         }
@@ -93,18 +102,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Ordinary buffers and completed feedback both need native storage
     /// before the caller can receive a handle. The closure owns the candidate
     /// so failure releases it before the next storage admission.
-    fn reserve_and_register_buffer(
-        &mut self,
-        pending: Option<PendingRegistration<IGpuBufferAbi>>,
-        buffer: BufferObject<B>,
-    ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn reserve_and_register_buffer(&mut self, pending: Option<Pending<IGpuBufferAbi>>, buffer: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         (|| {
             self.reserve_slots(buffer.slots(), pending.is_some())?;
             let pending = match pending {
                 Some(reserved) => reserved,
                 None => self.resources.reserve_buffer_handle(self.identity.clone())?,
             };
-            Ok(pending.install(&mut self.resources.buffers, buffer))
+            Ok(self.resources.buffers.commit(pending, buffer))
         })()
         .inspect_err(|_| self.collect())
     }
@@ -128,7 +133,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // begin_view must refund them before the next command.
             self.resources.collect_recording_inputs();
             self.render.discard_dropped_frame();
-            let key = self.resources.views.binding(view.as_com_ref())?;
+            let key = self.resources.views.observe(view.as_com_ref())?;
             self.render.command(&key, |work, r| apply(&self.resources, work, r))
         })
     }
@@ -235,7 +240,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // Storage selection can release handles. Run destructors before
         // the final frame and binding checks. A destructor
         // can also release a resource from a table already visited.
-        while self.resources.has_dropped_resources() {
+        while self.resources.has_resource_releases() {
             if let Err(error) = self.reclaim_recording() {
                 self.render.reject_draw(view, error.status);
                 return Err(error.status);
@@ -365,7 +370,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
-            let info = desc.info().into_result().inspect_err(|_| self.render.discard_dropped_frame())?;
+            let info = desc.info().into_result().inspect_err(|_| {
+                self.render.discard_dropped_frame();
+            })?;
             self.collect_storage()?;
             let pipeline = crate::gpu::pipeline::create(
                 &self.resources,
@@ -395,7 +402,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // Return pending bytes of released blocks before charging this view.
             self.resources.collect_recording_inputs();
             self.render.discard_dropped_frame();
-            let frame = self.resources.frames.binding(frame.as_com_ref())?;
+            let frame = self.resources.frames.observe(frame.as_com_ref())?;
             self.render.can_begin_view(&frame)?;
             let (handle, key) = self.resources.create_view_handle(account)?;
             self.render.begin_view(&frame, key, root, target, account)?;
@@ -423,8 +430,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             }
             self.select_storage()?;
             self.collect_storage()?;
-            let value = TextureObject::create(self.driver.core_ref(), &self.account, self.resources.content_key()?, desc, len, source)
-                .inspect_err(|_| self.render.discard_dropped_frame())?;
+            let value = TextureObject::create(self.driver.core_ref(), &self.account, self.resources.content_key()?, desc, len, source).inspect_err(|_| {
+                self.render.discard_dropped_frame();
+            })?;
             if source.is_some() {
                 self.select_storage()?;
             }
@@ -451,8 +459,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let account = self.account.clone();
             let desc = entry.texture()?.desc();
             self.select_storage()?;
-            let upload =
-                TextureUpload::read(&account, desc, region, layout, data, || self.collect_storage()).inspect_err(|_| self.render.discard_dropped_frame())?;
+            let upload = TextureUpload::read(&account, desc, region, layout, data, || self.collect_storage()).inspect_err(|_| {
+                self.render.discard_dropped_frame();
+            })?;
             self.select_storage()?;
             self.collect_storage()?;
             self.resources.gpu_textures.get_mut(handle)?.upload(upload)
@@ -717,42 +726,42 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn view_state(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<RenderViewState, NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.frames.binding(frame.as_com_ref())?;
+            let key = self.resources.frames.observe(frame.as_com_ref())?;
             self.render.view_state(&key)
         })
     }
     fn take_block(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<ComBox<IRenderViewBlockAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.frames.binding(frame.as_com_ref())?;
+            let key = self.resources.frames.observe(frame.as_com_ref())?;
             self.render.take_block(&key, &mut self.resources)
         })
     }
     fn expire_view(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.frames.binding(frame.as_com_ref())?;
+            let key = self.resources.frames.observe(frame.as_com_ref())?;
             self.render.expire_view(&key)
         })
     }
     fn end_frame(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.frames.binding(frame.as_com_ref())?;
+            let key = self.resources.frames.observe(frame.as_com_ref())?;
             self.render.end_frame(&key)
         })
     }
     fn abort_frame(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.frames.binding(frame.as_com_ref())?;
+            let key = self.resources.frames.observe(frame.as_com_ref())?;
             self.render.abort_frame(&key)
         })
     }
     fn view_info(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<RenderViewInfo, NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.views.binding(view.as_com_ref())?;
+            let key = self.resources.views.observe(view.as_com_ref())?;
             self.render.view_info(&key)
         })
     }
@@ -827,7 +836,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn draw(&mut self, view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.views.binding(view.as_com_ref())?;
+            let key = self.resources.views.observe(view.as_com_ref())?;
             self.record_draw(
                 &key,
                 DrawRequest::Procedural {
@@ -847,7 +856,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     ) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.views.binding(view.as_com_ref())?;
+            let key = self.resources.views.observe(view.as_com_ref())?;
             self.record_draw(&key, DrawRequest::Geometry { geometry, range_index, instances })
         })
     }
@@ -891,14 +900,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn end_view(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.views.binding(view.as_com_ref())?;
+            let key = self.resources.views.observe(view.as_com_ref())?;
             self.render.end_view(&key)
         })
     }
     fn cancel_view(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let key = self.resources.views.binding(view.as_com_ref())?;
+            let key = self.resources.views.observe(view.as_com_ref())?;
             self.render.cancel_view(&key)
         })
     }

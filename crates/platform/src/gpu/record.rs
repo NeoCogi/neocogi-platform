@@ -1,6 +1,7 @@
 //! CPU command recording owned directly by the device.
 //! Dropping an opaque handle never calls back into a mutably borrowed device.
 use crate::gpu::native::NativeResources;
+use crate::gpu::resource::attachment::Heads as _;
 use neocogi_com_sdk::NC_E_DROPPED;
 use crate::gpu::{
     abi::*,
@@ -112,20 +113,20 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
 /// The exclusive marker authenticates the stream's block without owning commands.
 struct BlockOwner {
     /// Only the public box extends this registration.
-    _lifetime: Rc<Registration>,
+    _handle: Rc<Handle<IRenderViewBlockAbi>>,
 }
 impl IRenderViewBlock for BlockOwner {}
 
 /// Weak proof of a frame issued by this device.
-pub(crate) type FrameKey = Binding<IRenderRecordingFrameAbi>;
+pub(crate) type FrameKey = Weak<Handle<IRenderRecordingFrameAbi>>;
 /// The current view registration, including its original generation.
-pub(crate) type ViewKey = Binding<IRenderViewAbi>;
+pub(crate) type ViewKey = Weak<Handle<IRenderViewAbi>>;
 
 #[com_object(persist=false,interfaces(IRenderRecordingFrame),ownership=exclusive)]
 /// The only strong reference that keeps the active frame alive.
 struct FrameHandle {
     /// A view cannot extend the lifetime of this marker.
-    _lifetime: Rc<Registration>,
+    _handle: Rc<Handle<IRenderRecordingFrameAbi>>,
 }
 impl IRenderRecordingFrame for FrameHandle {}
 
@@ -133,42 +134,34 @@ impl IRenderRecordingFrame for FrameHandle {}
 /// View ownership holds quota even after transfer, cancellation or expiry.
 struct ViewHandle {
     /// Only this object keeps the view registration live.
-    _lifetime: Rc<Registration>,
+    _handle: Rc<Handle<IRenderViewAbi>>,
     /// Released on handle drop even if a pending payload remains.
     _charge: ViewCharge,
 }
 impl IRenderView for ViewHandle {}
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// A new marker is allocated for every frame, including reuse of a COM address.
+    /// A new handle is allocated for every frame, including reuse of a COM address.
     pub(crate) fn create_frame_handle(&mut self) -> Result<(ComBox<IRenderRecordingFrameAbi>, FrameKey), NcStatus> {
-        self.frames.collect();
-        let lifetime = self.frames.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let handle: ComBox<IRenderRecordingFrameAbi> = ComBox::try_new(FrameHandle { _lifetime: lifetime })?;
-        let key = self.frames.insert(handle.as_com_ref(), marker, ())?;
-        Ok((handle, key))
+        self.frames.drain();
+        let pending = self.frames.prepare(|_handle| ComBox::try_new(FrameHandle { _handle }))?;
+        let key = pending.observer();
+        Ok((self.frames.commit(pending, ()), key))
     }
     /// Reserve the live-view count before returning the handle. Failures refund it.
     pub(crate) fn create_view_handle(&mut self, account: &Rc<Account>) -> Result<(ComBox<IRenderViewAbi>, ViewKey), NcStatus> {
-        self.views.collect();
-        let lifetime = self.views.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let handle: ComBox<IRenderViewAbi> = ComBox::try_new(ViewHandle {
-            _lifetime: lifetime,
-            _charge: account.view()?,
-        })?;
-        let key = self.views.insert(handle.as_com_ref(), marker, ())?;
-        Ok((handle, key))
+        self.views.drain();
+        let pending = self
+            .views
+            .prepare(|_handle| ComBox::try_new(ViewHandle { _handle, _charge: account.view()? }))?;
+        let key = pending.observer();
+        Ok((self.views.commit(pending, ()), key))
     }
     /// Prepare a separate registration before removing the frame's copy.
     pub(crate) fn register_block(&mut self, block: Rc<Block<B>>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        self.blocks.collect();
-        let lifetime = self.blocks.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let handle: ComBox<IRenderViewBlockAbi> = ComBox::try_new(BlockOwner { _lifetime: lifetime })?;
-        self.blocks.insert(handle.as_com_ref(), marker, block)?;
-        Ok(handle)
+        self.blocks.drain();
+        let pending = self.blocks.prepare(|_handle| ComBox::try_new(BlockOwner { _handle }))?;
+        Ok(self.blocks.commit(pending, block))
     }
     /// Freeze only pages consumed by this block. Other recorded draws can
     /// continue to append to independent pages through the same encoder.
@@ -296,7 +289,7 @@ impl<B: NativeResources> CurrentView<B> {
             Self::Empty | Self::Expired(_) => return Err(NC_E_DROPPED),
             Self::Recording(k, _) | Self::Committed(k, _) | Self::Cancelled(k) | Self::Rejected(k, _) => k,
         };
-        if !active.matches(key) || !key.live() {
+        if !active.ptr_eq(key) || key.strong_count() == 0 {
             return Err(NC_E_DROPPED);
         }
         if let Self::Rejected(_, err) = self {
@@ -322,13 +315,16 @@ impl<B: NativeResources> RenderState<B> {
         }
     }
     /// Observe abandonment on entry and again after external callbacks.
-    pub(crate) fn discard_dropped_frame(&mut self) {
+    /// Returns true if dropping the last captures could have invoked a provider.
+    pub(crate) fn discard_dropped_frame(&mut self) -> bool {
         if let Recording::Recording { frame, .. } = &self.recording
-            && !frame.live()
+            && frame.strong_count() == 0
         {
             self.scratch.clear();
             self.recording = Recording::Idle;
+            return true;
         }
+        false
     }
     /// Phase check before any provider callback.
     pub(crate) fn require_idle(&mut self) -> Result<(), NcStatus> {
@@ -352,7 +348,7 @@ impl<B: NativeResources> RenderState<B> {
     fn frame(&mut self, key: &FrameKey) -> Result<(&mut FrameCounters, &mut CurrentView<B>), NcStatus> {
         self.discard_dropped_frame();
         match &mut self.recording {
-            Recording::Recording { frame, work, current } if frame.matches(key) => Ok((work, current)),
+            Recording::Recording { frame, work, current } if frame.ptr_eq(key) => Ok((work, current)),
             _ => Err(NC_E_DROPPED),
         }
     }
@@ -415,7 +411,7 @@ impl<B: NativeResources> RenderState<B> {
     pub(crate) fn reject_draw(&mut self, key: &ViewKey, error: NcStatus) {
         self.discard_dropped_frame();
         if let Recording::Recording { current, .. } = &mut self.recording
-            && matches!(current, CurrentView::Recording(k, _) if k.matches(key))
+            && matches!(current, CurrentView::Recording(k, _) if k.ptr_eq(key))
         {
             self.scratch.clear();
             *current = CurrentView::Rejected(key.clone(), error);
@@ -556,7 +552,7 @@ pub(crate) enum DrawRequest<'a> {
 /// A weak view binding. Geometry can retain the same storage independently.
 struct BoundInstance {
     /// Exact public registration at the time of binding.
-    object: Binding<IGpuBufferPageAbi>,
+    object: Weak<Handle<IGpuBufferPageAbi>>,
     /// Byte offset, stride and count, independent of the shader's instance ID.
     stream: GpuVertexStreamInfo,
 }
@@ -565,7 +561,7 @@ struct BoundInstance {
 /// registered attachment identity and defers resolution until submission.
 enum Source {
     /// Revalidate liveness at draw time.
-    Texture(Binding<IGpuTextureAbi>),
+    Texture(Weak<Handle<IGpuTextureAbi>>),
     /// Fixed producer, output and descriptor.
     Pass(Rc<PassInput>),
 }
@@ -582,7 +578,7 @@ struct BoundTexture {
     /// Base and length validated against immutable storage at bind.
     selection: GpuTextureView,
     /// Checked weak sampler construction proof.
-    sampler: Binding<IGpuSamplerAbi>,
+    sampler: Weak<Handle<IGpuSamplerAbi>>,
 }
 
 /// Uniform buffer observation does not retain its public owner before a draw.
@@ -592,7 +588,7 @@ struct BoundUniform {
     /// Validated stage-local uniform index.
     slot: u32,
     /// Actual registered buffer; wrappers pass their underlying driver resource.
-    object: Binding<IGpuBufferPageAbi>,
+    object: Weak<Handle<IGpuBufferPageAbi>>,
     /// Aligned fixed-allocation byte base.
     offset: usize,
     /// Exact reflected shader byte extent.
@@ -669,7 +665,7 @@ pub(crate) struct Recorder<'a, B: NativeResources> {
 /// Captures and metadata belonging to exactly one view.
 struct ViewData<B: NativeResources> {
     /// Pipeline binding is observed weakly until each draw captures it.
-    pipeline: Option<Binding<IGpuPipelineAbi>>,
+    pipeline: Option<Weak<Handle<IGpuPipelineAbi>>>,
     /// Most recent lowered procedural sequence, released with the view.
     ramp: Option<Ramp<B>>,
     /// Last captured private block per stage, scoped to this recording.
@@ -1083,7 +1079,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     }
     /// Binding checks liveness and compatibility now and observes it again at each consuming draw.
     pub(crate) fn bind_pipeline(&mut self, resources: &ResourceManager<B>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> Result<(), NcStatus> {
-        let observer = resources.pipelines.binding(pipeline)?;
+        let observer = resources.pipelines.observe(pipeline)?;
         let pipeline = resources.pipelines.resolve(&observer)?;
         if pipeline.current.target_layout != self.data.layout {
             return Err(NC_E_INVALID_ARG);
@@ -1102,7 +1098,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         stream: GpuVertexStreamInfo,
     ) -> Result<(), NcStatus> {
         let dst = self.scratch.instances.get_mut(slot as usize).ok_or(NC_E_INVALID_ARG)?;
-        let object = resources.pages.binding(buffer)?;
+        let object = resources.pages.observe(buffer)?;
         let value = resources.pages.resolve(&object)?.initialized(&resources.writers)?;
         crate::gpu::vertex::validate_span(stream, value)?;
         *dst = Some(BoundInstance { object, stream });
@@ -1119,8 +1115,8 @@ impl<B: NativeResources> Recorder<'_, B> {
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot, B::binding_limits(&self.data.target.core).textures)?;
-        let texture = resources.gpu_textures.binding(texture)?;
-        let sampler = resources.samplers.binding(sampler)?;
+        let texture = resources.gpu_textures.observe(texture)?;
+        let sampler = resources.samplers.observe(sampler)?;
         let desc = {
             let texture = resources.gpu_textures.resolve(&texture)?;
             let desc = texture.texture()?.desc();
@@ -1166,7 +1162,7 @@ impl<B: NativeResources> Recorder<'_, B> {
             _ => return Err(NC_E_INVALID_ARG),
         }
         selection.validate(desc)?;
-        let sampler = resources.samplers.binding(sampler)?;
+        let sampler = resources.samplers.observe(sampler)?;
         let charge = BackingCharge::bytes(Rc::new(self.data.account.bytes(std::mem::size_of::<PassInput>())?));
         let input = PassInput { producer, point, storage, desc, charge };
         self.set_texture(resources, stage, slot, Source::Pass(Rc::new(input)), desc, selection, sampler)
@@ -1181,7 +1177,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         texture: Source,
         desc: GpuTextureDesc,
         selection: GpuTextureView,
-        sampler: Binding<IGpuSamplerAbi>,
+        sampler: Weak<Handle<IGpuSamplerAbi>>,
     ) -> Result<(), NcStatus> {
         let state = resources.samplers.resolve(&sampler)?;
         let sampled = sampled_type(desc, selection, state.current.desc())?;
@@ -1214,7 +1210,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         if byte_len == 0 || byte_len > 16 * 1024 || !offset.is_multiple_of(u64::from(crate::gpu::UNIFORM_ALIGNMENT)) {
             return Err(NC_E_INVALID_ARG);
         }
-        let object = resources.pages.binding(buffer)?;
+        let object = resources.pages.observe(buffer)?;
         {
             let buffer = resources.pages.resolve(&object)?.initialized(&resources.writers)?;
             if !buffer.usage.contains(GpuBufferUsage::UNIFORM) {

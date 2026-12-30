@@ -566,7 +566,7 @@ fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget(
                 assert_eq!(VALIDATED.get(), 0);
             }
             assert_eq!(device.live_bytes().unwrap(), 0);
-            assert!(device.tables().geometries.entries.is_empty());
+            assert_eq!(device.tables().geometries.occupied(), 0);
             // Probe the resource count independently of the byte limit.
             let probe = device
                 .create_buffer(

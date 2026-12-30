@@ -48,12 +48,25 @@ the call. Read a saved extent during a callback. Borrow the window again
 only after returning the projection. After close, extent reads fail with
 `NC_E_DROPPED`.
 
-An exclusive GPU handle keeps its registration alive. The device checks its
-canonical address and a weak lifetime marker against its own table. Each
-recorded binding includes that marker, so a later allocation at the same
-address cannot revive a stale binding. Dropping a handle invalidates it
-immediately. The device collects dead entries before allocating replacements
-and during maintenance. No handle stores a reference back to the device.
+The device authenticates a borrowed GPU handle by its canonical COM
+address in the table for that interface. Each concrete COM object owns
+one private handle. Shared clones keep that same object alive. A recorded binding
+stores a weak reference to that generation. Its lookup briefly reads the
+slot and checks the exact owner in the issuing table. A provider callback
+can drop the owner. No lookup holds it alive across a callback.
+
+Final release immediately invalidates the binding and queues the slot for
+the device. The queue has room for every assigned slot, including releases
+that are still pending. The device unlinks a queued row before running its
+cleanup. A reused COM address can already identify a new object in another
+row. A vacant slot can be reused only after the previous release was consumed.
+Neither form of reuse can revive an old binding.
+
+Reclamation follows operations, with no fixed delay in frames. A release
+can free quota within the same call, before a later admission or during
+maintenance. An idle device can retain queued storage until its next such
+operation or shutdown. A release message carries no payload and provides
+no evidence that the GPU has finished using an allocation.
 
 This rule covers completed images and sealed blocks. The device stores
 the payload under a weak registration. Releasing a stream permits reclamation
@@ -62,7 +75,8 @@ snapshot references through completion. Closing the device retires its
 storage even when an application retains a block or image. An expired
 image still reports its original size and driver identity.
 
-Pipeline, instance, uniform and texture bindings weakly observe public resources. Each draw checks current liveness and
+Pipeline, instance, uniform, texture and sampler bindings weakly observe
+public resources. Each draw checks current liveness and
 captures exact slot contents, complete bindings, persistent uniform ranges
 and bounded view/clip state. Owner expiry prevents later capture, while already
 recorded work retains its backing through GPU completion. Pipelines retain shader
@@ -129,16 +143,24 @@ and must agree with stream stride. Unbound slots use `GpuVertexStreamInfo::EMPTY
 Resource handles select typed registrations on one device. Physical ownership,
 usage and update mode determine which operations are available. Lending the
 encoder entrusts the caller with the shared budget. Application-owned scene
-objects can release their handles independently. Geometry preserves vertex
-registrations and sealed draws preserve the versions they captured.
+objects can release their handles independently. Geometry retains its
+vertex storage and sealed draws preserve the versions they captured.
 An expired binding cannot be reused to record another draw.
 If a storage or data provider drops the recording frame, the device discards
-its pending commands before returning, including on provider failure. Draws
+its pending commands before returning, including on provider failure.
+Deleting native storage can select a context and invoke that provider
+again. The device checks for abandonment after cleanup and observes
+any loss caused by releasing the last captured allocation. Draws
 recheck the frame and bindings after selection and preserve the first error.
 
-Static creation reserves count and byte quotas before any bulk read. It
-reads the exact length into the candidate's storage and checks the length,
-and storage again before registration. A failed read, changed length,
+Static creation reserves count and byte quotas before any bulk read.
+A pending handle reserves publication capacity without taking a slot.
+The device reads the exact source length into the candidate's storage
+and rechecks the length and storage availability before registration.
+If a successful source read releases an older handle, reselection can
+reclaim its slot before publication. A failed read skips reselection.
+The old release remains queued and cancellation sends no new release.
+A failed read, changed length,
 driver error or registration failure releases the candidate and its charges.
 Before registration, the native driver reserves the complete physical storage
 for every linear slot, including geometry-owned index slots. A native failure
@@ -1278,6 +1300,12 @@ One submission allows at most 4,096 visibility segments and 4,096 capture
 writes, subject to the remaining device budgets. Batch records, replayed
 commands, private attachment metadata and preparation arrays consume
 `pending_bytes`. A builder also consumes a resource registration.
+For each storage touched by a batch, the device pins one private handle
+and charges one scratch row, its slot mapping and plane metadata. A blit
+stages only its selected source and destination storage. Different color
+locations can use distinct planes in the same row. The target keeps this
+storage alive independently of the public attachment, whose release
+still prevents requests that need that public handle.
 When a list grows, both the original and replacement arrays must fit.
 The device charges their actual capacities and the block references
 before invoking the stream. Each occurrence reserves the replay cost
@@ -2560,8 +2588,8 @@ widgets in painter order.
    from the start. Wait while the drawable is zero. Invalid pass arguments
    and failures after issue never request a retry. See [window submission](RENDER_SURFACES.md).
 
-`FrameKey` and `ViewKey` are private, typed, non-owning bindings. They
-identify one registration generation. The state machine replaces them on a
+`FrameKey` and `ViewKey` are weak references to individual private handles.
+A live handle also needs the matching active recording state. The state machine replaces them on a
 transition and releases them on reset. A dropped frame invalidates all its
 pending work. The next device operation that checks recording state discards
 it. Geometry creation and index updates perform this check on entry,
@@ -2822,8 +2850,11 @@ operations. It cannot revoke a committed result or request replay.
 Vulkan resources own their handles, memory and charges directly. Only
 the execution owner holds the queues. Queue work retains every allocation
 it uses. The last owner destroys each handle before releasing memory and
-refunding its reservation. Logical collection repeats when a destructor
-releases a registration in an earlier table. It needs no deletion queue.
+refunding its reservation. The device drains logical releases in FIFO
+order within each table, including further releases during destruction.
+It revisits earlier tables when needed before quota admission. Clients
+cannot rely on a particular destructor order. Native destruction remains
+with the actual owners of each allocation.
 
 A failed attempt to issue a Vulkan marker or standalone read keeps its
 native dependencies. A proven later marker covering all commands on the

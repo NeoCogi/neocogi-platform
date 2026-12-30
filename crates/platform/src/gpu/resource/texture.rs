@@ -409,7 +409,7 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Capture the exact current revision with levels relative to a new
     /// base. Native drivers reupload only this interval from the shared
     /// canonical payload. No GL object parameters on the root are changed.
-    pub(crate) fn select_mips(&mut self, handle: &Binding<IGpuTextureAbi>, selection: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
+    pub(crate) fn select_mips(&mut self, handle: &Weak<Handle<IGpuTextureAbi>>, selection: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let texture = self.gpu_textures.resolve(handle)?;
         let source = texture.texture()?;
         let desc = source.desc();

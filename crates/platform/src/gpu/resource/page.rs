@@ -200,8 +200,8 @@ impl<B: NativeResources> ResourceManager<B> {
         handle: ComRef<'_, IGpuBufferAbi>,
         upload: bool,
     ) -> Result<ComBox<IGpuBufferPageAbi>, NcStatus> {
-        if self.has_dropped_resources() {
-            self.remove_dropped_handles()
+        if self.has_resource_releases() {
+            self.drain_releases()
         }
         let buffer = self.buffers.get_mut(handle)?;
         let desc = buffer.info();
@@ -209,10 +209,7 @@ impl<B: NativeResources> ResourceManager<B> {
             return Err(RENDER_E_PERMISSION);
         }
         let owner = account.resource()?;
-        self.pages.reserve()?;
-        let lifetime = self.pages.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let page: ComBox<IGpuBufferPageAbi> = ComBox::try_new(PageHandle { identity, _lifetime: lifetime })?;
+        let pending = self.pages.prepare(|_handle| ComBox::try_new(PageHandle { identity, _handle }))?;
         if upload {
             self.writers.reserve()?;
             let storage = &mut buffer.storage;
@@ -225,7 +222,6 @@ impl<B: NativeResources> ResourceManager<B> {
             desc,
             _owner: owner,
         };
-        self.pages.install(page.as_com_ref().as_raw().object as usize, marker, value);
-        Ok(page)
+        Ok(self.pages.commit(pending, value))
     }
 }

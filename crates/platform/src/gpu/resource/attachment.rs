@@ -5,22 +5,24 @@ use neocogi_com_sdk::ComOption;
 
 #[com_object(persist = false, interfaces(IRenderAttachment))]
 /// A public token grants host access and keeps its registration live.
-struct Handle {
+struct AttachmentHandle {
     /// Stable physical device identity.
     identity: DriverIdentity,
     /// Released independently of the target's storage reference.
-    _lifetime: Rc<Registration>,
+    _handle: Rc<Handle<IRenderAttachmentAbi>>,
 }
-impl IRenderDriverBound for Handle {
+impl IRenderDriverBound for AttachmentHandle {
     fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
         ComResult::Ok(self.identity.clone())
     }
 }
-impl IRenderAttachment for Handle {}
+impl IRenderAttachment for AttachmentHandle {}
 
-/// A private storage generation. Used only as a device-local lookup key.
-#[derive(Clone)]
-pub(crate) struct Attachment(Rc<Registration>);
+/// Private family, independent of the public attachment registration.
+pub(crate) enum ImageStorage {}
+
+/// Targets and staged writes retain storage independently of the public shell.
+pub(crate) type Attachment = Rc<Handle<ImageStorage>>;
 
 /// One physical D2 image per selected mip and slice. Every accepted
 /// render produces a fresh immutable image. A load reuses the previous
@@ -201,6 +203,14 @@ impl Target {
         };
         self.colors.get(slot as usize).and_then(Option::as_ref).ok_or(NC_E_INVALID_ARG)
     }
+    /// A blit touches exactly one selected plane at each end. Depth and
+    /// stencil share a storage selection and validate their aspects later.
+    pub(crate) fn blit_plane(&self, point: GpuAttachmentPoint) -> Result<&Selection, NcStatus> {
+        match point {
+            GpuAttachmentPoint::Color(_) => self.color(point),
+            _ => self.depth.as_ref().ok_or(NC_E_INVALID_ARG),
+        }
+    }
     /// Only occupied slots can receive fragment outputs.
     pub(crate) fn mask(&self) -> u8 {
         crate::gpu::blit::color_mask(&self.colors)
@@ -291,16 +301,14 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Reserve both tables first. The first render pass realizes native storage.
     pub(crate) fn attachment(&mut self, identity: DriverIdentity, desc: GpuAttachmentDesc) -> Result<ComArc<IRenderAttachmentAbi>, NcStatus> {
         let key = self.content_key()?;
-        let lifetime = self.attachments.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let handle: ComArc<IRenderAttachmentAbi> = ComArc::try_new(Handle { identity, _lifetime: lifetime })?;
-        self.attachments.reserve()?;
-        self.images.reserve()?;
-        let storage = self.images.registration();
+        let public = self
+            .attachments
+            .prepare_shared(|_handle| ComArc::try_new(AttachmentHandle { identity, _handle }))?;
+        let storage = self.images.prepare_storage()?;
         let state = Contents::new(desc, key)?;
-        self.images.install(Rc::as_ptr(&storage) as usize, Rc::downgrade(&storage), state);
-        self.attachments.install(handle.as_raw().object as usize, marker, Attachment(storage));
-        Ok(handle)
+        // No failure or callback between publishing the two halves.
+        let pin = self.images.commit(storage, state);
+        Ok(self.attachments.commit(public, pin))
     }
 
     /// Copy and authenticate each provider row before the next callback.
@@ -343,7 +351,7 @@ impl<B: NativeResources> ResourceManager<B> {
                 || size.is_some_and(|v: Size| v != extent)
                 || rows[..index]
                     .iter()
-                    .any(|(other, key)| Rc::ptr_eq(&key.0, &id.0) && info.mip == other.mip && info.layer == other.layer)
+                    .any(|(other, key)| Rc::ptr_eq(key, id) && info.mip == other.mip && info.layer == other.layer)
             {
                 return Err(NC_E_INVALID_ARG);
             }
@@ -394,56 +402,109 @@ pub(crate) struct Writes<'a, B: NativeResources> {
     pub(crate) depth: Option<Write<'a, B>>,
 }
 
-impl<B: NativeResources> Table<Attachment, Contents<B>> {
-    /// Live private references keep the address reserved independently of public handles.
-    pub(crate) fn contents(&self, id: &Attachment) -> Result<&Contents<B>, NcStatus> {
-        let i = self.index.lookup(Rc::as_ptr(&id.0) as usize)?;
-        Ok(&self.entries[i])
-    }
-    /// Resolve one plane without changing the lifetime of the other planes.
-    pub(crate) fn image(&self, selection: &Selection) -> Result<Option<Rc<B::Image>>, NcStatus> {
+/// The same load rules apply to committed images and earlier stores in a batch.
+pub(crate) trait Heads<B: NativeResources> {
+    /// Require the original private generation even for a read-only source.
+    fn contents(&self, id: &Attachment) -> Result<&Contents<B>, NcStatus>;
+
+    /// Resolve one plane without retaining unrelated planes.
+    fn image(&self, selection: &Selection) -> Result<Option<Rc<B::Image>>, NcStatus> {
         Ok(self.contents(&selection.storage)?.planes[selection.plane].image.clone())
     }
+}
 
-    /// A private blit remaps its single destination to fragment location zero.
+impl<B: NativeResources> Heads<B> for Table<ImageStorage, Contents<B>> {
+    fn contents(&self, id: &Attachment) -> Result<&Contents<B>, NcStatus> {
+        self.storage(id)
+    }
+}
+
+impl<B: NativeResources> Table<ImageStorage, Contents<B>> {
+    /// Revalidate private identity before an independent write or export.
+    pub(crate) fn contents_mut(&mut self, id: &Attachment) -> Result<&mut Contents<B>, NcStatus> {
+        self.storage(id)?;
+        Ok(self.pinned_mut(id))
+    }
+
+    /// A standalone blit writes a single destination at location zero.
+    pub(crate) fn blit_write(&mut self, selection: &Selection) -> Result<Write<'_, B>, NcStatus> {
+        self.contents_mut(&selection.storage)?.write([Some(selection.plane), None, None, None])
+    }
+}
+
+/// Only touched storage participates. This transaction owns no release queue.
+pub(crate) struct StagedHeads<B: NativeResources> {
+    /// Committed stable slot to dense scratch row.
+    by_slot: HashMap<u32, usize>,
+    /// One pin and a private version per storage, including blit sources.
+    rows: Vec<(Attachment, Contents<B>)>,
+}
+
+impl<B: NativeResources> Default for StagedHeads<B> {
+    fn default() -> Self {
+        Self {
+            by_slot: HashMap::new(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl<B: NativeResources> Heads<B> for StagedHeads<B> {
+    fn contents(&self, id: &Attachment) -> Result<&Contents<B>, NcStatus> {
+        Ok(&self.rows[self.position(id)?].1)
+    }
+}
+
+impl<B: NativeResources> StagedHeads<B> {
+    /// A matching integer from a different device must never alias a staged row.
+    fn position(&self, id: &Attachment) -> Result<usize, NcStatus> {
+        self.by_slot
+            .get(&id.index())
+            .copied()
+            .filter(|&i| Rc::ptr_eq(&self.rows[i].0, id))
+            .ok_or(RENDER_E_OWNER)
+    }
+
+    /// Access a staged head only through its original pin.
+    pub(crate) fn contents_mut(&mut self, id: &Attachment) -> Result<&mut Contents<B>, NcStatus> {
+        let i = self.position(id)?;
+        Ok(&mut self.rows[i].1)
+    }
+
+    /// Remap the selected plane to the private blit's only output.
     pub(crate) fn blit_write(&mut self, selection: &Selection) -> Result<Write<'_, B>, NcStatus> {
         self.contents_mut(&selection.storage)?.write([Some(selection.plane), None, None, None])
     }
 
-    /// Borrow each storage exactly once. Holes and repeated storage
-    /// references use distinct small integers outside the allocation table.
-    /// A repeated storage contributes another plane to its first entry.
+    /// Borrow each distinct storage once. Aliased color planes share the
+    /// first descriptor but preserve their original fragment locations.
     pub(crate) fn writes(&mut self, target: &Target) -> Result<Writes<'_, B>, NcStatus> {
-        const { assert!(std::mem::align_of::<Registration>() >= 4) };
-        // Zero cannot name an Rc allocation. Leave four out because
-        // it is properly aligned on some 32-bit platforms.
-        let mut keys = [0, 1, 2, 3, 5];
+        let mut positions = [None; 5];
         let mut planes = [[None; 4]; 4];
         for (i, selection) in target.colors.iter().enumerate() {
             if let Some(selection) = selection {
-                let key = Rc::as_ptr(&selection.storage.0) as usize;
-                let first = keys[..i].iter().position(|&k| k == key).unwrap_or(i);
-                keys[first] = key;
+                let row = self.position(&selection.storage)?;
+                let first = positions[..i].iter().position(|&p| p == Some(row)).unwrap_or(i);
+                positions[first] = Some(row);
                 planes[first][i] = Some(selection.plane);
             }
         }
         if let Some(depth) = &target.depth {
-            keys[4] = Rc::as_ptr(&depth.storage.0) as usize;
+            positions[4] = Some(self.position(&depth.storage)?);
         }
-        // One-element slices borrow each selected position once. Empty
-        // slices at the end denote holes and cannot overlap a selection.
-        let end = self.entries.len();
-        let spans = keys.map(|key| self.index.positions.get(&key).map_or(end..end, |&i| i..i + 1));
-        let [a, b, c, d, entry] = self.entries.get_disjoint_mut(spans).map_err(|_| RENDER_E_OWNER)?;
+        // Empty slices cannot overlap any selected row. A depth/color
+        // conflict still fails the disjointness check before any mutation.
+        let end = self.rows.len();
+        let spans = positions.map(|p| p.map_or(end..end, |i| i..i + 1));
+        let [a, b, c, d, entry] = self.rows.get_disjoint_mut(spans).map_err(|_| RENDER_E_OWNER)?;
         let mut colors = [None, None, None, None];
         for (i, entry) in [a, b, c, d].into_iter().enumerate() {
-            if keys[i] != i {
-                let contents = entry.first_mut().ok_or(RENDER_E_OWNER)?;
+            if let Some((_, contents)) = entry.first_mut() {
                 colors[i] = Some(contents.write(planes[i])?);
             }
         }
         let depth = if let Some(selection) = &target.depth {
-            let contents = entry.first_mut().ok_or(RENDER_E_OWNER)?;
+            let (_, contents) = entry.first_mut().ok_or(RENDER_E_OWNER)?;
             Some(contents.write([Some(selection.plane), None, None, None])?)
         } else {
             None
@@ -451,69 +512,56 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
         Ok(Writes { colors, depth })
     }
 
-    /// Only the device can advance a head after resolving the exact same generation.
-    pub(crate) fn contents_mut(&mut self, id: &Attachment) -> Result<&mut Contents<B>, NcStatus> {
-        let i = self.index.lookup(Rc::as_ptr(&id.0) as usize)?;
-        Ok(&mut self.entries[i])
-    }
-}
-
-impl Attachment {
-    /// Compare retained registrations, independent of public handle lifetime.
-    pub(crate) fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-}
-/// Private heads used while planning a batch. Only touched storages are copied.
-/// The committed heads remain live until the last infallible replacement.
-pub(crate) type Heads<B> = Table<Attachment, Contents<B>>;
-impl<B: NativeResources> Table<Attachment, Contents<B>> {
     /// Snapshot each aliased storage once. Cloning metadata does not duplicate
     /// an image or make an occupied weak slot available.
     pub(crate) fn stage(
         &mut self,
-        actual: &Self,
-        target: &Target,
+        actual: &Table<ImageStorage, Contents<B>>,
+        selected: &Selection,
         account: &Rc<Account>,
         charges: &mut Vec<crate::gpu::budget::PendingCharge>,
     ) -> Result<(), NcStatus> {
-        for selected in target.colors.iter().flatten().chain(&target.depth) {
-            let key = Rc::as_ptr(&selected.storage.0) as usize;
-            if self.index.positions.contains_key(&key) {
-                continue;
-            }
-            let old = actual.contents(&selected.storage)?;
-            charges.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            charges.push(account.pending(std::mem::size_of::<Contents<B>>() + std::mem::size_of_val(old.planes.as_slice()))?);
-            self.reserve()?;
-            let mut planes = Vec::new();
-            planes.try_reserve_exact(old.planes.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            planes.extend(old.planes.iter().map(|p| Plane {
-                size: p.size,
-                offset: p.offset,
-                image: p.image.clone(),
-                stored: p.stored,
-                slots: p.slots.clone(),
-                planned: u8::from(p.image.is_some()),
-            }));
-            self.install(
-                key,
-                Rc::downgrade(&selected.storage.0),
-                Contents {
-                    key: old.key,
-                    desc: old.desc,
-                    planes,
-                    snapshots: old.snapshots.clone(),
-                },
-            );
+        let old = actual.contents(&selected.storage)?;
+        let key = selected.storage.index();
+        if self.by_slot.contains_key(&key) {
+            return self.position(&selected.storage).map(drop);
         }
+        let bytes = std::mem::size_of::<(Attachment, Contents<B>)>()
+            .checked_add(std::mem::size_of::<(u32, usize)>())
+            .and_then(|n| n.checked_add(std::mem::size_of_val(old.planes.as_slice())))
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        charges.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let charge = account.pending(bytes)?;
+        self.by_slot.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.rows.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let mut planes = Vec::new();
+        planes.try_reserve_exact(old.planes.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        planes.extend(old.planes.iter().map(|p| Plane {
+            size: p.size,
+            offset: p.offset,
+            image: p.image.clone(),
+            stored: p.stored,
+            slots: p.slots.clone(),
+            planned: u8::from(p.image.is_some()),
+        }));
+        charges.push(charge);
+        self.by_slot.insert(key, self.rows.len());
+        self.rows.push((
+            selected.storage.clone(),
+            Contents {
+                key: old.key,
+                desc: old.desc,
+                planes,
+                snapshots: old.snapshots.clone(),
+            },
+        ));
         Ok(())
     }
     /// An issued failure keeps every private allocation occupied through
     /// retirement without changing the committed revision or readable pixels.
-    pub(crate) fn retain_slots(&mut self, actual: &mut Self) {
-        for ((key, _), head) in self.index.keys.iter().zip(&mut self.entries) {
-            let old = &mut actual.entries[actual.index.positions[key]];
+    pub(crate) fn retain_slots(&mut self, actual: &mut Table<ImageStorage, Contents<B>>) {
+        for (pin, head) in &mut self.rows {
+            let old = actual.pinned_mut(pin);
             for (committed, planned) in old.planes.iter_mut().zip(&mut head.planes) {
                 std::mem::swap(&mut committed.slots, &mut planned.slots);
             }
@@ -522,9 +570,9 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
     /// No callbacks, allocations or new lookups of public handles are
     /// permitted here. The batch retains every registered storage identity.
     /// The caller keeps the displaced heads until the receipt is visible.
-    pub(crate) fn publish(&mut self, actual: &mut Self) {
-        for ((key, _), head) in self.index.keys.iter().zip(&mut self.entries) {
-            std::mem::swap(&mut actual.entries[actual.index.positions[key]], head);
+    pub(crate) fn publish(&mut self, actual: &mut Table<ImageStorage, Contents<B>>) {
+        for (pin, head) in &mut self.rows {
+            std::mem::swap(actual.pinned_mut(pin), head);
         }
     }
 }
@@ -533,6 +581,54 @@ impl<B: NativeResources> Table<Attachment, Contents<B>> {
 mod tests {
     use super::*;
     use crate::gpu::testing::{Backend, Core, Image};
+    /// Only a selected blit plane consumes staging quota. An aliased read
+    /// adds no charge and the transaction alone can keep the slot pinned.
+    #[test]
+    fn staged_blit_pins_only_selected_storage_and_validates_before_deduplication() {
+        let size = Size { width: 2, height: 2 };
+        let mut actual = Table::<ImageStorage, Contents<Backend>>::default();
+        let mut foreign = Table::<ImageStorage, Contents<Backend>>::default();
+        let create = |table: &mut Table<ImageStorage, Contents<Backend>>| {
+            let pending = table.prepare_storage().unwrap();
+            let state = Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 1, revision: 0 }).unwrap();
+            Selection {
+                storage: table.commit(pending, state),
+                plane: 0,
+            }
+        };
+        let selected = create(&mut actual);
+        let witness = Rc::downgrade(&selected.storage);
+        let other = create(&mut foreign);
+        let target = Target {
+            info: color_info(size),
+            colors: [Some(create(&mut actual)), None, Some(selected), None],
+            depth: None,
+        };
+        let plane = target.blit_plane(GpuAttachmentPoint::Color(2)).unwrap();
+        let account = Account::new(RenderBudget::default()).unwrap();
+        let mut charges = Vec::new();
+        let mut heads = StagedHeads::default();
+        heads.stage(&actual, plane, &account, &mut charges).unwrap();
+        let bytes = account.pending_bytes();
+        assert!(bytes > 0);
+        heads.stage(&actual, plane, &account, &mut charges).unwrap();
+        assert_eq!(heads.stage(&actual, &other, &account, &mut charges), Err(RENDER_E_OWNER));
+        assert_eq!(heads.stage(&foreign, &other, &account, &mut charges), Err(RENDER_E_OWNER));
+        assert_eq!(account.pending_bytes(), bytes);
+        assert_eq!(charges.len(), 1);
+        assert!(heads.contents(&target.colors[0].as_ref().unwrap().storage).is_err());
+        drop(target);
+        actual.drain();
+        assert_eq!(witness.strong_count(), 1);
+        assert_eq!(actual.occupied(), 1);
+        drop((heads, charges));
+        assert_eq!(witness.strong_count(), 0);
+        assert_eq!(account.pending_bytes(), 0);
+        assert_eq!(actual.release_stats(), (1, 2));
+        actual.drain();
+        assert_eq!(actual.occupied(), 0);
+    }
+
     /// Releasing the first replaced image may permanently lose the context.
     /// Both heads must already be installed before either callback runs.
     #[test]
@@ -540,27 +636,26 @@ mod tests {
         use crate::gpu::native::physical::Device;
         let size = Size { width: 2, height: 2 };
         let core = Core::new();
-        let mut actual = Heads::<Backend>::default();
-        let mut planned = Heads::default();
+        let mut actual = Table::<ImageStorage, Contents<Backend>>::default();
+        let mut planned = StagedHeads::default();
         let account = Account::new(RenderBudget::default()).unwrap();
         let mut charges = Vec::new();
         let targets = [1, 2].map(|storage| {
-            let id = actual.registration();
-            actual.install(
-                Rc::as_ptr(&id) as usize,
-                Rc::downgrade(&id),
+            let pending = actual.prepare_storage().unwrap();
+            let id = actual.commit(
+                pending,
                 Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage, revision: 0 }).unwrap(),
             );
             let target = Target {
                 info: color_info(size),
-                colors: [Some(Selection { storage: Attachment(id), plane: 0 }), None, None, None],
+                colors: [Some(Selection { storage: id, plane: 0 }), None, None, None],
                 depth: None,
             };
             let plane = target.colors[0].as_ref().unwrap();
             let mut old = Image::ordinary(core.clone(), size, 1);
             Rc::get_mut(&mut old).unwrap().lose_on_release = storage == 1;
             actual.blit_write(plane).unwrap().accept(&[Some(old), None, None, None], [GpuStore::Store; 4]);
-            planned.stage(&actual, &target, &account, &mut charges).unwrap();
+            planned.stage(&actual, plane, &account, &mut charges).unwrap();
             let new = Image::ordinary(core.clone(), size, 2);
             planned.blit_write(plane).unwrap().accept(&[Some(new), None, None, None], [GpuStore::Store; 4]);
             target
@@ -583,16 +678,15 @@ mod tests {
     fn failed_issue_keeps_only_occupancy() {
         let size = Size { width: 2, height: 2 };
         let core = Core::new();
-        let mut actual = Heads::<Backend>::default();
-        let id = actual.registration();
-        actual.install(
-            Rc::as_ptr(&id) as usize,
-            Rc::downgrade(&id),
+        let mut actual = Table::<ImageStorage, Contents<Backend>>::default();
+        let pending = actual.prepare_storage().unwrap();
+        let id = actual.commit(
+            pending,
             Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 2, revision: 0 }).unwrap(),
         );
         let target = Target {
             info: color_info(size),
-            colors: [Some(Selection { storage: Attachment(id), plane: 0 }), None, None, None],
+            colors: [Some(Selection { storage: id, plane: 0 }), None, None, None],
             depth: None,
         };
         let plane = target.colors[0].as_ref().unwrap();
@@ -601,13 +695,13 @@ mod tests {
             .blit_write(plane)
             .unwrap()
             .accept(&[Some(original.clone()), None, None, None], [GpuStore::Store; 4]);
-        let mut planned = Heads::default();
+        let mut planned = StagedHeads::default();
         planned
-            .stage(&actual, &target, &Account::new(RenderBudget::default()).unwrap(), &mut Vec::new())
+            .stage(&actual, plane, &Account::new(RenderBudget::default()).unwrap(), &mut Vec::new())
             .unwrap();
-        // Staged heads share the original table's registrations. An
-        // explicit sweep must leave this live target in place.
-        planned.collect();
+        // Staging pins the committed row until publication or cancellation.
+        actual.drain();
+        assert_eq!(actual.occupied(), 1);
         let mut retained = Vec::new();
         for i in 1..=2 {
             let image = Image::ordinary(core.clone(), size, i);

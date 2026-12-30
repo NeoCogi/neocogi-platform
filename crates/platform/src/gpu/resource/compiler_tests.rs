@@ -30,7 +30,7 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
             .unwrap_err();
         assert_eq!(error.status, NC_E_INVALID_ARG);
         assert_eq!(gpu.live_bytes().unwrap(), 0);
-        assert!(gpu.tables().shaders.entries.is_empty());
+        assert_eq!(gpu.tables().shaders.occupied(), 0);
     }
     // Rejection restores the operation gate and all input/provider reservations.
     let bytes = crate::render::source::Bytes::source(vec![0; 4]);
@@ -482,7 +482,7 @@ fn transfer_failures_and_reentry_are_atomic() {
         assert_eq!(probe.account.borrow().upgrade().unwrap().live_bytes(), 0);
         assert!(probe.calls.get() >= 3);
         assert!(probe.release_bytes.get() > 0);
-        assert!(device.tables().shaders.entries.is_empty());
+        assert_eq!(device.tables().shaders.occupied(), 0);
     }
 }
 /// Valid shader exports stay valid across a callback that drops the final surface reference.
@@ -544,7 +544,7 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
         );
         assert_eq!(probe.release_bytes.get(), p + rows);
         assert_eq!(device.live_bytes().unwrap(), 0);
-        assert!(device.tables().shaders.entries.is_empty());
+        assert_eq!(device.tables().shaders.occupied(), 0);
     }
 }
 /// Failure text remains owned after success, another failure, and final device destruction.
@@ -783,7 +783,7 @@ fn compilation_report_lives_until_the_last_shader_version_owner() {
     let code = version.artifact.byte_len() as u64;
     let receipt = version.receipt();
     drop(shader);
-    assert!(device.tables().shaders.entries.is_empty());
+    assert_eq!(device.tables().shaders.occupied(), 0);
     assert_eq!(probe.release_bytes.get(), 0);
     assert_eq!(account.live_bytes(), retained);
     assert!(probe.released_surface.borrow().is_some());

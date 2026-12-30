@@ -1,7 +1,8 @@
 //! A sampled export stays a native image. Only an authorized copy needs
 //! canonical bytes for the existing unaligned, versioned transfer path.
 use super::*;
-use crate::gpu::{readback::PixelRead, resource::Binding};
+use crate::gpu::{readback::PixelRead, resource::Handle};
+use std::rc::Weak;
 
 impl Operation<'_> {
     /// Both endpoints and the requested boxes have passed ordinary
@@ -50,7 +51,7 @@ pub(in crate::gpu::endpoint) struct Staging<B: NativeResources, F> {
     /// Recording a draw can pin the same version independently. Only the
     /// actual public import can authorize a retry or keep the result wanted.
     /// A failed wait clears this binding. Only retirement is then legal.
-    source: Option<Binding<IGpuTextureAbi>>,
+    source: Option<Weak<Handle<IGpuTextureAbi>>>,
     /// Physical staging and conversion scratch remain charged through
     /// successful retirement, even after an inconclusive wait error.
     _staging: ByteCharge,
@@ -74,7 +75,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
     /// mapping altogether when the caller can no longer retry.
     pub(in crate::gpu::endpoint) fn collect(slot: &mut Option<Self>) {
         if let Some(old) = slot
-            && old.source.as_ref().is_none_or(|s| !s.live())
+            && old.source.as_ref().is_none_or(|s| s.strong_count() == 0)
             && matches!(old.wait(0), Ok(true))
         {
             *slot = None;
@@ -88,11 +89,11 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         driver: &mut D,
         account: &Rc<Account>,
         version: &Rc<TextureVersion<B>>,
-        source: Binding<IGpuTextureAbi>,
+        source: Weak<Handle<IGpuTextureAbi>>,
         read: PixelRead,
     ) -> Result<Source, RenderError> {
         if let Some(old) = slot
-            && (old.source.as_ref().is_none_or(|s| !s.live() || !s.matches(&source)) || !Rc::ptr_eq(&old.version, version) || old.rect != read.rect)
+            && (old.source.as_ref().is_none_or(|s| s.strong_count() == 0 || !s.ptr_eq(&source)) || !Rc::ptr_eq(&old.version, version) || old.rect != read.rect)
         {
             // Distinct requests never receive the earlier bytes. Do not
             // accumulate outstanding private readbacks under repeated retries.

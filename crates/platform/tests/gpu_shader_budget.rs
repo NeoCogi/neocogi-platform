@@ -239,6 +239,31 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
     }
 }
 
+/// Exercise real COM destructors with a partly full release queue. Neither
+/// final release nor the subsequent CPU cleanup may allocate under pressure.
+#[test]
+fn sampler_release_burst_needs_no_allocator_requests() {
+    use neocogi_platform::gpu::testing;
+    use neocogi_platform::render::{compiler::CompilerObject, shader::ShaderTarget};
+    let mut device = testing::device(ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
+    let mut owners = Vec::with_capacity(512);
+    for _ in 0..2 {
+        for _ in 0..512 {
+            owners.push(device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap());
+        }
+        assert_eq!(device.live_bytes().unwrap(), 512 * size_of::<GpuSamplerDesc>() as u64);
+        let (_, release) = measured(|| {
+            owners.truncate(384);
+            owners.reverse();
+            owners.clear();
+        });
+        assert_eq!(release.requests(), 0, "{release:?}");
+        let (remaining, cleanup) = measured(|| device.live_bytes().unwrap());
+        assert_eq!(remaining, 0);
+        assert_eq!(cleanup.requests(), 0, "{cleanup:?}");
+    }
+}
+
 /// One immutable block lent in callback order, with no trace allocation.
 #[com_object(persist = false, interfaces(IRenderStream))]
 struct Repeat {

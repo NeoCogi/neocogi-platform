@@ -4,7 +4,7 @@ use super::*;
 use crate::gpu::{
     resource::{
         batch::{Destination, Entry, Op},
-        attachment::{self, Heads},
+        attachment::{self, Heads, StagedHeads},
     },
     readback::PixelRead,
     command::PassInput,
@@ -64,7 +64,7 @@ fn check_input<B: NativeResources>(prior: &[Entry<B>], input: &PassInput) -> Res
         GpuAttachmentPoint::Depth => target.depth.as_ref().ok_or(NC_E_INVALID_ARG)?,
         color => target.color(color)?,
     };
-    if selected.plane != 0 || !input.storage.same(&selected.storage) {
+    if selected.plane != 0 || !Rc::ptr_eq(&input.storage, &selected.storage) {
         return Err(RENDER_E_OWNER);
     }
     Ok(())
@@ -316,7 +316,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// heads used for loads. A sparse color blit uses native location zero.
     fn plan_blit(
         &mut self,
-        heads: &mut Heads<B>,
+        heads: &mut StagedHeads<B>,
         from: &Rc<SurfaceTarget<B>>,
         to: &Rc<SurfaceTarget<B>>,
         blit: GpuBlit,
@@ -387,7 +387,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// for each output. Retain discarded images through native completion.
     fn plan_pass(
         &mut self,
-        heads: &mut Heads<B>,
+        heads: &mut StagedHeads<B>,
         surface: &Rc<SurfaceTarget<B>>,
         pass: GpuPassInfo,
         blocks: ChargedList<Rc<Block<B>>>,
@@ -429,7 +429,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         private: bool,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let account = if private { self.blit_account.clone() } else { self.account.clone() };
-        let mut heads = Heads::default();
+        let mut heads = StagedHeads::default();
         let mut charges = Vec::new();
         let mut capture = None;
         let mut result = None;
@@ -477,28 +477,27 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         }
                     }
                     Op::Blit(from, to, blit) => {
-                        heads.stage(&self.resources.images, target(from)?, &self.account, &mut charges)?;
+                        heads.stage(&self.resources.images, target(from)?.blit_plane(blit.src)?, &self.account, &mut charges)?;
                         (to, Some(blit.dst))
                     }
                 };
                 let selection = target(surface)?;
-                heads.stage(&self.resources.images, selection, &self.account, &mut charges)?;
-                // A batch holds every output until one proof retires. Never
-                // ask callers to retry a request that cannot fit even alone.
-                for (i, plane) in selection.colors.iter().chain(std::iter::once(&selection.depth)).enumerate() {
-                    let Some(plane) = plane else { continue };
-                    if let Some(p) = point
-                        && i != match p {
-                            GpuAttachmentPoint::Color(n) => n as usize,
-                            _ => 4,
-                        }
-                    {
-                        continue;
-                    }
+                // Only actual inputs and outputs consume staging budget.
+                // Every output remains occupied until one proof retires.
+                let mut stage_output = |plane: &attachment::Selection| -> Result<(), RenderError> {
+                    heads.stage(&self.resources.images, plane, &self.account, &mut charges)?;
                     let p = &mut heads.contents_mut(&plane.storage)?.planes[plane.plane];
                     p.planned += 1;
                     if p.planned > 3 {
                         return Err(NC_E_OUT_OF_RANGE.into());
+                    }
+                    Ok(())
+                };
+                if let Some(point) = point {
+                    stage_output(selection.blit_plane(point)?)?;
+                } else {
+                    for plane in selection.colors.iter().flatten().chain(&selection.depth) {
+                        stage_output(plane)?;
                     }
                 }
             }

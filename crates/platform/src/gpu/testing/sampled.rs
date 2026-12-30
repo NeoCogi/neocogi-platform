@@ -1359,11 +1359,8 @@ pub(crate) fn storage_cases_on(gpu: &mut IRenderDeviceWrapper, outputs: [&ComArc
     ]
 }
 
-/// Draw eight adjacent columns in a single recording. Each policy is bound
-/// just once. A draw must keep the bytes visible at that draw, even if the
-/// same buffer changes before the driver sees any commands.
-pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
-    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+/// A single required page for lifetime and ordered update regressions.
+pub(crate) fn tint_pipeline(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IGpuPipelineAbi> {
     let source = Bytes::source(
         br#"(module
         (struct Tint (color vec4))
@@ -1389,10 +1386,18 @@ pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &C
     }
     .source()
     .unwrap();
-    let pipeline = gpu
-        .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+    gpu.create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
-        .unwrap();
+        .unwrap()
+}
+
+/// Draw eight adjacent columns in a single recording. Each policy is bound
+/// just once. A draw must keep the bytes visible at that draw, even if the
+/// same buffer changes before the driver sees any commands.
+pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
+    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    let stage = GpuShaderStage::Fragment;
+    let pipeline = tint_pipeline(gpu, resources);
     let initial = Bytes::source([1.0f32, 0., 1., 1.].into_iter().flat_map(f32::to_ne_bytes).collect());
     let mut upload = gpu
         .create_buffer(

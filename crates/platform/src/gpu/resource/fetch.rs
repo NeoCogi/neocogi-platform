@@ -8,7 +8,7 @@ use crate::gpu::{command::VertexBinding, vertex::DIRECT_INSTANCE};
 /// performance optimization. Recorded commands independently own their bytes.
 pub(super) struct Converted<B: NativeResources> {
     /// The registration generation identifies all field, format and divisor choices.
-    pipeline: Binding<IGpuPipelineAbi>,
+    pipeline: Weak<Handle<IGpuPipelineAbi>>,
     /// Physical slot within this pipeline.
     slot: u32,
     /// Constants are independent of any user buffer.
@@ -31,7 +31,7 @@ struct Span {
 impl<B: NativeResources> Converted<B> {
     /// Removed before charging unrelated work on the next collection.
     pub(super) fn live(&self) -> bool {
-        self.pipeline.live()
+        self.pipeline.strong_count() != 0
     }
 }
 
@@ -54,7 +54,7 @@ impl<B: NativeResources> ResourceManager<B> {
         &mut self,
         core: &Rc<B::Core>,
         account: &Rc<Account>,
-        pipeline: &Binding<IGpuPipelineAbi>,
+        pipeline: &Weak<Handle<IGpuPipelineAbi>>,
         input: &crate::gpu::vertex::Input,
         streams: &mut [VertexBinding<B>],
         instances: u32,
@@ -94,7 +94,7 @@ impl<B: NativeResources> ResourceManager<B> {
             let found = self
                 .converted
                 .iter()
-                .position(|e| e.slot == layout.slot && e.pipeline.matches(pipeline) && e.source == source);
+                .position(|e| e.slot == layout.slot && e.pipeline.ptr_eq(pipeline) && e.source == source);
             let buffer = if let Some(j) = found.filter(|&j| self.converted[j].buffer.bytes.len() >= len) {
                 #[cfg(any(test, feature = "test-support"))]
                 crate::gpu::testing::derived::record(|work| work.conversion_hits += 1);
@@ -164,7 +164,7 @@ impl<B: NativeResources> ResourceManager<B> {
                 if let Some(i) = self
                     .converted
                     .iter()
-                    .position(|e| e.slot == entry.slot && e.pipeline.matches(pipeline) && e.source == entry.source)
+                    .position(|e| e.slot == entry.slot && e.pipeline.ptr_eq(pipeline) && e.source == entry.source)
                 {
                     self.converted[i] = entry;
                 } else {

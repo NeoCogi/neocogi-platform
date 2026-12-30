@@ -425,7 +425,7 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
     use crate::gpu::source::PipelineDesc;
 
     let _session = native_session();
-    let (mut device, _, counts) = fixture();
+    let (mut device, probe, counts) = fixture();
     let resources = surface(&mut device);
     let mut vertices = device
         .create_buffer(
@@ -508,12 +508,117 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
-    counts.select.arm(1, move || drop(vertices));
+    let expired = probe.local(device.as_com_mut()).unwrap().page_expired(vertices.as_com_ref());
+    counts.select.arm(1, move || {
+        drop(vertices);
+        assert!(expired());
+    });
     assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1), ComResult::Err(NC_E_DROPPED));
     assert_eq!(counts.select.remaining.get(), 0);
     assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
     device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     assert_eq!(counts.swaps.get(), 0);
+}
+
+/// A provider can drop the only remaining public page during selection.
+/// Already sealed commands remain independently replayable.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn selection_expires_a_bound_uniform_before_the_draw_resumes() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let owner = surface(&mut device);
+    let sealed = block(&mut device, &owner, ROOT);
+    let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let root = RenderViewRoot { local: ROOT, target: ROOT };
+    let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let page = crate::gpu::testing::bind_uniform(&mut device, &mut view, GpuShaderStage::Fragment, 0, &[0; 16]).unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    let expired = probe.local(device.as_com_mut()).unwrap().page_expired(page.as_com_ref());
+    assert!(!expired());
+    counts.select.arm(1, move || {
+        drop(page);
+        assert!(expired());
+    });
+    assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(device.clear_color(view.as_com_mut(), 0), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(Stream {
+        blocks: vec![sealed],
+        last: Hook::default(),
+        calls: Rc::new(Cell::new(0)),
+    });
+    device.render_window(RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
+    assert_eq!(counts.swaps.get(), 1);
+}
+
+/// The last native reservation may drop a buffer whose deletion abandons
+/// the frame. Inspect quota before any new collecting call can hide the leak.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn buffer_publication_observes_abandonment_during_late_deletion() {
+    let _session = native_session();
+    for fail in [false, true] {
+        let (mut device, probe, counts) = fixture();
+        let owner = surface(&mut device);
+        let mesh = indexed_mesh(&mut device).unwrap();
+        let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Upload };
+        let old = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let root = RenderViewRoot { local: ROOT, target: ROOT };
+        let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
+        device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
+        let selected = counts.clone();
+        // Storage selection followed by three physical upload slots.
+        counts.select.arm(4, move || {
+            drop(old);
+            let nested = selected.clone();
+            selected.select.arm(1, move || {
+                nested.fail_select.set(fail);
+                drop(frame);
+            });
+        });
+        let result = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result();
+        assert_eq!(counts.select.remaining.get(), 0);
+        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()), 0);
+        assert_eq!(result.err(), fail.then_some(RENDER_E_BACKEND));
+    }
+}
+
+/// Discarding a draw can release the last native allocation, whose destructor
+/// selects the context again. The operation must observe that final loss.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn frame_discard_propagates_loss_from_the_last_captured_uniform() {
+    let _session = native_session();
+    let (mut device, _, counts) = fixture();
+    let owner = surface(&mut device);
+    let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
+    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Device };
+    let data = Bytes::source(vec![0; 4]);
+    let source = neocogi_com_sdk::ComOption::Some(data.as_com_ref());
+    let survivor = device.create_buffer(desc, source).into_result().unwrap();
+    let old = device.create_buffer(desc, source).into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let root = RenderViewRoot { local: ROOT, target: ROOT };
+    let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
+    device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let page = crate::gpu::testing::bind_uniform(&mut device, &mut view, GpuShaderStage::Fragment, 0, &[0; 16]).unwrap();
+    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    drop((page, old));
+    let selected = counts.clone();
+    counts.select.arm(2, move || {
+        drop(frame);
+        let nested = selected.clone();
+        selected.select.arm(1, move || nested.fail_select.set(true));
+    });
+    let result = device.buffer_info(survivor.as_com_ref()).into_result();
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(result.err(), Some(RENDER_E_BACKEND));
 }
 
 /// Sealed commands affect an interior region so the EGL fixture can verify

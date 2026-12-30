@@ -848,7 +848,7 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
     assert_eq!(account.pending_bytes(), baseline);
     assert_eq!(calls.get(), 0);
 
-    gpu.tables().batches.fail_next_reservation = true;
+    gpu.tables().batches.fail_next_reservation();
     assert_eq!(gpu.create_batch().into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     for stage in 0..2 {
         let mut batch = gpu.create_batch().into_result().unwrap();

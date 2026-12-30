@@ -8,18 +8,18 @@ pub(crate) const MAX_OPS: usize = 256;
 
 #[com_object(persist=false,interfaces(IRenderBatch),ownership=exclusive)]
 /// Sole public owner. Releasing an unsubmitted list cancels it.
-struct Handle {
+struct BatchHandle {
     /// Same graphics device as every captured block.
     identity: DriverIdentity,
     /// Unique registration protects against address reuse.
-    _lifetime: Rc<Registration>,
+    _handle: Rc<Handle<IRenderBatchAbi>>,
 }
-impl IRenderDriverBound for Handle {
+impl IRenderDriverBound for BatchHandle {
     fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
         ComResult::Ok(self.identity.clone())
     }
 }
-impl IRenderBatch for Handle {}
+impl IRenderBatch for BatchHandle {}
 
 /// The capacity charge follows this allocation through planning and native use.
 pub(crate) struct ChargedList<T> {
@@ -188,10 +188,7 @@ impl<B: NativeResources> ResourceManager<B> {
             count: 0,
             _owner: account.resource()?,
         };
-        let lifetime = self.batches.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let handle = ComBox::<IRenderBatchAbi>::try_new(Handle { identity, _lifetime: lifetime })?;
-        self.batches.insert(handle.as_com_ref(), marker, batch)?;
-        Ok(handle)
+        let pending = self.batches.prepare(|_handle| ComBox::try_new(BatchHandle { identity, _handle }))?;
+        Ok(self.batches.commit(pending, batch))
     }
 }

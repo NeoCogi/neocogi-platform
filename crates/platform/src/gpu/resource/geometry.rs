@@ -417,23 +417,20 @@ struct IndexBuffer<B: NativeResources> {
 
 impl<B: NativeResources> ResourceManager<B> {
     /// Complete all fallible registration before issuing an index upload.
-    pub(crate) fn reserve_geometry_handle(&mut self, identity: DriverIdentity, value: &Geometry<B>) -> Result<PendingRegistration<IGpuGeometryAbi>, NcStatus> {
+    pub(crate) fn reserve_geometry_handle(&mut self, identity: DriverIdentity, value: &Geometry<B>) -> Result<Pending<IGpuGeometryAbi>, NcStatus> {
         self.collect_buffers();
-        self.geometries.reserve()?;
-        let lifetime = self.geometries.registration();
-        let marker = Rc::downgrade(&lifetime);
-        let handle: ComBox<IGpuGeometryAbi> = ComBox::try_new(GeometryHandle { identity, _lifetime: lifetime })?;
+        let pending = self.geometries.prepare(|_handle| ComBox::try_new(GeometryHandle { identity, _handle }))?;
         if value.indices.as_ref().is_some_and(|i| i.sets_per_page > 1) {
             self.writers.reserve()?;
         }
-        Ok(PendingRegistration { handle, marker })
+        Ok(pending)
     }
     /// Opening the private writer and publishing the handle are now infallible.
-    pub(crate) fn register_geometry(&mut self, pending: PendingRegistration<IGpuGeometryAbi>, mut value: Geometry<B>) -> ComBox<IGpuGeometryAbi> {
+    pub(crate) fn register_geometry(&mut self, pending: Pending<IGpuGeometryAbi>, mut value: Geometry<B>) -> ComBox<IGpuGeometryAbi> {
         if let Some(index) = value.indices.as_mut().filter(|i| i.sets_per_page > 1) {
             self.writers.open(&mut index.storage, 0, index.stride);
         }
-        pending.install(&mut self.geometries, value)
+        self.geometries.commit(pending, value)
     }
 }
 impl<B: NativeResources> IndexBuffer<B> {

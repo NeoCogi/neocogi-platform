@@ -12,6 +12,8 @@ struct Calls {
     sizes: Cell<usize>,
     reads: Cell<usize>,
     fail: Cell<bool>,
+    /// Release the preceding owner when its successor is already pending.
+    release: Cell<Option<ComBox<IGpuBufferAbi>>>,
 }
 
 #[com_object(persist = false, interfaces(IGpuDataSource))]
@@ -25,6 +27,7 @@ impl IGpuDataSource for Source {
     }
     fn read(&self, mut output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.calls.reads.set(self.calls.reads.get() + 1);
+        drop(self.calls.release.take());
         if self.calls.fail.get() {
             return ComResult::Err(NC_E_OUT_OF_RANGE);
         }
@@ -110,6 +113,39 @@ fn creation_byte_pressure_observes_both_limits_and_never_repeats_a_read() {
         assert_eq!(local(&mut fixture).creation_probe().submissions, 70);
         assert_eq!(local(&mut fixture).creation_probe().waits, 70);
         assert_eq!((account.live_bytes(), account.linear_bytes()), (0, 0));
+    }
+}
+
+/// A pending owner cannot cancel or conceal a release in the same table.
+#[test]
+#[ignore = "requires a native wgpu window"]
+fn pending_creation_cannot_hide_release_from_the_source_read() {
+    let _session = native_session();
+    for (fail_read, reject) in [(false, false), (false, true), (true, false)] {
+        let mut fixture = window();
+        let calls = Rc::new(Calls::default());
+        let source = ComArc::new(Source { calls: calls.clone() });
+        let first = immutable(&mut fixture, &source, 5).unwrap();
+        calls.release.set(Some(first));
+        calls.fail.set(fail_read);
+        local(&mut fixture).creation_probe().fail_before_submit = reject;
+        let next = immutable(&mut fixture, &source, 5);
+        let registered = local(&mut fixture).buffer_registrations();
+        if fail_read {
+            // Read failure skips reselection. Only the old owner is queued.
+            assert_eq!(next.err(), Some(NC_E_OUT_OF_RANGE));
+            assert_eq!(registered, (1, true));
+        } else if reject {
+            assert_eq!(next.err(), Some(RENDER_E_BACKEND));
+            assert_eq!(registered, (0, false));
+        } else {
+            assert_eq!(registered, (1, false));
+            drop(next.unwrap());
+            assert_eq!(local(&mut fixture).buffer_registrations(), (1, true));
+        }
+        assert_eq!(calls.reads.get(), 2);
+        fixture.window.device.maintain().unwrap();
+        assert_eq!(local(&mut fixture).buffer_registrations(), (0, false));
     }
 }
 

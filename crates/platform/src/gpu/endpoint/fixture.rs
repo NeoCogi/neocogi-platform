@@ -376,12 +376,12 @@ impl<B: NativeResources> TestDevice<B> {
     /// failure path after all data and quota checks have succeeded.
     #[cfg(test)]
     pub(crate) fn fail_next_buffer_registration(&mut self) {
-        self.local().unwrap().resources.buffers.fail_next_reservation = true;
+        self.local().unwrap().resources.buffers.fail_next_reservation();
     }
     /// Force rollback after validating all initial index values and range metadata.
     #[cfg(test)]
     pub(crate) fn fail_next_geometry_registration(&mut self) {
-        self.local().unwrap().resources.geometries.fail_next_reservation = true;
+        self.local().unwrap().resources.geometries.fail_next_reservation();
     }
     /// Transfer a real buffer registration into a recycled slot for a recorder test.
     /// The replacement owner may only be dropped after this point.
@@ -463,12 +463,17 @@ impl<B: NativeResources> TestDevice<B> {
     /// Exercise the production image import path with a preallocated native image.
     #[cfg(test)]
     pub(crate) fn import_native(&mut self, image: Rc<B::Image>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
+        let image = self.export_native(image)?;
+        self.import_texture(image.as_com_ref()).map_err(|e| e.status)
+    }
+    /// Register a preallocated image with its normal shared COM owner.
+    #[cfg(test)]
+    pub(crate) fn export_native(&mut self, image: Rc<B::Image>) -> Result<ComArc<ITextureAbi>, NcStatus> {
         let device = self.local()?;
         if !crate::gpu::native::physical::Image::belongs_to(&*image, &device.driver.core) {
             return Err(RENDER_E_OWNER);
         }
-        let image = device.resources.register_texture(device.identity.clone(), image)?;
-        self.import_texture(image.as_com_ref()).map_err(|e| e.status)
+        device.resources.register_texture(device.identity.clone(), image)
     }
     /// Capture the same immutable version used in command validation.
     pub fn page_snapshot(&mut self, handle: ComRef<'_, IGpuBufferPageAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
@@ -490,7 +495,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Exercise the same selected-range admission used by a recorded draw.
     #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn selected_texture_snapshot(&mut self, texture: ComRef<'_, IGpuTextureAbi>, view: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
-        let handle = self.tables().gpu_textures.binding(texture)?;
+        let handle = self.tables().gpu_textures.observe(texture)?;
         self.local()?.resources.select_mips(&handle, view)
     }
 
@@ -962,7 +967,7 @@ fn mip_captures_share_live_views_and_survive_replacement() {
     };
     let source = crate::gpu::source::Bytes::source((0..72).collect());
     let mut texture = device.create_texture(desc, ComOption::Some(source.as_com_ref())).into_result().unwrap();
-    let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
+    let handle = device.tables().gpu_textures.observe(texture.as_com_ref()).unwrap();
     let view = GpuTextureView {
         base_mip: 1,
         mip_count: 2,
@@ -1014,7 +1019,7 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
         ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic)
     };
     let mut texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
-    let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
+    let handle = device.tables().gpu_textures.observe(texture.as_com_ref()).unwrap();
     let a = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
     let first = a.key;
     assert!(matches!(
@@ -1242,7 +1247,7 @@ fn render_target_dimensions_are_distinct_from_texture_limits() {
 fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
     use crate::gpu::{
         testing::{Backend, Core, Image},
-        resource::attachment::Selection,
+        resource::attachment::{Heads, Selection},
     };
     let mut gpu = TestDevice::<Backend>::new(Core::new()).unwrap();
     let mut desc = GpuAttachmentDesc::color(Size { width: 2, height: 1 });
@@ -1372,7 +1377,7 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     let image = Image::ordinary(device.core(), Size { width: 1, height: 1 }, 0);
     let alive = Rc::downgrade(&image);
     let local = device.local().unwrap();
-    local.resources.textures.fail_next_reservation = true;
+    local.resources.textures.fail_next_reservation();
     assert_eq!(local.resources.register_texture(local.identity.clone(), image).err(), Some(NC_E_OUT_OF_MEMORY));
     assert!(alive.upgrade().is_none());
     let r = device.framebuffer().unwrap();
@@ -1383,7 +1388,7 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
         .into_result()
         .unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
-    device.local().unwrap().resources.blocks.fail_next_reservation = true;
+    device.local().unwrap().resources.blocks.fail_next_reservation();
     assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
     assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));

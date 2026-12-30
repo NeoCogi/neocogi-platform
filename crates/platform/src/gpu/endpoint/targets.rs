@@ -1,6 +1,7 @@
 //! Explicit offscreen passes share the device's recording, preparation,
 //! execution and completion queue. A failed pass leaves the old image live.
 use super::*;
+use crate::gpu::resource::attachment::Heads as _;
 use crate::gpu::{blit::Aspects, resource::attachment};
 use neocogi_com_sdk::ComOption;
 pub(super) mod depth;
@@ -121,7 +122,7 @@ type DepthPass<I> = (Option<DepthInit<I>>, Aspects);
 /// Track the validity of both aspects even though they share one image.
 /// A store of one must never make a discarded sibling readable.
 pub(super) fn depth_pass<B: NativeResources>(
-    images: &attachment::Heads<B>,
+    images: &impl attachment::Heads<B>,
     target: &attachment::Target,
     pass: &mut GpuPassInfo,
 ) -> Result<DepthPass<B::Image>, NcStatus> {
@@ -154,7 +155,7 @@ type PassInputs<I> = (ColorPass<I>, DepthPass<I>);
 /// Match load and clear semantics on committed and transaction-local storage.
 /// Private snapshots used for the standalone precheck never span a callback.
 pub(super) fn pass_inputs<B: NativeResources>(
-    heads: &attachment::Heads<B>,
+    heads: &impl attachment::Heads<B>,
     target: &attachment::Target,
     mut pass: GpuPassInfo,
 ) -> Result<PassInputs<B::Image>, NcStatus> {
@@ -305,7 +306,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             Export::collect(&mut self.export, &self.resources);
             // An export can be repeated without submitting more frames.
             // Prune expired public registrations before allocating another.
-            self.resources.textures.collect();
+            self.resources.textures.drain();
             let id = self.resources.attachments.get(attachment)?;
             let contents = self.resources.images.contents_mut(id)?;
             if contents.desc.samples != 1 || contents.desc.texture.format == GpuTextureFormat::Stencil8 {
@@ -327,7 +328,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 TextureRecord::Native { image, usage }
             } else {
                 self.render.require_idle()?;
-                let owner = self.resources.attachments.binding(attachment)?;
+                let owner = self.resources.attachments.observe(attachment)?;
                 self.driver.retire().map_err(|_| RENDER_E_BACKEND)?;
                 TextureRecord::Packed(Export::complete(&mut self.export, &mut self.driver, contents, owner, desc)?)
             };
