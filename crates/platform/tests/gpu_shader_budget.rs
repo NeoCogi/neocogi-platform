@@ -306,6 +306,45 @@ fn warm_recording_and_repeated_block_admission() {
     assert!(cold.largest >= stack && hot.largest < stack);
     assert_eq!(hot.net_bytes, 0);
 
+    // An invalid end rejects the view. Abort that recording, then exercise
+    // the same shape with a complete, releasable block.
+    for abort in [true, false] {
+        let name = if abort {
+            "mismatched query and abort"
+        } else {
+            "16 completed query intervals"
+        };
+        let (_, steady) = warm(name, || {
+            let mut frame = gpu.begin_frame().into_result().unwrap();
+            let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
+            for operation in 0..16 {
+                let index = gpu
+                    .begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassedConservative)
+                    .into_result()
+                    .unwrap();
+                assert_eq!(index, operation);
+                if abort && operation == 15 {
+                    assert_eq!(gpu.end_query(view.as_com_mut(), index + 1).into_result(), Err(RENDER_E_STATE));
+                    assert_eq!(gpu.end_query(view.as_com_mut(), index).into_result(), Err(RENDER_E_STATE));
+                    break;
+                }
+                gpu.end_query(view.as_com_mut(), index).into_result().unwrap();
+            }
+            if abort {
+                gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            } else {
+                gpu.end_view(view.as_com_mut()).into_result().unwrap();
+                let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+                gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+                drop(owner);
+            }
+            drop((view, frame));
+            gpu.maintain().unwrap();
+            assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+        });
+        assert_eq!(steady.net_bytes, 0);
+    }
+
     let clear = |gpu: &mut TestDevice<Backend>, frame: &mut ComBox<IRenderRecordingFrameAbi>| {
         let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
         gpu.clear_color(view.as_com_mut(), 0xff445566).into_result().unwrap();

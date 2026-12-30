@@ -262,3 +262,79 @@ fn window_release_stops_input_and_execution_together() {
     drop((next, platform, host));
     assert!(!probe.is_alive(), "graphics release must still retire the native device");
 }
+
+/// Exercise the runner and a real SDL queue together. The pending quit
+/// consumes no later input and the veto retains the original device.
+#[test]
+#[ignore = "requires an SDL native display and a graphics adapter"]
+fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
+    use neocogi_platform::render::{
+        abi::RenderError,
+        app::{Application, CloseDecision, SingleWindow, Step, Update},
+    };
+    use sdl2::event::Event;
+
+    /// The output records each decision and each call to present.
+    #[derive(Default)]
+    struct Session {
+        decisions: usize,
+        presentations: usize,
+    }
+    impl Application for Session {
+        type Output = (usize, usize);
+        fn on_close_requested(&mut self) -> CloseDecision {
+            self.decisions += 1;
+            if self.decisions == 1 { CloseDecision::Cancel } else { CloseDecision::Accept }
+        }
+        fn shutdown(&mut self) -> Result<Self::Output, RenderError> {
+            Ok((self.decisions, self.presentations))
+        }
+    }
+
+    let _session = native_session();
+    let platform = PlatformObject::new();
+    let mut native = platform.window("cancel close", SIZE).unwrap();
+    let id = native.sdl().window.id();
+    let host = native.sdl().host.clone();
+    // SAFETY: the built-in constructor created this device in the same binary.
+    let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
+    let window = ComBox::<IPlatformWindowAbi>::new(native);
+    let text = Rc::new(RefCell::new(Vec::new()));
+    let sink = ComArc::<IInputSinkAbi>::new(TextSink { text: text.clone() });
+    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    text.borrow_mut().clear();
+    let mut app = SingleWindow::new(window, |_| Ok(Session::default())).unwrap();
+    let empty = ComArc::<IRenderStreamAbi>::new(Empty);
+    let update = |app: &mut Session, window: &mut IPlatformWindowWrapper| -> Result<_, RenderError> {
+        for _ in 0..64 {
+            match window.poll(sink.as_com_ref()).into_result()? {
+                PollStatus::Close => return Ok(Update::RequestClose),
+                PollStatus::Event => continue,
+                PollStatus::Idle => break,
+                _ => panic!("unexpected input status"),
+            }
+        }
+        assert!(probe.is_alive());
+        window
+            .device()
+            .into_result()?
+            .render_window(RenderInfo { block_count: 0, ..info() }, empty.as_com_ref())?;
+        app.presentations += 1;
+        Ok(Update::Continue(()))
+    };
+    let events = sdl2::init().unwrap().event().unwrap();
+    push_sdl_text(id, "A");
+    events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+    events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+    push_sdl_text(id, "B");
+    assert_eq!(app.tick(update).unwrap(), Step::Cancelled);
+    assert_eq!(&*text.borrow(), &["A"]);
+    assert!(host.queues.borrow().contains_key(&id));
+    assert_eq!(app.tick(update).unwrap(), Step::Running(()));
+    assert_eq!(&*text.borrow(), &["A", "B"]);
+    events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+    assert_eq!(app.tick(update).unwrap(), Step::Closed((2, 1)));
+    assert!(!host.queues.borrow().contains_key(&id));
+    assert!(!probe.is_alive() && !probe.native_alive());
+    assert_eq!(app.tick(update).unwrap_err().status, RENDER_E_STATE);
+}

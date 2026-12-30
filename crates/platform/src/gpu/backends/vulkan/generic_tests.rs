@@ -1812,7 +1812,9 @@ fn uncertain_completion_submit_needs_a_later_marker_or_final_shutdown() {
     executor.collect().unwrap();
     assert_eq!(executor.proofs.borrow().len(), 2);
     let held = Rc::downgrade(executor.proofs.borrow().last().unwrap());
+    core.shutdown_probe.set(Some((held.clone(), 32)));
     executor.shutdown();
+    assert!(core.shutdown_probe.take().is_none(), "shutdown must reach the real wait");
     assert!(held.upgrade().is_none());
     executor.shutdown();
     let mut rejected = Default::default();

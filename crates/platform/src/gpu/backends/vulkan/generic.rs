@@ -435,6 +435,10 @@ pub struct Core {
     /// Distinguish execution shutdown from an unrelated resource drop.
     #[cfg(test)]
     pub(super) final_waits: Cell<usize>,
+    /// Inject a bounded number of inconclusive waits on this device alone.
+    /// The weak reference cannot itself keep the submitted work alive.
+    #[cfg(test)]
+    shutdown_probe: Cell<Option<(std::rc::Weak<super::completion::Independent>, usize)>>,
     /// Extension dispatch exists only after feature and property checks.
     feedback: Option<feedback::Dispatch>,
     /// Loader must remain live until instance and device destruction completes.
@@ -487,9 +491,19 @@ impl Core {
     pub(in crate::gpu::backends::vulkan) fn wait_idle(&self) {
         #[cfg(test)]
         self.final_waits.set(self.final_waits.get() + 1);
-        // SAFETY: All dependencies are still live and the sole execution
-        // owner has stopped issuing work for the entire wait.
-        wait_for_teardown(&self.lost, || unsafe { self.device.device_wait_idle() });
+        wait_for_teardown(&self.lost, || {
+            #[cfg(test)]
+            if let Some((proof, remaining)) = self.shutdown_probe.take() {
+                assert!(proof.upgrade().is_some(), "shutdown released work before idle");
+                if remaining > 0 {
+                    self.shutdown_probe.set(Some((proof, remaining - 1)));
+                    return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+                }
+            }
+            // SAFETY: All dependencies are still live and the sole execution
+            // owner has stopped issuing work for the entire wait.
+            unsafe { self.device.device_wait_idle() }
+        });
     }
     /// Takes native ownership after bootstrap has transferred every handle successfully.
     pub(in crate::gpu::backends::vulkan) fn new(
@@ -518,6 +532,8 @@ impl Core {
             lost: Cell::new(false),
             #[cfg(test)]
             final_waits: Cell::new(0),
+            #[cfg(test)]
+            shutdown_probe: Cell::new(None),
             feedback: feedback.load(&instance, &device),
             _entry: entry,
             instance,

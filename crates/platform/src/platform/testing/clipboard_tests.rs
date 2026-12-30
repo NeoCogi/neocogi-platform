@@ -154,4 +154,32 @@ pub async fn run_platform_clipboard_tests() {
             }
         }
     }
+
+    // The browser resolves this request only after the submitting window
+    // and its clipboard have gone away. Start a distinct request from
+    // the new window before either callback runs.
+    let retired = Rc::<Trace>::default();
+    let request = |clipboard: &ComArc<ITextClipboardAbi>, trace: &Rc<Trace>, mode: &str| {
+        let callback = ComArc::<IClipboardCompletionAbi>::new(Completion { trace: trace.clone(), reject: false });
+        let calls = invoke_clipboard(mode, false, &|| {
+            clipboard.read(SharedBorrow::from_arc(&callback)).into_result().unwrap();
+        });
+        assert_eq!(calls, 1);
+    };
+    request(&clipboard, &retired, "success");
+    let probe = owner.probe.clone();
+    drop((clipboard, owner));
+    assert!(!probe.is_alive());
+    let next = window("clipboard next", Size { width: 8, height: 8 }).unwrap();
+    let clipboard = next.window.clipboard().into_result().unwrap();
+    let current = Rc::<Trace>::default();
+    request(&clipboard, &current, "empty");
+    assert_eq!(retired.drops.get(), 0);
+    assert_eq!(current.drops.get(), 0);
+    wasm_bindgen_futures::JsFuture::from(settled()).await.unwrap();
+    assert_eq!(retired.drops.get(), 1);
+    assert_eq!(*retired.receipts.borrow(), [(0, "paste".to_owned())]);
+    assert!(next.probe.is_alive());
+    assert_eq!(current.drops.get(), 1);
+    assert_eq!(*current.receipts.borrow(), [(0, String::new())]);
 }

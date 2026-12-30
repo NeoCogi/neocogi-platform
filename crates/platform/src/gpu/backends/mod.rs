@@ -28,3 +28,50 @@ pub(crate) mod spv;
 #[path = "wgpu/wgsl.rs"]
 pub(crate) mod wgsl;
 pub(crate) mod writer;
+
+/// Each Rust owner must be sufficient by itself. A second live output
+/// or a test holding the core strongly would hide a missing parent link.
+#[cfg(all(test, any(feature = "wgpu", feature = "vulkan")))]
+#[test]
+#[ignore = "requires an SDL display and native GPU"]
+fn each_direct_owner_can_outlive_the_last_window() {
+    use neocogi_platform::render::{abi::Size, prelude::*};
+    use std::rc::Rc;
+    #[cfg(feature = "vulkan")]
+    use vulkan::VulkanRenderer as Renderer;
+    #[cfg(feature = "wgpu")]
+    use self::wgpu::WgpuRenderer as Renderer;
+
+    #[cfg(feature = "vulkan")]
+    let _session = vulkan::surface_tests::NATIVE_SESSION.lock().unwrap();
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    for case in ["cloned upload", "finished frame", "unused target"] {
+        let mut builder = video.window(case, 64, 64);
+        #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+        builder.vulkan();
+        #[cfg(target_os = "macos")]
+        builder.set_window_flags(builder.window_flags() | sdl2::sys::SDL_WindowFlags::SDL_WINDOW_METAL as u32);
+        let window = builder.hidden().build().unwrap();
+        let mut renderer = Renderer::new(&window, 64, 64).unwrap();
+        let core = Rc::downgrade(renderer.core_ref());
+        let size = Size { width: 2, height: 2 };
+        let retained = match case {
+            "cloned upload" => {
+                let original = renderer.create_texture(size, Some(&[19; 16])).unwrap();
+                (Some(original.clone()), None)
+            }
+            "finished frame" => {
+                let output = renderer.create_render_texture(size).unwrap();
+                let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(1, 2, 3, 255)).unwrap();
+                (Some(renderer.texture_frame(info, output).unwrap().finish().unwrap().unwrap()), None)
+            }
+            "unused target" => (None, Some(renderer.create_render_texture(size).unwrap())),
+            _ => unreachable!(),
+        };
+        drop((renderer, window));
+        assert!(core.upgrade().is_some(), "{case}");
+        drop(retained);
+        assert!(core.upgrade().is_none(), "{case}");
+    }
+}

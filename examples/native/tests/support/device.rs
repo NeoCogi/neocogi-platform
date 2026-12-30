@@ -11,6 +11,10 @@ pub trait Observe: 'static {
     }
     /// Log device entry even when the call fails.
     fn enter(&self, _name: &'static str) {}
+    /// Reject a recording or submission call before it reaches the real device.
+    fn before(&mut self, _name: &'static str) -> Result<(), NcStatus> {
+        Ok(())
+    }
     /// Substitute a suspended extent without changing any native allocation.
     fn size(&mut self, actual: Size) -> Result<Size, NcStatus> {
         Ok(actual)
@@ -123,6 +127,9 @@ macro_rules! forward {
     ($($method:ident ( $($arg:ident : $ty:ty),* $(,)? ) -> $ret:ty;)*) => {
         $(fn $method(&mut self, $($arg:$ty),*) -> ComResult<$ret, NcStatus> {
             self.observer.enter(stringify!($method));
+            if let Err(error) = self.observer.before(stringify!($method)) {
+                return ComResult::Err(error);
+            }
             ComResult::from_fn(||self.inner.device().into_result()?.$method($($arg),*).into_result())
         })*
     }
@@ -138,6 +145,9 @@ impl<T: Observe> IRenderDevice for Observed<T> {
     }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.observer.enter("render_window_result");
+        if let Err(error) = self.observer.before("render_window_result") {
+            return ComResult::Err(error);
+        }
         ComResult::from_fn(|| {
             if self.observer.retry() {
                 return Ok(operation_result(Err(RENDER_E_WINDOW_RETRY.into())));
@@ -228,6 +238,9 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
     }
     fn acquire_upload_page(&mut self, buffer: ComMut<'_, IGpuBufferAbi>) -> ComResult<ComBox<IGpuBufferPageAbi>, NcStatus> {
         self.observer.enter("acquire_upload_page");
+        if let Err(error) = self.observer.before("acquire_upload_page") {
+            return ComResult::Err(error);
+        }
         if let Err(error) = self.observer.upload(buffer.as_raw().object as usize) {
             return ComResult::Err(error);
         }
@@ -240,6 +253,9 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         root: RenderViewRoot,
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         self.observer.enter("begin_view");
+        if let Err(error) = self.observer.before("begin_view") {
+            return ComResult::Err(error);
+        }
         self.observer.view(root);
         ComResult::from_fn(|| self.inner.device().into_result()?.begin_view(frame, surface, root).into_result())
     }

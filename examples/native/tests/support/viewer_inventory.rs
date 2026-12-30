@@ -412,27 +412,43 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     .unwrap();
     let calls = Rc::new(RefCell::new(Vec::new()));
 
-    /// Refuse only the second material's actual buffer, leaving all earlier
-    /// transfers and their recording effects intact.
+    /// First refuse the second material upload. Then reject one recording
+    /// boundary per frame and let the next frame reach the real GPU.
     struct FailedUpload {
         /// Valid while the scene owns its parameter buffer.
-        address: usize,
+        address: Option<usize>,
+        /// One armed method, reset as soon as the error is delivered.
+        fail: Rc<std::cell::Cell<Option<&'static str>>>,
         /// Observations consumed after the expected error.
         calls: Rc<RefCell<Vec<&'static str>>>,
     }
     impl observer::Observe for FailedUpload {
+        fn before(&mut self, name: &'static str) -> Result<(), NcStatus> {
+            if self.fail.get() == Some(name) {
+                self.fail.set(None);
+                self.calls.borrow_mut().push(name);
+                return Err(NC_E_OUT_OF_RANGE);
+            }
+            if matches!(name, "abort_frame" | "render_window_result") {
+                self.calls.borrow_mut().push(name);
+            }
+            Ok(())
+        }
         fn upload(&mut self, address: usize) -> Result<(), NcStatus> {
-            if address == self.address {
+            if Some(address) == self.address {
+                self.address = None;
                 self.calls.borrow_mut().push("uniform upload");
                 return Err(NC_E_INVALID_ARG);
             }
             Ok(())
         }
     }
+    let fail = Rc::new(std::cell::Cell::new(None));
     owner = observer::observe(
         owner,
         FailedUpload {
-            address: graphics.materials[1].parameters.buffer.as_com_ref().as_raw().object as usize,
+            fail: fail.clone(),
+            address: Some(graphics.materials[1].parameters.buffer.as_com_ref().as_raw().object as usize),
             calls: calls.clone(),
         },
     );
@@ -440,8 +456,41 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     let (result, uploads) = trace_uniform_uploads(|| target.render(&mut owner, &mut graphics, &Camera::new(center, radius, size), 0., &lighting, 1));
     let failure = result.unwrap_err();
     assert_eq!(failure.status, NC_E_INVALID_ARG);
-    assert_eq!(&*calls.borrow(), &["uniform upload"]);
+    assert_eq!(&*calls.borrow(), &["uniform upload", "abort_frame"]);
     assert_eq!(uploads, SHARED_FRAME[..3], "only lighting, camera and the first material succeeded");
+
+    let camera = Camera::new(center, radius, size);
+    let mut invocation = 1;
+    let mut render = || {
+        invocation += 1;
+        target.render(&mut owner, &mut graphics, &camera, 0., &lighting, invocation)
+    };
+    // The viewer seals the block at end_view. Stream inspection seals the referenced pages.
+    for boundary in [
+        "begin_frame",
+        "begin_view",
+        "acquire_upload_page",
+        "append_buffer",
+        "draw_geometry",
+        "end_view",
+        "take_block",
+        "end_frame",
+        "render_window_result",
+    ] {
+        calls.borrow_mut().clear();
+        fail.set(Some(boundary));
+        let failure = render().expect_err(boundary);
+        assert_eq!(failure.status, NC_E_OUT_OF_RANGE, "{boundary}");
+        assert!(fail.get().is_none(), "{boundary}");
+        if matches!(boundary, "begin_frame" | "render_window_result") {
+            assert_eq!(&*calls.borrow(), &[boundary]);
+        } else {
+            assert_eq!(&*calls.borrow(), &[boundary, "abort_frame"]);
+        }
+        calls.borrow_mut().clear();
+        render().unwrap_or_else(|error| panic!("retry after {boundary}: {error}"));
+        assert_eq!(&*calls.borrow(), &["render_window_result"]);
+    }
 }
 
 /// A selected invalid reference or incomplete pixel read never produces a partial scene.

@@ -25,12 +25,20 @@ impl IRenderStream for Repeat {
 }
 
 fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, kind: GpuQuery) -> ComBox<IRenderViewBlockAbi> {
+    record_queries(device, resources, kind, true)
+}
+
+/// The first pass of the shutdown test needs only a color attachment.
+/// Existing visibility tests require the second draw to fail its depth test.
+fn record_queries(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, kind: GpuQuery, depth: bool) -> ComBox<IRenderViewBlockAbi> {
     let source = Bytes::source(SOURCE.to_vec());
     let mut shader = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
     let fs = shader(GpuShaderStage::Fragment, b"test");
     let mut desc = PipelineDesc::default();
-    desc.state.depth.compare = GpuCompare::Less;
+    if depth {
+        desc.state.depth.compare = GpuCompare::Less;
+    }
     let pipeline = device
         .create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
@@ -46,8 +54,10 @@ fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, kind: GpuQ
     device.push_clip(view.as_com_mut(), FULL).into_result().unwrap();
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     device.pop(view.as_com_mut()).into_result().unwrap();
-    // This clear may be a fullscreen triangle. The second draw always fails.
-    device.clear_depth(view.as_com_mut(), 0.25).into_result().unwrap();
+    if depth {
+        // This clear may be a fullscreen triangle.
+        device.clear_depth(view.as_com_mut(), 0.25).into_result().unwrap();
+    }
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     device.end_query(view.as_com_mut(), visible).into_result().unwrap();
     let clears = device
@@ -333,4 +343,69 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
     }
     device.maintain().unwrap();
     assert_eq!(account.pending_bytes(), 0);
+}
+
+/// A window can close with native queries, a pending capture and a
+/// private upload even while all their public handles remain live.
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires an SDL window and a native wgpu adapter"]
+fn shutdown_with_unobserved_queries_capture_and_private_copy() {
+    let _session = native_session();
+    let mut fixture = window();
+    let device = &mut fixture.window.device;
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let target = device
+        .query_mut::<IRenderTargetsAbi>()
+        .unwrap()
+        .target_info(surface.as_com_ref())
+        .into_result()
+        .unwrap();
+    let capture = if target.window_capture == GpuSupport::Unsupported {
+        ComOption::None
+    } else {
+        ComOption::Some(Rect { x: 0, y: 0, width: 2, height: 2 })
+    };
+    let kind = GpuQuery::AnySamplesPassedConservative;
+    let colors = attachments(device);
+    let image = select(device, &colors, 1);
+    let first = stream(vec![record_queries(device, &image, kind, false)]);
+    let commands = stream(vec![record(device, &surface, kind)]);
+    let local = fixture.probe.local(device.as_com_mut()).unwrap();
+    let account = local.creation_account();
+    local.creation_probe().hold_until_wait = true;
+    let bytes = Bytes::source(vec![1; 5]);
+    let buffer = device
+        .create_buffer(
+            GpuBufferDesc {
+                byte_len: 5,
+                usage: GpuBufferUsage::VERTEX,
+                memory: GpuMemory::Device,
+            },
+            ComOption::Some(bytes.as_com_ref()),
+        )
+        .into_result()
+        .unwrap();
+    // Each pass allocates and schedules its own query pool. Submit both
+    // and the window capture together, then close without a public wait.
+    let mut batch = device.create_batch().into_result().unwrap();
+    let pass = GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]);
+    device
+        .add_pass(batch.as_com_mut(), image.as_com_ref(), pass, first.as_com_ref())
+        .into_result()
+        .unwrap();
+    device
+        .add_window_pass(batch.as_com_mut(), GpuPassInfo::window(SIZE, 2, 1, [0.; 4]), commands.as_com_ref(), capture)
+        .into_result()
+        .unwrap();
+    let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
+    let creation = fixture.probe.local(device.as_com_mut()).unwrap().creation_probe();
+    assert_eq!((creation.submissions, creation.waits), (1, 0));
+    assert!(account.linear_bytes() >= 21 && account.pending_bytes() > 0);
+    let probe = fixture.probe.clone();
+    drop(fixture);
+    assert!(!probe.is_alive() && !probe.native_alive());
+    assert_eq!((account.pending_bytes(), account.linear_bytes(), account.live_bytes()), (0, 0, 0));
+    drop((receipt, batch, surface, commands, image, first, colors, buffer));
 }
