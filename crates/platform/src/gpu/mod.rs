@@ -27,6 +27,7 @@ pub(crate) mod attachment;
 mod blit;
 pub(crate) mod budget;
 pub mod command;
+mod direct;
 mod feedback;
 pub mod native;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "vulkan", feature = "wgpu")))]

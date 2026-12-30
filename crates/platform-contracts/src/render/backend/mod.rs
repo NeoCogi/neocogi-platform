@@ -231,8 +231,8 @@ impl From<&str> for FrameError {
 }
 
 /// One exclusively borrowed native target. Only explicit finish submits or presents.
-/// Dropping an unfinished frame abandons its pending CPU work. Immediate APIs may already
-/// have executed draws; failure is not a GPU rollback guarantee.
+/// Dropping an unfinished frame abandons its CPU work without clearing or drawing.
+/// Once finish starts, an error does not imply rollback of commands already issued.
 pub trait RendererFrame {
     /// Immutable initialized native image returned only after successful offscreen completion.
     type Image: Clone + 'static;

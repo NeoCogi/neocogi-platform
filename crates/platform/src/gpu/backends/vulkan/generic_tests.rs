@@ -1042,9 +1042,11 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         )
     }
     .unwrap();
+    let image = executor.own_image(native.clone(), size, None);
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
+        target: crate::gpu::direct::identity::<crate::gpu::backends::vulkan::Backend>(&core, &image),
         colors: None,
-        image: executor.own_image(native.clone(), size, None),
+        image,
         framebuffer: crate::gpu::backends::vulkan::FramebufferAllocation {
             core: core.clone(),
             raw: framebuffer,

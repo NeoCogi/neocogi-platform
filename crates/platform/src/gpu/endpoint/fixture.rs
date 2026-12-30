@@ -430,8 +430,23 @@ impl<B: NativeResources> TestDevice<B> {
     pub fn framebuffer(&mut self) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()
     }
+    /// Report a scalar without exporting the authenticated replay owner.
+    pub fn block_command_count(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<usize, NcStatus> {
+        Ok(self.block_snapshot(block)?.commands().len())
+    }
+
+    /// Give a recording fixture the identity of one specific unpublished output.
+    #[cfg(any(test, feature = "webgl"))]
+    pub(crate) fn output_surface(&mut self, target: &Rc<crate::gpu::target::SurfaceTarget<B>>, size: Size) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        let device = self.local()?;
+        if target.kind() != RenderSurfaceKind::Image || !Rc::ptr_eq(&target.core, &device.driver.core) {
+            return Err(RENDER_E_OWNER);
+        }
+        device.resources.register_surface(device.identity.clone(), target.clone(), Some(size))
+    }
+
     /// Inspect the exact block the driver would prepare.
-    pub fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
+    pub(crate) fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
         self.local()?.resources.seal_block(&snapshot);
         // Direct native tests prepare this snapshot without passing through

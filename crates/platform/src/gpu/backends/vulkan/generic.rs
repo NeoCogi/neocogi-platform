@@ -1215,7 +1215,7 @@ impl DescriptorPools {
 
 /// Native blocks retain no domain/COM authority and can survive CPU/public owner expiry.
 #[derive(Clone)]
-pub struct PreparedBlock(Rc<PreparedData>);
+pub(crate) struct PreparedBlock(Rc<PreparedData>);
 #[cfg(test)]
 impl PreparedBlock {
     /// Counts real owners of this exact prepared snapshot for submission-lifetime assertions.
@@ -1223,8 +1223,18 @@ impl PreparedBlock {
         Rc::strong_count(&self.0)
     }
 }
+impl PreparedBlock {
+    /// Share this direct invocation's per-occurrence cost through completion.
+    pub(super) fn retain_replay(mut self, charge: Option<crate::gpu::budget::PendingCharge>) -> Result<Self, String> {
+        Rc::get_mut(&mut self.0).ok_or("direct block already shared")?._replay = charge;
+        Ok(self)
+    }
+}
+
 /// Exact native snapshots and original logical capacity receipts share a completion lifetime.
 struct PreparedData {
+    /// Direct replay only. COM batch receipts retain the analogous charge.
+    _replay: Option<crate::gpu::budget::PendingCharge>,
     /// Pass-specific query storage, retained as long as the submitted commands.
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Native core also identifies the device for checked host-side replay.
@@ -1512,6 +1522,7 @@ impl Executor {
             signature,
             commands,
             _pool: pool,
+            _replay: None,
             _capacity: block.retain_capacity(),
         })))
     }

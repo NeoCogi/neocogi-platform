@@ -38,7 +38,6 @@ impl NativeWindow {
     }
     /// Ask for current physical pixels. Zero means suspension, while a
     /// negative extent is never representable by a native surface.
-    #[cfg(feature = "vulkan")]
     pub(crate) fn size(&self) -> Result<crate::render::abi::Size, crate::gpu::attachment::OpenError> {
         let size = self._owner.pixel_size().into_result()?;
         if size.width < 0 || size.height < 0 {

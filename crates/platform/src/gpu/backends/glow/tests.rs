@@ -178,29 +178,53 @@ fn canonical_signed_derivatives_match_window_and_texture_pixels() {
     )
     .unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
-    let resources = gpu.framebuffer().unwrap();
-    for case in derivatives::cases() {
-        let owner = derivatives::block(&mut gpu, &resources, &case.source);
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        for offscreen in [false, true] {
-            let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
-            let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
-            let mut frame = if offscreen {
+
+    // SAFETY: this fresh SDL context owns the test PBO. Even a one-pixel
+    // read must isolate every host pack setting and restore it afterwards.
+    unsafe {
+        let pack = gl.create_buffer().unwrap();
+        let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
+        let saved = names.map(|name| gl.get_parameter_i32(name));
+        let host = [8, 13, 2, 3];
+        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pack));
+        gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, 256, glow::STREAM_READ);
+        for (key, value) in names.into_iter().zip(host) {
+            gl.pixel_store_i32(key, value);
+        }
+        for image in [false, true] {
+            let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(23, 47, 79, 255)).unwrap();
+            let frame = if image {
                 let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
                 renderer.texture_frame(info, output).unwrap()
             } else {
                 renderer.frame(info).unwrap()
             };
-            frame.execute_block(&prepared);
-            let mut pixel = [0; 4];
-            // SAFETY: current target is 8x8 and pixel is writable RGBA storage.
-            unsafe {
-                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut pixel)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
-            }
-            frame.finish().unwrap();
+            assert_eq!(frame.finish_read::<4>(3, 3, 1, 1), [23, 47, 79, 255]);
+            assert_eq!(gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING), Some(pack));
+            assert_eq!(names.map(|name| gl.get_parameter_i32(name)), host);
+        }
+        gl.delete_buffer(pack);
+        for (key, value) in names.into_iter().zip(saved) {
+            gl.pixel_store_i32(key, value);
+        }
+    }
+    for case in derivatives::cases() {
+        for offscreen in [false, true] {
+            let output = offscreen.then(|| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+            let resources = match &output {
+                Some(output) => output.recording(&mut gpu),
+                None => gpu.framebuffer().unwrap(),
+            };
+            let owner = derivatives::block(&mut gpu, &resources, &case.source);
+            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
+            let mut frame = if let Some(output) = output {
+                renderer.texture_frame(info, output).unwrap()
+            } else {
+                renderer.frame(info).unwrap()
+            };
+            frame.draw_block(&snapshot).unwrap();
+            let pixel = frame.finish_read::<4>(4, 4, 1, 1);
             assert!(
                 (i32::from(pixel[0]) - i32::from(case.red)).abs() <= 1,
                 "{} offscreen={offscreen}: {pixel:?}",
@@ -209,27 +233,22 @@ fn canonical_signed_derivatives_match_window_and_texture_pixels() {
         }
     }
     for case in crate::gpu::testing::optimization::cases() {
-        let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         for offscreen in [false, true] {
-            let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
+            let output = offscreen.then(|| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+            let resources = match &output {
+                Some(output) => output.recording(&mut gpu),
+                None => gpu.framebuffer().unwrap(),
+            };
+            let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
+            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
-            let mut frame = if offscreen {
-                let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+            let mut frame = if let Some(output) = output {
                 renderer.texture_frame(info, output).unwrap()
             } else {
                 renderer.frame(info).unwrap()
             };
-            frame.execute_block(&prepared);
-            let mut pixels = [0; 8 * 8 * 4];
-            // SAFETY: The current framebuffer is 8x8 and the writable array holds every RGBA byte.
-            unsafe {
-                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                gl.read_pixels(0, 0, 8, 8, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut pixels)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
-            }
-            frame.finish().unwrap();
+            frame.draw_block(&snapshot).unwrap();
+            let pixels = frame.finish_read::<256>(0, 0, 8, 8);
             if offscreen {
                 crate::gpu::testing::optimization::assert_pixels(&case, &pixels);
             } else {
@@ -276,15 +295,15 @@ fn ui_draws_clears_and_uploads_survive_application_gl_state() {
     let root = crate::gpu::abi::Rect { x: 1, y: 1, width: 6, height: 6 };
     let block = sampled::block(&mut gpu, &resources, root, crate::gpu::abi::Size { width: 1, height: 1 }, &[255, 0, 0, 255]);
     foreign.bind();
-    let prepared = renderer.prepare_block(&gpu.block_snapshot(block.as_com_ref()).unwrap(), false).unwrap();
+    let snapshot = gpu.block_snapshot(block.as_com_ref()).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(17, 19, 23, 255)).unwrap();
     for _ in 0..2 {
         foreign.bind();
         let mut frame = renderer.frame(info).unwrap();
-        assert_eq!(pixel(&gl, 0, 0), [17, 19, 23, 255]);
         foreign.bind();
-        frame.execute_block(&prepared);
+        frame.draw_block(&snapshot).unwrap();
         frame.finish().unwrap();
+        renderer.make_current().unwrap();
         assert_eq!(pixel(&gl, 4, 4), [255, 0, 0, 255]);
         assert_eq!(pixel(&gl, 0, 0), [17, 19, 23, 255]);
     }
@@ -298,8 +317,11 @@ fn ui_draws_clears_and_uploads_survive_application_gl_state() {
     }
     renderer.create_texture(size, Some(&[255; 4])).unwrap();
     // Abandoning an unexecuted target never manufactures a draw or completion submission.
-    drop(renderer.frame(info).unwrap());
-    assert_eq!(pixel(&gl, 4, 4), [17, 19, 23, 255]);
+    let mut abandoned = renderer.frame(info).unwrap();
+    abandoned.draw_block(&snapshot).unwrap();
+    drop(abandoned);
+    renderer.make_current().unwrap();
+    assert_eq!(pixel(&gl, 4, 4), [255, 0, 0, 255]);
 }
 
 /// Actual native execution retains logical allocation charges after every public owner disappears.
@@ -389,7 +411,7 @@ fn native_completion_owns_resource_and_command_charges() {
         device.end_frame(recording.as_com_mut()).into_result().unwrap();
         let block = device.block_snapshot(owner.as_com_ref()).unwrap();
         let logical = device.recording_usage().unwrap().0;
-        let prepared = renderer.prepare_block(&block, false).unwrap();
+        let prepared = renderer.lower_fixture(&block, false).unwrap();
         drop((view, recording, owner, block, pipeline, vs, fs));
         let pending = device.recording_usage().unwrap().0;
         // A submitted draw needs both the logical capacity and native rows.
@@ -410,8 +432,8 @@ fn native_completion_owns_resource_and_command_charges() {
                 // SAFETY: This live current context owns the preparatory uploads.
                 unsafe { gl.finish() };
                 renderer.generic.collect().unwrap();
-                let mut frame = renderer.frame(info).unwrap();
-                frame.execute_block(&prepared);
+                let mut frame = renderer.begin_window(info).unwrap();
+                frame.apply_native(&prepared);
                 drop(prepared);
                 assert_retained();
                 if matches!(path, CompletionPath::Finish) {
@@ -518,10 +540,10 @@ fn dynamic_shader_indices_cannot_escape_uniform_or_private_storage() {
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let owner = gpu.take_block(recording.as_com_mut()).into_result().unwrap();
     gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
-    let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let mut frame = renderer.frame(info).unwrap();
-    frame.execute_block(&prepared);
+    frame.draw_block(&snapshot).unwrap();
     frame.finish().unwrap();
     // A native window may have an opaque RGB default framebuffer with no alpha channel.
     assert_eq!(&pixel(&gl, 4, 4)[..3], &[64; 3]);
@@ -585,10 +607,10 @@ fn fragment_identifiers_containing_builtin_names_compile_and_render() {
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let owner = gpu.take_block(recording.as_com_mut()).into_result().unwrap();
     gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
-    let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let mut frame = renderer.frame(info).unwrap();
-    frame.execute_block(&prepared);
+    frame.draw_block(&snapshot).unwrap();
     frame.finish().unwrap();
     assert_eq!(&pixel(&gl, 4, 4)[..3], &[64, 128, 191]);
 }
@@ -674,12 +696,12 @@ fn independent_views_keep_distinct_native_resources() {
         owners.push((resources, owner));
     }
     for (snapshot, expected) in snapshots.iter().zip([[255, 0, 0, 255], [0, 0, 255, 255]]) {
-        let prepared = renderer.prepare_block(snapshot, false).unwrap();
         let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
         let mut frame = renderer.frame(info).unwrap();
-        frame.execute_block(&prepared);
-        assert_eq!(pixel(&gl, 4, 4), expected);
+        frame.draw_block(snapshot).unwrap();
         frame.finish().unwrap();
+        renderer.make_current().unwrap();
+        assert_eq!(pixel(&gl, 4, 4), expected);
     }
 }
 
@@ -795,7 +817,7 @@ pub(crate) fn read_mip(gl: &glow::Context, image: &Image, mip: u32, width: i32, 
     pixels
 }
 
-/// Explicit finish observes retirement exactly once and abandonment still services issued clears.
+/// Explicit finish observes retirement exactly once. Unissued frames need no sync.
 #[test]
 #[ignore = "requires native GL ES3; run with SDL_VIDEODRIVER=offscreen"]
 fn explicit_finish_reports_retirement_and_preserves_primary_errors() {
@@ -837,7 +859,7 @@ fn explicit_finish_reports_retirement_and_preserves_primary_errors() {
     assert_eq!(read_image(&gl, &previous, 2, 2), [7, 31, 63, 255].repeat(4));
 
     let output = renderer.create_render_texture(size).unwrap();
-    let mut frame = renderer.texture_frame(next_info, output).unwrap();
+    let mut frame = renderer.begin_output(next_info, output).unwrap();
     frame.error = Some(FrameError::new("earlier draw error"));
     let first_wait = WaitOverride::first(glow::WAIT_FAILED);
     assert_eq!(frame.finish().err().unwrap().to_string(), "earlier draw error");
@@ -864,10 +886,8 @@ fn explicit_finish_reports_retirement_and_preserves_primary_errors() {
     let frame = renderer.texture_frame(next_info, output).unwrap();
     let first_wait = WaitOverride::first(glow::WAIT_FAILED);
     drop(frame);
-    assert_eq!(first_wait.calls(), 1, "abandonment must still observe its issued clear");
+    assert_eq!(first_wait.calls(), 0, "abandonment must not issue a clear or observe a sync");
     drop(first_wait);
-    // SAFETY: Failed observation leaves the real work and attachment alive.
-    assert!(unsafe { gl.is_framebuffer(fbo) });
     quiesce(&mut renderer);
     // SAFETY: Maintenance has reclaimed the framebuffer, and the name can be queried safely.
     assert!(!unsafe { gl.is_framebuffer(fbo) });
@@ -906,8 +926,8 @@ fn absent_initial_images_are_native_zero_without_a_cpu_zero_payload() {
     )
     .unwrap();
     let mut device = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
-    let owner = device.framebuffer().unwrap();
-    let resources = owner.clone();
+    let output = renderer.create_render_texture(Size { width: 4, height: 4 }).unwrap();
+    let resources = output.recording(&mut device);
     let block = sampled::block_initial(
         &mut device,
         &resources,
@@ -916,12 +936,11 @@ fn absent_initial_images_are_native_zero_without_a_cpu_zero_payload() {
         None,
     );
     let snapshot = device.block_snapshot(block.as_com_ref()).unwrap();
-    let prepared = renderer.prepare_block(&snapshot, true).unwrap();
-    let output = renderer.create_render_texture(Size { width: 4, height: 4 }).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(4, 4), Color { r: 99, g: 77, b: 55, a: 255 }).unwrap();
     let mut frame = renderer.texture_frame(info, output).unwrap();
-    frame.execute_block(&prepared);
+    frame.draw_block(&snapshot).unwrap();
     let image = frame.finish().unwrap().unwrap();
+    renderer.make_current().unwrap();
     assert_eq!(read_image(&gl, &image, 4, 4), [0; 64]);
     let image = renderer.create_texture(Size { width: 2, height: 2 }, None).unwrap();
     // SAFETY: This temporary FBO retains an installed native image and is deleted before its owner.
@@ -966,8 +985,8 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     let size = crate::gpu::abi::Size { width: 1, height: 1 };
     let block_a = sampled::block(&mut gpu_a, &resources_a, root, size, &[255, 0, 0, 255]);
     let snapshot_a = gpu_a.block_snapshot(block_a.as_com_ref()).unwrap();
-    let prepared_a = renderer_a.prepare_block(&snapshot_a, false).unwrap();
-    drop((renderer_a, snapshot_a, block_a, resources_a, domain_a, gpu_a));
+    let prepared_a = renderer_a.lower_fixture(&snapshot_a, false).unwrap();
+    drop((renderer_a, block_a, resources_a, domain_a, gpu_a));
     assert!(weak_a.upgrade().is_some(), "prepared allocations retain actual context lifetime");
 
     let window_b = video.window("live core B", 4, 4).opengl().hidden().build().unwrap();
@@ -983,18 +1002,22 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     let resources_b = domain_b.clone();
     let block_b = sampled::block(&mut gpu_b, &resources_b, root, size, &[0, 255, 0, 255]);
     let snapshot_b = gpu_b.block_snapshot(block_b.as_com_ref()).unwrap();
-    let prepared_b = renderer_b.prepare_block(&snapshot_b, false).unwrap();
     let rejected_info = FrameInfo::try_new(Dimensioni::new(4, 4), color(0, 0, 0, 255)).unwrap();
     let mut rejected = renderer_b.frame(rejected_info).unwrap();
-    rejected.execute_block(&prepared_a);
-    assert!(rejected.finish().is_err(), "prepared native handles from A cannot execute on B");
+    let error = rejected.draw_block(&snapshot_a).unwrap_err();
+    assert_eq!(error.status(), crate::gpu::abi::RENDER_E_OWNER);
+    assert_eq!(rejected.draw_block(&snapshot_b), Err(error.clone()));
+    assert_eq!(rejected.finish().err(), Some(error));
+    drop(snapshot_a);
+    assert!(weak_a.upgrade().is_some(), "native handles retain their actual context");
     renderer_b.make_current().unwrap();
     drop(prepared_a);
     assert!(weak_a.upgrade().is_none(), "metadata cannot retain A's physical context");
     let info = FrameInfo::try_new(Dimensioni::new(4, 4), Color { r: 99, g: 77, b: 55, a: 255 }).unwrap();
     let mut frame = renderer_b.frame(info).unwrap();
-    frame.execute_block(&prepared_b);
+    frame.draw_block(&snapshot_b).unwrap();
     frame.finish().unwrap();
+    renderer_b.make_current().unwrap();
     let mut pixels = [19; 64];
     // SAFETY: B's supported frame entry reselected B and this output covers its live drawable.
     unsafe {
@@ -1026,17 +1049,23 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let draw = snapshot.draw_at(0).unwrap();
         let source = Rc::downgrade(&draw.pipeline);
-        let window = renderer.prepare_block(&snapshot, false).unwrap();
-        let texture = renderer.prepare_block(&snapshot, true).unwrap();
-        let repeated = renderer.prepare_block(&snapshot, false).unwrap();
+        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+        let image = output.recording(&mut gpu);
+        let image_owner = derivatives::block(&mut gpu, &image, shader);
+        let offscreen = gpu.block_snapshot(image_owner.as_com_ref()).unwrap();
+        let image_source = Rc::downgrade(&offscreen.draw_at(0).unwrap().pipeline);
+        let window = renderer.lower_fixture(&snapshot, false).unwrap();
+        let texture = renderer.lower_fixture(&offscreen, true).unwrap();
+        let repeated = renderer.lower_fixture(&snapshot, false).unwrap();
         let native = |block: &PreparedBlock| block.first_pipeline();
         assert!(Rc::ptr_eq(&native(&window), &native(&repeated)), "warm preparation must reuse the same program");
         assert!(
             !Rc::ptr_eq(&native(&window), &native(&texture)),
             "target adaptation needs separate native programs"
         );
-        drop((snapshot, owner));
+        drop((snapshot, owner, offscreen, image_owner, image, output));
         gpu.tables();
+        assert!(image_source.upgrade().is_none());
         assert!(source.upgrade().is_none(), "native programs must not retain their source version");
         assert!(gpu.live_bytes().unwrap() > 0);
         drop((window, texture, repeated));
@@ -1049,25 +1078,30 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     unsafe {
         renderer.gl.enable(glow::PRIMITIVE_RESTART_FIXED_INDEX);
     }
-    for (owner, check_pixels) in sampled::storage_cases(&mut gpu, &resources) {
-        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
-        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+    let outputs = [(); 2].map(|_| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+    let surfaces = outputs.each_ref().map(|output| output.recording(&mut gpu));
+    let cases = sampled::storage_cases_on(&mut gpu, surfaces.each_ref());
+    for ((owner, check_pixels), output) in cases.into_iter().zip(outputs) {
+        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let mut frame = renderer
             .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
             .unwrap();
-        frame.execute_block(&prepared);
+        frame.draw_block(&snapshot).unwrap();
         let image = frame.finish().unwrap().unwrap();
+        renderer.make_current().unwrap();
         check_pixels(&read_image(&renderer.gl, &image, 8, 8));
     }
     {
-        let owner = sampled::primitive_block(&mut gpu, &resources, false);
-        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
         let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+        let resources = output.recording(&mut gpu);
+        let owner = sampled::primitive_block(&mut gpu, &resources, false);
+        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let mut frame = renderer
             .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
             .unwrap();
-        frame.execute_block(&prepared);
+        frame.draw_block(&snapshot).unwrap();
         let image = frame.finish().unwrap().unwrap();
+        renderer.make_current().unwrap();
         sampled::assert_primitive_pixels(&read_image(&renderer.gl, &image, 8, 8), false);
     }
 }
@@ -1093,55 +1127,45 @@ fn exact_texel_reads_keep_coordinate_bounds_on_both_targets() {
     )
     .unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
-    let resources = gpu.framebuffer().unwrap();
-    if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        for offscreen in [false, true] {
-            let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
+
+    for offscreen in [false, true] {
+        let output = offscreen.then(|| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+        let resources = match &output {
+            Some(output) => output.recording(&mut gpu),
+            None => gpu.framebuffer().unwrap(),
+        };
+        if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
+            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+
             let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
-            let mut frame = if offscreen {
-                let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+            let mut frame = if let Some(output) = output {
                 renderer.texture_frame(info, output).unwrap()
             } else {
                 renderer.frame(info).unwrap()
             };
-            frame.execute_block(&prepared);
-            let mut pixels = [0; 8 * 8 * 4];
-            // SAFETY: both targets are current, 8x8 and the initialized
-            // tightly packed output holds one RGBA8 word per pixel.
-            unsafe {
-                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                gl.read_pixels(0, 0, 8, 8, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut pixels)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
-            }
-            frame.finish().unwrap();
+            frame.draw_block(&snapshot).unwrap();
+            let pixels = frame.finish_read::<256>(0, 0, 8, 8);
             sampled::assert_point_pixels(&pixels, !offscreen);
         }
     }
     for mut case in sampled::load_cases(&mut gpu) {
         for draw in 0..case.draws() {
-            let owner = sampled::load_block(&mut gpu, &resources, &mut case, draw).unwrap();
-            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             for offscreen in [false, true] {
-                let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
+                let output = offscreen.then(|| renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap());
+                let resources = match &output {
+                    Some(output) => output.recording(&mut gpu),
+                    None => gpu.framebuffer().unwrap(),
+                };
+                let owner = sampled::load_block(&mut gpu, &resources, &mut case, draw).unwrap();
+                let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
                 let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
-                let mut frame = if offscreen {
-                    let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
+                let mut frame = if let Some(output) = output {
                     renderer.texture_frame(info, output).unwrap()
                 } else {
                     renderer.frame(info).unwrap()
                 };
-                frame.execute_block(&prepared);
-                let mut actual = [0; 4];
-                // SAFETY: The owning context/target is current and actual is initialized RGBA storage.
-                unsafe {
-                    let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                    gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, PixelPackData::Slice(Some(&mut actual)));
-                    assert_eq!(gl.get_error(), glow::NO_ERROR);
-                }
-                frame.finish().unwrap();
+                frame.draw_block(&snapshot).unwrap();
+                let actual = frame.finish_read::<4>(4, 4, 1, 1);
                 // The SDL default framebuffer is opaque; only the RGBA texture target stores alpha.
                 case.assert_pixel(&actual, !offscreen);
             }
@@ -1183,19 +1207,19 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
         // are legal inputs and must return false before any name reuse.
         unsafe { is_array(array.0.get()) != 0 }
     };
-    let name = |frame: &GlFrame<'_>| frame.backend.as_ref().unwrap().generic.frame_array().unwrap();
+    let name = |frame: &NativeFrame<'_>| frame.backend.as_ref().unwrap().generic.frame_array().unwrap();
     renderer.fail_begin = true;
-    assert!(renderer.frame(info).is_err());
+    assert!(renderer.begin_window(info).is_err());
     assert!(renderer.generic.frame_array().is_none());
     let mut prepare = |renderer: &mut GLRenderer| {
         let owner = crate::gpu::testing::sampled::zero_storage_block(&mut gpu, &resources);
         let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        renderer.prepare_block(&block, false).unwrap()
+        renderer.lower_fixture(&block, false).unwrap()
     };
     let mut broken = prepare(&mut renderer);
     broken.remove_last_vertices();
-    let mut frame = renderer.frame(info).unwrap();
-    frame.execute_block(&broken);
+    let mut frame = renderer.begin_window(info).unwrap();
+    frame.apply_native(&broken);
     let failed = name(&frame);
     assert!(live(failed));
     // SAFETY: The executor has returned from a failed command on this context.
@@ -1220,10 +1244,10 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
             .find(|case| case.name == "subscript_white")
             .unwrap();
         let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
-        renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap()
+        renderer.lower_fixture(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap()
     };
-    let mut first = renderer.frame(info).unwrap();
-    first.execute_block(&prepared);
+    let mut first = renderer.begin_window(info).unwrap();
+    first.apply_native(&prepared);
     let a = name(&first);
     first.finish().unwrap();
     assert!(!live(a));
@@ -1231,15 +1255,15 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
     // SAFETY: the fixture still owns this current context.
     unsafe { gl.finish() };
     renderer.maintain().unwrap();
-    let mut second = renderer.frame(info).unwrap();
-    second.execute_block(&prepared);
-    second.execute_block(&prepared);
+    let mut second = renderer.begin_window(info).unwrap();
+    second.apply_native(&prepared);
+    second.apply_native(&prepared);
     let b = name(&second);
     assert!(live(b));
     assert_eq!(pixel(&gl, 4, 4), [255, 0, 0, 255]);
     assert_eq!(pixel(&gl, 6, 4), [0, 0, 255, 255]);
     // Narrow to zero attributes without replacing the frame array.
-    second.execute_block(&procedural);
+    second.apply_native(&procedural);
     assert_eq!(name(&second), b);
     assert_eq!(pixel(&gl, 6, 4), [255; 4]);
     drop((prepared, procedural));
@@ -1251,7 +1275,7 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
     drop(timeout);
     assert!(gpu.live_bytes().unwrap() > 0);
     let timeout = WaitOverride::first(glow::TIMEOUT_EXPIRED);
-    let next = renderer.frame(info).unwrap();
+    let next = renderer.begin_window(info).unwrap();
     assert_eq!(timeout.calls(), 1);
     drop(timeout);
     // SAFETY: Only query names on their own current context.
@@ -1263,17 +1287,17 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
     assert_eq!(gpu.live_bytes().unwrap(), 0);
     // SAFETY: GL permits querying previously deleted names on this context.
     assert!(buffers.iter().all(|&buffer| !unsafe { gl.is_buffer(buffer) }));
-    let abandoned = renderer.frame(info).unwrap();
+    let abandoned = renderer.begin_window(info).unwrap();
     let stale = name(&abandoned);
     // SAFETY: Instantiate a clear-only name for glIsVertexArray.
     unsafe { gl.bind_vertex_array(Some(stale)) };
     std::mem::forget(abandoned);
-    let next = renderer.frame(info).unwrap();
+    let next = renderer.begin_window(info).unwrap();
     assert!(!live(stale));
     drop(next);
     let started = std::time::Instant::now();
     for _ in 0..256 {
-        let frame = renderer.frame(info).unwrap();
+        let frame = renderer.begin_window(info).unwrap();
         assert!(frame.backend.as_ref().unwrap().generic.frame_array().is_some());
         frame.finish().unwrap();
     }

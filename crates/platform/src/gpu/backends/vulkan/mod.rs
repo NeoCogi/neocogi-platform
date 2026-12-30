@@ -52,7 +52,9 @@ mod dispatch;
 mod generic;
 mod offscreen;
 mod pass;
-pub use generic::{Backend, Core, Texture as Image, PreparedBlock};
+pub use generic::{Backend, Core, Texture as Image};
+pub(crate) use generic::PreparedBlock;
+use crate::gpu::direct::{self, Replay};
 #[cfg(test)]
 use crate::gpu::sampled_fixture as sampled;
 #[cfg(test)]
@@ -342,7 +344,7 @@ impl VulkanRenderer {
     }
 
     /// Retains only physical device lifetime; queued work and input remain with their existing owners.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn core(&self) -> Rc<Core> {
         self.context.core.clone()
     }
@@ -452,8 +454,8 @@ impl VulkanRenderer {
 
     /// Selects the authoritative WSI extent and completes any required generation
     /// change before preparing pipelines against its pass and attachment formats.
-    /// Rust callers that prepare window blocks call this first with the frame size.
-    pub fn prepare_window(&mut self, size: Size) -> std::result::Result<(), RenderError> {
+    /// Called by the frame constructor before any logical draws.
+    pub(crate) fn prepare_window(&mut self, size: Size) -> std::result::Result<(), RenderError> {
         self.ensure_usable().map_err(FrameError::new)?;
         self.context.presentation.ensure_ready().map_err(FrameError::new)?;
         let (caps, extent) = self.context.surface.select().map_err(FrameError::new)?;
@@ -475,6 +477,7 @@ impl VulkanRenderer {
         self.begin(dimensions.width, dimensions.height, info.clear()).map_err(FrameError::new)?;
         self.clear_depth = info.clear_depth();
         Ok(VulkanFrame {
+            replay: Replay::default(),
             backend: Some(self),
             target: Some(FrameTarget::Window { reobserve_extent }),
         })
@@ -556,7 +559,12 @@ impl VulkanRenderer {
             pass: Some(pass.into_inner()),
         };
         Ok(Output {
-            state: Rc::new(OutputState { image, colors: Some(set), framebuffer }),
+            state: Rc::new(OutputState {
+                target: direct::identity::<Backend>(&self.context.core, &image),
+                image,
+                colors: Some(set),
+                framebuffer,
+            }),
         })
     }
 
@@ -573,12 +581,12 @@ impl VulkanRenderer {
                     .generic
                     .prepare_inputs(block, output.state.color_pass()?, generic::Signature::colors(colors), outputs);
             }
-            return self.prepare_block(block, true);
+            return self.lower_native(block, true);
         }
         self.generic.prepare_inputs(block, self.context.render_pass, self.context.signature(), outputs)
     }
     /// Compiles immutable resources before acquiring or clearing a presentation target.
-    pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock> {
+    fn lower_native(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock> {
         self.ensure_usable()?;
         if offscreen {
             if self.offscreen.is_none() {
@@ -855,7 +863,13 @@ impl Drop for VulkanRenderer {
 
 #[must_use = "call finish to submit the Vulkan frame and observe errors"]
 /// Vulkan frame owns pending work. Only finish acquires, submits and presents a window image.
+///
+/// ```compile_fail,E0603
+/// use neocogi_platform::gpu::backends::vulkan::PreparedBlock;
+/// ```
 pub struct VulkanFrame<'a> {
+    /// Direct snapshots awaiting explicit finish.
+    replay: Replay<Backend>,
     /// Keeps abandonment cleanup armed until explicit finish and retirement both return.
     backend: Option<&'a mut VulkanRenderer>,
     /// Explicit target is consumed exactly once; texture frames own no native acquisition.
@@ -863,8 +877,28 @@ pub struct VulkanFrame<'a> {
 }
 
 impl VulkanFrame<'_> {
-    /// Preserves the painter position of a block prepared before target acquisition.
-    pub fn execute_block(&mut self, block: &PreparedBlock) {
+    /// Append a sealed logical snapshot without touching native objects.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> std::result::Result<(), FrameError> {
+        let backend = self.backend.as_deref().expect("active frame");
+        let target = match self.target.as_ref().expect("active frame") {
+            FrameTarget::Window { .. } => None,
+            FrameTarget::Texture(output) => Some(&output.target),
+        };
+        self.replay.push(
+            &backend.context.core,
+            Size {
+                width: backend.width as i32,
+                height: backend.height as i32,
+            },
+            target,
+            block,
+        )
+    }
+
+    /// Feed an already compiled block only to signature and lifetime probes.
+    #[cfg(test)]
+    pub(crate) fn execute_block(&mut self, block: &PreparedBlock) {
         self.backend
             .as_mut()
             .expect("an active Vulkan frame owns its backend")
@@ -885,7 +919,30 @@ impl VulkanFrame<'_> {
     pub(crate) fn finish_frame(mut self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
         let target = self.target.take().expect("an active Vulkan frame owns its explicit target");
         let backend = self.backend.as_deref_mut().expect("an active Vulkan frame owns its backend");
-        let result = backend.finish(target);
+        let result = (|| {
+            self.replay.check()?;
+            if !self.replay.is_empty() {
+                let output = match &target {
+                    FrameTarget::Texture(state) => Some(Output { state: state.clone() }),
+                    FrameTarget::Window { .. } => {
+                        if backend.drawable_size()?
+                            != (Size {
+                                width: backend.width as i32,
+                                height: backend.height as i32,
+                            })
+                        {
+                            return Err(FrameError::window_retry("Vulkan drawable changed before acquisition"));
+                        }
+                        None
+                    }
+                };
+                debug_assert!(backend.commands.is_empty());
+                backend.commands = self
+                    .replay
+                    .lower(|block, charge| Ok(backend.prepare_pass_block(block, output.as_ref(), &[])?.retain_replay(charge)?))?;
+            }
+            backend.finish(target)
+        })();
         backend.commands.clear();
         let retirement = backend.generic.collect().map_err(FrameError::new);
         self.backend = None;
@@ -914,12 +971,7 @@ impl RendererBackend for VulkanRenderer {
     type Frame<'a> = VulkanFrame<'a>;
 
     fn frame(&mut self, info: FrameInfo) -> std::result::Result<Self::Frame<'_>, FrameError> {
-        let dimensions = info.dimensions();
-        self.prepare_window(Size {
-            width: dimensions.width,
-            height: dimensions.height,
-        })
-        .map_err(FrameError::from)?;
+        self.prepare_window(direct::size(info)).map_err(FrameError::from)?;
         self.window_frame(info, true)
     }
 
@@ -956,7 +1008,12 @@ impl RendererBackend for VulkanRenderer {
         };
         let image = self.generic.own_image(native, size, None);
         Ok(Output {
-            state: Rc::new(OutputState { image, colors: None, framebuffer }),
+            state: Rc::new(OutputState {
+                target: direct::identity::<Backend>(&self.context.core, &image),
+                image,
+                colors: None,
+                framebuffer,
+            }),
         })
     }
     /// Consumes one compatible unpublished destination; completed pixels cannot be retargeted.
@@ -971,6 +1028,7 @@ impl RendererBackend for VulkanRenderer {
         }
         self.begin(size.width, size.height, info.clear()).map_err(FrameError::new)?;
         Ok(VulkanFrame {
+            replay: Replay::default(),
             backend: Some(self),
             target: Some(FrameTarget::Texture(output.state)),
         })
@@ -1004,6 +1062,13 @@ pub struct Output {
     state: Rc<OutputState>,
 }
 impl Output {
+    /// Register this unpublished output for its own fixture recording.
+    #[cfg(any(test, all(feature = "webgl", feature = "test-support")))]
+    pub(crate) fn recording(&self, gpu: &mut crate::gpu::testing::TestDevice<Backend>) -> neocogi_com_sdk::ComArc<crate::gpu::abi::IRenderSurfaceAbi> {
+        let size = <Backend as crate::gpu::native::NativeResources>::image_size(&self.state.image);
+        gpu.output_surface(&self.state.target, size).unwrap()
+    }
+
     /// Snapshot all private images in fragment location order.
     pub(crate) fn images(&self) -> crate::gpu::blit::PassImages<Image> {
         crate::gpu::blit::AttachmentSet::snapshots(self.state.colors.as_ref(), &self.state.image)
@@ -1011,6 +1076,8 @@ impl Output {
 }
 /// Private completed/uncertain work shares the actual framebuffer/image aggregate.
 struct OutputState {
+    /// The logical destination distinguishes sibling outputs of equal dimensions.
+    target: Rc<crate::gpu::target::SurfaceTarget<Backend>>,
     /// Field order destroys the framebuffer and pass before any attachment.
     framebuffer: FramebufferAllocation,
     /// Exact native pixels, retained independently of any public image or driver facade.

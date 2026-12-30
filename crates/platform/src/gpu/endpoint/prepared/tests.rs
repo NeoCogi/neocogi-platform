@@ -75,6 +75,60 @@ fn info(block_count: u32) -> RenderInfo {
 }
 const ROOT: Rect = Rect { x: 0, y: 0, width: 10, height: 10 };
 
+/// Ordered owners survive public release. Dropping an unissued frame or
+/// rejecting a later occurrence returns its entire outstanding reservation.
+#[test]
+fn direct_replay_preserves_three_owners_and_exact_image_identity() {
+    use crate::gpu::direct::Replay;
+    let mut device = fixture();
+    let core = device.core();
+    let size = info(0).size;
+    let make = |device: &mut Fixture| device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    let a = make(&mut device);
+    let b = make(&mut device);
+    let mut replay = Replay::default();
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let owner = block(&mut device, &a, ROOT);
+        let snapshot = device.block_snapshot(owner.as_com_ref()).unwrap();
+        replay.push(&core, size, Some(snapshot.target()), &snapshot).unwrap();
+        held.push(Rc::downgrade(&snapshot));
+    }
+    let snapshot = held[1].upgrade().unwrap();
+    replay.push(&core, size, Some(snapshot.target()), &snapshot).unwrap();
+    let lowered = replay.lower(|block, _| Ok(std::ptr::from_ref(block))).unwrap();
+    let expected = [0, 1, 2, 1].map(|i| held[i].as_ptr());
+    assert_eq!(lowered, expected);
+    drop(snapshot);
+    let _ = device.recording_usage().unwrap();
+    assert!(held.iter().all(|owner| owner.strong_count() > 0));
+    let owner = block(&mut device, &b, ROOT);
+    let other = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let target = held[0].upgrade().unwrap().target().clone();
+    let first = replay.push(&core, size, Some(&target), &other).unwrap_err();
+    assert_eq!(first.status(), RENDER_E_OWNER);
+    assert_eq!(replay.push(&core, size, Some(other.target()), &other), Err(first.clone()));
+    assert_eq!(replay.lower::<()>(|_, _| unreachable!()), Err(first));
+    assert!(held.iter().all(|owner| owner.upgrade().is_none()));
+    assert_eq!(Replay::default().push(&core, size, None, &other).unwrap_err().status(), RENDER_E_OWNER);
+    assert_eq!(
+        Replay::default()
+            .push(&fixture().core(), size, Some(other.target()), &other)
+            .unwrap_err()
+            .status(),
+        RENDER_E_OWNER
+    );
+    let small = Size { width: 9, ..size };
+    assert_eq!(
+        Replay::default().push(&core, small, Some(other.target()), &other).unwrap_err().status(),
+        NC_E_INVALID_ARG
+    );
+    let mut abandoned = Replay::default();
+    abandoned.push(&core, size, Some(other.target()), &other).unwrap();
+    drop((other, owner, abandoned));
+    assert_eq!(device.recording_usage().unwrap(), (0, 0));
+}
+
 /// A sealed command handle is usable for replay until the device goes away.
 /// A retained public block cannot retain its private snapshot or native context.
 #[test]

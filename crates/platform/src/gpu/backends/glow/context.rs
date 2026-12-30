@@ -527,6 +527,23 @@ impl Core {
         Ok(self.physical()?.context.clone())
     }
 
+    /// Direct frames recheck the original drawable before issuing window
+    /// work. Query and release the projection outside the state borrow.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drawable_size(&self) -> Result<neocogi_platform::render::abi::Size, String> {
+        let physical = self.physical()?;
+        let drawable = physical.context.query::<IDrawableAbi>().map_err(|e| e.to_string())?;
+        if drawable.as_raw().object != physical.context.as_raw().object {
+            return Err("unrelated GLES drawable".into());
+        }
+        self.ensure_live()?;
+        let result = drawable.pixel_size().into_result().map_err(|e| e.to_string());
+        drop(drawable);
+        let size = result?;
+        self.current()?;
+        Ok(size)
+    }
+
     /// Observes the actual WebGL drawing buffer without depending on the renderer's
     /// submission state or changing requested canvas attributes.
     #[cfg(target_arch = "wasm32")]

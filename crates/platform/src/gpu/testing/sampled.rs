@@ -1348,9 +1348,14 @@ pub type StorageCase = (ComBox<IRenderViewBlockAbi>, fn(&[u8]));
 /// Observe initialized vertex/index storage and same-frame uniform revisions
 /// through the actual renderer after their public resource owners are gone.
 pub fn storage_cases(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> [StorageCase; 2] {
+    storage_cases_on(gpu, [resources; 2])
+}
+
+/// Direct frames consume independent outputs. Record against both exact destinations.
+pub(crate) fn storage_cases_on(gpu: &mut IRenderDeviceWrapper, outputs: [&ComArc<IRenderSurfaceAbi>; 2]) -> [StorageCase; 2] {
     [
-        (zero_storage_block(gpu, resources), assert_zero_storage_pixels),
-        (uniform_update_block(gpu, resources), assert_uniform_update_pixels),
+        (zero_storage_block(gpu, outputs[0]), assert_zero_storage_pixels),
+        (uniform_update_block(gpu, outputs[1]), assert_uniform_update_pixels),
     ]
 }
 

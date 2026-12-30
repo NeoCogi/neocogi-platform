@@ -579,9 +579,9 @@ impl Renderer {
         capture: Option<WindowCopy<'_, impl FnOnce() -> Result<CompletionFence, String>>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] last_pixels: &mut Vec<u8>,
     ) -> Result<(), RenderError> {
-        let mut frame = self.frame(frame_info)?;
+        let mut frame = self.begin_window(frame_info)?;
         for block in blocks {
-            frame.execute_block(block);
+            frame.apply_native(block);
         }
         frame.finish()?;
         {
@@ -590,40 +590,12 @@ impl Renderer {
             }
             #[cfg(all(any(test, feature = "test-support"), feature = "glow"))]
             {
-                use glow::HasContext;
-                last_pixels.resize(frame_info.dimensions().width as usize * frame_info.dimensions().height as usize * 4, 0);
-                self.make_current().map_err(FrameError::new)?;
-                let gl = self.core_ref().dispatch();
-                let pack = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
-                // SAFETY: the test owns this current native context. Isolate
-                // the probe from client pack buffers, pitches and read FBOs.
-                unsafe {
-                    let previous = gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING);
-                    let buffer = gl.get_parameter_buffer(glow::PIXEL_PACK_BUFFER_BINDING);
-                    let saved = pack.map(|key| gl.get_parameter_i32(key));
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-                    let selector = gl.get_parameter_i32(glow::READ_BUFFER);
-                    gl.read_buffer(glow::BACK);
-                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-                    for (key, value) in pack.into_iter().zip([1, 0, 0, 0]) {
-                        gl.pixel_store_i32(key, value);
-                    }
-                    gl.read_pixels(
-                        0,
-                        0,
-                        frame_info.dimensions().width,
-                        frame_info.dimensions().height,
-                        glow::RGBA,
-                        glow::UNSIGNED_BYTE,
-                        glow::PixelPackData::Slice(Some(last_pixels)),
-                    );
-                    for (key, value) in pack.into_iter().zip(saved) {
-                        gl.pixel_store_i32(key, value);
-                    }
-                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, buffer);
-                    gl.read_buffer(selector as u32);
-                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, previous);
-                }
+                let size = frame_info.dimensions();
+                last_pixels.resize(
+                    neocogi_platform::render::checked_rgba_len(size.width, size.height).map_err(|e| FrameError::new(e.to_string()))?,
+                    0,
+                );
+                Renderer::read_fixture(self.core_ref(), None, 0, 0, size.width, size.height, last_pixels).map_err(FrameError::new)?;
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -668,15 +640,23 @@ impl NativeDevice {
         let mut warm = (0, 0);
         for frame in 0..=100 {
             let start = Instant::now();
-            let prepared = blocks.iter().map(|block| self.driver.prepare_block(block, false).unwrap()).collect::<Vec<_>>();
+            let prepared = self
+                .driver
+                .prepare_plan(1, &mut Default::default(), |driver| {
+                    blocks
+                        .iter()
+                        .map(|block| driver.prepare_pass_block(block, None, &[]).map_err(|e| RenderError::from(FrameError::new(e))))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|error| error.status)?;
             let preparation = start.elapsed().as_nanos();
             let start = Instant::now();
             let mut target = self
                 .driver
-                .frame(FrameInfo::try_new(Dimensioni::new(64, 64), Color { r: 0, g: 0, b: 0, a: 255 }).unwrap())
+                .begin_window(FrameInfo::try_new(Dimensioni::new(64, 64), Color { r: 0, g: 0, b: 0, a: 255 }).unwrap())
                 .unwrap();
             for block in &prepared {
-                target.execute_block(block);
+                target.apply_native(block);
             }
             target.finish().unwrap();
             self.driver.select().map_err(|_| RENDER_E_BACKEND)?;

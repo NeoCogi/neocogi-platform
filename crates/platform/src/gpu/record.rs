@@ -38,8 +38,13 @@ pub struct Block<B: crate::gpu::native::NativeResources> {
 }
 impl<B: crate::gpu::native::NativeResources> Block<B> {
     /// Exact authenticated destination, independent of pipeline compatibility.
-    pub fn target(&self) -> &Rc<crate::gpu::target::SurfaceTarget<B>> {
+    pub(crate) fn target(&self) -> &Rc<crate::gpu::target::SurfaceTarget<B>> {
         &self.target
+    }
+
+    /// Account bound to the original authenticated recording.
+    pub(crate) fn account(&self) -> &Rc<Account> {
+        self.capacity.account()
     }
 
     /// Retain just the shared accounting guard through native completion.

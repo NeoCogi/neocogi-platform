@@ -90,7 +90,7 @@ impl PipelineTarget {
 /// Sharing this `Rc` selects the same image target; equal descriptors select nothing.
 /// Recorded blocks retain this metadata after the public surface is released, without keeping
 /// its renderer, completed-image slot or canonical COM registration alive.
-pub struct SurfaceTarget<B: NativeResources> {
+pub(crate) struct SurfaceTarget<B: NativeResources> {
     /// Native device/context lifetime, without retaining a renderer facade or window interface.
     pub(crate) core: Rc<B::Core>,
     /// Framebuffer view or independently submitted image, validated before publication.

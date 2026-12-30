@@ -540,7 +540,7 @@ struct ClearPipeline {
 
 /// Opaque native block can be retained for submission without retaining logical domain authority.
 #[derive(Clone)]
-pub struct PreparedBlock(Rc<PreparedData>);
+pub(crate) struct PreparedBlock(Rc<PreparedData>);
 #[cfg(test)]
 impl PreparedBlock {
     /// Observe actual native reuse, without adding a production registry or performance counter.
@@ -560,8 +560,17 @@ impl PreparedBlock {
         (self.0.rows.commands.as_ptr() as usize, self.0.native.bytes() as u64)
     }
 }
+impl PreparedBlock {
+    /// Retain the direct frame's replay reservation until its final occurrence retires.
+    pub(super) fn retain_replay(mut self, charge: Option<PendingCharge>) -> Result<Self, String> {
+        Rc::get_mut(&mut self.0).ok_or("direct block already shared")?._replay = charge;
+        Ok(self)
+    }
+}
 /// Concrete native lowering and original metadata receipts share one completion lifetime.
 struct PreparedData {
+    /// Ordered COM calls retain this cost in the submission receipt instead.
+    _replay: Option<PendingCharge>,
     /// Pass-specific query storage, retained as long as the submitted commands.
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Exact physical device and target signature are checked before replay.
@@ -707,10 +716,12 @@ impl Executor {
         self.core.check()
     }
     /// Authenticate the core before any native operation, including a clear-only block.
+    #[cfg(test)]
     pub(in crate::gpu::backends::wgpu) fn prepare(&mut self, block: &Block, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedBlock, String> {
         self.prepare_for(block, Signature::single(format, depth))
     }
     /// Use the destination signature for all pipelines, including regional clears.
+    #[cfg(test)]
     pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
         self.prepare_inputs(block, signature, &[])
     }
@@ -950,6 +961,7 @@ impl Executor {
             rows.commands.push(prepared);
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
+            _replay: None,
             queries: None,
             core: self.core.clone(),
             signature,

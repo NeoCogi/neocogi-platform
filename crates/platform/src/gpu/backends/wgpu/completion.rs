@@ -173,14 +173,6 @@ impl Drop for CompletionFence {
     }
 }
 
-/// A capture borrows just the receipt's fence slot during frame execution.
-pub(crate) struct Capture<'a> {
-    /// Allocated and validated before frame acquisition.
-    pub(super) staging: Staging,
-    /// Receives the proof of the single queue submission containing the copy.
-    pub(super) output: &'a mut Option<CompletionFence>,
-}
-
 impl super::WgpuRenderer {
     /// The renderer owns the only submission queue. Fences can observe its progress.
     pub(crate) fn issue_fence(&mut self, state: &mut IssueState) -> Result<CompletionFence, String> {
@@ -209,7 +201,8 @@ impl super::WgpuRenderer {
         Ok(staging.map(core, issued?))
     }
     /// Configure native channel order and allocate padded storage before acquisition.
-    pub(crate) fn prepare_capture<'a>(&self, capture: &'a mut crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Capture<'a>, String> {
+    pub(super) fn prepare_capture(&self, capture: &crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Staging, String> {
+        debug_assert!(capture.fence.is_none());
         use wgpu::TextureFormat::*;
         let config = self.presentation.config();
         // Emulated capture reads the private RGBA image.
@@ -222,10 +215,7 @@ impl super::WgpuRenderer {
                 _ => return Err("unsupported presentation read format".into()),
             }
         };
-        Ok(Capture {
-            staging: Staging::new(&self.core, read)?,
-            output: &mut capture.fence,
-        })
+        Staging::new(&self.core, read)
     }
 }
 

@@ -182,7 +182,7 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
             );
             let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
             device.end_frame(frame.as_com_mut()).into_result().unwrap();
-            assert_eq!(device.block_snapshot(owner.as_com_ref()).unwrap().commands().len(), count);
+            assert_eq!(device.block_command_count(owner.as_com_ref()).unwrap(), count);
             drop(owner);
             drop(view);
             assert_eq!(device.recording_usage().unwrap(), (0, 0));

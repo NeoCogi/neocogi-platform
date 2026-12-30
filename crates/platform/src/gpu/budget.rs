@@ -398,6 +398,11 @@ pub(crate) struct PendingCharge {
 }
 
 impl PendingCharge {
+    /// Replay admission must use the same limits as the original recording.
+    pub(crate) fn account(&self) -> &Rc<Account> {
+        &self._allocation.account
+    }
+
     /// Temporary staging for a private regional-clear uniform.
     #[cfg(feature = "wgpu")]
     pub(crate) fn staging(&self, physical: usize) -> Result<ByteCharge, NcStatus> {

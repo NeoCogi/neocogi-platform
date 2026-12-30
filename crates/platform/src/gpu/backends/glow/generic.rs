@@ -448,7 +448,7 @@ impl Drop for Pipeline {
 }
 /// Opaque prepared native commands can outlive public resources and their driver facade.
 #[derive(Clone)]
-pub struct PreparedBlock {
+pub(crate) struct PreparedBlock {
     /// Native-only snapshots and original metadata accounting.
     data: Rc<PreparedData>,
 }
@@ -479,8 +479,18 @@ impl PreparedBlock {
         draw.pipeline.clone()
     }
 }
+impl PreparedBlock {
+    /// Share this direct invocation's per-occurrence cost through completion.
+    pub(super) fn retain_replay(mut self, charge: Option<crate::gpu::budget::PendingCharge>) -> Result<Self, String> {
+        Rc::get_mut(&mut self.data).ok_or("direct block already shared")?._replay = charge;
+        Ok(self)
+    }
+}
+
 /// Native representations retain no entire sealed block or Domain.
 struct PreparedData {
+    /// Direct replay only. COM batch receipts retain the analogous charge.
+    _replay: Option<crate::gpu::budget::PendingCharge>,
     /// Pass-specific query storage, retained as long as the submitted commands.
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Concrete compatible physical context, never the renderer facade.
@@ -833,6 +843,7 @@ impl Executor {
     }
 
     /// Tests can isolate one preparation without beginning a render pass.
+    #[cfg(all(test, feature = "glow"))]
     pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
         self.begin_plan()?;
         let compiled = self.prepare_inputs(block, offscreen, &[]).map_err(|e| super::FrameError::new(e).into());
@@ -879,6 +890,7 @@ impl Executor {
         plan.count_block(block, before)?;
         Ok(PreparedBlock {
             data: Rc::new(PreparedData {
+                _replay: None,
                 queries: None,
                 core: self.core.clone(),
                 offscreen,

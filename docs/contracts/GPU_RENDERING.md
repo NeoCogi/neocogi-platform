@@ -2790,9 +2790,12 @@ precheck failures preserve a complete existing assembly and return errors.
 ## Vulkan presentation failure boundary
 
 Vulkan selects a complete swapchain generation before specializing window blocks.
-Internally the Vulkan driver uses `drawable_size()` and `prepare_window(size)` before
-`prepare_block`. Finish checks each prepared block's device and attachment
-signature before acquiring. The open Rust frame also reobserves the surface at
+The internal Rust frame accepts authenticated logical snapshots via `draw_block`.
+It checks device and destination even for empty work. Offscreen recordings must
+select the exact output. Rust applications replay through SDK/COM streams.
+Only finish can draw or clear, and abandoning the frame releases its unissued
+owners. The Vulkan driver checks the drawable and selected generation before
+specialization, then checks the native attachment signature before acquiring. The open Rust frame also reobserves the surface at
 finish because the caller can resize the window while holding the frame. The
 synchronous COM path selects its extent after the last foreign callback and
 uses that generation through native preparation and acquisition. Acquisition

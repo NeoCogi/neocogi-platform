@@ -44,10 +44,11 @@ pub(crate) use completion::CompletionFence;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
-pub(crate) use generic::NativeRows;
+pub(crate) use generic::{NativeRows, PreparedBlock};
 #[cfg(test)]
 pub(crate) use generic::CreationProbe;
-pub use generic::{Backend, PreparedBlock};
+pub use generic::Backend;
+use crate::gpu::direct::{self, Replay};
 /// One fixed native depth format is an executor detail, never drawing authority.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
@@ -195,6 +196,8 @@ pub struct Image {
 }
 /// Single-use unpublished destination; only successful finish returns its initialized immutable image.
 pub struct Output {
+    /// Recording against a sibling output of the same shape is invalid.
+    target: Rc<crate::gpu::target::SurfaceTarget<Backend>>,
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
     /// An explicit non-default selection includes all occupied images.
@@ -203,6 +206,13 @@ pub struct Output {
     window_depth: bool,
 }
 impl Output {
+    /// Register this unpublished output for its own fixture recording.
+    #[cfg(test)]
+    pub(crate) fn recording(&self, gpu: &mut crate::gpu::testing::TestDevice<Backend>) -> neocogi_com_sdk::ComArc<crate::gpu::abi::IRenderSurfaceAbi> {
+        let size = <Backend as crate::gpu::native::NativeResources>::image_size(&self.image);
+        gpu.output_surface(&self.target, size).unwrap()
+    }
+
     /// Snapshot private candidates in fragment location order.
     pub(crate) fn images(&self) -> crate::gpu::blit::PassImages<Image> {
         crate::gpu::blit::AttachmentSet::snapshots(self.colors.as_deref(), &self.image)
@@ -285,8 +295,6 @@ pub struct WgpuRenderer {
     /// Inject actual native NotConfigured presentation failure after successful frame submission.
     #[cfg(test)]
     present_failure: bool,
-    /// Complete realized blocks in painter order; abandonment clears without submission.
-    commands: Vec<PreparedBlock>,
     /// Physical dimensions of the currently selected output.
     width: u32,
     /// Physical dimensions of the currently selected output.
@@ -499,7 +507,6 @@ impl WgpuRenderer {
             configuration_failure: false,
             #[cfg(test)]
             present_failure: false,
-            commands: Vec::new(),
             width,
             height,
             clear_color: [0., 0., 0., 1.],
@@ -511,7 +518,7 @@ impl WgpuRenderer {
     }
 
     /// Shared physical lifetime has no input, renderer, submissions or channel receiver authority.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn core(&self) -> Rc<Core> {
         self.core.clone()
     }
@@ -535,13 +542,19 @@ impl WgpuRenderer {
         let size = frame.dimensions();
         self.configure_surface(size.width as u32, size.height as u32).map_err(|e| e.to_string())?;
         let image = self.generic.color_image(Size { width: size.width, height: size.height }, format, 1)?;
-        Ok(Output { image, colors: None, window_depth: true })
+        Ok(Output {
+            target: direct::identity::<Backend>(&image.core, &image),
+            image,
+            colors: None,
+            window_depth: true,
+        })
     }
 
     /// Prepare one native image in each selected format before submission.
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
         let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| self.generic.color_image(size, format, samples))?;
         Ok(Output {
+            target: direct::identity::<Backend>(&image.core, &image),
             image,
             colors: Some(Box::new(set)),
             window_depth: false,
@@ -561,15 +574,6 @@ impl WgpuRenderer {
             None => generic::Signature::single(self.presentation.config().format, true),
         };
         self.generic.prepare_inputs(block, signature, outputs)
-    }
-    /// Realizes resources before target acquisition using its concrete attachment signature.
-    pub fn prepare_block(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
-        let format = if offscreen {
-            wgpu::TextureFormat::Rgba8Unorm
-        } else {
-            self.presentation.config().format
-        };
-        self.generic.prepare(block, format, !offscreen)
     }
 
     /// Drain callbacks before releasing any presentation or resource dependencies.
@@ -626,25 +630,62 @@ impl WgpuRenderer {
         self.generic.prepare_texture(texture)
     }
 
-    /// Begin owns only frame metadata and generic contributions, never UI vertices or uniforms.
+    /// Keep the selected target metadata for encoding.
     fn begin(&mut self, width: i32, height: i32, clear: [f32; 4]) {
         self.width = width as u32;
         self.height = height as u32;
         self.clear_color = clear;
-        self.commands.clear();
     }
-    /// Owns WGPU diagnostics before publishing an output or presenting a native frame.
-    fn finish(&mut self, target: FrameTarget, capture: Option<completion::Capture<'_>>) -> Result<Option<Rc<Image>>, FrameError> {
-        self.core.check().map_err(FrameError::new)?;
-        let core = self.core.clone();
-        let mut present = None;
-        let result = core
-            .scoped(|| self.finish_target(target, &mut present, capture).map_err(|error| error.to_string()))
-            .map_err(FrameError::new)?;
-        if let Some(frame) = present {
-            self.present(frame)?;
+    /// Direct replay shares the batch executor. Validate and stage every
+    /// occurrence first, then acquire and submit the copies and draws together.
+    fn finish(&mut self, output: Option<Output>, replay: &Replay<Backend>) -> Result<Option<Rc<Image>>, FrameError> {
+        replay.check()?;
+        self.generic.begin_batch()?;
+        let mut attachments = Vec::new();
+        let encoded = (|| -> Result<_, FrameError> {
+            attachments
+                .try_reserve_exact(14)
+                .map_err(|_| crate::gpu::abi::RenderError::from(neocogi_com_sdk::NC_E_OUT_OF_MEMORY))?;
+            let blocks = replay.lower(|block, charge| {
+                let prepared = self.prepare_pass_block(block, output.as_ref(), &[])?;
+                Ok(prepared.retain_replay(charge)?)
+            })?;
+            let target = match output {
+                Some(output) => FrameTarget::Texture(output),
+                None => {
+                    let actual = self._window.size().map_err(crate::gpu::abi::RenderError::from)?;
+                    if (actual.width, actual.height) != (self.width as i32, self.height as i32) {
+                        return Err(FrameError::window_retry("WGPU drawable changed before acquisition"));
+                    }
+                    FrameTarget::Window(self.acquire_surface_frame()?)
+                }
+            };
+            let command = self.core.scoped(|| {
+                let mut encoder = self.core.device.create_command_encoder(&Default::default());
+                self.record_target(&target, &blocks, &mut encoder, &mut attachments)
+                    .map_err(|error| error.to_string())?;
+                Ok(encoder.finish())
+            })?;
+            Ok((target, command, blocks))
+        })();
+        let (target, command, blocks) = match encoded {
+            Err(error) => {
+                self.generic.cancel_batch();
+                if let Some(status) = self.take_upload_status() {
+                    return Err(crate::gpu::abi::RenderError::new(status, error.to_string()).into());
+                }
+                return Err(error);
+            }
+            Ok(parts) => parts,
+        };
+        self.generic.end_batch(Some(command), blocks, attachments)?.ok_or("missing WGPU submission")?;
+        match target {
+            FrameTarget::Window(frame) => {
+                self.present(frame)?;
+                Ok(None)
+            }
+            FrameTarget::Texture(output) => Ok(Some(output.image)),
         }
-        Ok(result)
     }
 
     /// Present only after recording/submission scopes succeeded, then own presentation diagnostics too.
@@ -679,6 +720,13 @@ impl WgpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         attachments: &mut Vec<Rc<Image>>,
     ) -> Result<(), FrameError> {
+        let signature = match target {
+            FrameTarget::Window(frame) => generic::Signature::single(frame.texture.format(), true),
+            FrameTarget::Texture(output) => output.signature(),
+        };
+        for block in commands {
+            self.generic.admit(block, signature)?;
+        }
         let view = match target {
             FrameTarget::Window(frame) => frame.texture.create_view(&Default::default()),
             FrameTarget::Texture(output) => output.image.view.clone(),
@@ -824,7 +872,7 @@ impl WgpuRenderer {
                         _ => None,
                     };
                     if let Some(source) = texture {
-                        request.staging.record(&mut encoder, source);
+                        request.record(&mut encoder, source);
                         copied = true;
                     }
                 }
@@ -839,7 +887,7 @@ impl WgpuRenderer {
         });
         let command = match encoded.and_then(|command| {
             if let Some(request) = &copy {
-                self.generic.hold_read(&request.staging)?;
+                self.generic.hold_read(request)?;
             }
             Ok(command)
         }) {
@@ -856,7 +904,7 @@ impl WgpuRenderer {
             Err(error) => return Issue::Failed(FrameError::new(error).into(), None),
         };
         let fence = match copy {
-            Some(request) => request.staging.map(core, index),
+            Some(request) => request.map(core, index),
             None => CompletionFence::submitted(core, index),
         };
         if let Some(frame) = present
@@ -865,43 +913,6 @@ impl WgpuRenderer {
             return Issue::Failed(error.into(), Some(fence));
         }
         Issue::Submitted(fence)
-    }
-    /// Retains actual attachment and blocks before uncertain submit, even for a clear-only frame.
-    fn finish_target(
-        &mut self,
-        target: FrameTarget,
-        present: &mut Option<wgpu::SurfaceTexture>,
-        capture: Option<completion::Capture<'_>>,
-    ) -> Result<Option<Rc<Image>>, FrameError> {
-        let mut encoder = self
-            .core
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("neocogi.encoder") });
-        let mut attachments = Vec::new();
-        self.generic.reserve_submission().map_err(FrameError::new)?;
-        self.record_target(&target, &self.commands, &mut encoder, &mut attachments)?;
-        if let Some(request) = &capture {
-            let FrameTarget::Window(frame) = &target else {
-                return Err(FrameError::new("window capture requires a surface"));
-            };
-            self.generic.hold_read(&request.staging).map_err(FrameError::new)?;
-            request.staging.record(&mut encoder, &frame.texture);
-        }
-        let blocks = std::mem::take(&mut self.commands);
-        let index = self
-            .generic
-            .submit(Some(encoder.finish()), blocks, attachments, Vec::new())
-            .map_err(FrameError::new)?;
-        if let Some(request) = capture {
-            *request.output = Some(request.staging.map(self.core.clone(), index));
-        }
-        match target {
-            FrameTarget::Window(frame) => {
-                *present = Some(frame);
-                Ok(None)
-            }
-            FrameTarget::Texture(output) => Ok(Some(output.image)),
-        }
     }
 
     /// One pass preserves depth and painter order; each block establishes complete native state.
@@ -979,53 +990,43 @@ fn color_attachment(view: &wgpu::TextureView, clear: [f64; 4], load: bool) -> wg
     }
 }
 
-/// Exclusively acquired target; only finish submits and permits presentation.
+/// Exclusive target. Only finish acquires, submits or presents.
+///
+/// ```compile_fail,E0603
+/// use neocogi_platform::gpu::backends::wgpu::PreparedBlock;
+/// ```
 #[must_use = "call finish to submit the WGPU frame and observe errors"]
 pub struct WgpuFrame<'a> {
     /// Exclusive current-thread backend ownership.
     backend: &'a mut WgpuRenderer,
-    /// Taken once by finish; dropping an acquired window abandons presentation.
-    target: Option<FrameTarget>,
-    /// The first incompatible prepared block prevents all command submission.
-    error: Option<FrameError>,
+    /// None denotes a window whose surface image has not yet been acquired.
+    output: Option<Output>,
+    /// Direct logical owners pending explicit finish.
+    replay: Replay<Backend>,
 }
 impl WgpuFrame<'_> {
-    /// Transfer an optional capture to the same terminal path as ordinary draws.
-    pub(crate) fn finish_frame(mut self, capture: Option<completion::Capture<'_>>) -> Result<Option<Rc<Image>>, FrameError> {
-        if let Some(error) = self.error.take() {
-            return Err(error);
-        }
-        let target = self.target.take().expect("active frame has an explicit target");
-        self.backend.finish(target, capture)
-    }
-
-    /// Retains realized blocks at their original painter positions without UI-specific batching.
-    pub fn execute_block(&mut self, block: &PreparedBlock) {
-        if self.error.is_some() {
-            return;
-        }
-        let signature = match self.target.as_ref().expect("live target") {
-            FrameTarget::Window(_) => generic::Signature::single(self.backend.presentation.config().format, true),
-            FrameTarget::Texture(output) => output.signature(),
+    /// Admit an exact logical destination without acquiring or uploading.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> Result<(), FrameError> {
+        let size = Size {
+            width: self.backend.width as i32,
+            height: self.backend.height as i32,
         };
-        match self.backend.generic.admit(block, signature) {
-            Ok(()) => self.backend.commands.push(block.clone()),
-            Err(error) => self.error = Some(FrameError::new(error)),
-        }
+        self.replay
+            .push(&self.backend.core, size, self.output.as_ref().map(|output| &output.target), block)
     }
 }
 impl RendererFrame for WgpuFrame<'_> {
     type Image = Rc<Image>;
     /// Submit the whole selected target and observe all native error scopes before presentation.
-    fn finish(self) -> Result<Option<Rc<Image>>, FrameError> {
-        self.finish_frame(None)
+    fn finish(mut self) -> Result<Option<Rc<Image>>, FrameError> {
+        self.backend.finish(self.output.take(), &self.replay)
     }
 }
 impl Drop for WgpuFrame<'_> {
-    /// Abandonment releases CPU commands, then services safe completion/retirement without submission.
+    /// Observe earlier work on abandonment without submitting the captured blocks.
     fn drop(&mut self) {
-        self.target.take();
-        self.backend.commands.clear();
+        self.output.take();
         let _ = self.backend.generic.collect();
     }
 }
@@ -1035,15 +1036,14 @@ impl RendererBackend for WgpuRenderer {
     type Frame<'a> = WgpuFrame<'a>;
     fn frame(&mut self, info: FrameInfo) -> Result<Self::Frame<'_>, FrameError> {
         self.generic.collect().map_err(FrameError::new)?;
-        let dimensions = info.dimensions();
+        let dimensions = direct::size(info);
         self.configure_surface(dimensions.width as u32, dimensions.height as u32)?;
         self.begin(dimensions.width, dimensions.height, info.clear());
         self.clear_depth = info.clear_depth();
-        let surface_frame = self.acquire_surface_frame()?;
         Ok(WgpuFrame {
             backend: self,
-            target: Some(FrameTarget::Window(surface_frame)),
-            error: None,
+            output: None,
+            replay: Replay::default(),
         })
     }
 
@@ -1052,12 +1052,17 @@ impl RendererBackend for WgpuRenderer {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         self.generic
             .image(size, wgpu::TextureFormat::Rgba8Unorm, None, None, true)
-            .map(|image| Output { image, colors: None, window_depth: false })
+            .map(|image| Output {
+                target: direct::identity::<Backend>(&image.core, &image),
+                image,
+                colors: None,
+                window_depth: false,
+            })
             .map_err(TextureError::backend)
     }
     /// Consumes only a compatible destination; a completed image cannot be passed here again.
     fn texture_frame(&mut self, info: FrameInfo, output: Output) -> Result<WgpuFrame<'_>, FrameError> {
-        let size = info.dimensions();
+        let size = direct::size(info);
         if !Rc::ptr_eq(&self.core, &output.image.core) || (size.width, size.height) != (output.image.size.width, output.image.size.height) {
             return Err(FrameError::new("invalid WGPU output"));
         }
@@ -1066,8 +1071,8 @@ impl RendererBackend for WgpuRenderer {
         self.clear_depth = info.clear_depth();
         Ok(WgpuFrame {
             backend: self,
-            target: Some(FrameTarget::Texture(output)),
-            error: None,
+            output: Some(output),
+            replay: Replay::default(),
         })
     }
     /// Completion and retirement never acquire, clear or present a target.

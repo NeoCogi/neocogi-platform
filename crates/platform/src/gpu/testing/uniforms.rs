@@ -212,23 +212,11 @@ pub fn center_pixel(
     owner: neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>,
 ) -> [u8; 4] {
     use crate::render::{
-        FrameInfo, RendererBackend, RendererFrame,
+        FrameInfo, RendererBackend,
         prelude::{Dimensioni, color},
     };
-    use glow::HasContext;
-    let core = renderer.core();
-    let gl = core.dispatch();
     let block = gpu.block_snapshot(owner).unwrap();
-    let prepared = renderer.prepare_block(&block, false).unwrap();
     let mut frame = renderer.frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap()).unwrap();
-    frame.execute_block(&prepared);
-    let mut pixel = [0; 4];
-    // SAFETY: This frame owns the current 8x8 target and the output holds one RGBA pixel.
-    unsafe {
-        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-        gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
-        assert_eq!(gl.get_error(), glow::NO_ERROR);
-    }
-    frame.finish().unwrap();
-    pixel
+    frame.draw_block(&block).unwrap();
+    frame.finish_read(4, 4, 1, 1)
 }

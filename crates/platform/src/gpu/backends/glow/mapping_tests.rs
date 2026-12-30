@@ -435,7 +435,7 @@ fn verify_shared_uniform(
             let before = gpu.live_bytes().unwrap();
             let mut first = None;
             for _ in 0..2 {
-                let prepared = renderer.prepare_block(&block, false).unwrap();
+                let prepared = renderer.lower_fixture(&block, false).unwrap();
                 let PreparedCommand::Draw(draw) = prepared.data.rows.commands.last().unwrap() else {
                     panic!("missing GL draw")
                 };

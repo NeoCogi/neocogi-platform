@@ -467,18 +467,29 @@ async fn explicit_finish_latches_webgl_loss() {
     let surface = gpu.framebuffer().unwrap();
     let case = derivatives::cases().into_iter().next().unwrap();
     let owner = derivatives::block(&mut gpu, &surface, &case.source);
-    let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), false).unwrap();
+    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let size = Size { width: 8, height: 8 };
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let output = renderer.create_render_texture(size).unwrap();
+    watch_frame_dispatch(&native);
     let mut frame = renderer.texture_frame(info, output).unwrap();
-    frame.execute_block(&prepared);
+    let primary = frame.draw_block(&snapshot).unwrap_err();
+    assert_eq!(primary.status(), RENDER_E_OWNER);
+    assert_eq!(frame.finish().err(), Some(primary));
+    assert_eq!(frame_dispatch(&native, false), 0, "a wrong target cannot clear, draw or fence");
+
+    // Enter the private post-admission path, then fail after the valid clear.
+    let output = renderer.create_render_texture(size).unwrap();
+    let mut issued = renderer.begin_output(info, output).unwrap();
+    issued.inject_primary_error();
     let restored = restore_test_context(&canvas, true);
-    assert_eq!(
-        frame.finish().err().unwrap().to_string(),
-        "prepared GL block belongs to another driver or target"
-    );
+    assert_eq!(issued.finish().err().unwrap().to_string(), "earlier draw error");
     assert!(native.is_context_lost(), "explicit finish must have reached the sync wait");
+    assert_eq!(frame_dispatch(&native, true), 1, "expected one real client wait");
+    let dispatches = frame_dispatch(&native, false);
+    assert!(dispatches >= 3, "expected clear, fence and wait");
+    assert!(renderer.maintain().is_err());
+    assert_eq!(frame_dispatch(&native, false), dispatches, "no dispatch after terminal loss");
     wasm_bindgen_futures::JsFuture::from(restored).await.unwrap();
     let loss = original.current().unwrap_err();
     assert!(
@@ -488,7 +499,11 @@ async fn explicit_finish_latches_webgl_loss() {
 
     assert!(Core::from_canvas(canvas.clone(), native.clone()).is_err());
     let old = std::rc::Rc::downgrade(&original);
-    drop((prepared, owner, surface, gpu, renderer, original));
+    drop((owner, surface, gpu, renderer, original));
+    assert!(old.upgrade().is_some());
+    assert!(Core::from_canvas(canvas.clone(), native.clone()).is_err());
+    drop(snapshot);
+    unwatch_frame_dispatch(&native);
     assert!(old.upgrade().is_none());
     let replacement = Core::from_canvas(canvas, native).unwrap();
     let mut renderer = GLRenderer::new(replacement, 8, 8).unwrap();
@@ -661,9 +676,10 @@ async fn browser_texture_refresh(
             let root = Rect { x: 0, y: 0, width: 8, height: 8 };
             let owner = sampled::buffer_block(gpu, resources, root, buffer.as_com_ref());
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-            let prepared = renderer.prepare_block(&block, false).unwrap();
             let mut frame = renderer.frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap()).unwrap();
-            frame.execute_block(&prepared);
+            frame.draw_block(&block).unwrap();
+            frame.finish().unwrap();
+            renderer.make_current().unwrap();
             // SAFETY: the actual sampled draw has bound this initialized texture. The temporary
             // read attachment borrows its live allocation and reads exactly its 2x2 RGBA contents.
             unsafe {
@@ -686,8 +702,7 @@ async fn browser_texture_refresh(
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
                 gl.delete_framebuffer(framebuffer);
             }
-            frame.finish().unwrap();
-            drop((owner, block, prepared));
+            drop((owner, block));
             drop(version);
             renderer.maintain().unwrap();
             // SAFETY: finish this context's uploads, then retire their in-flight owners before slot reuse.
@@ -704,9 +719,8 @@ async fn browser_texture_refresh(
 
 /// Exercises actual browser WebGL target adaptation and the delegated safe upload boundary.
 async fn canonical_browser_derivatives() {
-    use glow::HasContext;
     use neocogi_platform::render::abi::GpuTextureFormat;
-    use neocogi_platform::render::{FrameInfo, RendererBackend, RendererFrame};
+    use neocogi_platform::render::{FrameInfo, RendererBackend};
     use neocogi_platform::render::prelude::{Dimensioni, color};
     let document = web_sys::window().unwrap().document().unwrap();
     let canvas = document.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
@@ -747,33 +761,20 @@ async fn canonical_browser_derivatives() {
             }
         }
     }
+    let size = Size { width: 8, height: 8 };
     for case in derivatives::cases() {
-        let owner = derivatives::block(&mut gpu, &resources, &case.source);
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         for offscreen in [false, true] {
-            let prepared = renderer.prepare_block(&snapshot, offscreen).unwrap();
+            let output = offscreen.then(|| renderer.create_render_texture(size).unwrap());
+            let surface = output.as_ref().map(|output| output.recording(&mut gpu));
+            let owner = derivatives::block(&mut gpu, surface.as_ref().unwrap_or(&resources), &case.source);
+            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
-            let mut frame = if offscreen {
-                let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-                renderer.texture_frame(info, output).unwrap()
-            } else {
-                renderer.frame(info).unwrap()
+            let mut frame = match output {
+                Some(output) => renderer.texture_frame(info, output).unwrap(),
+                None => renderer.frame(info).unwrap(),
             };
-            frame.execute_block(&prepared);
-            let mut pixel = [0; 4];
-            // SAFETY: current WebGL context/target remain live; pixel is initialized writable RGBA.
-            unsafe {
-                // Glow WebGL cannot map a null getParameter result to a tracked resource.
-                let target = if offscreen {
-                    gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING)
-                } else {
-                    None
-                };
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixel)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
-            }
-            frame.finish().unwrap();
+            frame.draw_block(&snapshot).unwrap();
+            let pixel = frame.finish_read::<4>(4, 4, 1, 1);
             assert!(
                 (i32::from(pixel[0]) - i32::from(case.red)).abs() <= 1,
                 "{} offscreen={offscreen}: {pixel:?}",
@@ -781,45 +782,41 @@ async fn canonical_browser_derivatives() {
             );
         }
     }
-    // Strict WebGL links the same aggregate corpus as native GLES3. Read every
-    // texel from an RGBA target so zero bounds results include their alpha.
-    let mut render =
-        |gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::webgl::Backend>, owner: neocogi_com_sdk::ComBox<IRenderViewBlockAbi>, green| {
-            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-            let prepared = renderer.prepare_block(&snapshot, true).unwrap();
-            let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-            let mut frame = renderer
-                .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, green, 0, 255)).unwrap(), output)
-                .unwrap();
-            frame.execute_block(&prepared);
-            let mut pixels = [0; 8 * 8 * 4];
-            // SAFETY: This live context owns the bound 8x8 RGBA framebuffer, and the
-            // complete initialized destination has exactly the required byte extent.
-            unsafe {
-                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                gl.read_pixels(0, 0, 8, 8, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
-            }
-            frame.finish().unwrap();
-            pixels
-        };
+    // Read the completed RGBA image so zero bounds results include alpha.
+    let render = |renderer: &mut crate::gpu::backends::glow::GLRenderer,
+                  gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::webgl::Backend>,
+                  output: crate::gpu::backends::glow::Output,
+                  owner: neocogi_com_sdk::ComBox<IRenderViewBlockAbi>,
+                  green| {
+        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        let mut frame = renderer
+            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, green, 0, 255)).unwrap(), output)
+            .unwrap();
+        frame.draw_block(&snapshot).unwrap();
+        frame.finish_read::<256>(0, 0, 8, 8)
+    };
     for case in crate::gpu::testing::optimization::cases() {
+        let output = renderer.create_render_texture(size).unwrap();
+        let resources = output.recording(&mut gpu);
         let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
-        crate::gpu::testing::optimization::assert_pixels(&case, &render(&mut gpu, owner, 0));
+        crate::gpu::testing::optimization::assert_pixels(&case, &render(&mut renderer, &mut gpu, output, owner, 0));
     }
     {
-        // The same eight rows exercise all topologies, restart, converted
-        // attributes, linked varyings and full binding tables on native ES.
+        let output = renderer.create_render_texture(size).unwrap();
+        let resources = output.recording(&mut gpu);
         let owner = sampled::primitive_block(&mut gpu, &resources, false);
-        sampled::assert_primitive_pixels(&render(&mut gpu, owner, 255), false);
+        sampled::assert_primitive_pixels(&render(&mut renderer, &mut gpu, output, owner, 255), false);
+        let output = renderer.create_render_texture(size).unwrap();
+        let resources = output.recording(&mut gpu);
         if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
-            sampled::assert_point_pixels(&render(&mut gpu, owner, 0), false);
+            sampled::assert_point_pixels(&render(&mut renderer, &mut gpu, output, owner, 0), false);
         }
     }
     // Real ES300 image reads exercise the same guarded compiler artifacts as native GL.
     for mut case in sampled::load_cases(&mut gpu) {
         for draw in 0..case.draws() {
+            let output = renderer.create_render_texture(size).unwrap();
+            let resources = output.recording(&mut gpu);
             // WebGL fences become observable in a later browser task.
             // Keep both Dynamic slots protected until maintenance retires them.
             let mut attempts = 0;
@@ -835,25 +832,18 @@ async fn canonical_browser_derivatives() {
                 }
             };
             let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-            let prepared = renderer.prepare_block(&snapshot, true).unwrap();
-            let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
             let mut frame = renderer
                 .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
                 .unwrap();
-            frame.execute_block(&prepared);
-            let mut actual = [0; 4];
-            // SAFETY: The current WebGL framebuffer and initialized RGBA output remain live.
-            unsafe {
-                let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-                gl.read_pixels(4, 4, 1, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut actual)));
-                assert_eq!(gl.get_error(), glow::NO_ERROR);
-            }
-            frame.finish().unwrap();
+            frame.draw_block(&snapshot).unwrap();
+            let actual = frame.finish_read::<4>(4, 4, 1, 1);
             case.assert_pixel(&actual, false);
         }
     }
     // Upload and defined-zero storage cross the same actual WebGL fetch boundary.
+    let outputs = [(); 3].map(|_| renderer.create_render_texture(size).unwrap());
+    let surfaces = outputs.each_ref().map(|output| output.recording(&mut gpu));
+    let resources = surfaces[0].clone();
     let white = sampled::block(
         &mut gpu,
         &resources,
@@ -862,23 +852,9 @@ async fn canonical_browser_derivatives() {
         &[255; 4],
     );
     let solid: sampled::StorageCase = (white, |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255; 4])));
-    for (owner, check_pixels) in std::iter::once(solid).chain(sampled::storage_cases(&mut gpu, &resources)) {
-        let prepared = renderer.prepare_block(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), true).unwrap();
-        let output = renderer.create_render_texture(Size { width: 8, height: 8 }).unwrap();
-        let mut frame = renderer
-            .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 255, 0, 255)).unwrap(), output)
-            .unwrap();
-        frame.execute_block(&prepared);
-        let mut pixels = [0; 8 * 8 * 4];
-        // SAFETY: The selected 8x8 RGBA target and initialized destination remain live.
-        unsafe {
-            let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, target);
-            gl.read_pixels(0, 0, 8, 8, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut pixels)));
-            assert_eq!(gl.get_error(), glow::NO_ERROR);
-        }
-        frame.finish().unwrap();
-        check_pixels(&pixels);
+    let cases = sampled::storage_cases_on(&mut gpu, [&surfaces[1], &surfaces[2]]);
+    for ((owner, check_pixels), output) in std::iter::once(solid).chain(cases).zip(outputs) {
+        check_pixels(&render(&mut renderer, &mut gpu, output, owner, 255));
     }
     let mut image = gpu
         .create_texture(
@@ -995,6 +971,29 @@ export function lose_test_context(context) {
     if (!extension) throw new Error("WebGL loss extension unavailable");
     extension.loseContext();
 }
+const frameProbes = new WeakMap();
+export function watch_frame_dispatch(context) {
+    const methods = ["clear", "clearBufferfv", "drawArrays", "drawElements", "drawArraysInstanced",
+        "drawElementsInstanced", "fenceSync", "clientWaitSync", "bufferSubData", "texSubImage2D"];
+    const probe = {methods, calls: 0, waits: 0};
+    frameProbes.set(context, probe);
+    for (const name of methods) {
+        const original = context[name];
+        context[name] = function(...args) {
+            probe.calls++;
+            if (name === "clientWaitSync") probe.waits++;
+            return original.apply(this, args);
+        };
+    }
+}
+export function frame_dispatch(context, waits) {
+    const probe = frameProbes.get(context);
+    return waits ? probe.waits : probe.calls;
+}
+export function unwatch_frame_dispatch(context) {
+    for (const name of frameProbes.get(context).methods) delete context[name];
+    frameProbes.delete(context);
+}
 export function restore_test_context(canvas, atWait) {
     const context = canvas.getContext("webgl2");
     const extension = context.getExtension("WEBGL_lose_context");
@@ -1019,7 +1018,7 @@ export function restore_test_context(canvas, atWait) {
         if (atWait) {
             const wait = context.clientWaitSync;
             context.clientWaitSync = function(...args) {
-                delete context.clientWaitSync;
+                context.clientWaitSync = wait;
                 extension.loseContext();
                 return wait.apply(this, args);
             };
@@ -1119,6 +1118,12 @@ export function exercise(target, name) {
 }
 "#)]
 extern "C" {
+    /// Count actual clears, draws, uploads and sync calls on this throwaway context.
+    fn watch_frame_dispatch(context: &web_sys::WebGl2RenderingContext);
+    /// Return either all watched calls or the sync observations alone.
+    fn frame_dispatch(context: &web_sys::WebGl2RenderingContext, waits: bool) -> u32;
+    /// Restore methods before asking for a new driver.
+    fn unwatch_frame_dispatch(context: &web_sys::WebGl2RenderingContext);
     /// Keeps the Rust panic diagnostic in the dumped DOM even when wasm traps without unwinding.
     fn record_panic(text: &str);
     /// Observe a failing creation from the first DOM call, optionally rejecting insertion.
