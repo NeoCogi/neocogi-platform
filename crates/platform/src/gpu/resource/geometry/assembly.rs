@@ -125,6 +125,11 @@ fn compile(topology: T, rotate: bool, marker: Option<u32>, input: Input<'_>, ran
         dest[at..at + format.width()].copy_from_slice(&bytes[..format.width()]);
         count += 1;
     });
+    #[cfg(any(test, feature = "test-support"))]
+    crate::gpu::testing::derived::record(|work| {
+        work.assembled_ranges += 1;
+        work.assembled_bytes += (count * format.width()) as u64;
+    });
     count as u32
 }
 
@@ -261,6 +266,11 @@ impl<B: NativeResources> Ramp<B> {
             let mut creation = Creation { account, admit: &mut |_, _, _| Ok(()) };
             let buffer = build(core, &mut creation, resources.content_key()?, primitive, &[range], None, None)?;
             *cache = Some(Self { key, buffer });
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| work.ramps += 1);
+        } else {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| work.ramp_hits += 1);
         }
         let buffer = &cache.as_ref().unwrap().buffer;
         let count = buffer.expanded.as_ref().unwrap().ranges[0].count;

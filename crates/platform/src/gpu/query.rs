@@ -78,6 +78,8 @@ impl Scopes {
             return Err(NC_E_OUT_OF_RANGE);
         }
         let charge = account.pending(size_of::<Operation>())?;
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         self.operations.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.operations.push(Operation {
             kind: Kind::Query(kind),
@@ -118,6 +120,8 @@ impl Scopes {
         }
         let operation = self.operations.len() as u32;
         let charge = account.pending(size_of::<Operation>())?;
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         self.operations.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.operations.push(Operation {
             kind: Kind::Feedback(plan),

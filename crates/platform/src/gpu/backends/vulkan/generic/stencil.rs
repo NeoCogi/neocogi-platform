@@ -61,17 +61,30 @@ impl Executor {
     /// Reuse across values and clips. Eviction does not affect prepared work.
     pub(super) fn stencil_pipeline(&mut self, signature: Signature, pass: vk::RenderPass) -> Result<Rc<Pipeline>, String> {
         if let Some((_, pipeline)) = self.stencil.iter().find(|(key, _)| *key == signature) {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| {
+                work.clear_hits += 1;
+                work.max_clear_entries = work.max_clear_entries.max(self.stencil.len());
+            });
             return Ok(pipeline.clone());
         }
         if !matches!(signature.depth, Some(vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT)) {
             return Err("missing stencil attachment".into());
         }
+        // A failed specialization must leave existing keys and owners intact.
+        if self.stencil.len() < 64 {
+            self.stencil.try_reserve(1).map_err(|e| e.to_string())?;
+        }
+        let pipeline = Rc::new(Pipeline::new(&self.core, signature, pass)?);
         if self.stencil.len() == 64 {
             self.stencil.clear();
         }
-        self.stencil.try_reserve(1).map_err(|e| e.to_string())?;
-        let pipeline = Rc::new(Pipeline::new(&self.core, signature, pass)?);
         self.stencil.push((signature, pipeline.clone()));
+        #[cfg(any(test, feature = "test-support"))]
+        crate::gpu::testing::derived::record(|work| {
+            work.clear_builds += 1;
+            work.max_clear_entries = work.max_clear_entries.max(self.stencil.len());
+        });
         Ok(pipeline)
     }
 }

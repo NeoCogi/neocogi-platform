@@ -61,6 +61,8 @@ impl StageMetadata {
     /// Resolve only captured pairs. The hardware view is already based at
     /// relative level zero. Filtering LOD limits do not restrict raw reads.
     pub(crate) fn capture<B: NativeResources>(stage: GpuShaderStage, pairs: &[SampledBinding<B>], pipeline: &PipelineVersion<B>) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        crate::gpu::testing::derived::record(|work| work.metadata_records += 1);
         let depth = pipeline.info().depth;
         let mut state = Self {
             depth_range: [depth.near, depth.far, depth.far - depth.near, 0.],
@@ -104,6 +106,8 @@ impl StageMetadata {
     ) -> Result<UniformBinding<B>, NcStatus> {
         let bytes = self.bytes();
         let buffer = if let Some(buffer) = last.upgrade().filter(|old| old.bytes().as_slice() == bytes) {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| work.metadata_hits += 1);
             buffer
         } else {
             let charge = account.linear(BYTES, true, false)?;
@@ -117,6 +121,8 @@ impl StageMetadata {
                 VersionBytes::Owned(owned),
                 charge,
             ));
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| work.metadata_bytes += BYTES as u64);
             *last = Rc::downgrade(&buffer);
             buffer
         };

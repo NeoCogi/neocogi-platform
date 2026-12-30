@@ -421,6 +421,8 @@ impl<B: NativeResources> ResourceManager<B> {
             .filter_map(|e| e.version.upgrade())
             .find(|v| v.desc().mip_count == selection.mip_count)
         {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| work.mip_hits += 1);
             return Ok(v);
         }
         let first = desc.level(selection.base_mip)?;
@@ -444,7 +446,8 @@ impl<B: NativeResources> ResourceManager<B> {
         // In that case reserve the actual uploaded prefix up front.
         let prefixed = B::BLOCK_ALIGNED_TEXTURES && partial_blocks(selected);
         let capacity = if prefixed { bytes.end } else { len };
-        let charge = Rc::new(texture.owner.account().bytes(slot_bytes(selected, capacity)?)?);
+        let reserved = slot_bytes(selected, capacity)?;
+        let charge = Rc::new(texture.owner.account().bytes(reserved)?);
         let source = source.clone();
         let current = Rc::new(TextureVersion {
             core: source.core.clone(),
@@ -468,6 +471,12 @@ impl<B: NativeResources> ResourceManager<B> {
         views.push(LevelSelection {
             base: selection.base_mip,
             version: Rc::downgrade(&current),
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        crate::gpu::testing::derived::record(|work| {
+            work.mip_selections += 1;
+            work.mip_visible_bytes += len as u64;
+            work.mip_reserved_bytes += reserved as u64;
         });
         Ok(current)
     }

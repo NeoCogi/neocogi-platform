@@ -43,6 +43,8 @@ impl<T> ChargedList<T> {
         let bytes = |n: usize| n.checked_mul(size_of::<T>()).ok_or(NC_E_OUT_OF_RANGE);
         let mut capacity = account.pending(bytes(count)?)?;
         let mut items = Vec::new();
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         items.try_reserve_exact(count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         if items.capacity() != count {
             capacity.resize_unique(bytes(items.capacity())?)?;

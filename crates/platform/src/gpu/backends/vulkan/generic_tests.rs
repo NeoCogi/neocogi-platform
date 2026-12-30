@@ -1634,6 +1634,65 @@ fn teardown_retries_allocation_errors_until_idle_or_loss() {
     }
 }
 
+/// Three available color formats across four slots supply 81 distinct
+/// signatures. Each key uses a real compatible pass on the same device.
+#[test]
+#[ignore = "requires a native Vulkan graphics adapter"]
+fn stencil_specialization_keeps_prepared_owners_alive_across_eviction() {
+    let core = core();
+    let mut executor = Executor::new(core.clone()).unwrap();
+    let depth = [vk::Format::D24_UNORM_S8_UINT, vk::Format::D32_SFLOAT_S8_UINT]
+        .into_iter()
+        .find(|&format| core.image_extent(format, 1, 1, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT).is_ok())
+        .unwrap();
+    let colors = [
+        vk::Format::R8_UNORM,
+        vk::Format::R8G8_UNORM,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Format::B8G8R8A8_UNORM,
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R8G8B8A8_SRGB,
+    ]
+    .into_iter()
+    .filter(|&format| core.image_extent(format, 1, 1, vk::ImageUsageFlags::COLOR_ATTACHMENT).is_ok())
+    .take(3)
+    .collect::<Vec<_>>();
+    assert_eq!(colors.len(), 3);
+    let specialize = |executor: &mut Executor, mut code: usize| {
+        let mut signature = Signature::single(colors[0], Some(depth));
+        signature.mask = 15;
+        signature.colors = std::array::from_fn(|_| {
+            let color = colors[code % 3];
+            code /= 3;
+            color
+        });
+        let pass = crate::gpu::backends::vulkan::pass::create(
+            &core.device,
+            signature,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            Some(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        )
+        .unwrap();
+        // SAFETY: Only synchronous pipeline construction uses the pass.
+        // No framebuffer or submitted command references it.
+        let pass = ResourceGuard::new(pass, |raw| unsafe { core.device.destroy_render_pass(raw, None) });
+        executor.stencil_pipeline(signature, *pass.get()).unwrap()
+    };
+    let (_, counts) = crate::gpu::testing::derived::measure(|| {
+        let first = specialize(&mut executor, 0);
+        for code in 1..64 {
+            drop(specialize(&mut executor, code));
+        }
+        assert_eq!(executor.stencil.len(), 64);
+        assert!(Rc::ptr_eq(&first, &specialize(&mut executor, 0)));
+        let last = specialize(&mut executor, 64);
+        assert!(Rc::ptr_eq(&last, &specialize(&mut executor, 64)));
+        assert_eq!(Rc::strong_count(&first), 1);
+        assert!(!Rc::ptr_eq(&first, &specialize(&mut executor, 0)));
+    });
+    assert_eq!((counts.clear_builds, counts.clear_hits, counts.max_clear_entries), (66, 2, 64));
+}
+
 /// Public bindings fit both stages, their private blocks and all four
 /// color outputs even when the per-type and combined limits disagree.
 #[test]

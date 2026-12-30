@@ -1,4 +1,5 @@
 //! Explicit opt-in CPU probe family for common ownership/code-generation tests, never a renderer fallback.
+pub mod derived;
 pub use crate::gpu::endpoint::fixture::TestDevice;
 use crate::gpu::{
     native::NativeResources,
@@ -6,6 +7,25 @@ use crate::gpu::{
     abi::*,
 };
 use std::{cell::Cell, rc::Rc};
+
+#[cfg(test)]
+thread_local! {
+    /// Fail one reservation on this thread after the indicated successes.
+    pub(crate) static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// A deterministic failure after precharge and before a fallible allocation.
+/// Do not hook the process allocator or objects created by the test harness.
+#[cfg(test)]
+pub(crate) fn reservation() -> Result<(), neocogi_com_sdk::NcStatus> {
+    match FAIL_AFTER.take() {
+        Some(0) => Err(neocogi_com_sdk::NC_E_OUT_OF_MEMORY),
+        remaining => {
+            FAIL_AFTER.set(remaining.map(|n| n - 1));
+            Ok(())
+        }
+    }
+}
 
 thread_local! {
     /// Generated calls from a staged client enter the linked driver on the

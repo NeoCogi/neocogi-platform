@@ -718,3 +718,122 @@ fn abandoned_batches_return_capacity_before_a_begin_or_an_active_clear() {
         assert_eq!(device.recording_usage().unwrap(), (0, 0));
     }
 }
+
+/// Use the real completion queue and builder payloads with two independently
+/// delayed proofs. Neither the receipt nor the source must pin the work.
+#[test]
+fn duplicate_occurrence_charges_retire_with_each_submission() {
+    struct Delayed(Rc<Cell<bool>>);
+    impl crate::gpu::native::Fence for Delayed {
+        fn wait(&mut self, _: u64) -> Result<bool, String> {
+            Ok(self.0.get())
+        }
+        fn wait_gpu(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let mut gpu = fixture();
+    let target = explicit_color(&mut gpu);
+    let src = ComArc::<IRenderStreamAbi>::new(ReleaseBuilder {
+        previous: Rc::new(Cell::new(None)),
+        block: block(&mut gpu, &target, ROOT),
+    });
+    let account = gpu.account().unwrap();
+    let storage = account.pending_bytes();
+    let occurrence = storage + size_of::<Rc<Block<Backend>>>() as u64;
+    let entry = size_of::<BatchEntry>() as u64;
+    let success = operation_result(Ok(()));
+    let mut queue = completion::Queue::new();
+    let done = [Rc::new(Cell::new(false)), Rc::new(Cell::new(false))];
+    for (index, count) in [2, 1].into_iter().enumerate() {
+        let mut builder = gpu.create_batch().into_result().unwrap();
+        let pass = GpuPassInfo::color(info(0).size, 1, count, [0.; 4]);
+        assert_eq!(
+            gpu.add_pass(builder.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+            Ok(0)
+        );
+        let entries = gpu.tables().batches.get_mut(builder.as_com_ref()).unwrap().list.take().unwrap();
+        let receipt = queue
+            .issue(&success, || {
+                let fence = Delayed(done[index].clone());
+                Ok(transfer::SubmissionFence::batch(Some(fence), batch::ChargedList::empty(), entries))
+            })
+            .unwrap();
+        assert_eq!(receipt.accepted().into_result(), Ok(true));
+        drop((receipt, builder));
+    }
+    drop((src, target));
+    queue.maintain();
+    assert_eq!(gpu.recording_usage().unwrap(), (storage + 2 * entry + 3 * occurrence, 0));
+    done[0].set(true);
+    queue.maintain();
+    assert_eq!(account.pending_bytes(), storage + entry + occurrence);
+    done[1].set(true);
+    queue.maintain();
+    assert_eq!(account.pending_bytes(), 0);
+}
+
+/// A failed list reservation must precede stream delivery and leave every
+/// published ordinal intact. Submit consumes the builder on either a failed
+/// receipt reservation or a later failure to allocate output storage.
+#[test]
+fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
+    use crate::gpu::testing::FAIL_AFTER;
+    let mut gpu = fixture();
+    let surface = explicit_color(&mut gpu);
+    let (stream, calls) = source(vec![block(&mut gpu, &surface, ROOT)], None);
+    let pass = GpuPassInfo::color(info(1).size, 1, 1, [0.; 4]);
+    let account = gpu.account().unwrap();
+    let baseline = account.pending_bytes();
+
+    let mut storage = Vec::new();
+    FAIL_AFTER.set(Some(0));
+    let error = Submission::new(&mut storage).read(info(1), stream.as_com_ref(), gpu.tables()).unwrap_err();
+    assert_eq!(error.status, NC_E_OUT_OF_MEMORY);
+    assert!(FAIL_AFTER.take().is_none() && storage.is_empty());
+    assert_eq!(calls.get(), 0);
+
+    gpu.tables().batches.fail_next_reservation = true;
+    assert_eq!(gpu.create_batch().into_result().err(), Some(NC_E_OUT_OF_MEMORY));
+    for stage in 0..2 {
+        let mut batch = gpu.create_batch().into_result().unwrap();
+        assert_eq!(
+            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+            Ok(0)
+        );
+        let before = (account.pending_bytes(), calls.get());
+        for fault in 0..2 {
+            // The replacement list and its block pointer array are reserved
+            // separately. Roll back either failure without re-reading input.
+            FAIL_AFTER.set(Some(fault));
+            assert_eq!(
+                gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+                Err(NC_E_OUT_OF_MEMORY)
+            );
+            assert!(FAIL_AFTER.take().is_none());
+            assert_eq!((account.pending_bytes(), calls.get()), before);
+        }
+        assert_eq!(
+            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+            Ok(1)
+        );
+        let delivered = calls.get();
+        FAIL_AFTER.set(Some(stage));
+        let submission = gpu.submit_batch_result(batch.as_com_mut()).into_result();
+        assert!(FAIL_AFTER.take().is_none());
+        if stage == 0 {
+            assert_eq!(submission.err(), Some(NC_E_OUT_OF_MEMORY));
+        } else {
+            let rejected = submission.unwrap();
+            assert_eq!(rejected.accepted().into_result(), Ok(false));
+            assert_eq!(rejected.status().into_result(), Ok(NC_E_OUT_OF_MEMORY.code()));
+        }
+        assert_eq!(
+            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+            Err(RENDER_E_STATE)
+        );
+        assert_eq!((account.pending_bytes(), calls.get()), (baseline, delivered));
+    }
+    drop(stream);
+    assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+}

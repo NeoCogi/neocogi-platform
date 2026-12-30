@@ -1400,6 +1400,11 @@ impl Executor {
     ) -> Result<PreparedCommand, String> {
         let key = (signature, kind);
         let pipeline = if let Some(pipeline) = self.clears.get(&key) {
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| {
+                work.clear_hits += 1;
+                work.max_clear_entries = work.max_clear_entries.max(self.clears.len());
+            });
             pipeline.clone()
         } else {
             let pipeline = self.core.scoped(|| {
@@ -1473,6 +1478,11 @@ impl Executor {
                 self.clears.clear();
             }
             self.clears.insert(key, pipeline.clone());
+            #[cfg(any(test, feature = "test-support"))]
+            crate::gpu::testing::derived::record(|work| {
+                work.clear_builds += 1;
+                work.max_clear_entries = work.max_clear_entries.max(self.clears.len());
+            });
             pipeline
         };
         let mut bytes = [0u8; 32];

@@ -28,6 +28,8 @@ impl<'a, B: NativeResources> Submission<'a, B> {
     /// Consume each interface while its stream borrow is live. Only immutable
     /// snapshots survive the next provider call.
     pub(super) fn read(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &mut ResourceManager<B>) -> Result<(), RenderError> {
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         self.0.try_reserve(info.block_count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         Self::read_into(self.0, info, stream, resources)
     }

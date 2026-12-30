@@ -46,6 +46,9 @@ fn replace<T>(items: &mut Vec<T>, count: usize, charge: &mut PendingCharge) -> R
     let bytes = |n: usize| n.checked_mul(size_of::<T>()).and_then(|v| v.checked_add(old)).ok_or(NC_E_OUT_OF_RANGE);
     charge.resize_unique(bytes(count)?)?;
     let mut next = Vec::new();
+    // Exercise Vec's real error and rollback path without exhausting RAM.
+    #[cfg(test)]
+    let count = if crate::gpu::testing::reservation().is_ok() { count } else { usize::MAX };
     let result = next
         .try_reserve_exact(count)
         .map_err(|_| NC_E_OUT_OF_MEMORY)

@@ -633,10 +633,16 @@ impl RecorderScratch {
     /// Reserve on empty tables. The instance vector remains indexable across views.
     fn reserve_bindings(&mut self, textures: usize, uniforms: usize) -> Result<(), NcStatus> {
         if self.instances.is_empty() {
+            #[cfg(test)]
+            crate::gpu::testing::reservation()?;
             self.instances.try_reserve_exact(16).map_err(|_| NC_E_OUT_OF_MEMORY)?;
             self.instances.resize_with(16, || None);
         }
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         self.textures.try_reserve_exact(textures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         self.uniforms.try_reserve_exact(uniforms).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         Ok(())
     }

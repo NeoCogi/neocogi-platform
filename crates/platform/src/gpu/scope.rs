@@ -62,6 +62,8 @@ impl ViewStack {
         {
             return Err(NC_E_INVALID_ARG);
         }
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         self.states.try_reserve_exact(limit as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let bounds = Rect {
             x: 0,

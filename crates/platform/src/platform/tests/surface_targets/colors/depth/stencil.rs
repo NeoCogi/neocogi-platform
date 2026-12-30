@@ -26,12 +26,25 @@ fn select(host: &mut Device, storage: &Attachment, color: Option<&Attachment>, p
 /// A regional stencil clear can set the left nibble inside its clip without
 /// receiving permission to compare stencil, sample images or draw.
 fn masked(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
+    masks(host, resources, false)
+}
+
+/// Wgpu specializes the write mask. Keep references to the first
+/// specialization in the prepared list until after cache eviction.
+fn masks(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, pressure: bool) -> ComBox<IRenderViewBlockAbi> {
     let mut frame = host.begin_frame().into_result().unwrap();
     let mut view = host
         .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
         .into_result()
         .unwrap();
     host.push_clip(view.as_com_mut(), Rect { width: 2, ..FULL }).into_result().unwrap();
+    if pressure {
+        // Only the very first draw can set bit seven. The two repeated
+        // keys must hit before and immediately after crossing 64.
+        for mask in std::iter::once(0x80).chain(1..=63).chain([1, 64, 64]) {
+            host.clear_stencil(view.as_com_mut(), 0xa0, mask).into_result().unwrap();
+        }
+    }
     host.clear_stencil(view.as_com_mut(), 0x115, 0x10f).into_result().unwrap();
     host.clear_stencil(view.as_com_mut(), 0, 0x100).into_result().unwrap();
     host.pop(view.as_com_mut()).into_result().unwrap();
@@ -81,6 +94,7 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
             continue;
         }
         eprintln!("Stencil attachment {format:?}");
+        let pressure = cfg!(feature = "wgpu") && !tested;
         tested = true;
         let storage = storage.unwrap();
         let color = device
@@ -114,8 +128,19 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
         use GpuStencilOp as Op;
         let load = make(1, L::Load, L::Load, S::Store, S::Store);
         submit(device, &target, load, vec![], RENDER_E_STATE);
-        let clear = masked(device, &restricted.clone());
-        submit(device, &only, make(0, L::Clear, L::Clear, S::Store, S::Store), vec![clear], NC_OK);
+        let clear = masks(device, &restricted, pressure);
+        let mut init = make(0, L::Clear, L::Clear, S::Store, S::Store);
+        if pressure && let ComOption::Some(op) = &mut init.stencil {
+            op.clear = 0x20;
+        }
+        let (_, counts) = crate::gpu::testing::derived::measure(|| {
+            submit(device, &only, init, vec![clear], NC_OK);
+        });
+        if pressure {
+            assert_eq!(counts.max_clear_entries, 64);
+            assert_eq!(counts.clear_builds + counts.clear_hits, 68);
+            assert!((65..=66).contains(&counts.clear_builds));
+        }
         // Compare against A5 after the masked clear. Only the matching
         // fragment samples update the stencil using the front face.
         let mut state = both(GpuStencilFace {

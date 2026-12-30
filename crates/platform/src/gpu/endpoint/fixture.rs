@@ -997,9 +997,10 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
         mip_count: 3,
         ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic)
     };
-    let texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
+    let mut texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let handle = device.tables().gpu_textures.binding(texture.as_com_ref()).unwrap();
     let a = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
+    let first = a.key;
     assert!(matches!(
         device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)),
         Err(NC_E_OUT_OF_RANGE)
@@ -1010,6 +1011,23 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
     assert_eq!(device.live_bytes().unwrap(), 80);
     drop(b);
     assert_eq!(device.live_bytes().unwrap(), 72);
+    // No room for a second 72-byte slot. An expired lookup cannot
+    // suppress in-place edits, even after selecting the same range again.
+    let (_, counts) = testing::derived::measure(|| {
+        for value in 1..=4 {
+            let view = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
+            assert_ne!(first, view.key);
+            assert_eq!(view.pixels().unwrap(), [value - 1; 4]);
+            let expired = Rc::downgrade(&view);
+            drop(view);
+            assert!(expired.upgrade().is_none());
+            testing::write_mip(&mut device, texture.as_com_mut(), 2, Rect { x: 0, y: 0, width: 1, height: 1 }, &[value; 4]).unwrap();
+            assert_eq!(device.live_bytes().unwrap(), 72);
+        }
+    });
+    assert_eq!((counts.mip_selections, counts.mip_hits), (4, 0));
+    drop(texture);
+    assert_eq!(device.live_bytes().unwrap(), 0);
 }
 
 /// The detached report and the allocator apply identical per-format
@@ -1397,4 +1415,66 @@ fn bad_blit_retains_no_list_allocation() {
     let list = gpu.local().unwrap().resources.batches.get(builder.as_com_ref()).unwrap().list.as_ref().unwrap();
     assert_eq!(list.items.capacity(), 0);
     assert_eq!(gpu.recording_usage().unwrap().0, 0);
+}
+
+/// Private presentation may enlarge the shared scratch stack. The next
+/// application view must reapply its own depth, live view and byte limits.
+#[test]
+fn blit_scratch_keeps_private_and_public_limits_separate() {
+    use crate::gpu::{
+        blit::Blit,
+        testing::{Backend, Core, Image},
+    };
+    use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
+    let mut gpu = TestDevice::<Backend>::with_budget(
+        Core::new(),
+        RenderBudget {
+            stack_depth: 1,
+            live_views: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let private = gpu.local().unwrap().blit_account.clone();
+    let public = gpu.account().unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let size = Size { width: 8, height: 8 };
+    let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
+    let root = RenderViewRoot { local: rect, target: rect };
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut first = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
+    let base = public.pending_bytes();
+    gpu.cancel_view(first.as_com_mut()).into_result().unwrap();
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let full = public.pending(public.limits.pending_bytes as usize).unwrap();
+    let cache = gpu.local().unwrap().blit_resources(None).unwrap();
+    let region = GpuBlit {
+        src: GpuAttachmentPoint::Color(0),
+        dst: GpuAttachmentPoint::Color(0),
+        src_rect: rect,
+        dst_rect: Rect { x: 1, y: 2, width: 4, height: 4 },
+        flip_x: false,
+        flip_y: false,
+        filter: GpuFilter::Nearest,
+    };
+    let blit = Blit {
+        source: Image::ordinary(gpu.core(), size, 0),
+        region,
+    };
+    let owner = gpu.local().unwrap().blit_block(blit, &cache, size).unwrap();
+    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    assert_eq!(block.draw_at(0).unwrap().clip, region.dst_rect);
+    assert_eq!(private.live_views(), 0);
+    assert_eq!(private.pending_bytes(), block.replay_bytes() as u64);
+    assert_eq!(gpu.recording_usage().unwrap(), (public.limits.pending_bytes, 1));
+    drop((first, full));
+    let mut next = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu.begin_view(next.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
+    assert_eq!(gpu.recording_usage().unwrap(), (base, 1));
+    assert_eq!(gpu.push_clip(view.as_com_mut(), rect), ComResult::Err(NC_E_OUT_OF_RANGE));
+    gpu.abort_frame(next.as_com_mut()).into_result().unwrap();
+    assert_eq!(private.pending_bytes(), block.replay_bytes() as u64);
+    drop((view, owner, block));
+    assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+    assert_eq!(private.pending_bytes(), 0);
 }

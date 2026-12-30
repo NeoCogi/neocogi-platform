@@ -209,9 +209,14 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
 /// the shader must see this mip even after we replace the original plane.
 fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) {
     let surface = color_target(host, F::Rgba8Unorm);
-    let owner = surface.clone();
-    let resources = owner.clone();
     let source = host.import_texture(snapshot.as_com_ref()).unwrap();
+    let block = layer_block(host, &surface, &source, 1);
+    submit(host, &surface, pass(1, 0), vec![block], NC_OK);
+    assert_eq!(read(host, &surface, 0, NC_OK), [expected; 8]);
+}
+
+/// A recorded view exposes the selected mip at shader level zero.
+fn layer_block(host: &mut Device, resources: &Surface, source: &ComBox<IGpuTextureAbi>, mip: u32) -> ComBox<IRenderViewBlockAbi> {
     let shader = Bytes::source(
         br#"(module
         (texture_2d_array image fragment 0)
@@ -253,7 +258,7 @@ fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) 
         GpuShaderStage::Fragment,
         0,
         source.as_com_ref(),
-        GpuTextureView::level(1),
+        GpuTextureView::level(mip),
         sampler.as_com_ref(),
     )
     .into_result()
@@ -262,6 +267,58 @@ fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) 
     host.end_view(view.as_com_mut()).into_result().unwrap();
     let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
     host.end_frame(frame.as_com_mut()).into_result().unwrap();
-    submit(host, &surface, pass(1, 0), vec![block], NC_OK);
-    assert_eq!(read(host, &surface, 0, NC_OK), [expected; 8]);
+    block
+}
+
+/// Four different windows on one authored mip chain must keep the old
+/// selection reproducible even after a new version has reached the GPU.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn rotate_four_mips_patch_and_replay_both_generations() {
+    use crate::gpu::{
+        abi::GpuTextureUpdate,
+        testing::{derived::measure, write_mip},
+    };
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let target = color_target(device, F::Rgba8Unorm);
+    let desc = GpuTextureDesc {
+        dimension: D::D2Array,
+        depth_or_layers: 2,
+        mip_count: 4,
+        ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 8 }, F::Rgba8Unorm, GpuTextureUpdate::Dynamic)
+    };
+    let mut source = device.create_texture(desc, ComOption::None).into_result().unwrap();
+    let corner = Rect { x: 0, y: 0, width: 1, height: 1 };
+    for mip in 0..4 {
+        write_mip(device, source.as_com_mut(), mip, corner, &texel(mip, 0)).unwrap();
+    }
+    let (old, counts) = measure(|| std::array::from_fn::<_, 4, _>(|i| stream(vec![layer_block(device, &target, &source, i as u32)])));
+    assert_eq!((counts.mip_selections, counts.mip_hits), (4, 0));
+    assert_eq!((counts.mip_visible_bytes, counts.mip_reserved_bytes), (680, 680));
+    let verify = |device: &mut Device, blocks: &ComArc<IRenderStreamAbi>, expected: [u8; 4]| {
+        let mut p = pass(1, 0);
+        p.block_count = 1;
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(target.as_com_ref(), p, blocks.as_com_ref())
+            .into_result()
+            .unwrap();
+        wait(device, &work, NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), [expected; 8]);
+    };
+    for (i, blocks) in old.iter().enumerate() {
+        verify(device, blocks, texel(i as u32, 0));
+    }
+    write_mip(device, source.as_com_mut(), 2, corner, &BLUE).unwrap();
+    let (new, changed) = measure(|| stream(vec![layer_block(device, &target, &source, 2)]));
+    assert_eq!((changed.mip_selections, changed.mip_hits, changed.mip_reserved_bytes), (1, 0, 32));
+    drop(source);
+    verify(device, &new, BLUE);
+    for i in [2, 3, 1, 0] {
+        verify(device, &old[i], texel(i as u32, 0));
+    }
+    verify(device, &new, BLUE);
 }

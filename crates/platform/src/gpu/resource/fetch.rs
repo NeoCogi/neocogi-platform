@@ -94,6 +94,8 @@ impl<B: NativeResources> ResourceManager<B> {
                 .iter()
                 .position(|e| e.slot == layout.slot && e.pipeline.matches(pipeline) && e.source == source);
             let buffer = if let Some(j) = found.filter(|&j| self.converted[j].buffer.bytes.len() >= len) {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::gpu::testing::derived::record(|work| work.conversion_hits += 1);
                 self.converted[j].buffer.clone()
             } else {
                 // Grow only the missing suffix. Published prefixes may still be
@@ -118,6 +120,12 @@ impl<B: NativeResources> ResourceManager<B> {
                         out.copy_from_slice(&src[start..start + stride]);
                     }
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                crate::gpu::testing::derived::record(|work| {
+                    work.conversions += 1;
+                    work.converted_bytes += (len - skip) as u64;
+                    work.conversion_prefix_bytes += skip as u64;
+                });
                 let buffer = Rc::new(BufferVersion::linear(
                     core,
                     self.content_key()?,

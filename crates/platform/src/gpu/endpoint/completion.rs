@@ -218,6 +218,8 @@ impl<F: Fence> Queue<F> {
                 "GPU operation failed and diagnostic storage is unavailable",
             ))?);
         }
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let lifetime = Rc::new(Report::new());
         let marker = Rc::downgrade(&lifetime);
