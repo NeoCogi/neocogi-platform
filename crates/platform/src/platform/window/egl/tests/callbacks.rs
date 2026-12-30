@@ -339,6 +339,43 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
     }
 }
 
+/// The first selection authenticates access. A second selection can run
+/// while reclaiming a different buffer, after the first frame check.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn buffer_info_discards_frames_abandoned_during_selection_or_reclamation() {
+    let _session = native_session();
+    for (at, fail) in [(1, false), (1, true), (2, false), (2, true)] {
+        let (mut device, probe, counts) = fixture();
+        let owner = surface(&mut device);
+        let mesh = indexed_mesh(&mut device).unwrap();
+        let desc = GpuBufferDesc {
+            byte_len: 4,
+            usage: GpuBufferUsage::VERTEX,
+            memory: GpuMemory::Upload,
+        };
+        let survivor = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let temporary = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let root = RenderViewRoot { local: ROOT, target: ROOT };
+        let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
+        device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
+        assert!(probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()) > 0);
+        drop(temporary);
+        let selected = counts.clone();
+        counts.select.arm(at, move || {
+            selected.fail_select.set(fail);
+            drop(frame);
+        });
+        let status = device.buffer_info(survivor.as_com_ref()).into_result().map(drop);
+        // Another encoder call would discard the frame and hide a late refund.
+        let pending = probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref());
+        assert_eq!(counts.select.remaining.get(), 0);
+        assert_eq!(status, if fail { Err(RENDER_E_BACKEND) } else { Ok(()) });
+        assert_eq!(pending, 0, "selection {at}, failure {fail}");
+    }
+}
+
 /// A draw borrows only a view. Its independently held frame can disappear
 /// before capture. Releasing just a surface preserves ordinary missing-pipeline validation.
 #[test]

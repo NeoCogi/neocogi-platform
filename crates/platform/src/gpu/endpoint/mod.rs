@@ -285,11 +285,17 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.resources.blocks.collect();
         // A last native owner may have run another provider callback
         // during collection. Observe loss and reclaim earlier registrations.
-        result?;
-        if self.resources.has_dropped_resources() {
-            return Self::reclaim(&mut self.resources, &mut self.driver);
-        }
-        crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)
+        let result = result.and_then(|()| {
+            if self.resources.has_dropped_resources() {
+                Self::reclaim(&mut self.resources, &mut self.driver)
+            } else {
+                crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)
+            }
+        });
+        // Deletion can reselect the context after the first check. Even a
+        // failed selection must refund an abandoned recording before return.
+        self.render.discard_dropped_frame();
+        result
     }
 
     /// Mutable browser synchronization is a device operation, separate from observation.
