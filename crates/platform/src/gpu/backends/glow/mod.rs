@@ -372,13 +372,14 @@ impl GLRenderer {
     /// performing a user-visible upload or clearing any attachment.
     pub(crate) fn prepare_plan<T>(
         &mut self,
+        account: Option<&Rc<crate::gpu::budget::Account>>,
         passes: usize,
         state: &mut crate::gpu::native::IssueState,
         compile: impl FnOnce(&mut Self) -> Result<T, crate::gpu::abi::RenderError>,
     ) -> Result<T, crate::gpu::abi::RenderError> {
         self.generic.begin_plan().map_err(FrameError::new)?;
         let compiled = compile(self);
-        self.generic.end_plan(passes, state, compiled)
+        self.generic.end_plan(account, passes, state, compiled)
     }
 
     /// Prepare without consulting any completed public attachment.
@@ -861,7 +862,7 @@ impl RendererFrame for GlFrame<'_> {
         }
         backend.begin_batch(output.is_none())?;
         let result = (|| {
-            let commands = backend.prepare_plan(1, &mut Default::default(), |renderer| {
+            let commands = backend.prepare_plan(replay.account(), 1, &mut Default::default(), |renderer| {
                 replay
                     .lower(|block, charge| Ok(renderer.prepare_pass_block(block, output.as_ref(), &[], charge)?))
                     .map_err(Into::into)
@@ -870,7 +871,7 @@ impl RendererFrame for GlFrame<'_> {
                 None => backend.begin_window(info)?,
                 Some(output) => backend.begin_output(info, output)?,
             };
-            for command in &commands {
+            for command in &commands.items {
                 issued.apply_native(command);
             }
             issued.finish()

@@ -1,5 +1,6 @@
 //! Headless native-adapter acceptance exercises real COM recording and WGPU validation/pixels.
 use super::*;
+use crate::gpu::resource::batch::ChargedList;
 use crate::gpu::abi::{Rect, Size};
 use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
 use crate::gpu::{
@@ -982,7 +983,9 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     });
     let mut encoder = native.create_command_encoder(&Default::default());
     backing.read_immutable_into(&mut encoder, &readback);
-    executor.submit(Some(encoder.finish()), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    executor
+        .submit(Some(encoder.finish()), ChargedList::empty(), ChargedList::empty(), Vec::new())
+        .unwrap();
     readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[1, 2, 3, 4, 5, 0, 0, 0]);
@@ -1076,7 +1079,9 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         let mut encoder = native.create_command_encoder(&Default::default());
         backing.read_into(&mut encoder, &readback);
         drop((backing, texture));
-        executor.submit(Some(encoder.finish()), Vec::new(), Vec::new(), Vec::new()).unwrap();
+        executor
+            .submit(Some(encoder.finish()), ChargedList::empty(), ChargedList::empty(), Vec::new())
+            .unwrap();
         readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
         native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         executor.collect().unwrap();
@@ -1555,7 +1560,12 @@ fn gl_sample_coverage(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wg
     WgpuRenderer::record_commands(executor, &commands, [4, 4], &mut encoder, &[Some(color)], None).unwrap();
     executor.reserve_submission().unwrap();
     executor
-        .submit(Some(encoder.finish()), commands, vec![raster, target.clone()], Vec::new())
+        .submit(
+            Some(encoder.finish()),
+            ChargedList::fixture(commands),
+            ChargedList::fixture(vec![raster, target.clone()]),
+            Vec::new(),
+        )
         .unwrap();
     let pixels = texture_pixels(&executor.core.device, &executor.queue, &target._texture, Dimensioni::new(4, 4));
     for (i, pixel) in pixels.as_chunks::<4>().0.iter().copied().enumerate() {
@@ -1665,7 +1675,7 @@ fn rejected_linear_plan_remaps_then_retries_the_complete_revision() {
     executor.reserve_buffer(&source).unwrap();
     executor.begin_batch().unwrap();
     executor.prepare_transfer_buffer(&source).unwrap();
-    assert!(executor.end_batch(None, Vec::new(), Vec::new()).unwrap().is_none());
+    assert!(executor.end_batch(None, ChargedList::empty(), ChargedList::empty()).unwrap().is_none());
     assert!(!executor.upload_state.attempted());
     assert!(!source.native.idle(), "remap still owns the page");
     // Retry before polling the cancelled map. Exclusive refresh must
@@ -1746,7 +1756,7 @@ fn texture_staging_charges_both_uploads_and_preserves_the_last_layer() {
             result.unwrap();
             assert_eq!(account.linear_bytes(), limit);
             let command = native.create_command_encoder(&Default::default()).finish();
-            executor.end_batch(Some(command), Vec::new(), Vec::new()).unwrap().unwrap();
+            executor.end_batch(Some(command), ChargedList::empty(), ChargedList::empty()).unwrap().unwrap();
         }
         assert!(executor.upload_state.attempted());
         let texture = first.native(&mut executor.test_preparation()).unwrap();
@@ -1809,7 +1819,9 @@ fn three_delayed_submissions_retain_disjoint_native_columns() {
         addresses.push(address);
         cost = bytes;
         let command = native.create_command_encoder(&Default::default()).finish();
-        executor.submit(Some(command), vec![block], vec![], vec![]).unwrap();
+        executor
+            .submit(Some(command), ChargedList::fixture(vec![block]), ChargedList::empty(), vec![])
+            .unwrap();
         pins.push(executor.delay_latest());
     }
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();

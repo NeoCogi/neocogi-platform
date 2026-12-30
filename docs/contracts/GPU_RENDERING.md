@@ -1288,6 +1288,14 @@ released inside a stream callback before replay admission. If releasing a
 block selects a GL context and that callback releases another builder,
 reclaim the builder before charging the next command or view.
 
+An ordered pass moves its block list and the corresponding reservation
+from the builder into preparation. Once the renderer has lowered the
+last occurrence, the submission no longer owns the logical block or its
+query ranges. Other owners can still replay it. The submission retains
+its target references, replay cost and native resources until completion,
+even if the application drops the receipt immediately. Query results
+retain the data needed to read them independently of the recording.
+
 After validating a standalone pass, the device retires completed native
 work before charging the stream reference array. An explicit submission
 does so before reserving its output and prepared pass arrays. This also
@@ -2740,6 +2748,14 @@ a public position. The index for additional positions and all
 idle payloads share the pending limit. Pressure can evict that index even
 while a frame is in flight. Returning columns never reallocates the index
 or retains a resource. A cache miss costs the same as a cold allocation.
+
+The arrays of prepared blocks themselves also consume pending bytes.
+During lowering both the source and destination arrays must fit. When
+GLES, WebGL or wgpu combines passes, its arrays of submitted blocks and
+attachment references must also fit before the first upload or draw.
+Those arrays stay charged while their native uses are outstanding.
+Direct Rust frames replaying blocks use the recording device's account.
+A direct clear with no device or block needs only fixed target storage.
 
 Vulkan keeps the last upload position on each native buffer or image slot.
 The position is a hint into the current list of its own type. Reuse requires

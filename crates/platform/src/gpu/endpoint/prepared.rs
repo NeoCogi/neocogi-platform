@@ -74,7 +74,7 @@ impl<'a, B: NativeResources> Submission<'a, B> {
         Ok(())
     }
     /// Validate authenticated snapshots after all stream callbacks return.
-    pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<ValidatedBlocks<'_, B>, RenderError> {
+    pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<ValidatedBlocks<B>, RenderError> {
         let mut validated = ValidatedBlocks::new(&self.blocks.items, core, target, account)?;
         validated.replay = crate::gpu::resource::batch::reserve_replay(&self.blocks.items, account)?;
         Ok(validated)
@@ -94,11 +94,12 @@ pub(super) enum Destination {
     Present,
 }
 
-/// Only this module can construct a batch. Its lifetime prevents releasing
-/// any snapshot before native execution has consumed the entire frame.
-pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
+/// Own each authenticated snapshot until native lowering. Ordered passes
+/// move the builder's allocation here, leaving no logical query ranges in
+/// the completion proof. No borrowed stream survives inspection.
+pub(crate) struct ValidatedBlocks<B: NativeResources> {
     /// Accepted blocks in stream order.
-    blocks: &'a [Rc<Block<B>>],
+    blocks: batch::ChargedList<Rc<Block<B>>>,
     /// Derived from the same target used for every compatibility check.
     destination: Destination,
     /// The device selects the allocation budget for links and per-execution results.
@@ -106,25 +107,27 @@ pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
     /// Batch entries and direct frames have their own replay owners.
     replay: Option<PendingCharge>,
 }
-/// Owned admission charges follow the borrowed snapshots into compilation.
-type ValidatedParts<'a, B> = (&'a [Rc<Block<B>>], Destination, Rc<Account>, Option<PendingCharge>);
+/// Admission charges accompany the snapshots into compilation.
+type ValidatedParts<B> = (batch::ChargedList<Rc<Block<B>>>, Destination, Rc<Account>, Option<PendingCharge>);
 
-impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
-    /// The test-only measurement path also receives immutable snapshots.
-    /// Check the entire list before either caller selects a context.
-    pub(super) fn new(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<Self, RenderError> {
-        Self::ordered(blocks, core, target, account, &[])
+impl<B: NativeResources> ValidatedBlocks<B> {
+    /// Synchronous inspection has an independent, reusable array. Only the
+    /// duration of lowering needs a separate copy of those references.
+    pub(super) fn new(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<Self, RenderError> {
+        let mut pending = batch::ChargedList::new(account, blocks.len())?;
+        pending.items.extend_from_slice(blocks);
+        Self::ordered(pending, core, target, account, &[])
     }
     /// A pass binding must have an earlier producer. The builder already
     /// authenticated the precise target and its stored aspect.
     pub(super) fn ordered(
-        blocks: &'a [Rc<Block<B>>],
+        blocks: batch::ChargedList<Rc<Block<B>>>,
         core: &Rc<B::Core>,
         target: SubmissionTarget<'_, B>,
         account: &Rc<Account>,
         outputs: &[PassImages<B::Image>],
     ) -> Result<Self, RenderError> {
-        for block in blocks {
+        for block in &blocks.items {
             block.admit_on(core)?;
             if block.inputs().any(|input| input.producer as usize >= outputs.len()) {
                 return Err(RENDER_E_STATE.into());
@@ -132,8 +135,8 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
             target.check(block.target())?;
         }
         {
-            crate::gpu::record::FrameCounters::validate_stream(blocks, &account.limits)?;
-            for block in blocks {
+            crate::gpu::record::FrameCounters::validate_stream(&blocks.items, &account.limits)?;
+            for block in &blocks.items {
                 block.prepare_links(account)?;
             }
         }
@@ -150,14 +153,14 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     }
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-    pub(super) fn present(blocks: &'a [Rc<Block<B>>], core: &Rc<B::Core>, account: &Rc<Account>) -> Result<Self, RenderError> {
+    pub(super) fn present(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, account: &Rc<Account>) -> Result<Self, RenderError> {
         let mut validated = Self::new(blocks, core, SubmissionTarget::Framebuffer, account)?;
         validated.destination = Destination::Present;
         Ok(validated)
     }
 
     /// Hand the accepted list and destination class to the selected renderer.
-    pub(super) fn into_parts(self) -> ValidatedParts<'a, B> {
+    pub(super) fn into_parts(self) -> ValidatedParts<B> {
         (self.blocks, self.destination, self.account, self.replay)
     }
 }

@@ -1,5 +1,6 @@
 //! Native WGPU realization of the shared immutable command vocabulary.
 //! No drawing callbacks or COM owners enter a render pass or completion collection.
+use crate::gpu::resource::batch::ChargedList;
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, resource::BackingCharge, native::NativeResources, scope::physical_rect};
 use std::{
@@ -627,13 +628,13 @@ struct Submitted {
     /// Actual submission outcome controls when its native owners may be collected.
     completion: Completion,
     /// Exact snapshots/accounting used by the submitted encoder.
-    _blocks: Vec<PreparedBlock>,
+    _blocks: ChargedList<PreparedBlock>,
     /// Copies and their consumers share one queue submission.
     _uploads: Vec<Upload>,
     /// Partial preparation retains original capacity without retaining domain authority.
     _capacity: Vec<PendingCharge>,
     /// Includes offscreen clear-only attachments until actual submission completion.
-    _attachments: Vec<Rc<Image>>,
+    _attachments: ChargedList<Rc<Image>>,
 }
 
 /// Exact typed backing references for asynchronous initialization; none owns a public registration.
@@ -692,14 +693,14 @@ impl Executor {
             let pending = match &entry.completion {
                 Completion::Pending(done) => {
                     done.load(Ordering::Acquire) != 0
-                        || entry._blocks.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
+                        || entry._blocks.items.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
                         || entry._uploads.iter().any(Upload::pending)
                 }
                 Completion::Cancelled => entry._uploads.iter().any(Upload::pending),
                 Completion::Uncertain => true,
             };
             if !pending {
-                for block in entry._blocks.drain(..) {
+                for block in entry._blocks.items.drain(..) {
                     block.recycle();
                 }
             }
@@ -769,7 +770,7 @@ impl Executor {
             executor.reserve_uploads(2)?;
             executor.hold_read(&staging)?;
             executor.uploads.push(Upload::Buffer { _resource: native });
-            let index = executor.submit(Some(command), Vec::new(), Vec::new(), Vec::new())?;
+            let index = executor.submit(Some(command), ChargedList::empty(), ChargedList::empty(), Vec::new())?;
             Ok(Some(staging.map(core, index)))
         })
     }
@@ -790,8 +791,8 @@ impl Executor {
     pub(super) fn end_batch(
         &mut self,
         command: Option<wgpu::CommandBuffer>,
-        blocks: Vec<PreparedBlock>,
-        attachments: Vec<Rc<Image>>,
+        blocks: ChargedList<PreparedBlock>,
+        attachments: ChargedList<Rc<Image>>,
     ) -> Result<Option<wgpu::SubmissionIndex>, String> {
         if command.is_none() {
             self.cancel_batch();
@@ -822,7 +823,7 @@ impl Executor {
             }
             Ok(value) => {
                 if !self.uploads.is_empty() {
-                    self.submit(None, Vec::new(), Vec::new(), held)?;
+                    self.submit(None, ChargedList::empty(), ChargedList::empty(), held)?;
                 }
                 Ok(value)
             }
@@ -840,8 +841,8 @@ impl Executor {
     pub(in crate::gpu::backends::wgpu) fn submit(
         &mut self,
         command: Option<wgpu::CommandBuffer>,
-        blocks: Vec<PreparedBlock>,
-        attachments: Vec<Rc<Image>>,
+        blocks: ChargedList<PreparedBlock>,
+        attachments: ChargedList<Rc<Image>>,
         capacity: Vec<PendingCharge>,
     ) -> Result<wgpu::SubmissionIndex, String> {
         let copies = match self.reserve_submission().and_then(|()| self.encode_uploads()) {
@@ -880,7 +881,7 @@ impl Executor {
             let submission = self.queue.submit(commands);
             // A discarded encoder can never trigger a map. Arm only after
             // the queue call, while all actual owners are still installed.
-            for pool in self.submitted[index]._blocks.iter().filter_map(PreparedBlock::query_pool) {
+            for pool in self.submitted[index]._blocks.items.iter().filter_map(PreparedBlock::query_pool) {
                 pool.start();
             }
             for upload in &self.submitted[index]._uploads {
@@ -1616,10 +1617,10 @@ impl Executor {
         });
         self.submitted.push(Submitted {
             completion: Completion::Pending(done),
-            _blocks: blocks,
+            _blocks: ChargedList::fixture(blocks),
             _uploads: Vec::new(),
             _capacity: Vec::new(),
-            _attachments: attachments,
+            _attachments: ChargedList::fixture(attachments),
         });
     }
 }

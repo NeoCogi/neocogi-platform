@@ -98,7 +98,8 @@ fn direct_replay_preserves_three_owners_and_exact_image_identity() {
     replay.push(&core, size, Some(snapshot.target()), &snapshot).unwrap();
     let lowered = replay.lower(|block, _| Ok(std::ptr::from_ref(block))).unwrap();
     let expected = [0, 1, 2, 1].map(|i| held[i].as_ptr());
-    assert_eq!(lowered, expected);
+    assert_eq!(lowered.items, expected);
+    drop(lowered);
     drop(snapshot);
     let _ = device.recording_usage().unwrap();
     assert!(held.iter().all(|owner| owner.strong_count() > 0));
@@ -108,7 +109,7 @@ fn direct_replay_preserves_three_owners_and_exact_image_identity() {
     let first = replay.push(&core, size, Some(&target), &other).unwrap_err();
     assert_eq!(first.status(), RENDER_E_OWNER);
     assert_eq!(replay.push(&core, size, Some(other.target()), &other), Err(first.clone()));
-    assert_eq!(replay.lower::<()>(|_, _| unreachable!()), Err(first));
+    assert_eq!(replay.lower::<()>(|_, _| unreachable!()).err(), Some(first));
     assert!(held.iter().all(|owner| owner.upgrade().is_none()));
     assert_eq!(Replay::default().push(&core, size, None, &other).unwrap_err().status(), RENDER_E_OWNER);
     assert_eq!(
@@ -226,6 +227,7 @@ fn envelope_limits_precede_stream_callbacks() {
             .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
             .unwrap()
             .blocks
+            .items
             .is_empty()
     );
 }
@@ -297,7 +299,7 @@ fn ordered_snapshots_clear_after_a_driver_unwind() {
             .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
             .unwrap();
         drop(stream);
-        assert_eq!(batch.blocks.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
+        assert_eq!(batch.blocks.items.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
         assert!(device.recording_usage().unwrap().0 > 0);
         panic!("injected driver failure");
     }));
@@ -908,7 +910,9 @@ fn synchronous_replay_reserves_each_occurrence_before_the_driver() {
         });
         let account = gpu.account().unwrap();
         let base = account.pending_bytes();
-        let exact = base * 3 + 2 * size_of::<Rc<Block<Backend>>>() as u64;
+        // Two inspection references and two references for deferred
+        // lowering coexist until the driver accepts or rejects the list.
+        let exact = base * 3 + 4 * size_of::<Rc<Block<Backend>>>() as u64;
         let pressure = account.pending((account.limits.pending_bytes - exact) as usize).unwrap();
         let submit = |gpu: &mut Fixture| {
             if image {

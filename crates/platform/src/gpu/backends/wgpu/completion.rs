@@ -188,13 +188,14 @@ impl super::WgpuRenderer {
             staging.record(&mut encoder, &image._texture);
             Ok(encoder.finish())
         })?;
-        let mut attachments = Vec::new();
-        attachments.try_reserve_exact(1).map_err(|e| e.to_string())?;
-        attachments.push(image.clone());
+        // Standalone reads keep one fixed attachment reference and no
+        // recorded blocks. Callers check their own pixel and staging limits.
+        let mut attachments = super::ChargedList::frame(None, 1).map_err(|e| e.to_string())?;
+        attachments.items.push(image.clone());
         self.generic.reserve_submission()?;
         self.generic.hold_read(&staging)?;
         self.generic.upload_state = IssueState::default();
-        let issued = self.generic.submit(Some(command), Vec::new(), attachments, Vec::new());
+        let issued = self.generic.submit(Some(command), super::ChargedList::empty(), attachments, Vec::new());
         if std::mem::take(&mut self.generic.upload_state).attempted() {
             state.begin();
         }
@@ -428,7 +429,12 @@ fn detached_pixel_readback_only_retires_after_its_own_proof() {
         executor.reserve_submission().unwrap();
         executor.hold_read(&staging).unwrap();
         executor.submit_failure = length == 0;
-        let result = executor.submit(Some(command), Vec::new(), vec![source.clone()], Vec::new());
+        let result = executor.submit(
+            Some(command),
+            super::ChargedList::empty(),
+            super::ChargedList::fixture(vec![source.clone()]),
+            Vec::new(),
+        );
         if length != 0 {
             let mut proof = staging.map(core.clone(), result.unwrap());
             assert!(proof.wait(5_000_000_000).unwrap());

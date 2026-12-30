@@ -281,3 +281,56 @@ fn queried_windows_collect_native_storage_before_new_reservations() {
     let next = issue(device);
     wait(device, &next, NC_OK);
 }
+
+/// Reclaim public registrations before polling the native proof. The
+/// query commands still have their native pool and replay reservations,
+/// but each begin/end interval belongs to the logical recording alone.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let block = record(device, &surface, GpuQuery::AnySamplesPassedConservative);
+    let snapshot = native.probe.local(device.as_com_mut()).unwrap().snapshot(block.as_com_ref()).unwrap();
+    let account = snapshot.account().clone();
+    let weak = std::rc::Rc::downgrade(&snapshot);
+    let capacity = snapshot.retain_capacity().bytes() as u64;
+    let replay = snapshot.replay_bytes() as u64;
+    let ranges = account.pending_bytes() - capacity;
+    assert!(ranges > 0);
+    drop(snapshot);
+    let source = stream(vec![block]);
+    let pass = GpuPassInfo::window(SIZE, 1, 1, [0.; 4]);
+    let mut batch = device.create_batch().into_result().unwrap();
+    device
+        .add_window_pass(batch.as_com_mut(), pass, source.as_com_ref(), ComOption::None)
+        .into_result()
+        .unwrap();
+    // GLES can already observe the new fence while ending this batch.
+    #[cfg(feature = "glow")]
+    let pending = crate::gpu::backends::glow::WaitOverride::pending();
+    let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
+    let before = account.pending_bytes();
+    drop((source, receipt, batch, surface));
+    // This probe only sweeps dropped registrations. No GPU poll or wait
+    // can release the private submission in the meantime.
+    native.probe.local(device.as_com_mut()).unwrap().live_bytes().unwrap();
+    assert!(weak.upgrade().is_none());
+    assert_eq!(account.pending_bytes(), before - ranges);
+    assert!(account.pending_bytes() >= capacity + replay);
+    #[cfg(feature = "glow")]
+    {
+        assert!(pending.calls() > 0);
+        drop(pending);
+    }
+    {
+        let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        let marker = queue.fence_result().into_result().unwrap();
+        assert_eq!(queue.wait(marker.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    }
+    device.maintain().unwrap();
+    assert_eq!(account.pending_bytes(), 0);
+}

@@ -76,7 +76,8 @@ enum Inputs<B: NativeResources> {
     Batch {
         /// Includes discarded outputs and resolved planes.
         _outputs: batch::ChargedList<PassImages<B::Image>>,
-        /// One command list per occurrence plus strong target references.
+        /// The consumed entries keep the replay reservations and target
+        /// references. Their logical block lists moved to the native compiler.
         _operations: batch::ChargedList<crate::gpu::resource::batch::Entry<B>>,
     },
     /// A pass may discard its result or lose all public owners immediately.

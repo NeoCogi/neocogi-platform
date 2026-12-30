@@ -390,7 +390,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         heads: &mut Heads<B>,
         surface: &Rc<SurfaceTarget<B>>,
         pass: GpuPassInfo,
-        blocks: &[Rc<Block<B>>],
+        blocks: ChargedList<Rc<Block<B>>>,
         prior: &[PassImages<B::Image>],
         queries: &mut query::Results,
     ) -> Result<(D::Prepared, PassImages<B::Image>), RenderError> {
@@ -424,7 +424,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// All staged heads die together if any preflight check fails.
     fn submit_entries(
         &mut self,
-        entries: ChargedList<Entry<B>>,
+        mut entries: ChargedList<Entry<B>>,
         mut reservation: completion::Reservation,
         private: bool,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
@@ -435,7 +435,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let mut result = None;
         let plan = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
-            let entries = &entries.items;
+            let entries = &mut entries.items;
             // A window is always last. Its provider can release a receipt
             // or builder, just like a stream or native retirement callback.
             let window = match &entries.last().ok_or(NC_E_INVALID_ARG)?.op {
@@ -451,7 +451,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let mut passes = ChargedList::new(&account, entries.len() + 1)?;
             let mut totals = FrameCounters::default();
             let mut queries = 0usize;
-            for entry in entries {
+            for entry in entries.iter() {
                 let (surface, point) = match &entry.op {
                     Op::Pass(dest, pass, blocks) => {
                         totals.include(&blocks.items, &account.limits)?;
@@ -503,16 +503,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 }
             }
             reservation.queries.reserve_passes(entries.len(), &account)?;
-            for (i, entry) in entries.iter().enumerate() {
+            for (i, entry) in entries.iter_mut().enumerate() {
                 let queries = reservation.queries.pass(i);
-                let (prepared, images) = match &entry.op {
+                let (prepared, images) = match &mut entry.op {
                     Op::Pass(Destination::Target(surface), pass, blocks) => {
-                        self.plan_pass(&mut heads, surface, *pass, &blocks.items, &outputs.items, queries)?
+                        self.plan_pass(&mut heads, surface, *pass, blocks.take(), &outputs.items, queries)?
                     }
                     Op::Blit(src, dst, region) => self.plan_blit(&mut heads, src, dst, *region)?,
                     Op::Pass(Destination::Window(_), pass, blocks) => {
                         let (_, frame) = targets::window_pass(*pass)?;
-                        let blocks = ValidatedBlocks::ordered(&blocks.items, self.driver.core_ref(), SubmissionTarget::Framebuffer, &account, &outputs.items)?;
+                        let blocks = ValidatedBlocks::ordered(blocks.take(), self.driver.core_ref(), SubmissionTarget::Framebuffer, &account, &outputs.items)?;
                         let prepared = self.driver.prepare(frame, blocks, None, Some(queries))?;
                         let info = self.driver.window_info(pass.size)?;
                         if capture.is_some() && info.window_capture == GpuSupport::Unsupported {

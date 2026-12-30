@@ -239,13 +239,20 @@ impl Plan {
     }
 
     /// Complete aggregate reservations before touching even the first payload.
-    fn reserve(&self, executor: &mut Executor, passes: usize) -> Result<(), RenderError> {
+    fn reserve(&self, executor: &mut Executor, account: Option<&Rc<crate::gpu::budget::Account>>, passes: usize) -> Result<(), RenderError> {
         executor.uploads.try_reserve_exact(self.steps.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         executor.upload_capacity.try_reserve_exact(self.charges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        executor.pending.try_reserve_exact(self.blocks).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        executor.pending_targets.try_reserve_exact(passes).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        // begin_plan has already transferred all older work to fences.
+        // Reserve both lists before changing the executor or touching bytes.
+        if !executor.pending.items.is_empty() || !executor.pending_targets.items.is_empty() {
+            return Err(super::super::FrameError::new("unsealed GL commands before preparation").into());
+        }
+        let blocks = ChargedList::frame(account, self.blocks)?;
+        let targets = ChargedList::frame(account, passes)?;
         executor.submitted.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         executor.reserve_arrays(passes).map_err(super::super::FrameError::new)?;
+        executor.pending = blocks;
+        executor.pending_targets = targets;
         Ok(())
     }
 
@@ -296,6 +303,7 @@ impl Executor {
     /// Drop all provisional owners on rejection, including failures in the last pass.
     pub(in crate::gpu::backends::glow) fn end_plan<T>(
         &mut self,
+        account: Option<&Rc<crate::gpu::budget::Account>>,
         passes: usize,
         state: &mut IssueState,
         compiled: Result<T, RenderError>,
@@ -306,7 +314,7 @@ impl Executor {
                 Some(status) => RenderError::from(status),
                 None => error,
             })?;
-            plan.reserve(self, passes)?;
+            plan.reserve(self, account, passes)?;
             let before = self.uploads.len();
             let result = plan.issue(self);
             if self.upload_state.attempted() {

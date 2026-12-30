@@ -140,7 +140,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn prepare(
         &mut self,
         frame: FrameInfo,
-        blocks: ValidatedBlocks<'_, B>,
+        blocks: ValidatedBlocks<B>,
         init: Option<PassInit<B::Image>>,
         queries: Option<&mut query::Results>,
     ) -> Result<Self::Prepared, RenderError>;

@@ -421,10 +421,10 @@ impl Executor {
         }
         self.submitted.push(Submitted {
             completion: Completion::Cancelled,
-            _blocks: Vec::new(),
+            _blocks: super::ChargedList::empty(),
             _uploads: std::mem::take(&mut self.uploads),
             _capacity: Vec::new(),
-            _attachments: Vec::new(),
+            _attachments: super::ChargedList::empty(),
         });
         for upload in &self.submitted.last().expect("installed remaps")._uploads {
             upload.start();

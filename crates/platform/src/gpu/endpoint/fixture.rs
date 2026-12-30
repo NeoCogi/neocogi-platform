@@ -153,7 +153,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         }
         Err(failure("CPU fixture".into()))
     }
-    fn prepare(&mut self, _: FrameInfo, _: ValidatedBlocks<'_, B>, _: Option<PassInit<B::Image>>, _: Option<&mut query::Results>) -> Result<(), RenderError> {
+    fn prepare(&mut self, _: FrameInfo, _: ValidatedBlocks<B>, _: Option<PassInit<B::Image>>, _: Option<&mut query::Results>) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
     fn prepared_images(_: &()) -> PassImages<B::Image> {

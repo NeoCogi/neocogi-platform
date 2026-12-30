@@ -1,4 +1,5 @@
 //! Owned native realizations and fence-based completion for GL and WebGL.
+use crate::gpu::resource::batch::ChargedList;
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use glow::HasContext;
 use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, native::NativeResources, resource::BackingCharge, scope::physical_rect};
@@ -517,11 +518,11 @@ struct Submitted {
     /// None marks a completed sync until the separate owner-release phase.
     fence: Option<glow::Fence>,
     /// Actual native resources for every issued draw.
-    _blocks: Vec<PreparedBlock>,
+    _blocks: ChargedList<PreparedBlock>,
     /// Actual unpublished/native initialization owners, not CPU sources.
     _uploads: Vec<Upload>,
     /// Destination owner remains present for clear-only and uncertain frames too.
-    _targets: Vec<Rc<OutputState>>,
+    _targets: ChargedList<Rc<OutputState>>,
     /// Original capacity remains charged through asynchronous initialization.
     _capacity: Vec<PendingCharge>,
 }
@@ -682,11 +683,11 @@ pub(in crate::gpu::backends::glow) struct Executor {
     /// Exists only between begin_plan and end_plan on the owning renderer.
     plan: Option<plan::Plan>,
     /// Actual issued immediate draw owners survive frame abandonment.
-    pending: Vec<PreparedBlock>,
+    pending: ChargedList<PreparedBlock>,
     /// Initialization is tracked even without an acquired rendering target.
     uploads: Vec<Upload>,
     /// Clear-only outputs need attachment ownership independently of block count.
-    pending_targets: Vec<Rc<OutputState>>,
+    pending_targets: ChargedList<Rc<OutputState>>,
     /// The enclosing ordered replay seals all pending parents together.
     pub(super) batching: bool,
     /// Real native fence/completion ownership.
@@ -708,9 +709,9 @@ impl Executor {
             upload_state: Default::default(),
             #[cfg(all(test, feature = "glow"))]
             fail_after_write: false,
-            pending: Vec::new(),
+            pending: ChargedList::empty(),
             uploads: Vec::new(),
-            pending_targets: Vec::new(),
+            pending_targets: ChargedList::empty(),
             batching: false,
             submitted: Vec::new(),
             upload_capacity: Vec::new(),
@@ -812,7 +813,15 @@ impl Executor {
     /// Seals all issued immediate work; failed allocation/fence creation leaves its owners installed.
     pub(in crate::gpu::backends::glow) fn complete(&mut self) -> Result<(), String> {
         self.core.current()?;
-        if self.pending.is_empty() && self.uploads.is_empty() && self.pending_targets.is_empty() {
+        // An upload can fail before the first draw or target. Only the
+        // actual uses and their charges belong to the outstanding fence.
+        if self.pending.items.is_empty() {
+            drop(self.pending.take());
+        }
+        if self.pending_targets.items.is_empty() {
+            drop(self.pending_targets.take());
+        }
+        if self.pending.items.is_empty() && self.uploads.is_empty() && self.pending_targets.items.is_empty() {
             return Ok(());
         }
         self.submitted.try_reserve(1).map_err(|error| error.to_string())?;
@@ -821,24 +830,27 @@ impl Executor {
         unsafe { self.gl.flush() };
         self.submitted.push(Submitted {
             fence: Some(fence),
-            _blocks: std::mem::take(&mut self.pending),
+            _blocks: self.pending.take(),
             _uploads: std::mem::take(&mut self.uploads),
-            _targets: std::mem::take(&mut self.pending_targets),
+            _targets: self.pending_targets.take(),
             _capacity: std::mem::take(&mut self.upload_capacity),
         });
         Ok(())
     }
     /// Installs target lifetime before the host clear, independently of recorded block count.
     pub(in crate::gpu::backends::glow) fn retain_target(&mut self, output: Rc<OutputState>) -> Result<(), String> {
-        self.pending_targets.try_reserve(1).map_err(|error| error.to_string())?;
-        self.pending_targets.push(output);
+        if self.batching && self.pending_targets.items.len() == self.pending_targets.items.capacity() {
+            return Err("missing GL target reservation".into());
+        }
+        self.pending_targets.items.try_reserve(1).map_err(|error| error.to_string())?;
+        self.pending_targets.items.push(output);
         Ok(())
     }
     /// A setup error before the first upload, clear or copy cannot
     /// require a phantom submission on the next maintenance call.
     pub(super) fn cancel_unissued_target(&mut self) {
         if !self.upload_state.attempted() {
-            self.pending_targets.pop();
+            self.pending_targets.items.pop();
         }
     }
 
@@ -847,7 +859,7 @@ impl Executor {
     pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
         self.begin_plan()?;
         let compiled = self.prepare_inputs(block, offscreen, &[], None).map_err(|e| super::FrameError::new(e).into());
-        self.end_plan(0, &mut Default::default(), compiled).map_err(|error| error.to_string())
+        self.end_plan(None, 0, &mut Default::default(), compiled).map_err(|error| error.to_string())
     }
 
     /// Resolve each dependency against this invocation before lowering the draw.
@@ -1351,8 +1363,11 @@ impl Executor {
             return Err("prepared GL block belongs to another driver or target".into());
         }
         // Retain before the first native command, including partial failure after an earlier draw.
-        self.pending.try_reserve(1).map_err(|error| error.to_string())?;
-        self.pending.push(block.clone());
+        if self.batching && self.pending.items.len() == self.pending.items.capacity() {
+            return Err("missing GL block reservation".into());
+        }
+        self.pending.items.try_reserve(1).map_err(|error| error.to_string())?;
+        self.pending.items.push(block.clone());
         let array = self.active_array.ok_or("no active GL frame")?;
         // SAFETY: The live frame owns its private vertex state. Keep all
         // fallible work inside commands so cleanup also covers partial draws.
@@ -1671,9 +1686,9 @@ impl Executor {
                 }
             }
         }
-        self.pending.clear();
+        drop(self.pending.take());
         self.uploads.clear();
-        self.pending_targets.clear();
+        drop(self.pending_targets.take());
         self.submitted.clear();
         self.upload_capacity.clear();
     }

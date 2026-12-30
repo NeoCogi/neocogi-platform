@@ -8,7 +8,7 @@ use crate::gpu::{
     resource::batch::ChargedList,
     target::{SubmissionTarget, SurfaceTarget},
 };
-use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use neocogi_platform::render::{FrameError, FrameInfo};
 use std::rc::Rc;
 
@@ -119,23 +119,27 @@ impl<B: NativeResources> Replay<B> {
         Ok(())
     }
 
+    /// An empty direct frame can be created without a graphics device.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+    pub(crate) fn account(&self) -> Option<&Rc<crate::gpu::budget::Account>> {
+        self.blocks.account()
+    }
+
     /// Complete all CPU checks before native preparation. Share the logical
     /// replay reservation through the last submitted occurrence.
-    pub(crate) fn lower<T>(&self, mut lower: impl FnMut(&Block<B>, Option<PendingCharge>) -> Result<T, FrameError>) -> Result<Vec<T>, FrameError> {
+    pub(crate) fn lower<T>(&self, mut lower: impl FnMut(&Block<B>, Option<PendingCharge>) -> Result<T, FrameError>) -> Result<ChargedList<T>, FrameError> {
         self.check()?;
-        let mut commands = Vec::new();
-        commands
-            .try_reserve_exact(self.blocks.items.len())
-            .map_err(|_| RenderError::from(NC_E_OUT_OF_MEMORY))?;
+        let Some(first) = self.blocks.items.first() else {
+            return Ok(ChargedList::empty());
+        };
+        let mut commands = ChargedList::new(first.account(), self.blocks.items.len()).map_err(RenderError::from)?;
         for block in &self.blocks.items {
             block.prepare_links(block.account())?;
         }
         #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
-        if let Some(block) = self.blocks.items.first() {
-            block.account().begin_native(self.blocks.items.len());
-        }
+        first.account().begin_native(self.blocks.items.len());
         for block in &self.blocks.items {
-            commands.push(lower(block, self.charge.clone())?);
+            commands.items.push(lower(block, self.charge.clone())?);
         }
         Ok(commands)
     }

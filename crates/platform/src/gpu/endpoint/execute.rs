@@ -270,7 +270,7 @@ pub(crate) struct Prepared {
     /// Validated clear and render dimensions.
     pub(crate) frame_info: FrameInfo,
     /// Owned native draws and the versions they reference.
-    pub(crate) blocks: Vec<PreparedBlock>,
+    pub(crate) blocks: batch::ChargedList<PreparedBlock>,
     /// Both standalone and ordered calls compile these snapshots after
     /// output reservations and all stream callbacks have finished.
     pending: batch::ChargedList<Rc<Block<Backend>>>,
@@ -291,9 +291,9 @@ impl Prepared {
             frame_info,
             target,
             #[cfg(test)]
-            blocks,
+            blocks: batch::ChargedList::fixture(blocks),
             #[cfg(not(test))]
-            blocks: Vec::new(),
+            blocks: batch::ChargedList::empty(),
             pending: batch::ChargedList::empty(),
             replay: None,
             bindings: Vec::new(),
@@ -307,15 +307,16 @@ impl Prepared {
     /// Realize retained snapshots exactly once, with all dependencies resolved
     /// against this invocation. The ABI stream is already out of scope.
     pub(crate) fn compile(&mut self, driver: &mut Renderer, outputs: &[PassImages<<Backend as NativeResources>::Image>]) -> Result<(), RenderError> {
-        let pending = std::mem::replace(&mut self.pending, batch::ChargedList::empty());
+        let pending = self.pending.take();
         for block in pending.items {
             let prepared = driver.prepare_pass_block(&block, self.target.as_ref(), outputs, self.replay.clone());
             #[cfg(not(feature = "vulkan"))]
             let prepared = prepared.map_err(FrameError::new);
-            self.blocks.push(prepared?);
+            self.blocks.items.push(prepared?);
         }
-        for binding in self.bindings.drain(..) {
-            self.blocks[binding.block].bind_queries(binding)?;
+        // Only the bound native queries need to survive in the graphics slot.
+        for binding in std::mem::take(&mut self.bindings) {
+            self.blocks.items[binding.block].bind_queries(binding)?;
         }
         Ok(())
     }
@@ -447,7 +448,7 @@ impl Driver<Backend> for Renderer {
     fn prepare(
         &mut self,
         frame_info: FrameInfo,
-        batch: ValidatedBlocks<'_, Backend>,
+        batch: ValidatedBlocks<Backend>,
         init: Option<PassInit<<Backend as NativeResources>::Image>>,
         queries: Option<&mut query::Results>,
     ) -> Result<Prepared, RenderError> {
@@ -456,8 +457,8 @@ impl Driver<Backend> for Renderer {
             width: dimensions.width,
             height: dimensions.height,
         };
-        let (prepared, destination, account, replay) = batch.into_parts();
-        let bindings = query::Results::prepare(queries, prepared, size, &account, |count, storage, batch| {
+        let (pending, destination, account, replay) = batch.into_parts();
+        let bindings = query::Results::prepare(queries, &pending.items, size, &account, |count, storage, batch| {
             QueryPool::new(self.core_ref().clone(), count, storage, batch)
         })?;
         let offscreen = destination == prepared::Destination::Offscreen;
@@ -492,11 +493,9 @@ impl Driver<Backend> for Renderer {
         } else {
             intermediate
         };
-        // Resource compilation/upload finishes before any target acquire or attachment clear.
-        let mut blocks = Vec::new();
-        blocks.try_reserve_exact(prepared.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let mut pending = batch::ChargedList::new(&account, prepared.len())?;
-        pending.items.extend_from_slice(prepared);
+        // Both owner lists coexist during lowering, then only the
+        // prepared references travel with the submitted commands.
+        let blocks = batch::ChargedList::new(&account, pending.items.len())?;
         Ok(Prepared {
             frame_info,
             blocks,
@@ -531,10 +530,11 @@ impl Driver<Backend> for Renderer {
         #[cfg(feature = "vulkan")]
         return self.render_batch(passes, outputs, capture.take(), delivery);
         #[cfg(feature = "wgpu")]
-        return self.render_batch(passes.items, outputs, capture.take());
+        return self.render_batch(passes, outputs, capture.take());
         #[cfg(any(feature = "glow", feature = "webgl"))]
         {
             use batch::Issue;
+            let account = passes.account().cloned();
             let mut passes = passes.items;
             let Some(last) = passes.last() else {
                 return Issue::Rejected(NC_E_INVALID_ARG.into());
@@ -551,7 +551,7 @@ impl Driver<Backend> for Renderer {
             // A definite rejection never manufactures an empty marker.
             let mut issue = IssueState::default();
             let result = (|| -> Result<(), RenderError> {
-                self.prepare_plan(passes.len(), &mut issue, |renderer| {
+                self.prepare_plan(account.as_ref(), passes.len(), &mut issue, |renderer| {
                     for pass in &mut passes {
                         pass.compile(renderer, outputs)?;
                     }
@@ -561,11 +561,11 @@ impl Driver<Backend> for Renderer {
                 for pass in passes {
                     match pass.target {
                         Some(output) => {
-                            self.render_offscreen(pass.frame_info, output, &pass.blocks)?;
+                            self.render_offscreen(pass.frame_info, output, &pass.blocks.items)?;
                         }
                         None => self.draw_window(
                             pass.frame_info,
-                            &pass.blocks,
+                            &pass.blocks.items,
                             copy.take(),
                             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                             pixels,
@@ -667,6 +667,7 @@ impl NativeDevice {
         self.render.require_idle()?;
         let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), SubmissionTarget::Framebuffer, &self.account).map_err(|error| error.status)?;
         let (blocks, _, _, _) = batch.into_parts();
+        let blocks = &blocks.items;
         self.driver.select().map_err(|_| RENDER_E_BACKEND)?;
         // SAFETY: The live owning GL context is selected throughout this measurement.
         let adapter = unsafe { self.driver.core_ref().dispatch().get_parameter_string(glow::RENDERER) };
@@ -678,7 +679,7 @@ impl NativeDevice {
             let start = Instant::now();
             let prepared = self
                 .driver
-                .prepare_plan(1, &mut Default::default(), |driver| {
+                .prepare_plan(Some(&self.account), 1, &mut Default::default(), |driver| {
                     blocks
                         .iter()
                         .map(|block| {

@@ -35,6 +35,30 @@ impl<T> ChargedList<T> {
         Self { items: Vec::new(), _capacity: None }
     }
 
+    /// Give up the allocation and its exact reservation together.
+    pub(crate) fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::empty())
+    }
+
+    /// Direct Rust frames without any replay have no device account.
+    /// Reserve those fixed target references before acquisition as well.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
+    pub(crate) fn frame(account: Option<&Rc<Account>>, count: usize) -> Result<Self, NcStatus> {
+        if let Some(account) = account {
+            return Self::new(account, count);
+        }
+        let mut list = Self::empty();
+        list.items.try_reserve_exact(count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        Ok(list)
+    }
+
+    /// Private backend fixtures can inject pre-existing native lists
+    /// outside a render device budget. Production callers always reserve.
+    #[cfg(all(test, any(feature = "vulkan", feature = "wgpu")))]
+    pub(crate) fn fixture(items: Vec<T>) -> Self {
+        Self { items, _capacity: None }
+    }
+
     /// The allocation, when present, identifies this list's storage budget.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     pub(crate) fn account(&self) -> Option<&Rc<Account>> {

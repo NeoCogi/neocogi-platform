@@ -781,7 +781,7 @@ impl VulkanRenderer {
                     None => self.context.signature(),
                     Some(output) => output.state.signature(),
                 };
-                for block in &pass.blocks {
+                for block in &pass.blocks.items {
                     self.generic.admit(block, signature).map_err(FrameError::new)?;
                 }
             }
@@ -1958,7 +1958,7 @@ impl VulkanContext {
         if let Some(acquired) = acquired {
             let image_index = acquired.image_index;
             let last = passes.last().ok_or("empty window sequence")?;
-            let commands = &last.blocks;
+            let commands = &last.blocks.items;
             let clear_values = [
                 VulkanRenderer::color_to_vk_clear(last.frame_info.clear()),
                 vk::ClearValue {

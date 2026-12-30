@@ -36,6 +36,7 @@ use std::{
     },
 };
 use neocogi_platform::render::{abi::Size};
+use crate::gpu::resource::batch::ChargedList;
 use crate::gpu::resource::BackingCharge;
 use neocogi_platform::render::prelude::*;
 use crate::gpu::native_window::NativeWindow;
@@ -642,11 +643,9 @@ impl WgpuRenderer {
     fn finish(&mut self, output: Option<Output>, replay: &Replay<Backend>) -> Result<Option<Rc<Image>>, FrameError> {
         replay.check()?;
         self.generic.begin_batch()?;
-        let mut attachments = Vec::new();
+        let mut attachments = ChargedList::empty();
         let encoded = (|| -> Result<_, FrameError> {
-            attachments
-                .try_reserve_exact(14)
-                .map_err(|_| crate::gpu::abi::RenderError::from(neocogi_com_sdk::NC_E_OUT_OF_MEMORY))?;
+            attachments = ChargedList::frame(replay.account(), 14).map_err(crate::gpu::abi::RenderError::from)?;
             let blocks = replay.lower(|block, charge| Ok(self.prepare_pass_block(block, output.as_ref(), &[], charge)?))?;
             let target = match output {
                 Some(output) => FrameTarget::Texture(output),
@@ -660,7 +659,7 @@ impl WgpuRenderer {
             };
             let command = self.core.scoped(|| {
                 let mut encoder = self.core.device.create_command_encoder(&Default::default());
-                self.record_target(&target, &blocks, &mut encoder, &mut attachments)
+                self.record_target(&target, &blocks.items, &mut encoder, &mut attachments.items)
                     .map_err(|error| error.to_string())?;
                 Ok(encoder.finish())
             })?;
@@ -806,27 +805,26 @@ impl WgpuRenderer {
     /// and every render pass then share one ordered queue submission.
     pub(crate) fn render_batch(
         &mut self,
-        mut passes: Vec<crate::gpu::endpoint::execute::Prepared>,
+        mut passes: ChargedList<crate::gpu::endpoint::execute::Prepared>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
         capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
     ) -> crate::gpu::endpoint::batch::Issue<CompletionFence> {
         use crate::gpu::endpoint::batch::Issue;
-        let mut attachments = Vec::new();
-        let mut blocks = Vec::new();
+        let mut attachments = ChargedList::empty();
+        let mut blocks = ChargedList::empty();
         let start = (|| -> Result<_, crate::gpu::abi::RenderError> {
             self.generic.begin_batch().map_err(FrameError::new)?;
-            let last = passes.last().ok_or_else(|| FrameError::new("empty render batch"))?;
+            let last = passes.items.last().ok_or_else(|| FrameError::new("empty render batch"))?;
             let size = last.frame_info.dimensions();
-            attachments.try_reserve_exact(14 * passes.len()).map_err(|e| FrameError::new(e.to_string()))?;
-            blocks
-                .try_reserve_exact(passes.iter().map(|p| p.block_count()).sum())
-                .map_err(|e| FrameError::new(e.to_string()))?;
+            let account = passes.account().ok_or(neocogi_com_sdk::NC_E_INVALID_ARG)?;
+            attachments = ChargedList::new(account, 14 * passes.items.len())?;
+            blocks = ChargedList::new(account, passes.items.iter().map(|p| p.block_count()).sum())?;
             if last.target.is_none() {
                 self.configure_surface(size.width as u32, size.height as u32)?;
             }
             let copy = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
             let window = last.target.is_none();
-            for pass in &mut passes {
+            for pass in &mut passes.items {
                 pass.compile(self, outputs)?;
             }
             if copy.is_some() {
@@ -850,7 +848,7 @@ impl WgpuRenderer {
         let encoded = core.scoped(|| {
             let mut encoder = core.device.create_command_encoder(&Default::default());
             let mut copied = false;
-            for mut pass in passes.drain(..) {
+            for mut pass in passes.items.drain(..) {
                 let size = pass.frame_info.dimensions();
                 self.begin(size.width, size.height, pass.frame_info.clear());
                 self.clear_depth = pass.frame_info.clear_depth();
@@ -858,9 +856,9 @@ impl WgpuRenderer {
                     None => FrameTarget::Window(window.take().ok_or("missing acquired output")?),
                     Some(output) => FrameTarget::Texture(output),
                 };
-                self.record_target(&target, &pass.blocks, &mut encoder, &mut attachments)
+                self.record_target(&target, &pass.blocks.items, &mut encoder, &mut attachments.items)
                     .map_err(|e| e.to_string())?;
-                blocks.append(&mut pass.blocks);
+                blocks.items.append(&mut pass.blocks.items);
                 if let Some(request) = &copy
                     && !copied
                 {
