@@ -159,7 +159,6 @@ impl<B: NativeResources> ResourceManager<B> {
     }
     /// Prepare a separate registration before removing the frame's copy.
     pub(crate) fn register_block(&mut self, block: Rc<Block<B>>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        self.blocks.drain();
         let pending = self.blocks.prepare(|_handle| ComBox::try_new(BlockOwner { _handle }))?;
         Ok(self.blocks.commit(pending, block))
     }
@@ -404,6 +403,13 @@ impl<B: NativeResources> RenderState<B> {
             scratch: &mut self.scratch,
         })
     }
+    /// Preserve the first view error before a callback-capable drain.
+    pub(crate) fn can_record(&mut self, key: &ViewKey) -> Result<(), NcStatus> {
+        match self.view(key)?.current {
+            CurrentView::Recording(..) => Ok(()),
+            _ => Err(RENDER_E_STATE),
+        }
+    }
     /// Save the original selection failure unless the caller abandoned this frame.
     pub(crate) fn reject_draw(&mut self, key: &ViewKey, error: NcStatus) {
         self.discard_dropped_frame();
@@ -496,6 +502,15 @@ impl<B: NativeResources> RenderState<B> {
             CurrentView::Rejected(..) => RenderViewState::Rejected,
             CurrentView::Expired(_) => RenderViewState::Expired,
         })
+    }
+    /// Check before reclaiming previous blocks. A rejected session must
+    /// report its own failure even if cleanup would lose the context.
+    pub(crate) fn can_take_block(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
+        match self.frame(key)?.1 {
+            CurrentView::Committed(..) => Ok(()),
+            CurrentView::Rejected(_, e) => Err(*e),
+            _ => Err(RENDER_E_STATE),
+        }
     }
     /// Register first. If registration fails the same block can be taken again.
     pub(crate) fn take_block(&mut self, key: &FrameKey, resources: &mut ResourceManager<B>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {

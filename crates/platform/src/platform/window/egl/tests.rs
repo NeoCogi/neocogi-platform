@@ -38,6 +38,8 @@ struct Counts {
     select: Hook,
     /// Callback inside a physical size observation.
     extent: Hook,
+    /// Return one provider error independently of context selection.
+    fail_extent: Cell<bool>,
     /// One deliberate selection failure after opening the device.
     fail_select: Cell<bool>,
     /// Actual successful calls to eglSwapBuffers.
@@ -104,6 +106,9 @@ impl Pbuffer {
 impl Binding for Pbuffer {
     fn pixel_size(&self) -> Result<Size, NcStatus> {
         self.counts.extent.run();
+        if self.counts.fail_extent.replace(false) {
+            return Err(PLATFORM_E_BACKEND);
+        }
         let dimension = |field| self.egl.query_surface(self.display, self.surface, field).map_err(|_| PLATFORM_E_BACKEND);
         Ok(Size {
             width: dimension(api::WIDTH)?,

@@ -307,14 +307,41 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.finish_reclamation(result)
     }
 
+    /// A callback can abandon a recording. Discarding its last command can
+    /// in turn lose the context. Inspect passive health only after that drop
+    /// and preserve any earlier error supplied by the operation.
+    fn finish_resource<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
+        self.render.discard_dropped_frame();
+        let value = result?;
+        crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
+        Ok(value)
+    }
+
+    /// Encoder status follows the same ordering. Disposal stays effective
+    /// even if releasing its final native owner caused context loss.
+    fn finish_local<T>(&mut self, result: Result<T, NcStatus>) -> Result<T, NcStatus> {
+        self.render.discard_dropped_frame();
+        let value = result?;
+        self.check_health()?;
+        Ok(value)
+    }
+
+    /// Passive device check after any last-owner deletion. No selection or
+    /// provider callback can intervene between this check and publication.
+    fn check_health(&self) -> Result<(), NcStatus> {
+        crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(|_| RENDER_E_BACKEND)
+    }
+
     /// Mutable browser synchronization is a device operation, separate from observation.
     fn synchronize(&mut self) -> Result<Size, RenderError> {
         self.render.require_idle()?;
+        self.check_health()?;
         #[cfg(target_arch = "wasm32")]
         if let Some(canvas) = &self.canvas {
             self.driver.synchronize(canvas).map_err(failure)?;
         }
-        self.driver.window_size(&self.extent)
+        let size = self.driver.window_size(&self.extent);
+        self.finish_resource(size)
     }
 
     /// Keep failures per call. A successful frame allocates no diagnostic data.
@@ -326,10 +353,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
     /// A real failure wins over cleanup. Retry is legal only after successful cleanup.
     fn cleanup<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
-        self.collect();
+        let collected = self.collect_result();
         self.work.maintain();
-        let cleanup = self.driver.retire().map_err(failure);
-        self.render.discard_dropped_frame();
+        let retired = self.driver.retire().map_err(failure);
+        // Retirement can abandon the frame. Its final capture can then
+        // fail native deletion, even if retirement itself succeeded.
+        let cleanup = self.finish_resource(collected.and(retired));
         match result {
             Err(error) if error.status == RENDER_E_WINDOW_RETRY => cleanup.and(Err(error)),
             result => result.and_then(|value| cleanup.map(|()| value)),
@@ -526,9 +555,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
             };
             self.driver.upload_image(&self.account, size, bytes.as_deref())
         })();
-        let result = self
-            .cleanup(result)
-            .and_then(|image| Ok(self.resources.register_texture(self.identity.clone(), image)?));
+        let result = self.cleanup(result).map(TextureRecord::output);
+        let result = self.finish_export(result);
         ComResult::Ok(texture_creation_result(result.map_err(|e| e.context("create native texture"))))
     }
 }
@@ -540,10 +568,17 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
         self.wait(work, 0)
     }
     fn wait(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, timeout_ns: u64) -> ComResult<GpuCompletion, NcStatus> {
-        self.work.wait(work, timeout_ns).into()
+        // Proof retirement can release a provider. Finish the recording
+        // after the queue borrow ends, without changing the receipt or
+        // retrying even a zero-timeout wait. Context loss remains latched.
+        let result = self.work.wait(work, timeout_ns);
+        self.render.discard_dropped_frame();
+        result.into()
     }
     fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<(), NcStatus> {
-        self.work.wait_gpu(work).into()
+        let result = self.work.wait_gpu(work);
+        self.render.discard_dropped_frame();
+        result.into()
     }
     fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
         self.work.readback(work, output).into()
@@ -599,18 +634,16 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         })
     }
     fn surface_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
-        self.render.discard_dropped_frame();
-        match self.resources.surfaces.get(surface) {
-            Ok(record) => match record.image_size {
-                Some(size) => ComResult::Ok(size),
-                None => self.extent.size(),
-            },
-            Err(error) => ComResult::Err(error),
-        }
+        let result = self.resources.surfaces.get(surface).and_then(|record| match record.image_size {
+            Some(size) => Ok(size),
+            None => self.extent.size().into_result(),
+        });
+        self.finish_local(result).into()
     }
     fn resize(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.require_idle()?;
+            self.check_health()?;
             let record = self.resources.surfaces.get_mut(surface)?;
             if record.target.kind() != RenderSurfaceKind::Image {
                 return Err(NC_E_INVALID_ARG);
@@ -622,8 +655,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         })
     }
     fn completed_image(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
-        self.render.discard_dropped_frame();
-        ComResult::from_fn(|| self.resources.surfaces.get(surface)?.completed.clone().ok_or(NC_E_NOT_FOUND))
+        let result = self
+            .resources
+            .surfaces
+            .get(surface)
+            .and_then(|record| record.completed.clone().ok_or(NC_E_NOT_FOUND));
+        self.finish_local(result).into()
     }
     fn render_image_result(
         &mut self,
@@ -679,6 +716,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.render.require_idle()?;
+            self.check_health()?;
             let (handle, frame) = self.resources.create_frame_handle()?;
             self.render.begin_frame(frame)?;
             Ok(handle)
@@ -723,6 +761,19 @@ impl NativeDevice {
     /// Reject the first table reservation after physical storage was created.
     pub(crate) fn fail_next_buffer_registration(&mut self) {
         self.resources.buffers.fail_next_reservation();
+    }
+    /// Fail transfer before publishing a committed block.
+    pub(crate) fn fail_block_registration(&mut self) {
+        self.resources.blocks.fail_next_reservation();
+    }
+    /// Inspect pending bytes and occupied image and block rows before any
+    /// collecting call can mask a missing refund or provisional owner.
+    pub(crate) fn audit_publications(&self) -> (u64, usize, usize) {
+        (
+            self.account.pending_bytes(),
+            self.resources.textures.occupied(),
+            self.resources.blocks.occupied(),
+        )
     }
     /// Observe the account without retaining a public resource or running collection that
     /// would hide objects the failed operation should have drained.

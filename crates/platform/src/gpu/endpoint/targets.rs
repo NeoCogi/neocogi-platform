@@ -297,16 +297,17 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             if let Some(size) = record.image_size {
                 return Ok(attachment::color_info(size));
             }
-            let size = self.driver.window_size(&self.extent).map_err(|e| e.status)?;
-            self.driver.window_info(size)
+            let result = self
+                .driver
+                .window_size(&self.extent)
+                .map_err(|e| e.status)
+                .and_then(|size| self.driver.window_info(size));
+            self.finish_local(result)
         })
     }
     fn completed_attachment(&mut self, attachment: ComRef<'_, IRenderAttachmentAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
-        ComResult::from_fn(|| {
+        let record = (|| {
             Export::collect(&mut self.export, &self.resources);
-            // An export can be repeated without submitting more frames.
-            // Prune expired public registrations before allocating another.
-            self.resources.textures.drain();
             let id = self.resources.attachments.get(attachment)?;
             let contents = self.resources.images.contents_mut(id)?;
             if contents.desc.samples != 1 || contents.desc.texture.format == GpuTextureFormat::Stencil8 {
@@ -329,11 +330,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             } else {
                 self.render.require_idle()?;
                 let owner = self.resources.attachments.observe(attachment)?;
+                // Reclaim old exports before allocating a new packed snapshot.
+                self.resources.textures.drain();
                 self.driver.retire().map_err(|_| RENDER_E_BACKEND)?;
                 TextureRecord::Packed(Export::complete(&mut self.export, &mut self.driver, contents, owner, desc)?)
             };
-            self.resources.register_export(self.identity.clone(), record)
-        })
+            Ok(record)
+        })();
+        self.finish_export(record.map_err(Into::into)).map_err(|error| error.status).into()
     }
     fn image_info(&mut self, image: ComRef<'_, ITextureAbi>) -> ComResult<GpuTextureDesc, NcStatus> {
         ComResult::from_fn(|| {
@@ -428,7 +432,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             // Pre-register any implicit destination. Exclusive access keeps
             // the borrowed record stable through the final driver call.
             let handle = if surface.selection.is_none() {
-                Some(self.resources.register_texture(self.identity.clone(), image)?)
+                Some(self.finish_export(Ok(TextureRecord::output(image)))?)
             } else {
                 None
             };

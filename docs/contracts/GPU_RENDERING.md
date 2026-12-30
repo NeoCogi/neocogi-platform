@@ -152,6 +152,23 @@ Deleting native storage can select a context and invoke that provider
 again. The device checks for abandonment after cleanup and observes
 any loss caused by releasing the last captured allocation. Draws
 recheck the frame and bindings after selection and preserve the first error.
+An earlier rejection or selection error takes precedence. Otherwise context
+loss returns `RENDER_E_BACKEND`, even if the same callback dropped the frame.
+Expiry alone returns `NC_E_DROPPED` for work that requires that frame.
+An independent resource operation can still succeed after refunding it.
+
+Block transfer, shader, pipeline and image creation finish callback-capable
+cleanup before publishing an owner. A failed block registration leaves the
+committed view available for retry. Begin-view and command recording also
+check health after reclaiming released command and batch storage. Cancellation,
+expiration and frame abort take effect even if their cleanup reports loss.
+They cannot reverse an earlier rejection or refund attempted work on a live
+frame. Framebuffer size and target queries settle callbacks before returning.
+
+Completion waits and polls preserve the queue result, including pending and
+failed proofs. They release abandoned recording after the observation and
+before returning. Loss while releasing a capture stays latched for subsequent
+device work. It never changes an accepted receipt or causes another wait.
 
 Static creation reserves count and byte quotas before any bulk read.
 A pending handle reserves publication capacity without taking a slot.

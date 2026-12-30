@@ -129,12 +129,17 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         apply: impl FnOnce(&ResourceManager<B>, &mut FrameCounters, &mut Recorder<'_, B>) -> Result<T, NcStatus>,
     ) -> ComResult<T, NcStatus> {
         ComResult::from_fn(|| {
-            // Even a clear can charge command bytes. A stream released after
-            // begin_view must refund them before the next command.
-            self.resources.collect_recording_inputs();
-            self.render.discard_dropped_frame();
             let key = self.resources.views.observe(view.as_com_ref())?;
-            self.render.command(&key, |work, r| apply(&self.resources, work, r))
+            self.render.can_record(&key)?;
+            // Even a clear can charge command bytes. Return dead builder
+            // and block capacity before the command, then recheck the view.
+            self.resources.collect_recording_inputs();
+            self.finish_selection(&key, Ok(()))?;
+            let result = self.render.command(&key, |work, r| apply(&self.resources, work, r));
+            if result.is_err() {
+                self.render.discard_dropped_frame();
+            }
+            result
         })
     }
 
@@ -218,36 +223,51 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Count the attempt exactly once, select storage, then revalidate
     /// the frame and resolve all weak bindings before appending a command.
     fn record_draw(&mut self, view: &ViewKey, request: DrawRequest<'_>) -> Result<(), NcStatus> {
-        self.render.command(view, |work, r| {
-            // A bad range or owner still consumes a draw attempt. Never
-            // charge an untrusted count or let cancellation erase that debit.
-            let (count, instances) = match &request {
-                DrawRequest::Procedural { count, instances, .. } => (Ok(*count), *instances),
-                DrawRequest::Geometry { geometry, range_index, instances } => {
-                    let count = self.resources.geometries.get(*geometry).and_then(|mesh| mesh.count(*range_index));
-                    (count, *instances)
-                }
-            };
-            r.charge(work, u64::from(count.unwrap_or(0)) * u64::from(instances.max(1)))?;
-            count?;
-            Ok(())
-        })?;
-        let result = self.check_storage();
-        if let Err(error) = result {
-            self.render.reject_draw(view, error.status);
-            return Err(error.status);
+        self.render
+            .command(view, |work, r| {
+                // A bad range or owner still consumes a draw attempt. Never
+                // charge an untrusted count or let cancellation erase that debit.
+                let (count, instances) = match &request {
+                    DrawRequest::Procedural { count, instances, .. } => (Ok(*count), *instances),
+                    DrawRequest::Geometry { geometry, range_index, instances } => {
+                        let count = self.resources.geometries.get(*geometry).and_then(|mesh| mesh.count(*range_index));
+                        (count, *instances)
+                    }
+                };
+                r.charge(work, u64::from(count.unwrap_or(0)) * u64::from(instances.max(1)))?;
+                count?;
+                Ok(())
+            })
+            .inspect_err(|_| {
+                self.render.discard_dropped_frame();
+            })?;
+        let selection = self.check_storage().map_err(|error| error.status);
+        // Selection can release registrations in any table. One guarded
+        // sweep already follows cascaded releases until quiet.
+        if self.resources.has_resource_releases() {
+            let cleanup = self.collect_storage();
+            self.finish_selection(view, selection.and(cleanup))?;
+        } else {
+            self.finish_selection(view, selection)?;
         }
-        // Storage selection can release handles. Run destructors before
-        // the final frame and binding checks. A destructor
-        // can also release a resource from a table already visited.
-        while self.resources.has_resource_releases() {
-            if let Err(error) = self.reclaim_recording() {
-                self.render.reject_draw(view, error.status);
-                return Err(error.status);
-            }
+        // Direct input leaves no native conversion or cache eviction
+        // between feedback capture and raster emission.
+        let result = self.render.command(view, |work, r| r.draw(&mut self.resources, request, work));
+        if result.is_err() {
+            self.render.discard_dropped_frame();
         }
-        self.render.command(view, |work, r| r.draw(&mut self.resources, request, work))
+        result
     }
+
+    /// Complete provider work before resolving weak bindings. Rejection
+    /// releases the view's commands, which can itself abandon the frame.
+    fn finish_selection(&mut self, view: &ViewKey, result: Result<(), NcStatus>) -> Result<(), NcStatus> {
+        self.finish_local(result).inspect_err(|&error| {
+            self.render.reject_draw(view, error);
+            self.render.discard_dropped_frame();
+        })
+    }
+
     /// Private blits and application samplers share the validated allocation path.
     pub(super) fn sampler_for(&mut self, account: &Rc<Account>, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -350,13 +370,19 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 });
                 Ok((owner, current))
             })();
-            // A provider can drop a recording even when import fails.
-            self.render.discard_dropped_frame();
-            let (owner, current) = imported?;
+            // An export destructor can release an older shader whose report
+            // calls the provider again. Finish both before publishing.
+            self.resources.shaders.drain();
+            let (owner, current) = self.finish_resource(imported)?;
             self.resources
                 .register_shader(self.identity.clone(), ShaderObject { current, _owner: owner })
                 .map_err(RenderError::from)
         })();
+        // Rejection on loss or registration failure also drops the candidate's
+        // report. Refund any frame it released without changing the first error.
+        if result.is_err() {
+            self.render.discard_dropped_frame();
+        }
         ComResult::Ok(shader_creation_result(result.map_err(|error| error.context("create shader"))))
     }
     /// Only a trusted layout value enters the callback-heavy pipeline builder.
@@ -370,23 +396,24 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
-            let info = desc.info().into_result().inspect_err(|_| {
-                self.render.discard_dropped_frame();
-            })?;
-            self.collect_storage()?;
-            let pipeline = crate::gpu::pipeline::create(
-                &self.resources,
-                self.driver.core_ref(),
-                account,
-                layout,
-                info,
-                &self.limits,
-                desc,
-                vertex,
-                fragment,
-            );
-            self.render.discard_dropped_frame();
-            self.resources.register_pipeline(self.identity.clone(), pipeline?)
+            let pipeline = desc.info().into_result().and_then(|info| {
+                self.collect_storage()?;
+                crate::gpu::pipeline::create(
+                    &self.resources,
+                    self.driver.core_ref(),
+                    account,
+                    layout,
+                    info,
+                    &self.limits,
+                    desc,
+                    vertex,
+                    fragment,
+                )
+            });
+            // Even a failing descriptor read can release a native program.
+            self.resources.pipelines.drain();
+            let pipeline = self.finish_local(pipeline)?;
+            self.resources.register_pipeline(self.identity.clone(), pipeline)
         })
     }
     /// Synthetic host blits and authenticated user views share recorder construction.
@@ -400,10 +427,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         ComResult::from_fn(|| {
             // Recording can continue without presentation or maintenance.
             // Return pending bytes of released blocks before charging this view.
-            self.resources.collect_recording_inputs();
-            self.render.discard_dropped_frame();
             let frame = self.resources.frames.observe(frame.as_com_ref())?;
             self.render.can_begin_view(&frame)?;
+            self.resources.collect_recording_inputs();
+            self.finish_local(Ok(()))?;
             let (handle, key) = self.resources.create_view_handle(account)?;
             self.render.begin_view(&frame, key, root, target, account)?;
             Ok(handle)
@@ -690,6 +717,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let key = self.resources.frames.observe(frame.as_com_ref())?;
+            self.render.can_take_block(&key)?;
+            self.resources.collect_recording_inputs();
+            self.finish_local(Ok(()))?;
             self.render.take_block(&key, &mut self.resources)
         })
     }
@@ -697,7 +727,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let key = self.resources.frames.observe(frame.as_com_ref())?;
-            self.render.expire_view(&key)
+            let result = self.render.expire_view(&key);
+            self.finish_local(result)
         })
     }
     fn end_frame(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
@@ -711,7 +742,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let key = self.resources.frames.observe(frame.as_com_ref())?;
-            self.render.abort_frame(&key)
+            let result = self.render.abort_frame(&key);
+            self.finish_local(result)
         })
     }
     fn view_info(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<RenderViewInfo, NcStatus> {
@@ -857,14 +889,19 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let key = self.resources.views.observe(view.as_com_ref())?;
-            self.render.end_view(&key)
+            // A failed seal rejects the view and may release the final
+            // native capture. Preserve that failure if the frame also goes.
+            self.render.end_view(&key).inspect_err(|_| {
+                self.render.discard_dropped_frame();
+            })
         })
     }
     fn cancel_view(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let key = self.resources.views.observe(view.as_com_ref())?;
-            self.render.cancel_view(&key)
+            let result = self.render.cancel_view(&key);
+            self.finish_local(result)
         })
     }
 }

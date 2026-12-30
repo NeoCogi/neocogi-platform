@@ -6,6 +6,18 @@ use crate::gpu::record::Block;
 use neocogi_com_sdk::{ComExclusiveObject, ComMut};
 use std::marker::PhantomData;
 
+#[cfg(all(test, feature = "glow", target_os = "linux"))]
+impl NativeDevice {
+    /// Forward through the actual compiler while observing the report and temporary export.
+    pub(crate) fn observe_compiler(&mut self) -> Rc<crate::gpu::resource::compiler_tests::Publication> {
+        crate::gpu::resource::compiler_tests::observe_publication(&mut self.compiler)
+    }
+    /// Fail publication after the receiving copy but before any shader handle escapes.
+    pub(crate) fn fail_shader_registration(&mut self) {
+        self.resources.shaders.fail_next_reservation();
+    }
+}
+
 /// CPU fixtures cannot acquire, clear, present or allocate native targets.
 struct Cpu<B: NativeResources> {
     /// Used only to verify storage and physical identity in backend tests.
@@ -466,7 +478,7 @@ impl<B: NativeResources> TestDevice<B> {
         if !crate::gpu::native::physical::Image::belongs_to(&*image, &device.driver.core) {
             return Err(RENDER_E_OWNER);
         }
-        device.resources.register_texture(device.identity.clone(), image)
+        device.finish_export(Ok(TextureRecord::output(image))).map_err(|error| error.status)
     }
     /// Capture the same immutable version used in command validation.
     pub fn page_snapshot(&mut self, handle: ComRef<'_, IGpuBufferPageAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
@@ -1375,7 +1387,7 @@ fn completed_texture_metadata_does_not_retain_native_storage() {
     for index in 0..64 {
         let image = Image::ordinary(device.core(), size, index);
         let current = Rc::downgrade(&image);
-        let handle = device.local().unwrap().resources.register_texture(driver.clone(), image).unwrap();
+        let handle = device.local().unwrap().finish_export(Ok(TextureRecord::output(image))).unwrap();
         assert!(previous.upgrade().is_none());
         assert!(current.upgrade().is_some());
         previous = current;
@@ -1400,7 +1412,7 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     let alive = Rc::downgrade(&image);
     let local = device.local().unwrap();
     local.resources.textures.fail_next_reservation();
-    assert_eq!(local.resources.register_texture(local.identity.clone(), image).err(), Some(NC_E_OUT_OF_MEMORY));
+    assert_eq!(local.finish_export(Ok(TextureRecord::output(image))).err().unwrap().status, NC_E_OUT_OF_MEMORY);
     assert!(alive.upgrade().is_none());
     let r = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();

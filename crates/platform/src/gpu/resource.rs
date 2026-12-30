@@ -198,7 +198,6 @@ macro_rules! register {
     ($method:ident,$name:ident,$abi:ident,$field:ident,$value:ident) => {
         /// Moves the value and all of its existing reservations into this table.
         pub(crate) fn $method(&mut self, identity: DriverIdentity, value: $value<B>) -> Result<ComBox<$abi>, NcStatus> {
-            self.$field.drain();
             let pending = self.$field.prepare(|_handle| ComBox::try_new($name { identity, _handle }))?;
             Ok(self.$field.commit(pending, value))
         }
@@ -863,8 +862,8 @@ mod tests;
 #[cfg(all(test, feature = "glow", target_os = "linux"))]
 pub(crate) use tests::release_on_header;
 
-#[cfg(all(test, feature = "vulkan"))]
-mod compiler_tests;
+#[cfg(all(test, any(feature = "vulkan", all(feature = "glow", target_os = "linux"))))]
+pub(crate) mod compiler_tests;
 
 #[cfg(test)]
 mod target_tests;

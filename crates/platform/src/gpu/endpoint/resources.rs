@@ -32,28 +32,33 @@ impl<B: NativeResources> TextureRecord<B> {
     }
 }
 
+impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Retirement and readback can release public images. Deleting those
+    /// images can abandon a recording or lose the device before publication.
+    pub(super) fn finish_export(&mut self, result: Result<TextureRecord<B>, RenderError>) -> Result<ComArc<ITextureAbi>, RenderError> {
+        self.resources.textures.drain();
+        let record = self.finish_resource(result)?;
+        match self.resources.reserve_export(self.identity.clone(), record.desc().size()) {
+            Ok(install) => Ok(install(Rc::new(record))),
+            Err(error) => {
+                // A failed reservation may leave us holding the last native
+                // reference. Refund an abandoned frame and keep this error.
+                drop(record);
+                self.render.discard_dropped_frame();
+                Err(error.into())
+            }
+        }
+    }
+}
+
 impl<B: NativeResources> ResourceManager<B> {
-    /// Register an exact image. An unpublished candidate's handle must stay
-    /// private until the operation and its mandatory cleanup have succeeded.
-    pub(super) fn register_texture(&mut self, identity: DriverIdentity, image: Rc<B::Image>) -> Result<ComArc<ITextureAbi>, NcStatus> {
-        self.register_export(identity, TextureRecord::output(image))
-    }
-
-    /// Keep the export mask beside the exact image revision. The private
-    /// framebuffer blit path never creates one of these public records.
-    pub(super) fn register_export(&mut self, identity: DriverIdentity, record: TextureRecord<B>) -> Result<ComArc<ITextureAbi>, NcStatus> {
-        let install = self.reserve_export(identity, record.desc().size())?;
-        Ok(install(Rc::new(record)))
-    }
-
-    /// Reserve the wrapper and table capacity before any render work. The
-    /// installer borrows the table, so a later insertion cannot take its slot.
+    /// The owner drains expired registrations before this callback-free
+    /// reservation. A synchronous submission reserves before issuing work.
     pub(super) fn reserve_export(
         &mut self,
         identity: DriverIdentity,
         size: Size,
     ) -> Result<impl FnOnce(Rc<TextureRecord<B>>) -> ComArc<ITextureAbi> + '_, NcStatus> {
-        self.textures.drain();
         #[cfg(test)]
         if std::mem::take(&mut self.fail_export_handle) {
             return Err(NC_E_OUT_OF_MEMORY);
