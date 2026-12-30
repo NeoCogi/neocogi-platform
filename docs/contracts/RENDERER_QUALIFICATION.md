@@ -130,6 +130,32 @@ no corresponding native queue count.
 
 ## Unified Vulkan provider
 
+The [lifetime and storage comparison](../benchmarks/renderer-lifetime-2026-12-29.md)
+records the follow-up against `73b7f06`. It includes raw paired FPS and
+process trials, the Print repeat, exact allocator boundaries, native
+queue and mapping counts, WebGL state restoration, source changes and
+both loaded Vulkan providers. The [regression table](../benchmarks/renderer-lifetime-2026-12-29.md#what-the-regressions-establish)
+maps the nine original findings and nine review challenges to their
+current checks. Native Windows execution still requires a Windows runner.
+
+To repeat the recording measurements, use the generated device in the
+thread-local allocation fixture. Keep tracing disabled inside the counted
+interval. Run each native backend separately and serialize the graphics
+fixtures. The two-slot test deliberately holds retirement even after a
+report is dropped. It checks a third receipt request before allowing
+completion and reuse. The browser fixture separately checks page-owned
+bindings and byte-for-byte upload results after reuse of dynamic and
+streamed textures.
+
+```sh
+cargo test --locked -p neocogi-platform --features test-support \
+    --test gpu_shader_budget -- --include-ignored --nocapture --test-threads=1
+cargo test --locked -p neocogi-platform --no-default-features \
+    --features vulkan,test-support --lib \
+    offscreen_pressure_preserves_both_graphics_slots_before_window_admission \
+    -- --ignored --test-threads=1
+```
+
 The [29 December comparison](../benchmarks/frame-uploads-and-batches-2026-12-29.md)
 records fixed-capacity upload and render batch results against `fd1a703`.
 It includes both frontend sizes, deployed library checks, padding costs,
