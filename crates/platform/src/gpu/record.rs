@@ -992,8 +992,7 @@ impl<B: NativeResources> Recorder<'_, B> {
             &self.data.account,
             self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?,
             &pipeline.input,
-            &mut bindings.vertices,
-            start[0],
+            (&mut bindings.vertices, start[0]),
             instances,
         )?;
         #[cfg(any(test, feature = "test-support"))]

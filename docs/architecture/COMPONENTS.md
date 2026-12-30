@@ -172,6 +172,24 @@ terminal observation. One Vulkan or wgpu queue submission covers an
 ordinary frame. GLES and WebGL execute the ordered commands on their
 current context and use a final completion marker.
 
+Four lifetimes matter when changing the renderer.
+
+1. A public handle keeps a device registration live. Dropping the handle
+   allows the device to reclaim the registration on its next sweep.
+2. A sealed block owns immutable revisions and compact draw ranges. Those
+   ranges address arrays in that same block. Device scratch is empty between
+   recordings and cannot keep a handle or a revision live.
+3. Each use of the block reserves execution storage. Native preparation is
+   private to one submission. The executor retains issued work until a
+   completion observation permits release, even when a report disappears.
+   Vulkan shares two graphics slots across window and image submissions.
+   Each slot can execute a batch with multiple targets.
+4. A native allocation retains only the physical dependencies needed to
+   destroy it. Execution authority ends with the device. Vulkan shutdown
+   retries inconclusive idle waits until success or device loss, which can
+   block indefinitely on a failing driver. A late allocation drop performs
+   no queue operation. See the [GPU contract](../contracts/GPU_RENDERING.md).
+
 [Sun Garden](../../examples/gallery/src/scenes/garden.rs) uses one geometry
 for a depth-only light pass and a window pass with color and depth. Each
 pipeline declares the matching layout. The light pass stores its depth

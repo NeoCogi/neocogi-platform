@@ -950,6 +950,11 @@ macro_rules! native_resource {
         }
     };
 }
+/// Existing backing, if any, and whether it needs a write before use.
+/// Checking the dirty bit and taking a reference must happen together.
+#[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
+type PlannedBacking<T> = (Option<Rc<T>>, bool);
+
 impl<B: NativeResources> BufferVersion<B> {
     /// Merge edits to the same slot until native preparation succeeds.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
@@ -969,7 +974,7 @@ impl<B: NativeResources> BufferVersion<B> {
 
     /// A plan may retain a dirty backing only after checking exclusivity.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
-    pub(crate) fn plan_native(&self) -> Result<(Option<Rc<B::Buffer>>, bool), String> {
+    pub(crate) fn plan_native(&self) -> Result<PlannedBacking<B::Buffer>, String> {
         let dirty = self.dirty.get().is_some();
         Ok((self.native.inspect(dirty)?, dirty))
     }
@@ -1007,7 +1012,7 @@ impl<B: NativeResources> BufferVersion<B> {
 impl<B: NativeResources> TextureVersion<B> {
     /// A plan may retain a dirty backing only after checking exclusivity.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
-    pub(crate) fn plan_native(&self) -> Result<(Option<Rc<B::Image>>, bool), String> {
+    pub(crate) fn plan_native(&self) -> Result<PlannedBacking<B::Image>, String> {
         let dirty = self.dirty.get();
         Ok((self.native.inspect(dirty)?, dirty))
     }

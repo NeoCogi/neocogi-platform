@@ -935,31 +935,48 @@ impl Executor {
     ) -> Result<PreparedBlock, String> {
         let (mut rows, native) = self.admission(NativeRows::reserve(block))?;
         for (position, command) in block.commands().iter().enumerate() {
-            let prepared = match command {
-                Command::Draw(_) => PreparedCommand::Draw(rows.draw(self, &block.draw_at(position).ok_or("invalid draw ranges")?, signature, outputs)?),
-                Command::ClearColor { rgba, clip, .. } => self.clear(
-                    block,
-                    signature,
-                    ClearKind::Color,
-                    rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.),
-                    0.,
-                    None,
-                    *clip,
-                )?,
-                Command::ClearDepth { depth: value, clip, .. } => {
+            let (kind, color, value, reference, clip) = match command {
+                Command::Draw(_) => {
+                    let draw = block.draw_at(position).ok_or("invalid draw ranges")?;
+                    let prepared = rows.draw(self, &draw, signature, outputs)?;
+                    rows.commands.push(PreparedCommand::Draw(prepared));
+                    continue;
+                }
+                Command::ClearColor { rgba, clip, .. } => (ClearKind::Color, rgba.to_le_bytes().map(|byte| f32::from(byte) / 255.), 0., None, *clip),
+                Command::ClearDepth { depth, clip, .. } => {
                     if signature.depth.is_none() {
                         return Err("depth commands require a host depth attachment".into());
                     }
-                    self.clear(block, signature, ClearKind::Depth, [0.; 4], *value, None, *clip)?
+                    (ClearKind::Depth, [0.; 4], *depth, None, *clip)
                 }
                 Command::ClearStencil { value, mask, clip, .. } => {
                     if !signature.depth.is_some_and(|f| f.has_stencil_aspect()) {
                         return Err("missing stencil attachment".into());
                     }
-                    self.clear(block, signature, ClearKind::Stencil(*mask), [0.; 4], 0., Some(*value), *clip)?
+                    (ClearKind::Stencil(*mask), [0.; 4], 0., Some(*value), *clip)
                 }
             };
-            rows.commands.push(prepared);
+            let pipeline = self.clear_pipeline(signature, kind)?;
+            let mut bytes = [0u8; 32];
+            for (target, number) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(color.into_iter().chain([value, 0., 0., 0.])) {
+                target.copy_from_slice(&number.to_le_bytes());
+            }
+            let buffer = self.clear_buffer(block, &bytes)?;
+            let group = self.core.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("neocogi.gpu.clear.bindings"),
+                layout: &pipeline.layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            rows.commands.push(PreparedCommand::Clear {
+                pipeline,
+                group,
+                _buffer: buffer,
+                clip,
+                reference,
+            });
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
             _replay: replay,
@@ -1400,17 +1417,9 @@ impl Executor {
         Ok(value)
     }
 
-    /// Creates an initialized host-only regional clear independent of any drawing pipeline state.
-    fn clear(
-        &mut self,
-        block: &Block,
-        signature: Signature,
-        kind: ClearKind,
-        color: [f32; 4],
-        value: f32,
-        reference: Option<u8>,
-        clip: Rect,
-    ) -> Result<PreparedCommand, String> {
+    /// A clipped clear shares its executable with compatible attachments.
+    /// The clear value, clip and stencil reference belong to the command.
+    fn clear_pipeline(&mut self, signature: Signature, kind: ClearKind) -> Result<Rc<ClearPipeline>, String> {
         let key = (signature, kind);
         let pipeline = if let Some(pipeline) = self.clears.get(&key) {
             #[cfg(any(test, feature = "test-support"))]
@@ -1498,26 +1507,7 @@ impl Executor {
             });
             pipeline
         };
-        let mut bytes = [0u8; 32];
-        for (target, number) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(color.into_iter().chain([value, 0., 0., 0.])) {
-            target.copy_from_slice(&number.to_le_bytes());
-        }
-        let buffer = self.clear_buffer(block, &bytes)?;
-        let group = self.core.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("neocogi.gpu.clear.bindings"),
-            layout: &pipeline.layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: buffer.as_entire_binding(),
-            }],
-        });
-        Ok(PreparedCommand::Clear {
-            pipeline,
-            group,
-            _buffer: buffer,
-            clip,
-            reference,
-        })
+        Ok(pipeline)
     }
 
     /// Records complete native state into a host-owned load/store pass with no foreign callbacks.

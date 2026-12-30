@@ -611,8 +611,18 @@ async fn browser_texture_refresh(
         prelude::{Dimensioni, color},
     };
     use web_sys::WebGl2RenderingContext as WebGl;
-    // SAFETY: this private test buffer belongs to the live context and is deleted after all cases.
-    let unpack = unsafe { gl.create_buffer().unwrap() };
+    // The page owns these objects outside glow's name tables. Upload must
+    // restore their exact JavaScript identities on the original unit.
+    let unpack = native.create_buffer().unwrap();
+    let foreign = native.create_texture().unwrap();
+    let state = [
+        (WebGl::UNPACK_ALIGNMENT, 8, 4),
+        (WebGl::UNPACK_ROW_LENGTH, 3, 0),
+        (WebGl::UNPACK_IMAGE_HEIGHT, 5, 0),
+        (WebGl::UNPACK_SKIP_PIXELS, 1, 0),
+        (WebGl::UNPACK_SKIP_ROWS, 1, 0),
+        (WebGl::UNPACK_SKIP_IMAGES, 1, 0),
+    ];
     for update in [GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed] {
         let desc = GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, update);
         let mut buffer = gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
@@ -634,18 +644,14 @@ async fn browser_texture_refresh(
                     Err(error) => panic!("upload did not become writable: {error}"),
                 }
             }
-            // SAFETY: valid private application state; the small PBO makes an omitted reset reject
-            // without exposing a short native CPU pointer to a driver.
-            unsafe {
-                gl.active_texture(glow::TEXTURE3);
-                gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(unpack));
-                gl.buffer_data_size(glow::PIXEL_UNPACK_BUFFER, 4, glow::STATIC_DRAW);
-                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 8);
-                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 3);
-                gl.pixel_store_i32(glow::UNPACK_IMAGE_HEIGHT, 5);
-                gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 1);
-                gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 1);
-                gl.pixel_store_i32(glow::UNPACK_SKIP_IMAGES, 1);
+            // A four-byte unpack buffer cannot supply a complete 2x2 image.
+            // Upload must temporarily isolate it and the nondefault strides.
+            native.active_texture(WebGl::TEXTURE3);
+            native.bind_texture(WebGl::TEXTURE_2D, Some(&foreign));
+            native.bind_buffer(WebGl::PIXEL_UNPACK_BUFFER, Some(&unpack));
+            native.buffer_data_with_i32(WebGl::PIXEL_UNPACK_BUFFER, 4, WebGl::STATIC_DRAW);
+            for (parameter, value, _) in state {
+                native.pixel_storei(parameter, value);
             }
             native.pixel_storei(WebGl::UNPACK_FLIP_Y_WEBGL, 1);
             native.pixel_storei(WebGl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1);
@@ -653,26 +659,19 @@ async fn browser_texture_refresh(
             assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
             let version = gpu.texture_snapshot(buffer.as_com_ref()).unwrap();
             renderer.prepare_texture(version.clone()).unwrap();
-            // SAFETY: query this live context's scalar unpack state after the actual upload.
-            unsafe {
-                assert_eq!(gl.get_parameter_i32(glow::ACTIVE_TEXTURE) as u32, glow::TEXTURE0);
-                for parameter in [
-                    glow::UNPACK_ROW_LENGTH,
-                    glow::UNPACK_IMAGE_HEIGHT,
-                    glow::UNPACK_SKIP_PIXELS,
-                    glow::UNPACK_SKIP_ROWS,
-                    glow::UNPACK_SKIP_IMAGES,
-                ] {
-                    assert_eq!(gl.get_parameter_i32(parameter), 0);
-                }
-                assert!(native.get_parameter(WebGl::PIXEL_UNPACK_BUFFER_BINDING).unwrap().is_null());
-                assert_eq!(native.get_parameter(WebGl::UNPACK_FLIP_Y_WEBGL).unwrap().as_bool(), Some(false));
-                assert_eq!(native.get_parameter(WebGl::UNPACK_PREMULTIPLY_ALPHA_WEBGL).unwrap().as_bool(), Some(false));
-                assert_eq!(
-                    native.get_parameter(WebGl::UNPACK_COLORSPACE_CONVERSION_WEBGL).unwrap().as_f64(),
-                    Some(f64::from(glow::NONE))
-                );
+            let parameter = |name| native.get_parameter(name).unwrap();
+            assert_eq!(parameter(WebGl::ACTIVE_TEXTURE), JsValue::from(WebGl::TEXTURE3));
+            assert_eq!(parameter(WebGl::TEXTURE_BINDING_2D), JsValue::from(foreign.clone()));
+            assert_eq!(parameter(WebGl::PIXEL_UNPACK_BUFFER_BINDING), JsValue::from(unpack.clone()));
+            for (name, value, _) in state {
+                assert_eq!(parameter(name), JsValue::from(value));
             }
+            assert_eq!(parameter(WebGl::UNPACK_FLIP_Y_WEBGL), JsValue::TRUE);
+            assert_eq!(parameter(WebGl::UNPACK_PREMULTIPLY_ALPHA_WEBGL), JsValue::TRUE);
+            assert_eq!(
+                parameter(WebGl::UNPACK_COLORSPACE_CONVERSION_WEBGL),
+                JsValue::from(WebGl::BROWSER_DEFAULT_WEBGL)
+            );
             let root = Rect { x: 0, y: 0, width: 8, height: 8 };
             let owner = sampled::buffer_block(gpu, resources, root, buffer.as_com_ref());
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
@@ -713,8 +712,15 @@ async fn browser_texture_refresh(
             }
         }
     }
-    // SAFETY: no upload uses this application-side unpack buffer; the backend has unbound it.
-    unsafe { gl.delete_buffer(unpack) };
+    // Subsequent fixtures share this context. Remove the page's state.
+    native.delete_buffer(Some(&unpack));
+    native.delete_texture(Some(&foreign));
+    native.active_texture(WebGl::TEXTURE0);
+    for (name, _, default) in state {
+        native.pixel_storei(name, default);
+    }
+    native.pixel_storei(WebGl::UNPACK_FLIP_Y_WEBGL, 0);
+    native.pixel_storei(WebGl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
 }
 
 /// Exercises actual browser WebGL target adaptation and the delegated safe upload boundary.

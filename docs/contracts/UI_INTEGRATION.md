@@ -17,6 +17,14 @@ images and geometry buffers. They borrow the device for each phase. Rebuild
 the compositor and runtime schemas together with their implementations.
 The separate 0.4 UI contracts cannot consume a 0.5 platform object.
 
+The device keeps the recording stack and the current binding tables across
+views. Start each view with its own bindings. A sealed block owns the exact
+binding ranges captured by its draws. A widget can release the original
+handles after recording. The compositor can repeat a block within a stream.
+Each occurrence consumes execution budget and produces its own ordered
+results. Neither side needs to track native slots, binding offsets inside
+the block or the previous frame's scratch capacity.
+
 1. Borrow `IRenderHost` from the device for maintenance, surface selection,
    atlas import and texture preparation. Use color slot zero and a pipeline
    with depth writes disabled. Omit regional depth clears to preserve scene
@@ -44,6 +52,13 @@ attachment point and attachment to `bind_pass_texture`. Keep the window
 operation index for result lookups. Retain the report before inspecting
 `accepted()`. Re-record on a pre-issue size retry. Drain accepted work
 even if a layer disappears or an immediate operation reports an error.
+
+For a [standalone application](../architecture/COMPONENTS.md#standalone-application-lifetime),
+return `Update::RequestClose` after ending or aborting recording. An editor
+can veto in `on_close_requested` and continue with the same compositor and
+pending receipts. Once accepted, stop recording and poll only for completion.
+Drop UI resources during shutdown and invalidate outstanding application
+callbacks. A host embedding the compositor retains its own close policy.
 
 The [generated consumer](../../tests/typed-buffers/schemas/tests/typed_buffer.ncidl)
 and [native test](../../tests/typed-buffers/src/tests/compositor.rs) exercise

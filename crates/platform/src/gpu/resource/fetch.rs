@@ -56,8 +56,7 @@ impl<B: NativeResources> ResourceManager<B> {
         account: &Rc<Account>,
         pipeline: &Binding<IGpuPipelineAbi>,
         input: &crate::gpu::vertex::Input,
-        streams: &mut Vec<VertexBinding<B>>,
-        first_stream: usize,
+        (streams, first_stream): (&mut Vec<VertexBinding<B>>, usize),
         instances: u32,
     ) -> Result<(), NcStatus> {
         // At most one new entry per physical slot. Keep the live cache intact
