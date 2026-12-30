@@ -253,6 +253,8 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
 
     #[cfg(feature = "test-support")]
     check_meadow(&mut app, advance);
+    #[cfg(feature = "test-support")]
+    check_skinning(&mut app, advance);
 
     // Four seconds puts the sun nearly parallel to the left faces of the
     // orange trees. Use the largest allowed time step to reach that angle.
@@ -292,6 +294,36 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         assert!(brightest.saturating_sub(darkest) >= 32, "flat shadow map {darkest}..{brightest}");
         assert!(changed > 1000, "depth inspection must replace the lit grove");
     }
+}
+
+/// The inspection shader changes the fish while leaving the surrounding
+/// water alone. A later pose must also move the bright tail across pixels.
+#[cfg(feature = "test-support")]
+fn check_skinning(app: &mut Fixture, advance: impl Fn(&mut Fixture, f32, bool)) {
+    app.inspect(|g, _| g.select(Scene::Skinning));
+    advance(app, 0., true);
+    let (size, koi) = app.finish().unwrap().unwrap();
+    app.inspect(|g, _| g.set_alternate(true));
+    advance(app, 0., true);
+    let (_, weights) = app.finish().unwrap().unwrap();
+    for _ in 0..5 {
+        advance(app, 0.1, false);
+    }
+    advance(app, 0.1, true);
+    let (_, later) = app.finish().unwrap().unwrap();
+    let changed = |a: &[u8], b: &[u8], left, right, top, bottom| {
+        let mut count = 0;
+        for y in size.height * top / 100..size.height * bottom / 100 {
+            for x in size.width * left / 100..size.width * right / 100 {
+                let i = ((x + y * size.width) * 4) as usize;
+                count += usize::from((i..i + 3).any(|k| a[k].abs_diff(b[k]) > 48));
+            }
+        }
+        count
+    };
+    assert!(changed(&koi, &weights, 38, 78, 35, 61) > 1000, "missing joint colors");
+    assert_eq!(changed(&koi, &weights, 30, 85, 14, 22), 0, "inspection changed the water");
+    assert!(changed(&weights, &later, 71, 92, 31, 71) > 500, "stationary tail");
 }
 
 /// Freeze the camera and the wind. Changing modes must affect the grass

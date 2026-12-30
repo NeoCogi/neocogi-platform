@@ -12,6 +12,7 @@ mod meadow;
 mod orbit;
 mod picking;
 mod print;
+mod skinning;
 mod trails;
 
 /// Fragment input shared by the full-screen examples. The first UV is at
@@ -26,8 +27,12 @@ const SCREEN: &str = r#"
     (return (Screen (vec4 p 0.9 1.0) (+ (vec2 0.5) (* p (vec2 0.5 -0.5))))))
 "#;
 
-/// A reflected block with a single vec4, appended once per frame.
-struct Params {
+/// The usual one-vec4 parameter block.
+type Params = Uniform<4>;
+
+/// A slot-zero block of N floats in shader order. Its upload, reflected
+/// binding and bound range must all describe exactly the same bytes.
+struct Uniform<const N: usize> {
     /// Same layout for both shader stages.
     buffer: Buffer,
     /// May be bound more than once, including across passes.
@@ -35,12 +40,20 @@ struct Params {
     /// Shader that consumes slot zero.
     stage: GpuShaderStage,
 }
-impl Params {
+impl<const N: usize> Uniform<N> {
+    /// All Gallery blocks contain whole vec4 rows or matrix columns.
+    const BYTES: usize = N * size_of::<f32>();
     /// Create a new independently updated table.
     fn new(device: &mut Window, stage: GpuShaderStage) -> Result<Self> {
         Ok(Self {
             page: None,
-            buffer: gpu::buffer(&mut device.encoder().into_result()?, GpuBufferUsage::UNIFORM, GpuMemory::Upload, 16, None)?,
+            buffer: gpu::buffer(
+                &mut device.encoder().into_result()?,
+                GpuBufferUsage::UNIFORM,
+                GpuMemory::Upload,
+                Self::BYTES,
+                None,
+            )?,
             stage,
         })
     }
@@ -49,11 +62,11 @@ impl Params {
         GpuShaderBinding {
             stage: self.stage,
             slot: 0,
-            kind: GpuBindingKind::Uniform(16),
+            kind: GpuBindingKind::Uniform(Self::BYTES as u32),
         }
     }
     /// Update without invalidating a previously submitted frame.
-    fn set(&mut self, device: &mut Window, data: [f32; 4]) -> Result<()> {
+    fn set(&mut self, device: &mut Window, data: [f32; N]) -> Result<()> {
         self.page = Some(gpu::upload(&mut device.encoder().into_result()?, &mut self.buffer, &gpu::floats(data))?);
         Ok(())
     }
@@ -65,7 +78,7 @@ impl Params {
                 self.stage,
                 0,
                 self.page.as_ref().ok_or(RENDER_E_STATE)?.as_com_ref(),
-                GpuBufferRange { offset: 0, byte_len: 16 },
+                GpuBufferRange { offset: 0, byte_len: Self::BYTES as u64 },
             )
             .into_result()?;
         Ok(())
@@ -161,6 +174,8 @@ pub(super) enum Exhibit {
     /// A movable comparison of cutout, coverage, blending and supersampling.
     /// Allocate its four targets together on entry to keep other scenes small.
     Meadow(Box<meadow::Meadow>),
+    /// A single indexed koi animated by a vertex-stage joint palette.
+    Skinning(skinning::Skinning),
     /// Live feedback capture and replay.
     Trails(trails::Trails),
     /// Capability rejected before drawing.
@@ -187,6 +202,7 @@ impl Exhibit {
             Scene::Glitter => Self::Unavailable("INSTANCE DIVISORS UNAVAILABLE"),
             Scene::Meadow if meadow::Meadow::supported(caps)? => Self::Meadow(Box::new(meadow::Meadow::new(d, surface)?)),
             Scene::Meadow => Self::Unavailable("MEADOW TARGETS OR ALPHA COVERAGE UNAVAILABLE"),
+            Scene::Skinning => Self::Skinning(skinning::Skinning::new(d, surface)?),
             Scene::Trails => Self::Trails(trails::Trails::new(d, surface, supports(GpuFeature::TransformFeedback)?)?),
         })
     }
@@ -201,6 +217,7 @@ impl Exhibit {
             Self::Print(_) => "PITCHED UPLOAD / 4X RESOLVE / DRAG TO TILT",
             Self::Glitter(_) => "1360 SPRITES / ENTER TO BYPASS OCCLUSION",
             Self::Meadow(_) => "DRAG X TO COMPARE / Y TO LIFT CAMERA / ENTER MODES",
+            Self::Skinning(_) => "DRAG TO ORBIT / ENTER FOR JOINT WEIGHTS",
             Self::Trails(s) => &s.label,
             Self::Unavailable(reason) => reason,
         }
@@ -228,6 +245,7 @@ impl Exhibit {
             Self::Trails(s) => s.prepare(d, c, stage),
             Self::Glitter(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Meadow(s) => s.prepare(d, c, stage, invocation, batch),
+            Self::Skinning(s) => s.prepare(d, c, stage),
             Self::Print(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Picking(s) => s.prepare(d, c, stage, invocation, batch),
             Self::Garden(s) => s.prepare(d, c, stage, invocation, batch),
@@ -243,6 +261,7 @@ impl Exhibit {
             Self::Trails(s) => s.draw(d, v),
             Self::Glitter(s) => s.draw(d, v),
             Self::Meadow(s) => s.draw(d, v, c.alternate),
+            Self::Skinning(s) => s.draw(d, v),
             Self::Print(s) => s.draw(d, v),
             Self::Picking(s) => s.draw(d, v),
             Self::Garden(s) => s.draw(d, v, c.alternate),

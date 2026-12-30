@@ -15,9 +15,9 @@ export function resizeGallery(width, height) {
     canvas().style.width = width + 'px';
     canvas().style.height = height + 'px';
 }
-export function toggleGallery() {
+export function pressGallery(key) {
     for (const kind of ['keydown', 'keyup']) {
-        canvas().dispatchEvent(new KeyboardEvent(kind, {key:'Enter', code:'Enter', bubbles:true, cancelable:true}));
+        canvas().dispatchEvent(new KeyboardEvent(kind, {key, code:key, bubbles:true, cancelable:true}));
     }
 }
 export function dragMeadow(x, y) {
@@ -77,8 +77,9 @@ extern "C" {
     fn mounted() -> bool;
     #[wasm_bindgen(js_name = resizeGallery)]
     fn resize(width: u32, height: u32);
-    #[wasm_bindgen(js_name = toggleGallery)]
-    fn toggle();
+    /// Enter and arrow keys have matching DOM key and code values.
+    #[wasm_bindgen(js_name = pressGallery)]
+    fn press(key: &str);
     /// Drag from the center of the artwork to a fraction of the canvas.
     #[wasm_bindgen(js_name = dragMeadow)]
     fn drag_meadow(x: f64, y: f64);
@@ -141,7 +142,7 @@ async fn check_meadow(app: &mut SingleWindow<Gallery>) -> Result<(), JsValue> {
         drag_meadow(0.93, 0.5);
         let left = frame(app, "").await?;
         assert!(changed(&left, &right) > 1000, "Indistinguishable Meadow modes in {pair}");
-        toggle();
+        press("Enter");
     }
     let low = frame(app, "").await?;
     drag_meadow(0.93, 0.26);
@@ -192,10 +193,20 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
             observed = frame(&mut app, "ID 15").await?;
         }
         // Every mode has to change the artwork, even with animation paused.
-        toggle();
+        press("Enter");
         let alternate = frame(&mut app, expected).await?;
         assert_eq!(alternate.len(), observed.len());
         assert!(alternate != observed, "Mode did not change the stage in {scene:?}");
+        if scene == Scene::Skinning {
+            // Change only the bend, with the camera, animation clock,
+            // joint colors and water held fixed.
+            for _ in 0..10 {
+                press("ArrowLeft");
+            }
+            let rest = frame(&mut app, expected).await?;
+            let changed = alternate.iter().zip(rest).filter(|(a, b)| a.abs_diff(*b) >= 16).count();
+            assert!(changed > 500, "Bend left the koi unchanged");
+        }
         if scene == Scene::Meadow {
             check_meadow(&mut app).await?;
         }

@@ -23,10 +23,12 @@ pub enum Scene {
     Glitter,
     /// Compare four ways to draw the edges of windblown grass.
     Meadow,
+    /// Matrix palette skinning on a swimming koi.
+    Skinning,
 }
 impl Scene {
     /// Keyboard and list order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Orbit,
         Self::Coast,
         Self::Materials,
@@ -36,6 +38,7 @@ impl Scene {
         Self::Trails,
         Self::Glitter,
         Self::Meadow,
+        Self::Skinning,
     ];
     /// Parse a CLI or URL scene identifier.
     pub fn parse(name: &str) -> Option<Self> {
@@ -43,7 +46,25 @@ impl Scene {
     }
     /// Stable lowercase launch name.
     pub fn name(self) -> &'static str {
-        ["orbit", "coast", "materials", "garden", "picking", "print", "trails", "glitter", "meadow"][self as usize]
+        [
+            "orbit",
+            "coast",
+            "materials",
+            "garden",
+            "picking",
+            "print",
+            "trails",
+            "glitter",
+            "meadow",
+            "skinning",
+        ][self as usize]
+    }
+    /// The sidebar and keyboard use the same key, including letter shortcuts.
+    pub(crate) fn shortcut(self) -> char {
+        match self {
+            Self::Skinning => 'S',
+            _ => char::from(b'1' + self as u8),
+        }
     }
     /// Short visible label on the sidebar.
     pub(crate) fn title(self) -> &'static str {
@@ -57,6 +78,7 @@ impl Scene {
             "STAR TRAILS",
             "RING LIGHT",
             "MEADOW",
+            "SKINNING",
         ][self as usize]
     }
     /// Technique, adjustable value and two alternate modes.
@@ -70,6 +92,7 @@ impl Scene {
             Self::Print => ["BLIT + MIPMAPS", "ZOOM", "ORIGINAL", "MIRROR"],
             Self::Glitter => ["SPARKLE BILLBOARDS", "BRIGHTNESS", "OCCLUDED", "X-RAY"],
             Self::Meadow => ["TRANSPARENCY AA", "ZOOM", "TEST / A2C", "BLEND / SSAA"],
+            Self::Skinning => ["MATRIX PALETTE SKINNING", "BEND", "KOI", "WEIGHTS"],
             Self::Trails => ["TRANSFORM FEEDBACK", "SPREAD", "COMETS", "SPARKS"],
         }
     }
@@ -121,7 +144,7 @@ impl Layout {
         Self { scale, width, height, stage }
     }
     /// Keep the last row above the shortcut legend at minimum height.
-    pub(crate) const ROW_HEIGHT: f32 = 46.;
+    pub(crate) const ROW_HEIGHT: f32 = 36.;
     /// Each selectable row has an eight-unit gutter.
     pub(crate) fn row(scene: Scene) -> f32 {
         120. + scene as u8 as f32 * (Self::ROW_HEIGHT + 8.)
@@ -310,8 +333,12 @@ impl Controls {
                 KeyCode::Space if !repeat => self.paused = !self.paused,
                 KeyCode::Enter if !repeat => self.alternate = !self.alternate,
                 KeyCode::Character(k) if !repeat => match char::from_u32(k) {
-                    Some('1'..='9') => self.select(Scene::ALL[(k - '1' as u32) as usize]),
                     Some('r' | 'R') => self.select(self.scene),
+                    Some(ch) => {
+                        if let Some(scene) = Scene::ALL.into_iter().find(|s| s.shortcut().eq_ignore_ascii_case(&ch)) {
+                            self.select(scene);
+                        }
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -329,7 +356,8 @@ mod tests {
         let mut c = Controls::new(Scene::Orbit);
         let layout = Layout::new(Size { width: 2240, height: 1480 });
         let press = |x, y| UiInput::Down { position: Point { x, y }, buttons: 1 };
-        c.handle(press(100, 2 * 260), layout);
+        let y = layout.scale * (Layout::row(Scene::Materials) + Layout::ROW_HEIGHT * 0.5);
+        c.handle(press(100, y as i32), layout);
         assert_eq!(c.scene, Scene::Materials);
         c.handle(press(1100, 1380), layout);
         c.handle(UiInput::Pointer(Point { x: 2200, y: 100 }), layout);
@@ -347,8 +375,8 @@ mod tests {
         );
         assert_eq!(c.scene, Scene::Garden);
         assert_eq!(c.value, 0.42);
-        assert_eq!(Scene::Meadow.next(1), Scene::Orbit);
-        assert_eq!(Scene::Orbit.next(-1), Scene::Meadow);
+        assert_eq!(Scene::Skinning.next(1), Scene::Orbit);
+        assert_eq!(Scene::Orbit.next(-1), Scene::Skinning);
     }
 }
 
@@ -366,7 +394,7 @@ mod shortcuts {
             Size { width: 840, height: 1250 },
         ] {
             let layout = Layout::new(size);
-            for (index, scene) in Scene::ALL.into_iter().enumerate() {
+            for scene in Scene::ALL {
                 let mut c = Controls::new(Scene::Trails);
                 let p = Point {
                     x: (layout.scale * 100.) as i32,
@@ -377,7 +405,7 @@ mod shortcuts {
                 assert!(Layout::row(scene) + Layout::ROW_HEIGHT < layout.height - 134.);
                 assert_eq!(Scene::parse(scene.name()), Some(scene));
                 c.select(scene.next(1));
-                c.handle(key(KeyCode::Character('1' as u32 + index as u32), false), layout);
+                c.handle(key(KeyCode::Character(scene.shortcut().to_ascii_lowercase() as u32), false), layout);
                 assert_eq!(c.scene, scene);
             }
         }

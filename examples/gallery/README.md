@@ -1,6 +1,6 @@
 # NeoCogi Render Gallery
 
-Nine interactive scenes use the same public rendering contracts, shaders, controls and procedural artwork in a native window and a WebGL 2 canvas. The application starts in Orbital. Choose **9** for [Meadow](#meadow) or **8** for Ring Light. In Ring Light, press **Enter** to see the particles that the planet hides.
+Ten interactive scenes use the same public rendering contracts, shaders, controls and procedural artwork in a native window and a WebGL 2 canvas. The application starts in Orbital. Choose **S** for [Skinning](#skinning), **9** for [Meadow](#meadow) or **8** for Ring Light. In Ring Light, press **Enter** to see the particles that the planet hides.
 
 ![Ring Light on native GLES, with the NeoCogi wordmark and the brightness control](assets/ring-light.png)
 
@@ -20,7 +20,7 @@ The dynamic launch checks the installed provider's descriptor. The executable ca
 
 ## Controls and techniques
 
-Click a row, use **1–9**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** requests close once per press.
+Click a row, use **1–9** or **S**, or press **↑** and **↓** to switch scenes. Drag the slider, scroll, or use **←** and **→**. Click the mode button or press **Enter** to toggle the second view. **Space** pauses animation. **R** resets the selected scene, including its camera, and **Esc** requests close once per press.
 
 | Key and launch name | Try this | Rendering techniques |
 |---|---|---|
@@ -33,6 +33,7 @@ Click a row, use **1–9**, or press **↑** and **↓** to switch scenes. Drag 
 | 7 `trails` | Vary spread and switch from comets to sparks | Transform feedback, primitives-written query, interleaved vertex input replay and additive blending |
 | 8 `glitter` | Compare occluded and X-ray views at the same time | 1,360 instanced billboard quads, divisor two, vertex texture sampling, occlusion and additive glints |
 | 9 `meadow` | Slide the divider across a seed head, lift the camera and zoom in | Alpha test, 4× alpha-to-coverage, alpha blending and 2×2 supersampling |
+| S `skinning` | Orbit the koi, vary the bend and inspect joint weights | Four influences per vertex, nine joint matrices and indexed 3D geometry |
 
 Sun Garden renders a 1024 × 1024 D16 shadow map. The [scene](src/scenes/garden.rs) creates one static vertex buffer and one geometry per visit. The geometry keeps the vertices alive after the temporary buffer handle drops. Both passes read the same 28-byte vertex records and the same light parameters, uploaded once per frame. The light pipeline reads position and writes depth. The camera pipeline also reads color and normals, then samples the stored depth. Switching to raw depth uses a screen triangle and leaves the grove intact.
 
@@ -54,6 +55,16 @@ Press **Space** to freeze the wind and camera. Drag horizontally across the gras
 The [scene](src/scenes/meadow.rs) takes inspiration from NVIDIA’s [Antialiasing with Transparency](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#AntiAliasingWithTransparency). It uses portable, full-scene supersampling for the reference view. Both sides share one perspective camera, a depth-tested hillside and 280 clumps of grass. Each clump consists of two intersecting planes with a procedurally generated alpha texture. The sky and distant ridges form a procedural backdrop.
 
 The gallery allocates the targets once per visit. Both views, the optional resolve and the final comparison run in one ordered batch. Meadow reports unavailable if the device lacks the required color, depth, blending, filtering, 4× resolve or alpha-to-coverage support.
+
+### Skinning
+
+![A red and white koi swimming under shafts of light in the native Gallery](assets/skinning.png)
+
+Open `--scene skinning` or `?scene=skinning`. Pause with **Space** and drag horizontally to follow the spine from nose to tail. Move **Bend** to zero for the bind pose. Press **Enter** to replace the scales with a blend of joint colors. Adjacent colors overlap where the surface bends.
+
+The [mesh and pose generator](src/scenes/skinning.rs) builds the body, fins, eyes and tail once. Each frame the CPU follows a traveling wave down the spine and uploads nine joint transforms relative to the bind pose, plus the camera settings. The [vertex shader](src/scenes/skinning.sexp) indexes the palette with four unsigned bytes per vertex. It blends those transforms with normalized weights, applying translation to positions and leaving it out of normals. The artwork follows the original surface coordinates as the fish swims.
+
+This original model illustrates the techniques in NVIDIA’s [Improved Skinning](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#glsl_skinning) and [Matrix Palette Skin](https://download.nvidia.com/developer/SDK/Individual_Samples/samples.html#HLSL_PaletteSkin).
 
 ### Ownership and timing
 

@@ -70,7 +70,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Interleaved and separate feedback, pause, clipped and instanced draws, repeated blocks, stores and vertex reuse | Native counters and bytes | EXT counters and bytes | Unsupported | Interleaved replay, separate bytes, pause and counters only |
 | Canonical position with all 64 varying components live, one primitive, one visibility result, one blend and stencil update | Pass | Pass | Unsupported | Pending |
 | `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
-| [Interactive gallery](../../examples/gallery/README.md), nine scenes, two modes, public API | All nine | All nine | Nine scenes, Trails omits the feedback echo | All nine in both modes |
+| [Interactive gallery](../../examples/gallery/README.md), ten scenes, two modes, public API | All ten | All ten | Ten scenes, Trails omits the feedback echo | All ten in both modes |
 
 ## Resource creation and conversion
 
@@ -295,6 +295,12 @@ under Xvfb. It retries stale windows, then compares grass pixels in both
 halves at a fixed camera position and time. The check excludes labels
 and the divider. It allows device-specific sample masks.
 
+For [Skinning](../../examples/gallery/README.md#skinning), the same test
+switches from scales to joint colors at a fixed pose, checks that the
+water stays unchanged and advances the pose to detect tail movement.
+Unit tests check joint indices, weight sums, spine segment lengths and
+framing throughout a full orbit of the bind pose.
+
 ### WebGL 2 on Chromium
 
 The browser column covers headless Chromium on Linux with ANGLE and
@@ -310,12 +316,13 @@ queued texture versions in reverse order after the owners are released.
 The separate feedback test checks the captured positions and varying
 bytes, an empty output, a zero visibility result and three written
 triangles. The [gallery test](../../tests/browser/src/gallery.rs) checks
-nonuniform pixels and a visible mode change in all nine scenes, flower
+nonuniform pixels and a visible mode change in all ten scenes, flower
 ID 15, the 4,704-triangle replay count, increased brightness when hidden
 particles are revealed, resizing and canvas teardown. In Meadow it drags
 the divider past both edges of the readback area for each pair, then
-raises the camera and checks that the view changes. The DOM and audio
-checks share this run.
+raises the camera and checks that the view changes. In Skinning it
+reduces the bend to zero while holding the camera and clock fixed.
+The DOM and audio checks share this run.
 
 The local Snap Chromium returned an empty DOM when stdout went directly
 to the harness's capture file. For this run `--browser` selected a local

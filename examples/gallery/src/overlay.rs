@@ -161,7 +161,7 @@ impl Canvas {
         *self.bytes.last_mut().unwrap() = 0;
         self.text(114., 34., 2.15, "RENDER", INK);
         self.text(114., 59., 2.15, "GALLERY", TEAL);
-        for (i, scene) in Scene::ALL.into_iter().enumerate() {
+        for scene in Scene::ALL {
             let active = scene == c.scene;
             let y = Layout::row(scene);
             self.rect(
@@ -177,14 +177,15 @@ impl Canvas {
                     PANEL
                 },
             );
-            self.text(28., y + 17., 1.65, &format!("0{}", i + 1), if active { PANEL } else { TEAL });
-            self.text(64., y + 16., 2., scene.title(), if active { PANEL } else { INK });
+            let mut key = [0; 4];
+            self.text(34., y + 12., 1.75, scene.shortcut().encode_utf8(&mut key), if active { PANEL } else { TEAL });
+            self.text(64., y + 11., 2., scene.title(), if active { PANEL } else { INK });
             if active {
-                self.rect(215., y + 18., 5., 10., PANEL);
+                self.rect(215., y + 13., 5., 10., PANEL);
             }
         }
         self.rect(24., h - 134., 180., 1., FAINT);
-        for (i, s) in ["1-9   SCENE", "SPACE PAUSE", "ENTER MODE", "R     RESET"].iter().enumerate() {
+        for (i, s) in ["1-9 S   SCENE", "SPACE   PAUSE", "ENTER   MODE", "R       RESET"].iter().enumerate() {
             self.text(24., h - 110. + 22. * i as f32, 1.65, s, MUTED);
         }
         self.text(246., 17., 2.45, technique, INK);
