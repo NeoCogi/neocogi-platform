@@ -14,6 +14,9 @@ use std::{
     },
 };
 use super::{Core, Image, ImageAllocation};
+mod creation;
+#[cfg(test)]
+pub(crate) use creation::CreationProbe;
 /// The DX12 backend of wgpu-hal 30 converts all four clear values to f32
 /// for ClearRenderTargetView. It cannot preserve a 32-bit integer ID.
 /// wgpu GL reads back using the texture's external upload pair. On ES
@@ -517,6 +520,13 @@ impl Buffer {
         assert!(!self.raw.usage().contains(wgpu::BufferUsages::MAP_WRITE));
         encoder.copy_buffer_to_buffer(&self.raw, 0, target, 0, self.raw.size());
     }
+    /// One-shot staging never becomes a permanent mutable page.
+    pub(super) fn read_immutable_into(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) {
+        assert!(self.staging.is_none());
+        assert!(self.raw.usage().contains(wgpu::BufferUsages::COPY_DST));
+        assert!(!self.raw.usage().contains(wgpu::BufferUsages::MAP_WRITE));
+        encoder.copy_buffer_to_buffer(&self.raw, 0, target, 0, self.raw.size());
+    }
 }
 /// Sender-free native executable/layout owner; only opaque definition/shader receipts are retained.
 pub struct PipelineAllocation {
@@ -585,6 +595,11 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     retired_rx: Receiver<Retirement>,
     /// Small host clear variants have no application resource/source keys.
     clears: HashMap<(Signature, ClearKind), Rc<ClearPipeline>>,
+    /// Private creation work has its own bounded capacity and completion proof.
+    initializations: Vec<creation::Initialization>,
+    /// Count initialization copies separately from render submissions.
+    #[cfg(test)]
+    pub(super) creation_probe: CreationProbe,
     /// Actual native owners follow their real queue completion signals.
     submitted: Vec<Submitted>,
     /// One ordered issue retains preflight capacity even on a partial upload.
@@ -729,6 +744,9 @@ impl Executor {
             retired_tx,
             retired_rx,
             clears: HashMap::new(),
+            initializations: Vec::new(),
+            #[cfg(test)]
+            creation_probe: CreationProbe::default(),
             submitted: Vec::new(),
             uploads: Vec::new(),
             batch: None,
@@ -743,6 +761,7 @@ impl Executor {
             Completion::Pending(done) => done.load(Ordering::Acquire) != 0,
             Completion::Uncertain => true,
         });
+        self.collect_initializations();
         self.drain();
         result?;
         self.core.check()
@@ -1024,6 +1043,16 @@ impl Executor {
 
     /// Reserve the same physical usage for both eager and internal allocations.
     fn allocate_buffer(&mut self, source: &BufferVersion, bytes: Option<&[u8]>) -> Result<Rc<Buffer>, String> {
+        let (value, _) = self.storage(source, false)?;
+        if let Some(bytes) = bytes {
+            self.fill_buffer(&value, bytes, 0..bytes.len())?;
+        }
+        Ok(value)
+    }
+
+    /// An immutable creation has a separate one-use staging owner. A
+    /// reusable page instead keeps its staging allocation across epochs.
+    fn storage(&self, source: &BufferVersion, initialize: bool) -> Result<(Rc<Buffer>, Option<wgpu::Buffer>), String> {
         let usage = match source.role() {
             LinearRole::Index => wgpu::BufferUsages::INDEX,
             // Internal COPY_SRC only. Public readback never grants a copy capability.
@@ -1045,11 +1074,12 @@ impl Executor {
                 flags
             }
         };
-        let size = source.bytes().len().next_multiple_of(4) as u64;
+        let size = source.bytes().len().checked_next_multiple_of(4).ok_or("linear size overflow")? as u64;
         let reusable = source.reusable();
+        let staged = initialize || reusable;
         // Resolve validation/OOM scopes before touching mapped memory.
         // A failed create_buffer may return a placeholder handle.
-        let (raw, staging, readback) = self.core.scoped(|| {
+        let (raw, mut staging, readback) = self.core.scoped(|| {
             let readback = matches!(source.role(), LinearRole::Readback).then(|| {
                 Rc::new(self.core.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("neocogi.readback.page"),
@@ -1058,7 +1088,7 @@ impl Executor {
                     mapped_at_creation: false,
                 }))
             });
-            let staging = reusable.then(|| {
+            let staging = staged.then(|| {
                 self.core.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("neocogi.staging"),
                     size,
@@ -1069,11 +1099,12 @@ impl Executor {
             let raw = self.core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("neocogi.storage"),
                 size,
-                usage: if reusable { usage | wgpu::BufferUsages::COPY_DST } else { usage },
-                mapped_at_creation: !reusable,
+                usage: if staged { usage | wgpu::BufferUsages::COPY_DST } else { usage },
+                mapped_at_creation: !staged,
             });
             Ok((raw, staging, readback))
         })?;
+        let one_use = if initialize { staging.take() } else { None };
         let value = Rc::new(Buffer {
             allocation: Some(BufferAllocation {
                 _core: self.core.clone(),
@@ -1084,18 +1115,25 @@ impl Executor {
             }),
             retired: self.retired_tx.clone(),
         });
-        if let Some(bytes) = bytes {
-            self.fill_buffer(&value, bytes, 0..bytes.len())?;
-        }
-        Ok(value)
+        Ok((value, one_use))
     }
 
-    /// Map from zero for wgpu's eight-byte mapping alignment. Only the
-    /// initialized, word-aligned interval is copied. Each reserved immutable
-    /// primary is filled once through its creation mapping.
+    /// Queue a mutable page copy or an internal render-time upload.
     fn fill_buffer(&mut self, buffer: &Rc<Buffer>, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
         self.uploads.try_reserve(1).map_err(|e| e.to_string())?;
         let target = buffer.staging.as_ref().unwrap_or(&buffer.raw);
+        let span = Self::write_mapped(target, bytes, dirty)?;
+        self.uploads.push(if buffer.staging.is_some() {
+            Upload::Copy { buffer: buffer.clone(), span }
+        } else {
+            Upload::Buffer { _resource: buffer.clone() }
+        });
+        Ok(())
+    }
+
+    /// Map from zero to satisfy native alignment. Only the word-aligned
+    /// initialized interval, including the zeroed tail, may be copied.
+    fn write_mapped(target: &wgpu::Buffer, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<std::ops::Range<u64>, String> {
         let end = dirty.end.next_multiple_of(4) as u64;
         if dirty.is_empty() || dirty.end > bytes.len() || end > target.size() {
             return Err("invalid mapped upload interval".into());
@@ -1108,15 +1146,8 @@ impl Executor {
                 mapped.slice(start..start + chunk.len()).copy_from_slice(chunk);
             });
         }
-        // The only remaining steps after dropping the mapped view are
-        // unmapping and installing the pre-reserved retention entry.
         target.unmap();
-        self.uploads.push(if buffer.staging.is_some() {
-            Upload::Copy { buffer: buffer.clone(), span }
-        } else {
-            Upload::Buffer { _resource: buffer.clone() }
-        });
-        Ok(())
+        Ok(span)
     }
     /// Scope validation before a sampler can become the version's native Ready value.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
@@ -1771,6 +1802,7 @@ impl Drop for Executor {
         let _ = self.core.device.poll(wgpu::PollType::wait_indefinitely());
         self.uploads.clear();
         self.submitted.clear();
+        self.initializations.clear();
         self.clears.clear();
         self.drain();
     }

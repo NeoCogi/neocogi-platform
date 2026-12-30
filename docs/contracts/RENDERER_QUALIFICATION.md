@@ -72,6 +72,21 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
 | [Interactive gallery](../../examples/gallery/README.md), eight scenes, two modes, public API | All eight | All eight | Eight scenes, Trails omits the feedback echo | All eight in both modes |
 
+## Resource creation and conversion
+
+Run the wgpu library tests with the `creation_` filter and
+`--include-ignored --test-threads=1` on a native adapter. The window
+tests keep 72 public buffers, limit logical or physical storage to
+one five-byte input and exercise 68 private index uploads without
+rendering. Require no source callback on a failed reservation or
+wait. Check submission counts, padding and a late callback after an
+uncertain submission. A ready native alias requires no queue call.
+
+Run `converted_pages_and_orphaned_geometry_release_each_exact_revision`
+on each backend configuration. It keeps the pipeline alive and checks
+quota recovery after geometry replacement, parent release and page
+expiry. A retained draw continues to own the bytes it captured.
+
 ## Same-frame buffer updates
 
 `same_frame_uniform_draws_capture_only_the_requested_revisions` checks

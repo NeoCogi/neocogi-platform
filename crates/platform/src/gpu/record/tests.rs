@@ -2206,6 +2206,110 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
     device.abort_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
+/// A page or geometry may outlive its parent and recreate a conversion
+/// after collection. Retain the pipeline across more than one full cache.
+#[test]
+fn converted_pages_and_orphaned_geometry_release_each_exact_revision() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = device.framebuffer().unwrap();
+    let pipeline = paired_pipeline(&mut device, &surface, GpuStepMode::Instance { divisor: 1 }, 8);
+    let account = device.account().unwrap();
+    let initial = (account.live_bytes(), account.linear_bytes());
+    let span = GpuVertexStreamInfo { offset: 1, stride: 12, element_count: 3 };
+    for i in 0..65 {
+        let page = positions(&mut device, vec![i; 37]);
+        let mut mesh = create_geometry(
+            &mut device.encoder(),
+            GpuGeometryDesc {
+                primitive: Default::default(),
+                streams: &[Some(GpuVertexStream {
+                    page: page.as_com_ref(),
+                    offset: span.offset,
+                    stride: span.stride,
+                    element_count: span.element_count,
+                })],
+                indices: None,
+                ranges: &[GpuDrawRange { first: 0, count: 3 }],
+            },
+        )
+        .unwrap();
+        drop(page);
+        let geometry_bytes = device.live_bytes().unwrap();
+        let (instance, parent) = if i % 3 == 0 {
+            // The historical page can die while the owner still retains
+            // its physical slot. Convert it only after switching revisions.
+            let desc = GpuBufferDesc {
+                byte_len: 12,
+                memory: GpuMemory::Device,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+            };
+            let mut owner = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+            let old = device.current_buffer_page(owner.as_com_ref()).into_result().unwrap();
+            let src = GpuBufferDesc {
+                memory: GpuMemory::Upload,
+                usage: GpuBufferUsage::COPY_SRC,
+                ..desc
+            };
+            let mut upload = device.create_buffer(src, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+            let page = crate::gpu::testing::upload_page(&mut device, upload.as_com_mut(), &[i; 12]).unwrap();
+            let copy = GpuBufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                byte_len: 12,
+            };
+            let work = device
+                .transfer()
+                .copy_buffer_result(page.as_com_ref(), owner.as_com_mut(), copy)
+                .into_result()
+                .unwrap();
+            let mut queue = device.completion();
+            let _ = queue.poll(work.as_com_ref()).into_result().unwrap();
+            assert_eq!(queue.poll(work.as_com_ref()).into_result(), Ok(GpuCompletion::Complete));
+            (old, Some(owner))
+        } else {
+            (positions(&mut device, vec![i; 9]), None)
+        };
+        // Collect all dropped owners before conversion.
+        let before = device.live_bytes().unwrap();
+        let retained = if parent.is_some() { before - geometry_bytes } else { 0 };
+        let mut frame = device.begin_frame().into_result().unwrap();
+        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        device
+            .bind_instance_buffer(
+                view.as_com_mut(),
+                15,
+                instance.as_com_ref(),
+                GpuVertexStreamInfo { offset: 1, stride: 8, element_count: 1 },
+            )
+            .into_result()
+            .unwrap();
+        device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+        device.end_view(view.as_com_mut()).into_result().unwrap();
+        let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(account.live_bytes(), before + 44);
+        if i % 2 == 0 {
+            drop(block);
+            let next = positions(&mut device, vec![i; 37]);
+            device.set_geometry_stream(mesh.as_com_mut(), 0, next.as_com_ref(), span).into_result().unwrap();
+            assert_eq!(device.live_bytes().unwrap(), before + 8);
+            drop((mesh, instance, next));
+        } else {
+            drop((mesh, instance));
+            // Evict both cache entries, but a sealed draw still owns its copies.
+            assert!(device.live_bytes().unwrap() >= initial.0 + 44);
+            drop(block);
+        }
+        // The next ordinary resource admission itself must reclaim dead owners.
+        let probe = positions(&mut device, vec![0; 8]);
+        assert_eq!(account.live_bytes(), initial.0 + retained + 8);
+        drop((parent, probe));
+        assert_eq!(device.live_bytes().unwrap(), initial.0);
+        assert_eq!(account.linear_bytes(), initial.1);
+    }
+}
+
 /// Keep the pipeline and mesh live. Retiring a converted draw must leave
 /// room for unrelated bytes immediately after each successful source edit.
 #[test]

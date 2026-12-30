@@ -3,6 +3,8 @@ use neocogi_com_sdk::ComResult;
 use super::*;
 
 mod colors;
+#[cfg(feature = "wgpu")]
+mod creation;
 
 #[com_object(persist = false, interfaces(IRenderStream))]
 /// Owns complete sealed contributions until the synchronous renderer consumes their snapshots.

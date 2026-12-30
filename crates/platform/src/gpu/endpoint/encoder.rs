@@ -1,5 +1,5 @@
 //! Encoder methods keep all device access inside one exclusive call.
-//! No table borrow or strong handle marker crosses an application callback.
+//! No table borrow or marker for a published handle crosses an application callback.
 use super::*;
 use crate::gpu::{
     record::DrawRequest,
@@ -19,13 +19,20 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// No public registration exists while the physical slots are reserved.
     /// The caller drops every provisional owner before draining on failure.
-    fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>]) -> Result<(), NcStatus> {
+    fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>], initialize: bool) -> Result<(), NcStatus> {
         for slot in slots {
+            let mut reserve = || {
+                if initialize {
+                    self.driver.initialize_immutable(slot)
+                } else {
+                    self.driver.reserve_buffer(slot)
+                }
+            };
             #[cfg(not(all(test, feature = "glow", target_os = "linux")))]
-            let result = self.driver.reserve_buffer(slot);
+            let result = reserve();
             #[cfg(all(test, feature = "glow", target_os = "linux"))]
             let result = match self.next_reservation.take() {
-                None => self.driver.reserve_buffer(slot),
+                None => reserve(),
                 Some(ReservationTest::Fail) => Err("injected buffer reservation failure".into()),
             };
             // A context provider can abandon the current recording during selection.
@@ -41,16 +48,32 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         &mut self,
         account: &Rc<Account>,
         desc: GpuBufferDesc,
-        source: Option<ComRef<'_, IGpuDataSourceAbi>>,
+        source: Option<BufferSource<'_>>,
     ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         self.render.discard_dropped_frame();
         desc.checked_len()?;
         self.select_storage()?;
         self.collect_storage()?;
+        let key = self.resources.content_key()?;
+        let mut pending = None;
+        let immediate = D::IMMEDIATE_CREATION && Rc::ptr_eq(account, &self.account);
+        let core = self.driver.core_ref().clone();
+        let mut creation = Creation {
+            account,
+            admit: &mut |logical, physical, issue| {
+                if immediate {
+                    if issue {
+                        pending = Some(self.resources.reserve_buffer_handle(self.identity.clone())?);
+                    }
+                    self.driver.admit_creation(account, logical, physical, issue)
+                } else {
+                    Ok(())
+                }
+            },
+        };
         // A failed source read skips the second storage selection.
-        let buffer = BufferObject::create(self.driver.core_ref(), account, self.resources.content_key()?, desc, source)
-            .inspect_err(|_| self.render.discard_dropped_frame())?;
-        if source.is_some() {
+        let buffer = BufferObject::create(&core, &mut creation, key, desc, source).inspect_err(|_| self.render.discard_dropped_frame())?;
+        if matches!(source, Some(BufferSource::Data(_))) {
             self.select_storage()?;
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -59,7 +82,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             bytes: desc.byte_len as usize,
             slots: buffer.slots().len(),
         });
-        let registered = self.reserve_and_register_buffer(buffer);
+        let registered = self.reserve_and_register_buffer(pending, buffer);
         #[cfg(any(test, feature = "test-support"))]
         if let (Ok(_), Some(event)) = (&registered, event) {
             crate::gpu::testing::vertex_event(event);
@@ -70,10 +93,18 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Ordinary buffers and completed feedback both need native storage
     /// before the caller can receive a handle. The closure owns the candidate
     /// so failure releases it before collection drains native byte receipts.
-    pub(super) fn reserve_and_register_buffer(&mut self, buffer: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn reserve_and_register_buffer(
+        &mut self,
+        pending: Option<PendingRegistration<IGpuBufferAbi>>,
+        buffer: BufferObject<B>,
+    ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         (|| {
-            self.reserve_slots(buffer.slots())?;
-            self.resources.register_buffer(self.identity.clone(), buffer)
+            self.reserve_slots(buffer.slots(), pending.is_some())?;
+            let pending = match pending {
+                Some(reserved) => reserved,
+                None => self.resources.reserve_buffer_handle(self.identity.clone())?,
+            };
+            Ok(pending.install(&mut self.resources.buffers, buffer))
         })()
         .inspect_err(|_| self.collect())
     }
@@ -127,23 +158,34 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if inputs.iter().skip(self.limits.streams as usize).any(Option::is_some) {
             return Err(NC_E_OUT_OF_RANGE);
         }
+        let core = self.driver.core_ref().clone();
+        let mut creation = Creation {
+            account: &self.account,
+            admit: &mut |logical, physical, issue| self.driver.admit_creation(&self.account, logical, physical, issue),
+        };
         let geometry = Geometry::new(
             &mut self.resources,
-            self.driver.core_ref(),
-            &self.account,
+            &core,
+            &mut creation,
             primitive,
             VertexInputs { buffers: inputs, spans: streams },
             ranges.as_slice(),
             indices,
         )?;
         (|| {
-            self.reserve_slots(geometry.index_slots())?;
-            let registered = self.resources.register_geometry(self.identity.clone(), geometry);
+            let immediate = D::IMMEDIATE_CREATION && geometry.index_slots().first().is_some_and(|slot| !slot.reusable());
+            let pending = if immediate {
+                let pending = self.resources.reserve_geometry_handle(self.identity.clone(), &geometry)?;
+                self.reserve_slots(geometry.index_slots(), true)?;
+                pending
+            } else {
+                self.reserve_slots(geometry.index_slots(), false)?;
+                self.resources.reserve_geometry_handle(self.identity.clone(), &geometry)?
+            };
+            let registered = self.resources.register_geometry(pending, geometry);
             #[cfg(any(test, feature = "test-support"))]
-            if registered.is_ok() {
-                crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Geometry);
-            }
-            registered
+            crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Geometry);
+            Ok(registered)
         })()
         .inspect_err(|_| {
             self.collect();
@@ -367,7 +409,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         capabilities::export(self.limits, self.sampled_formats.clone()).into()
     }
     fn create_buffer(&mut self, desc: GpuBufferDesc, initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
-        self.allocate_buffer(&self.account.clone(), desc, initial_data.into()).into()
+        self.allocate_buffer(&self.account.clone(), desc, Option::from(initial_data).map(BufferSource::Data))
+            .into()
     }
     fn create_texture(&mut self, desc: GpuTextureDesc, initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -506,10 +549,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     ) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.select_storage()?;
-            self.resources
-                .geometries
-                .get_mut(geometry.as_com_ref())?
-                .set_stream(slot, self.resources.pages.get(page)?, &self.resources.writers, stream)
+            let previous =
+                self.resources
+                    .geometries
+                    .get_mut(geometry.as_com_ref())?
+                    .set_stream(slot, self.resources.pages.get(page)?, &self.resources.writers, stream)?;
+            self.resources.invalidate_vertices(previous);
+            Ok(())
         })
     }
     fn create_geometry(

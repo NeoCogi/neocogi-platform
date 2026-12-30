@@ -189,7 +189,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 usage: GpuBufferUsage::UNIFORM,
                 memory: GpuMemory::Device,
             },
-            Some(data.as_com_ref()),
+            Some(crate::gpu::resource::BufferSource::Data(data.as_com_ref())),
         )?;
         let uniform = self.resources.register_page(self.identity.clone(), &account, uniform.as_com_ref(), false)?;
         let imported = self.resources.import_texture(

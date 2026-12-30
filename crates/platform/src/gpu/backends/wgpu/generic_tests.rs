@@ -828,6 +828,124 @@ fn initialization_submission_is_scoped_and_invalidates_all_compatible_facades_on
     assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
+/// The original allocator regression accumulated mapped primaries even
+/// when the endpoint returned to zero after each public handle drop.
+#[test]
+#[ignore = "requires a native WGPU adapter, including a software adapter"]
+fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
+    let (native, queue) = device();
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
+    let mut gpu = Fixture::with_budget(
+        executor.core.clone(),
+        RenderBudget {
+            linear_backing_bytes: 12_288,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let source = Bytes::source(vec![7; 4096]);
+    let account = gpu.account().unwrap();
+    let before = native.generate_allocator_report();
+    for _ in 0..20 {
+        executor.admit_creation(&account, 4096, 12_288, true).unwrap();
+        let buffer = gpu
+            .create_buffer(
+                GpuBufferDesc {
+                    byte_len: 4096,
+                    usage: GpuBufferUsage::VERTEX,
+                    memory: GpuMemory::Device,
+                },
+                neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
+            )
+            .into_result()
+            .unwrap();
+        let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+        executor.initialize_immutable(&version).unwrap();
+        drop((buffer, version));
+        gpu.tables();
+        assert_eq!(account.linear_bytes(), 12_288);
+    }
+    assert_eq!(executor.creation_probe.submissions, 20);
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    executor.collect().unwrap();
+    assert_eq!((account.live_bytes(), account.linear_bytes()), (0, 0));
+    if let (Some(before), Some(after)) = (before, native.generate_allocator_report()) {
+        assert!(after.total_allocated_bytes <= before.total_allocated_bytes + 12_288);
+    }
+
+    // Deliver a real queue callback after losing the submit outcome.
+    executor.admit_creation(&account, 4096, 12_288, true).unwrap();
+    let buffer = gpu
+        .create_buffer(
+            GpuBufferDesc {
+                byte_len: 4096,
+                usage: GpuBufferUsage::VERTEX,
+                memory: GpuMemory::Device,
+            },
+            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
+        )
+        .into_result()
+        .unwrap();
+    let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+    executor.creation_probe.fail_after_submit = true;
+    assert!(executor.initialize_immutable(&version).is_err());
+    drop((buffer, version));
+    gpu.tables();
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert!(executor.collect().is_err());
+    assert_eq!(account.linear_bytes(), 12_288);
+    drop(executor);
+    assert_eq!(account.linear_bytes(), 0);
+}
+
+/// Verify the actual queue copy and its last word before any render pass.
+#[test]
+#[ignore = "requires a native WGPU adapter, including a software adapter"]
+fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
+    let (native, queue) = device();
+    let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone(), queue));
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
+    let source = Bytes::source(vec![1, 2, 3, 4, 5]);
+    let account = gpu.account().unwrap();
+    executor.admit_creation(&account, 5, 21, true).unwrap();
+    let buffer = gpu
+        .create_buffer(
+            GpuBufferDesc {
+                byte_len: 5,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC,
+                memory: GpuMemory::Device,
+            },
+            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
+        )
+        .into_result()
+        .unwrap();
+    let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+    executor.initialize_immutable(&version).unwrap();
+    executor.initialize_immutable(&version).unwrap();
+    let backing = version.native(&mut executor.test_preparation()).unwrap();
+    assert_eq!(executor.creation_probe.submissions, 1);
+    let readback = native.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("check immutable upload"),
+        size: 8,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = native.create_command_encoder(&Default::default());
+    backing.read_immutable_into(&mut encoder, &readback);
+    executor.submit(Some(encoder.finish()), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
+    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[1, 2, 3, 4, 5, 0, 0, 0]);
+    readback.unmap();
+    drop((buffer, version, backing));
+    gpu.tables();
+    assert_eq!(account.linear_bytes(), 21);
+    executor.collect().unwrap();
+    assert_eq!(account.linear_bytes(), 0);
+    assert!(pollster::block_on(scope.pop()).is_none());
+}
+
 /// Pending remaps pin their native destination. Once signalled, the same pair can be reused.
 #[test]
 #[ignore = "requires a native WGPU adapter, including a software adapter"]

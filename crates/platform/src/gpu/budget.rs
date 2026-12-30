@@ -158,10 +158,8 @@ impl Account {
         Ok(charge)
     }
 
-    /// Reserve canonical CPU data, native storage and wgpu upload staging.
-    /// wgpu-core may stage an immutable mapped-at-creation buffer internally.
-    /// Reserve that padded capacity conservatively through native retirement.
-    pub(crate) fn linear(self: &Rc<Self>, len: usize, uniform: bool, readback: bool) -> Result<Rc<ByteCharge>, NcStatus> {
+    /// Physical size per slot, including canonical CPU bytes and padded native storage.
+    pub(crate) fn linear_size(len: usize, uniform: bool, readback: bool) -> Result<usize, NcStatus> {
         let align = if cfg!(feature = "vulkan") || (cfg!(any(feature = "glow", feature = "webgl")) && uniform) {
             16
         } else if cfg!(feature = "wgpu") {
@@ -171,8 +169,18 @@ impl Account {
         };
         let native = len.checked_next_multiple_of(align).ok_or(NC_E_OUT_OF_RANGE)?;
         let copies = if cfg!(feature = "wgpu") { 2 + usize::from(readback) } else { 1 };
-        let physical = native.checked_mul(copies).and_then(|n| n.checked_add(len)).ok_or(NC_E_OUT_OF_RANGE)?;
-        Ok(Rc::new(self.backing(len, physical)?))
+        native.checked_mul(copies).and_then(|n| n.checked_add(len)).ok_or(NC_E_OUT_OF_RANGE)
+    }
+
+    /// Reserve canonical CPU data, native storage and wgpu staging through retirement.
+    pub(crate) fn linear(self: &Rc<Self>, len: usize, uniform: bool, readback: bool) -> Result<Rc<ByteCharge>, NcStatus> {
+        Ok(Rc::new(self.backing(len, Self::linear_size(len, uniform, readback)?)?))
+    }
+
+    /// Capacity available without retiring further private initializations.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn remaining_linear(&self) -> u64 {
+        self.limits.linear_backing_bytes - self.linear.get()
     }
 
     /// Physical charges remain live through native retirement.
@@ -290,6 +298,12 @@ pub(crate) struct ByteCharge {
     count: u64,
 }
 impl ByteCharge {
+    /// Logical and physical bytes held in the selected account. A private native owner may
+    /// use this to decide whether waiting for it can free enough space.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn bytes_for(&self, account: &Rc<Account>) -> Option<(u64, u64)> {
+        Rc::ptr_eq(account, &self.account).then_some((self.count, self.linear))
+    }
     /// Charge an independent derived allocation to the original account.
     #[cfg(any(feature = "glow", feature = "webgl"))]
     pub(crate) fn additional(&self, size: usize) -> Result<Self, NcStatus> {

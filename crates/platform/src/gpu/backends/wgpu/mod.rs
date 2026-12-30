@@ -46,6 +46,8 @@ pub(crate) use completion::CompletionFence;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
+#[cfg(test)]
+pub(crate) use generic::CreationProbe;
 pub use generic::{Backend, PreparedBlock};
 /// One fixed native depth format is an executor detail, never drawing authority.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
@@ -602,6 +604,25 @@ impl WgpuRenderer {
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.generic.reserve_buffer(source)
+    }
+    /// Admit a single resource call before any caller-owned bytes are read.
+    pub(crate) fn admit_linear(
+        &mut self,
+        account: &Rc<crate::gpu::budget::Account>,
+        logical: usize,
+        physical: usize,
+        issue: bool,
+    ) -> std::result::Result<(), neocogi_com_sdk::NcStatus> {
+        self.generic.admit_creation(account, logical, physical, issue)
+    }
+    /// Initialize exactly one newly allocated immutable primary.
+    pub(crate) fn initialize_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
+        self.generic.initialize_immutable(source)
+    }
+    /// Observe the private completion queue in native window tests.
+    #[cfg(test)]
+    pub(crate) fn creation_probe(&mut self) -> &mut CreationProbe {
+        &mut self.generic.creation_probe
     }
     /// Exclusively observe native writes during a standalone transfer.
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {

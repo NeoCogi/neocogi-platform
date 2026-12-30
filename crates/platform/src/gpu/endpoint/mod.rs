@@ -107,6 +107,17 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Reserve a fresh, fixed native allocation without pinning its first
     /// writer behind a pending queue upload. No handle has been published.
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
+    /// An immutable creation can issue a copy before returning its handle.
+    const IMMEDIATE_CREATION: bool = false;
+    /// Make room before external source reads. Only the native wgpu driver
+    /// owns a separate queue of immutable creation submissions.
+    fn admit_creation(&mut self, _account: &Rc<Account>, _logical: usize, _physical: usize, _issue: bool) -> Result<(), NcStatus> {
+        Ok(())
+    }
+    /// All registration and storage reservations precede this call.
+    fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
+        self.reserve_buffer(buffer)
+    }
     /// Drain last-owner packets without polling queues or ending active work.
     /// True means destruction may have released more application handles.
     fn drain_released(&mut self) -> Result<bool, String>;
@@ -514,10 +525,18 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let data = self.work.feedback(work, index, slot)?.data.clone();
-            self.select_resource_storage().map_err(|e| e.status)?;
-            self.collect_storage()?;
-            let buffer = crate::gpu::resource::BufferObject::feedback(self.driver.core_ref(), &self.account, self.resources.content_key()?, &data)?;
-            self.reserve_and_register_buffer(buffer)
+            if data.bytes.is_empty() {
+                return Err(NC_E_NOT_FOUND);
+            }
+            self.allocate_buffer(
+                &self.account.clone(),
+                GpuBufferDesc {
+                    usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC,
+                    memory: GpuMemory::Device,
+                    byte_len: data.bytes.len() as u64,
+                },
+                Some(crate::gpu::resource::BufferSource::Feedback(&data.bytes)),
+            )
         })
     }
     fn store_feedback_result(
@@ -635,6 +654,30 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             self.render.begin_frame(frame)?;
             Ok(handle)
         })
+    }
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+impl NativeDevice {
+    /// Test-only interference with the private copy, independent of app receipts.
+    pub(crate) fn creation_probe(&mut self) -> &mut crate::gpu::backends::wgpu::CreationProbe {
+        self.driver.creation_probe()
+    }
+    /// Passive accounting can outlive destruction of the device.
+    pub(crate) fn creation_account(&self) -> Rc<Account> {
+        self.account.clone()
+    }
+    /// Adapter-dependent lowering of direct triangle ranges.
+    pub(crate) fn first_provoking(&self) -> bool {
+        execute::Backend::first_provoking(self.driver.core_ref())
+    }
+    /// Registration rejection must precede a queue call.
+    pub(crate) fn fail_creation_registration(&mut self, geometry: bool) {
+        if geometry {
+            self.resources.geometries.fail_next_reservation = true;
+        } else {
+            self.resources.buffers.fail_next_reservation = true;
+        }
     }
 }
 

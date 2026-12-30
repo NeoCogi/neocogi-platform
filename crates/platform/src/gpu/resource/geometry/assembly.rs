@@ -147,7 +147,7 @@ pub(super) struct Expansion {
 /// the first version. Subsequent writes cannot make an interval overflow.
 pub(super) fn build<B: NativeResources>(
     core: &Rc<B::Core>,
-    account: &Rc<Account>,
+    creation: &mut Creation<'_>,
     key: ContentKey,
     primitive: GpuPrimitiveState,
     ranges: &[GpuDrawRange],
@@ -179,7 +179,7 @@ pub(super) fn build<B: NativeResources>(
         .filter(|&n| n <= MAX_BUFFER_BYTES as u64)
         .ok_or(NC_E_OUT_OF_RANGE)? as usize;
     let metadata = std::mem::size_of_val(ranges);
-    let charge = account.backing(metadata, metadata)?;
+    let charge = creation.metadata(metadata, metadata)?;
     let rotate = B::first_provoking(core) && list(topology) == T::Triangles;
     let mut expansion = Expansion {
         topology,
@@ -189,7 +189,7 @@ pub(super) fn build<B: NativeResources>(
         _charge: charge,
     };
     expansion.ranges.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-    let (mut storage, stride) = IndexBuffer::allocate(core, account, key, sets_per_page, len)?;
+    let (mut storage, stride) = IndexBuffer::allocate(core, creation, key, sets_per_page, len)?;
     if let Input::Initial(values) = input {
         values.validate_with_marker(vertices, marker)?;
     }
@@ -256,7 +256,10 @@ impl<B: NativeResources> Ramp<B> {
             // Release the obsolete table and any otherwise unreferenced storage
             // before attempting to reserve the new listing.
             *cache = None;
-            let buffer = build(core, account, resources.content_key()?, primitive, &[range], None, None)?;
+            // Procedural ramps are prepared with the draw. They cannot issue
+            // an independent copy during command recording.
+            let mut creation = Creation { account, admit: &mut |_, _, _| Ok(()) };
+            let buffer = build(core, &mut creation, resources.content_key()?, primitive, &[range], None, None)?;
             *cache = Some(Self { key, buffer });
         }
         let buffer = &cache.as_ref().unwrap().buffer;

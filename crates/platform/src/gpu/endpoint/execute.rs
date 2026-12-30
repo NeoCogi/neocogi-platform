@@ -364,6 +364,16 @@ impl Driver<Backend> for Renderer {
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.reserve_linear(buffer)
     }
+    #[cfg(feature = "wgpu")]
+    const IMMEDIATE_CREATION: bool = true;
+    #[cfg(feature = "wgpu")]
+    fn admit_creation(&mut self, account: &Rc<Account>, logical: usize, physical: usize, issue: bool) -> Result<(), NcStatus> {
+        self.admit_linear(account, logical, physical, issue)
+    }
+    #[cfg(feature = "wgpu")]
+    fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
+        self.initialize_linear(buffer)
+    }
     fn drain_released(&mut self) -> Result<bool, String> {
         self.drain_released()
     }

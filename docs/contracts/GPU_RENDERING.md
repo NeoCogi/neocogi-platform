@@ -543,8 +543,28 @@ See [gpu.ncidl](../../crates/platform-contracts/schemas/neocogi/renderer/gpu.nci
 `GpuFeature::BufferAppend` and the upload path describe backend support.
 Native GLES3 maps idle linear ranges and checks unmap success. WebGL2
 uses `bufferSubData`. Vulkan writes persistently mapped storage and flushes
-noncoherent intervals. wgpu uses mapped creation for immutable buffers
-and separate MAP_WRITE staging for reusable slots. A reusable slot stays
+noncoherent intervals.
+
+Native wgpu submits one initialization copy during creation of an
+immutable public buffer, a completed feedback buffer or a geometry's
+immutable index allocation. Geometry without an index allocation and
+aliases of a ready backing need no such copy. A temporary internal
+draw input belongs to rendering. For a logical length L, the primary
+and one-use mapped staging each occupy N bytes rounded up to four.
+Zero the padding. Reserve L logical bytes and L + 2N physical bytes
+before reading the source, along with registration and a private
+completion record. The buffer can be used in order on the same queue
+immediately. The staging allocation retires on confirmed completion.
+
+The 64 private creation records are independent of submission reports.
+Maintenance and subsequent creation under pressure reclaim them even
+without a frame. Only when pending initializations alone can free
+enough room may creation wait for an earlier eligible copy. The wait
+can include earlier queue work. Each wait must retire a record. A
+validation failure or an inconclusive wait cannot justify another
+source read or release an uncertain allocation.
+
+wgpu uses separate MAP_WRITE staging for reusable slots. A reusable slot stays
 busy until the copy retires and staging remaps successfully. CPU append
 success does not guarantee native preparation will succeed. No pointer
 to mapped memory crosses the ABI.
@@ -1845,8 +1865,11 @@ fixes stride, fields and divisor. An expanded prefix can serve shorter
 draws, and growth copies previous records before converting the suffix.
 Each allocation is limited to 64 MiB and charged against live device bytes.
 Only a draw that passes every conversion installs cache entries.
-Recycling a slot invalidates its previous generation. Recorded commands
-retain both the original page and any converted data until retirement.
+Recycling a slot invalidates its previous generation. Replacing a
+geometry stream or releasing a geometry, page, buffer or pipeline
+discards conversions for the affected content. A surviving geometry
+may recompute them. Recorded commands retain both the original page
+and any converted data until their final use ends.
 
 ### Depth state
 

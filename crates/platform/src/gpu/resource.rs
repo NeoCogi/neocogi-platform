@@ -24,7 +24,7 @@ pub(crate) use geometry::{primitive_list, Ramp};
 pub(crate) mod attachment;
 pub(crate) mod batch;
 pub(crate) use page::Page;
-pub(crate) use buffer::BufferObject;
+pub(crate) use buffer::{BufferObject, BufferSource, Creation};
 
 use crate::gpu::{
     abi::*,
@@ -423,6 +423,22 @@ resource_object!(SamplerObject, SamplerVersion);
 resource_object!(ShaderObject, ShaderVersion);
 resource_object!(PipelineObject, PipelineVersion);
 
+/// An unpublished handle. Its table is already reserved and the exclusive
+/// device cannot add another entry before this candidate is installed.
+pub(crate) struct PendingRegistration<I: ComInterface> {
+    /// Inert COM handle, still private until installation.
+    handle: ComBox<I>,
+    /// Weak identity to use for the table entry.
+    marker: Weak<Registration>,
+}
+impl<I: ComInterface> PendingRegistration<I> {
+    /// Commit without allocating after a successful native initialization.
+    pub(crate) fn install<T>(self, table: &mut Table<I, T>, value: T) -> ComBox<I> {
+        table.install(self.handle.as_com_ref().as_raw().object as usize, self.marker, value);
+        self.handle
+    }
+}
+
 /// Allocate an exclusive inert handle and install its private value atomically.
 macro_rules! register {
     ($method:ident,$name:ident,$abi:ident,$field:ident,$value:ident) => {
@@ -515,12 +531,21 @@ impl<B: NativeResources> ResourceManager<B> {
     }
     /// Release both kinds of logical owner before looking for orphaned storage.
     fn collect_buffers(&mut self) {
+        // Either a surviving geometry or a page can recreate a conversion after
+        // its parent was replaced. Invalidate conservatively on each release.
+        // Captured draws retain their own exact source and converted versions.
         self.geometries.collect_with(|mesh| {
+            for key in mesh.source_keys() {
+                fetch::discard(&mut self.converted, key);
+            }
             if let Some(version) = mesh.index_version() {
                 self.writers.seal(version);
             }
         });
-        self.pages.collect_with(|page| self.writers.seal(&page.version));
+        self.pages.collect_with(|page| {
+            self.writers.seal(&page.version);
+            fetch::discard(&mut self.converted, page.version.key);
+        });
         self.buffers.collect_with(|buffer| {
             for slot in buffer.slots() {
                 fetch::discard(&mut self.converted, slot.key);
@@ -538,7 +563,15 @@ impl<B: NativeResources> ResourceManager<B> {
     }
 
     register!(register_gpu_texture, GpuTextureHandle, IGpuTextureAbi, gpu_textures, TextureObject);
-    register!(register_buffer, BufferHandle, IGpuBufferAbi, buffers, BufferObject);
+    /// Reserve the public handle and both table directions before source access.
+    pub(crate) fn reserve_buffer_handle(&mut self, identity: DriverIdentity) -> Result<PendingRegistration<IGpuBufferAbi>, NcStatus> {
+        self.collect_buffers();
+        self.buffers.reserve()?;
+        let lifetime = self.buffers.registration();
+        let marker = Rc::downgrade(&lifetime);
+        let handle = ComBox::try_new(BufferHandle { identity, _lifetime: lifetime })?;
+        Ok(PendingRegistration { handle, marker })
+    }
     register!(register_sampler, SamplerHandle, IGpuSamplerAbi, samplers, SamplerObject);
     register!(register_shader, ShaderHandle, IGpuShaderAbi, shaders, ShaderObject);
     register!(register_pipeline, PipelineHandle, IGpuPipelineAbi, pipelines, PipelineObject);
@@ -683,6 +716,14 @@ pub struct BackingCharge {
     _receipt: Rc<ByteCharge>,
 }
 impl BackingCharge {
+    /// Waiting on a native initialization can only refund a unique receipt.
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn releasable(&self, account: &Rc<Account>) -> Option<(u64, u64)> {
+        if Rc::strong_count(&self._receipt) != 1 {
+            return None;
+        }
+        self._receipt.bytes_for(account)
+    }
     /// Only admitted resource storage can create a native receipt.
     pub(crate) fn bytes(receipt: Rc<ByteCharge>) -> Self {
         Self { _receipt: receipt }

@@ -157,16 +157,57 @@ pub(super) struct LinearStorage<B: NativeResources> {
     pub(super) len: usize,
 }
 
+/// Public immutable inputs, including read-only results already on the host.
+#[derive(Clone, Copy)]
+pub(crate) enum BufferSource<'a> {
+    /// Read each caller-supplied chunk once after admission.
+    Data(ComRef<'a, IGpuDataSourceAbi>),
+    /// Completed transform feedback copied to its own immutable allocation.
+    Feedback(&'a [u8]),
+}
+
+/// A single construction call. Native admission may retire private work
+/// before reserving bytes. The account never retains a driver or a callback.
+pub(crate) struct Creation<'a> {
+    /// The public or internal account selected by the endpoint.
+    pub(crate) account: &'a Rc<Account>,
+    /// Logical bytes, physical bytes and whether a queue record is needed.
+    pub(crate) admit: &'a mut dyn FnMut(usize, usize, bool) -> Result<(), NcStatus>,
+}
+impl Creation<'_> {
+    /// Geometry metadata can itself encounter the byte limit before the
+    /// final size of the private index allocation is known.
+    pub(super) fn metadata(&mut self, logical: usize, physical: usize) -> Result<ByteCharge, NcStatus> {
+        (self.admit)(logical, physical, false)?;
+        self.account.backing(logical, physical)
+    }
+}
+
 impl<B: NativeResources> LinearStorage<B> {
     /// Allocate every page before consulting an external source.
-    pub(super) fn new(core: &Rc<B::Core>, account: &Rc<Account>, key: ContentKey, role: LinearRole, len: usize, reusable: bool) -> Result<Self, NcStatus> {
+    pub(super) fn new(
+        core: &Rc<B::Core>,
+        creation: &mut Creation<'_>,
+        key: ContentKey,
+        role: LinearRole,
+        len: usize,
+        reusable: bool,
+    ) -> Result<Self, NcStatus> {
         if len == 0 || len > MAX_BUFFER_BYTES {
             return Err(NC_E_OUT_OF_RANGE);
         }
         let uniform = matches!(role, LinearRole::Buffer(u) if u.contains(GpuBufferUsage::UNIFORM));
+        let count = if reusable { 3 } else { 1 };
+        let physical = Account::linear_size(len, uniform, matches!(role, LinearRole::Readback))?;
+        (creation.admit)(
+            len.checked_mul(count).ok_or(NC_E_OUT_OF_RANGE)?,
+            physical.checked_mul(count).ok_or(NC_E_OUT_OF_RANGE)?,
+            !reusable,
+        )?;
         let mut slots = Vec::new();
-        for _ in 0..if reusable { 3 } else { 1 } {
-            let charge = account.linear(len, uniform, matches!(role, LinearRole::Readback))?;
+        slots.try_reserve_exact(count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        for _ in 0..count {
+            let charge = Rc::new(creation.account.backing(len, physical)?);
             let bytes = VersionBytes::Upload(UploadBytes::new(len)?);
             slots.push(Rc::new(BufferVersion::linear(core, key, role, reusable, bytes, charge)));
         }
@@ -223,10 +264,10 @@ impl<B: NativeResources> BufferObject<B> {
     /// Validate access, reserve storage, then copy immutable input exactly once.
     pub(crate) fn create(
         core: &Rc<B::Core>,
-        account: &Rc<Account>,
+        creation: &mut Creation<'_>,
         key: ContentKey,
         desc: GpuBufferDesc,
-        source: Option<ComRef<'_, IGpuDataSourceAbi>>,
+        source: Option<BufferSource<'_>>,
     ) -> Result<Self, NcStatus> {
         let len = desc.checked_len()?;
         let feedback = desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
@@ -238,41 +279,29 @@ impl<B: NativeResources> BufferObject<B> {
             if !B::transform_feedback(core) {
                 return Err(RENDER_E_UNSUPPORTED);
             }
-            if account.limits.feedback_bytes == 0 {
+            if creation.account.limits.feedback_bytes == 0 {
                 return Err(NC_E_OUT_OF_RANGE);
             }
         }
-        let owner = account.resource()?;
+        let owner = creation.account.resource()?;
         let role = if desc.memory == GpuMemory::Readback {
             LinearRole::Readback
         } else {
             LinearRole::Buffer(desc.usage)
         };
-        let mut storage = LinearStorage::new(core, account, key, role, len, reusable)?;
-        if let Some(source) = source {
-            if source.byte_count().into_result()? != desc.byte_len {
-                return Err(NC_E_INVALID_ARG);
+        let mut storage = LinearStorage::new(core, creation, key, role, len, reusable)?;
+        match source {
+            Some(BufferSource::Data(source)) => {
+                if source.byte_count().into_result()? != desc.byte_len {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                read_bytes(source, storage.initial())?;
             }
-            read_bytes(source, storage.initial())?;
+            Some(BufferSource::Feedback(bytes)) if bytes.len() == len => storage.initial().copy_from_slice(bytes),
+            Some(BufferSource::Feedback(_)) => return Err(NC_E_INVALID_ARG),
+            None => {}
         }
         Ok(Self { info: desc, storage, _owner: owner })
-    }
-    /// Copy completed feedback into a single CPU-readable immutable page.
-    pub(crate) fn feedback(core: &Rc<B::Core>, account: &Rc<Account>, key: ContentKey, data: &crate::gpu::feedback::Data) -> Result<Self, NcStatus> {
-        let len = data.bytes.len();
-        if len == 0 {
-            return Err(neocogi_com_sdk::NC_E_NOT_FOUND);
-        }
-        let owner = account.resource()?;
-        let usage = GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC;
-        let info = GpuBufferDesc {
-            usage,
-            memory: GpuMemory::Device,
-            byte_len: len as u64,
-        };
-        let mut storage = LinearStorage::new(core, account, key, LinearRole::Buffer(usage), len, false)?;
-        storage.initial().copy_from_slice(&data.bytes);
-        Ok(Self { info, storage, _owner: owner })
     }
     /// Logical identity is shared by all epochs.
     pub(crate) fn content_key(&self) -> ContentKey {
