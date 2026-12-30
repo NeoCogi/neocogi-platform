@@ -6,7 +6,7 @@ use crate::{
     gpu::{
         native::{IssueState, NativeResources},
         record::{Block, RenderState},
-        budget::Account,
+        budget::{Account, PendingCharge},
         target::{SubmissionTarget, SurfaceTarget},
         resource::{ResourceManager, TextureVersion, TextureRecord, SurfaceRecord},
     },
@@ -63,6 +63,12 @@ pub(crate) fn check_window_extent(requested: Size, actual: Size, detail: &'stati
 /// Static dispatch over the build-selected renderer and a CPU test fixture.
 /// No independently constructed driver crosses the COM boundary.
 pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
+    /// Only native devices retain one cleared vector of their concrete
+    /// block type. The CPU fixture exercises cold admission every time.
+    fn inspection(_account: &Account) -> Option<&prepared::Inspection<B>> {
+        None
+    }
+
     /// Prepared native resources own everything needed for issue.
     type Prepared;
     /// A point in the execution order of this exact device.
@@ -332,7 +338,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             if window {
                 check_window_extent(info.size, self.synchronize()?, "submitted frame size differs from the window drawable size")?;
             }
-            let mut submission = Submission::new(&mut self.render.prepared);
+            // Retiring work can select a context and release a builder
+            // through its provider. Reclaim afterwards so both sources of
+            // storage are available before the first stream callback.
+            self.work.maintain();
+            self.driver.retire().map_err(failure)?;
+            self.collect_result()?;
+            let mut submission = Submission::new(&account, D::inspection(&account), info.block_count as usize)?;
             submission.read(info, stream, &mut self.resources)?;
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
@@ -369,7 +381,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 drop(export);
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
                 if let Some(image) = source {
-                    self.driver.retire().map_err(failure)?;
                     passes.items.push(self.prepare_presentation(info.size, &image)?);
                 }
                 if !D::VALIDATES_WINDOW_SIZE {
@@ -730,7 +741,7 @@ impl NativeDevice {
         self.account.resource().is_ok()
     }
     /// Inspect a sealed block for a test-only native measurement.
-    #[cfg(feature = "glow")]
+    #[cfg(any(feature = "glow", all(test, feature = "vulkan")))]
     pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
         let value = self.resources.block_snapshot(block)?;
         self.resources.seal_block(&value);
@@ -775,7 +786,10 @@ impl NativeDevice {
     /// Inspect CPU ownership after submission returns.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn prepared_is_empty(&self) -> bool {
-        self.render.prepared.is_empty()
+        let storage = self.account.inspection.take();
+        let empty = storage.is_empty();
+        self.account.inspection.set(storage);
+        empty
     }
     /// Simulate a permanent surface failure through the real Vulkan observer.
     #[cfg(all(test, feature = "vulkan"))]

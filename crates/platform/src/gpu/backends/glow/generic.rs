@@ -479,17 +479,10 @@ impl PreparedBlock {
         draw.pipeline.clone()
     }
 }
-impl PreparedBlock {
-    /// Share this direct invocation's per-occurrence cost through completion.
-    pub(super) fn retain_replay(mut self, charge: Option<crate::gpu::budget::PendingCharge>) -> Result<Self, String> {
-        Rc::get_mut(&mut self.data).ok_or("direct block already shared")?._replay = charge;
-        Ok(self)
-    }
-}
 
 /// Native representations retain no entire sealed block or Domain.
 struct PreparedData {
-    /// Direct replay only. COM batch receipts retain the analogous charge.
+    /// Direct and synchronous replay. Batch receipts retain their own charge.
     _replay: Option<crate::gpu::budget::PendingCharge>,
     /// Pass-specific query storage, retained as long as the submitted commands.
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
@@ -669,6 +662,9 @@ pub(in crate::gpu::backends::glow) struct Executor {
     /// Set at an actual upload or queue call. The exclusive transfer entry
     /// resets this before each operation and consumes it even on failure.
     pub(super) upload_state: crate::gpu::native::IssueState,
+    /// Stop after the first actual upload but before any draw.
+    #[cfg(all(test, feature = "glow"))]
+    pub(super) fail_after_write: bool,
     /// Dispatch selected through the actual physical owner.
     gl: Rc<glow::Context>,
     /// Physical generation retained by each native allocation.
@@ -708,6 +704,8 @@ impl Executor {
             arrays: Vec::new(),
             plan: None,
             upload_state: Default::default(),
+            #[cfg(all(test, feature = "glow"))]
+            fail_after_write: false,
             pending: Vec::new(),
             uploads: Vec::new(),
             pending_targets: Vec::new(),
@@ -846,7 +844,7 @@ impl Executor {
     #[cfg(all(test, feature = "glow"))]
     pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
         self.begin_plan()?;
-        let compiled = self.prepare_inputs(block, offscreen, &[]).map_err(|e| super::FrameError::new(e).into());
+        let compiled = self.prepare_inputs(block, offscreen, &[], None).map_err(|e| super::FrameError::new(e).into());
         self.end_plan(0, &mut Default::default(), compiled).map_err(|error| error.to_string())
     }
 
@@ -856,10 +854,11 @@ impl Executor {
         block: &Block,
         offscreen: bool,
         outputs: &[crate::gpu::blit::PassImages<Image>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
         let mut plan = self.plan.take().ok_or("missing graphics preparation")?;
-        let result = self.prepare_inner(&mut plan, block, offscreen, outputs);
+        let result = self.prepare_inner(&mut plan, block, offscreen, outputs, replay);
         self.plan = Some(plan);
         result
     }
@@ -871,6 +870,7 @@ impl Executor {
         block: &Block,
         offscreen: bool,
         outputs: &[crate::gpu::blit::PassImages<Image>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
         let before = plan.len();
         let (mut rows, storage) = NativeRows::reserve(block, plan)?;
@@ -887,10 +887,10 @@ impl Executor {
         }
         self.core.current()?;
         self.check()?;
-        plan.count_block(block, before)?;
+        plan.count_block(block, before, replay.as_ref())?;
         Ok(PreparedBlock {
             data: Rc::new(PreparedData {
-                _replay: None,
+                _replay: replay,
                 queries: None,
                 core: self.core.clone(),
                 offscreen,

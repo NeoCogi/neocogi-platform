@@ -1252,17 +1252,10 @@ impl PreparedBlock {
         Rc::strong_count(&self.0)
     }
 }
-impl PreparedBlock {
-    /// Share this direct invocation's per-occurrence cost through completion.
-    pub(super) fn retain_replay(mut self, charge: Option<crate::gpu::budget::PendingCharge>) -> Result<Self, String> {
-        Rc::get_mut(&mut self.0).ok_or("direct block already shared")?._replay = charge;
-        Ok(self)
-    }
-}
 
 /// Exact native snapshots and original logical capacity receipts share a completion lifetime.
 struct PreparedData {
-    /// Direct replay only. COM batch receipts retain the analogous charge.
+    /// Direct and synchronous replay. Batch receipts retain their own charge.
     _replay: Option<crate::gpu::budget::PendingCharge>,
     /// Pass-specific query storage, retained as long as the submitted commands.
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
@@ -1506,7 +1499,7 @@ impl Executor {
         outputs: &[crate::gpu::blit::PassImages<Texture>],
     ) -> Result<PreparedBlock, String> {
         let idle = self.transfer.is_none();
-        let result = self.prepare_checked(block, pass, signature, outputs).map_err(|error| error.to_string());
+        let result = self.prepare_checked(block, pass, signature, outputs, None).map_err(|error| error.to_string());
         if idle && let Some(upload) = &mut self.transfer {
             upload._capacity = Some(block.retain_capacity());
         }
@@ -1520,6 +1513,7 @@ impl Executor {
         pass: vk::RenderPass,
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, RenderError> {
         block.admit_on(&self.core)?;
         let backend = |message: String| RenderError::new(RENDER_E_BACKEND, message);
@@ -1562,7 +1556,7 @@ impl Executor {
             rows,
             storage: Some(storage),
             _pool: pool,
-            _replay: None,
+            _replay: replay,
             _capacity: source,
         })))
     }

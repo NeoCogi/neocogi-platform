@@ -91,11 +91,17 @@ impl Plan {
     }
 
     /// Retain the charge only if this occurrence introduced work.
-    pub(super) fn count_block(&mut self, block: &Block, before: usize) -> Result<(), String> {
+    pub(super) fn count_block(&mut self, block: &Block, before: usize, replay: Option<&PendingCharge>) -> Result<(), String> {
         self.blocks = self.blocks.checked_add(1).ok_or_else(|| self.reject(NC_E_OUT_OF_RANGE))?;
         if self.steps.len() != before {
-            self.charges.try_reserve(1).map_err(|_| self.reject(NC_E_OUT_OF_MEMORY))?;
+            // An upload can fail after a real write but before the first
+            // draw retains its prepared block. Keep both reservations
+            // with that upload until its own completion is observed.
+            self.charges
+                .try_reserve(1 + usize::from(replay.is_some()))
+                .map_err(|_| self.reject(NC_E_OUT_OF_MEMORY))?;
             self.charges.push(block.retain_capacity());
+            self.charges.extend(replay.cloned());
         }
         Ok(())
     }
@@ -264,6 +270,10 @@ impl Plan {
                     executor.write_image(native, *desc, *encoding, bytes, source.receipt())?;
                     source.publish_native(native)?;
                 }
+            }
+            #[cfg(all(test, feature = "glow"))]
+            if std::mem::take(&mut executor.fail_after_write) {
+                return Err("injected failure after first GL upload".into());
             }
         }
         Ok(())

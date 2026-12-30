@@ -362,8 +362,15 @@ fn native_completion_owns_resource_and_command_charges() {
         Abandon,
         /// Realize native uploads without ever acquiring or executing a frame.
         UploadOnly,
+        /// Attempt a physical upload, then fail before retaining a draw.
+        FailedUpload,
     }
-    for path in [CompletionPath::Finish, CompletionPath::Abandon, CompletionPath::UploadOnly] {
+    for path in [
+        CompletionPath::Finish,
+        CompletionPath::Abandon,
+        CompletionPath::UploadOnly,
+        CompletionPath::FailedUpload,
+    ] {
         let mut device = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
         let resources = device.framebuffer().unwrap();
         let source = Bytes::source(
@@ -411,6 +418,26 @@ fn native_completion_owns_resource_and_command_charges() {
         device.end_frame(recording.as_com_mut()).into_result().unwrap();
         let block = device.block_snapshot(owner.as_com_ref()).unwrap();
         let logical = device.recording_usage().unwrap().0;
+        if matches!(path, CompletionPath::FailedUpload) {
+            let mut frame = renderer.frame(info).unwrap();
+            frame.draw_block(&block).unwrap();
+            frame.draw_block(&block).unwrap();
+            let retained = logical + 2 * block.replay_bytes() as u64;
+            frame.backend.generic.fail_after_write = true;
+            let pending = WaitOverride::pending();
+            let error = frame.finish().err().unwrap();
+            assert!(error.to_string().contains("injected failure after first GL upload"), "{error}");
+            drop((view, recording, owner, block, pipeline, vs, fs));
+            renderer.generic.collect().unwrap();
+            assert!(pending.calls() > 0);
+            assert_eq!(device.recording_usage().unwrap().0, retained);
+            drop(pending);
+            // SAFETY: The renderer has selected the owning live context.
+            unsafe { gl.finish() };
+            renderer.generic.collect().unwrap();
+            assert_eq!(device.recording_usage().unwrap(), (0, 0));
+            continue;
+        }
         let prepared = renderer.lower_fixture(&block, false).unwrap();
         drop((view, recording, owner, block, pipeline, vs, fs));
         let pending = device.recording_usage().unwrap().0;
@@ -446,6 +473,7 @@ fn native_completion_owns_resource_and_command_charges() {
                 // it must not make retention assertions depend on driver timing.
                 renderer.generic.collect().unwrap();
             }
+            CompletionPath::FailedUpload => unreachable!(),
             CompletionPath::UploadOnly => {
                 drop(prepared);
                 assert_retained();

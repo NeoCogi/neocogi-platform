@@ -568,12 +568,13 @@ impl WgpuRenderer {
         block: &crate::gpu::record::Block<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
         let signature = match output {
             Some(output) => output.signature(),
             None => generic::Signature::single(self.presentation.config().format, true),
         };
-        self.generic.prepare_inputs(block, signature, outputs)
+        self.generic.prepare_inputs(block, signature, outputs, replay)
     }
 
     /// Drain callbacks before releasing any presentation or resource dependencies.
@@ -646,10 +647,7 @@ impl WgpuRenderer {
             attachments
                 .try_reserve_exact(14)
                 .map_err(|_| crate::gpu::abi::RenderError::from(neocogi_com_sdk::NC_E_OUT_OF_MEMORY))?;
-            let blocks = replay.lower(|block, charge| {
-                let prepared = self.prepare_pass_block(block, output.as_ref(), &[])?;
-                Ok(prepared.retain_replay(charge)?)
-            })?;
+            let blocks = replay.lower(|block, charge| Ok(self.prepare_pass_block(block, output.as_ref(), &[], charge)?))?;
             let target = match output {
                 Some(output) => FrameTarget::Texture(output),
                 None => {

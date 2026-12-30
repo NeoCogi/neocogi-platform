@@ -560,13 +560,7 @@ impl PreparedBlock {
         (self.0.rows.commands.as_ptr() as usize, self.0.native.bytes() as u64)
     }
 }
-impl PreparedBlock {
-    /// Retain the direct frame's replay reservation until its final occurrence retires.
-    pub(super) fn retain_replay(mut self, charge: Option<PendingCharge>) -> Result<Self, String> {
-        Rc::get_mut(&mut self.0).ok_or("direct block already shared")?._replay = charge;
-        Ok(self)
-    }
-}
+
 /// Concrete native lowering and original metadata receipts share one completion lifetime.
 struct PreparedData {
     /// Ordered COM calls retain this cost in the submission receipt instead.
@@ -723,7 +717,7 @@ impl Executor {
     /// Use the destination signature for all pipelines, including regional clears.
     #[cfg(test)]
     pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
-        self.prepare_inputs(block, signature, &[])
+        self.prepare_inputs(block, signature, &[], None)
     }
     /// Resolve each dependency against this invocation before lowering the draw.
     pub(super) fn prepare_inputs(
@@ -731,10 +725,11 @@ impl Executor {
         block: &Block,
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Image>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.preflight((!self.batch).then(|| block.retain_capacity()), |executor| {
-            executor.prepare_inner(block, signature, outputs)
+            executor.prepare_inner(block, signature, outputs, replay)
         })
     }
     /// A fresh copy destination follows the normal native upload path.
@@ -931,7 +926,13 @@ impl Executor {
     }
 
     /// Converts only authenticated immutable CPU snapshots, without entering a native pass.
-    fn prepare_inner(&mut self, block: &Block, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
+    fn prepare_inner(
+        &mut self,
+        block: &Block,
+        signature: Signature,
+        outputs: &[crate::gpu::blit::PassImages<Image>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
+    ) -> Result<PreparedBlock, String> {
         let (mut rows, native) = self.admission(NativeRows::reserve(block))?;
         for (position, command) in block.commands().iter().enumerate() {
             let prepared = match command {
@@ -961,7 +962,7 @@ impl Executor {
             rows.commands.push(prepared);
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
-            _replay: None,
+            _replay: replay,
             queries: None,
             core: self.core.clone(),
             signature,

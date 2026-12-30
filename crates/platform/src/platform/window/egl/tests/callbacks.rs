@@ -512,6 +512,42 @@ impl IRenderStream for Stream {
     }
 }
 
+/// Selection during retirement releases the last builder owner. Only its
+/// storage can pay for the inspection that calls the stream and frees the rest.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn retirement_reclaims_released_builder_before_stream_inspection() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let owner = surface(&mut device);
+    let block = block(&mut device, &owner, ROOT);
+    let snapshot = probe.local(device.as_com_mut()).unwrap().snapshot(block.as_com_ref()).unwrap();
+    let account = snapshot.account().clone();
+    drop(snapshot);
+    let mut builder = device.create_batch().into_result().unwrap();
+    let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+    device
+        .add_window_pass(
+            builder.as_com_mut(),
+            GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
+            empty.as_com_ref(),
+            neocogi_com_sdk::ComOption::None,
+        )
+        .into_result()
+        .unwrap();
+    let pressure = account.pending((account.limits.pending_bytes - account.pending_bytes()) as usize).unwrap();
+    counts.select.arm(1, move || drop(builder));
+    let stream = Stream {
+        blocks: vec![block],
+        last: Hook::default(),
+        calls: Rc::default(),
+    };
+    stream.last.arm(1, move || drop(pressure));
+    let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
+    device.render_window(RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
+    assert_eq!(counts.swaps.get(), 1);
+}
+
 /// A callback dropping the only surface owner cannot invalidate either sealed block or a replay.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]

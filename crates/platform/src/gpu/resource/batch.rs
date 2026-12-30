@@ -37,12 +37,20 @@ impl<T> ChargedList<T> {
 
     /// Charge before allocation. Reconcile spare bytes before publishing storage.
     pub(crate) fn new(account: &Rc<Account>, count: usize) -> Result<Self, NcStatus> {
+        Self::with_storage(account, count, Vec::new())
+    }
+
+    /// Only empty storage matching the requested shape may be reused.
+    pub(crate) fn with_storage(account: &Rc<Account>, count: usize, mut items: Vec<T>) -> Result<Self, NcStatus> {
+        debug_assert!(items.is_empty());
+        if items.capacity() > 0 && items.capacity() != count {
+            drop(std::mem::take(&mut items));
+        }
         if count == 0 {
             return Ok(Self::empty());
         }
         let bytes = |n: usize| n.checked_mul(size_of::<T>()).ok_or(NC_E_OUT_OF_RANGE);
         let mut capacity = account.pending(bytes(count)?)?;
-        let mut items = Vec::new();
         #[cfg(test)]
         crate::gpu::testing::reservation()?;
         items.try_reserve_exact(count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -122,16 +130,23 @@ impl<B: NativeResources> Builder<B> {
     }
 }
 
+/// Admission is per occurrence, even for repeated references to one
+/// immutable block. One guard covers the whole pass until its last use.
+pub(crate) fn reserve_replay<B: NativeResources>(blocks: &[Rc<Block<B>>], account: &Rc<Account>) -> Result<Option<PendingCharge>, NcStatus> {
+    let bytes = blocks
+        .iter()
+        .try_fold(0usize, |total, block| total.checked_add(block.replay_bytes()))
+        .ok_or(NC_E_OUT_OF_RANGE)?;
+    (bytes != 0).then(|| account.pending(bytes)).transpose()
+}
+
 impl<B: NativeResources> Entry<B> {
     /// The one-pass adapters charge the same replay cost as a builder.
     pub(crate) fn new(op: Op<B>, account: &Rc<Account>) -> Result<Self, NcStatus> {
-        let mut bytes = 0usize;
-        if let Op::Pass(_, _, blocks) = &op {
-            for block in &blocks.items {
-                bytes = bytes.checked_add(block.replay_bytes()).ok_or(NC_E_OUT_OF_RANGE)?;
-            }
-        }
-        let replay = (bytes != 0).then(|| account.pending(bytes)).transpose()?;
+        let replay = match &op {
+            Op::Pass(_, _, blocks) => reserve_replay(&blocks.items, account)?,
+            Op::Blit(..) => None,
+        };
         Ok(Entry { op, _replay: replay })
     }
 }

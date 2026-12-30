@@ -1,18 +1,50 @@
 //! Observe compiler and recorder allocations across the generated COM resource factory.
-use neocogi_com_sdk::{NcCopyFromBufferOffset, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{com_object, ComArc, ComBox, ComOption, ComRef, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_OUT_OF_RANGE};
 use neocogi_platform::gpu::{abi::*, source::Bytes};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    rc::Rc,
 };
 
+/// Requests to this process's Rust allocator on this thread.
+/// Reallocation replaces the old layout. Net and peak are signed deltas from
+/// the start of the scope, not resident memory or driver-private allocations.
+#[derive(Clone, Copy, Debug, Default)]
+struct Heap {
+    alloc: usize,
+    alloc_zeroed: usize,
+    realloc: usize,
+    dealloc: usize,
+    failed: usize,
+    requested_bytes: usize,
+    released_bytes: usize,
+    largest: usize,
+    net_bytes: isize,
+    peak_bytes: isize,
+}
+
+impl Heap {
+    fn requests(self) -> usize {
+        self.alloc + self.alloc_zeroed + self.realloc
+    }
+}
+
 thread_local! {
-    /// Only this regression thread participates; other harness allocations are irrelevant.
-    static OBSERVING: Cell<bool> = const { Cell::new(false) };
-    /// Largest allocation or reallocation requested during compilation.
-    static LARGEST: Cell<usize> = const { Cell::new(0) };
-    /// Allocations, zeroed allocations and reallocations inside the measured region.
-    static REQUESTS: Cell<usize> = const { Cell::new(0) };
+    static CURRENT: Cell<Option<Heap>> = const { Cell::new(None) };
+}
+
+/// Observe only this scope, restoring any enclosing observer even on unwind.
+fn measured<T>(run: impl FnOnce() -> T) -> (T, Heap) {
+    struct Restore(Option<Heap>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT.set(self.0);
+        }
+    }
+    let _restore = Restore(CURRENT.replace(Some(Heap::default())));
+    let value = run();
+    (value, CURRENT.take().unwrap())
 }
 
 /// Allocation observer delegates all storage and failure behavior to the system allocator.
@@ -20,30 +52,46 @@ struct Allocator;
 #[global_allocator]
 static ALLOCATOR: Allocator = Allocator;
 
-/// Never allocates or panics, including during thread-local teardown.
-fn observe(size: usize) {
-    if OBSERVING.try_with(Cell::get).unwrap_or(false) {
-        let _ = LARGEST.try_with(|largest| largest.set(largest.get().max(size)));
-        let _ = REQUESTS.try_with(|requests| requests.set(requests.get().saturating_add(1)));
-    }
+/// No observer allocation, lock or panic, including during thread-local teardown.
+fn observe(received: usize, released: usize, successful: bool, counter: fn(&mut Heap) -> &mut usize) {
+    let _ = CURRENT.try_with(|cell| {
+        if let Some(mut heap) = cell.get() {
+            let calls = counter(&mut heap);
+            *calls = calls.saturating_add(1);
+            heap.requested_bytes = heap.requested_bytes.saturating_add(received);
+            heap.largest = heap.largest.max(received);
+            if successful {
+                heap.released_bytes = heap.released_bytes.saturating_add(released);
+                heap.net_bytes = heap.net_bytes.saturating_sub(released as isize).saturating_add(received as isize);
+                heap.peak_bytes = heap.peak_bytes.max(heap.net_bytes);
+            } else {
+                heap.failed = heap.failed.saturating_add(1);
+            }
+            cell.set(Some(heap));
+        }
+    });
 }
 
-// SAFETY: every request and deallocation is forwarded unchanged; observation owns no memory.
+// SAFETY: every request and deallocation is forwarded unchanged. Observation owns no memory.
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        observe(layout.size());
-        unsafe { System.alloc(layout) }
+        let pointer = unsafe { System.alloc(layout) };
+        observe(layout.size(), 0, !pointer.is_null(), |h| &mut h.alloc);
+        pointer
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        observe(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
+        let pointer = unsafe { System.alloc_zeroed(layout) };
+        observe(layout.size(), 0, !pointer.is_null(), |h| &mut h.alloc_zeroed);
+        pointer
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        observe(size);
-        unsafe { System.realloc(pointer, layout, size) }
+        let replacement = unsafe { System.realloc(pointer, layout, size) };
+        observe(size, layout.size(), !replacement.is_null(), |h| &mut h.realloc);
+        replacement
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
+        observe(0, layout.size(), true, |h| &mut h.dealloc);
     }
 }
 
@@ -72,13 +120,12 @@ fn generated_output_obeys_remaining_device_quota_before_large_allocation() {
     .unwrap();
 
     let source = Bytes::source(EXPANDING.as_bytes().to_vec());
-    LARGEST.with(|largest| largest.set(0));
-    OBSERVING.with(|observing| observing.set(true));
-    let result = device
-        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
-        .map_err(|error| error.status);
-    OBSERVING.with(|observing| observing.set(false));
-    let largest = LARGEST.with(Cell::get);
+    let (result, heap) = measured(|| {
+        device
+            .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+            .map_err(|error| error.status)
+    });
+    let largest = heap.largest;
     assert!(matches!(result, Err(NC_E_OUT_OF_RANGE)));
     // Leave room for compiler scratch allocations: this measures actual early rejection,
     // rather than merely observing the status returned after an unbounded String grows.
@@ -160,32 +207,177 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
                 .into_result()
                 .unwrap();
             device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-            let _page = testing::bind_uniform(&mut device, &mut view, stage, 0, &[0; 16]).unwrap();
-            REQUESTS.set(0);
-            OBSERVING.set(true);
-            for _ in 0..count {
-                if clear {
-                    device.clear_color(view.as_com_mut(), 0xff445566).into_result().unwrap();
-                } else {
-                    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+            let page = testing::bind_uniform(&mut device, &mut view, stage, 0, &[0; 16]).unwrap();
+            let (_, heap) = measured(|| {
+                for _ in 0..count {
+                    if clear {
+                        device.clear_color(view.as_com_mut(), 0xff445566).into_result().unwrap();
+                    } else {
+                        device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+                    }
                 }
-            }
-            device.end_view(view.as_com_mut()).into_result().unwrap();
-            OBSERVING.set(false);
-            let requests = REQUESTS.get();
+                device.end_view(view.as_com_mut()).into_result().unwrap();
+            });
+            let requests = heap.requests();
             let columns = if clear { 1 } else { 2 };
             let ceiling = columns * (2 + count.next_power_of_two().ilog2() as usize) + 1;
-            eprintln!("recording clear={clear} commands={count} allocation requests={requests}");
+            eprintln!("recording clear={clear} commands={count} allocation requests={requests} {heap:?}");
             assert!(
                 requests <= ceiling,
                 "expected at most {ceiling} allocations for {count} commands, observed {requests}"
             );
-            let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-            device.end_frame(frame.as_com_mut()).into_result().unwrap();
-            assert_eq!(device.block_command_count(owner.as_com_ref()).unwrap(), count);
-            drop(owner);
-            drop(view);
-            assert_eq!(device.recording_usage().unwrap(), (0, 0));
+            let (_, release) = measured(|| {
+                let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+                device.end_frame(frame.as_com_mut()).into_result().unwrap();
+                assert_eq!(device.block_command_count(owner.as_com_ref()).unwrap(), count);
+                drop((owner, view, frame, page));
+                device.maintain().unwrap();
+                assert_eq!(device.recording_usage().unwrap(), (0, 0));
+            });
+            eprintln!("take, end, drop and maintain clear={clear} commands={count} {release:?}");
         }
     }
+}
+
+/// One immutable block lent in callback order, with no trace allocation.
+#[com_object(persist = false, interfaces(IRenderStream))]
+struct Repeat {
+    /// Single reusable public block.
+    owner: ComBox<IRenderViewBlockAbi>,
+    /// Next expected index in the ordered stream.
+    calls: Rc<Cell<u32>>,
+}
+
+impl IRenderStream for Repeat {
+    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+        if self.calls.replace(index.saturating_add(1)) != index {
+            return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG);
+        }
+        ComResult::Ok(self.owner.as_com_ref())
+    }
+}
+
+/// Report first use and an entire warm run separately. Caller-side setup
+/// and diagnostic formatting are excluded. Every iteration includes cleanup.
+fn warm(name: &str, mut run: impl FnMut()) -> (Heap, Heap) {
+    let (_, first) = measured(&mut run);
+    let (_, steady) = measured(|| {
+        for _ in 0..1_000 {
+            run();
+        }
+    });
+    eprintln!("{name} first={first:?} warm_1000={steady:?}");
+    (first, steady)
+}
+
+/// The linked CPU driver exercises the same COM registrations, callback
+/// validation and charges as production up to native preparation. This
+/// measures replay admission and cancellation without claiming GPU timings.
+#[test]
+#[ignore = "opt-in CPU storage measurements, run with --release and --nocapture"]
+fn warm_recording_and_repeated_block_admission() {
+    use neocogi_platform::gpu::testing::{self, Backend, TestDevice};
+    use neocogi_platform::render::{compiler::CompilerObject, shader::ShaderTarget};
+    let target = ShaderTarget::Wgsl;
+    let mut gpu = testing::device_with_target(
+        ComArc::new(CompilerObject::new(target).unwrap()),
+        target,
+        RenderBudget {
+            pending_bytes: 64 << 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let size = gpu.synchronize_size().into_result().unwrap();
+    let rect = Rect { x: 0, y: 0, width: 32, height: 32 };
+    let root = RenderViewRoot { local: rect, target: rect };
+    let (cold, hot) = warm("begin and cancel", || {
+        let mut frame = gpu.begin_frame().into_result().unwrap();
+        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
+        gpu.cancel_view(view.as_com_mut()).into_result().unwrap();
+        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+        drop((frame, view));
+        gpu.maintain().unwrap();
+        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+    });
+    // The 64-state stack belongs to the device after the first view.
+    let stack = 64 * size_of::<neocogi_platform::gpu::scope::ViewState>();
+    assert!(cold.largest >= stack && hot.largest < stack);
+    assert_eq!(hot.net_bytes, 0);
+
+    let clear = |gpu: &mut TestDevice<Backend>, frame: &mut ComBox<IRenderRecordingFrameAbi>| {
+        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
+        gpu.clear_color(view.as_com_mut(), 0xff445566).into_result().unwrap();
+        gpu.end_view(view.as_com_mut()).into_result().unwrap();
+        gpu.take_block(frame.as_com_mut()).into_result().unwrap()
+    };
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let owner = clear(&mut gpu, &mut frame);
+    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    drop(frame);
+    assert_eq!(gpu.block_command_count(owner.as_com_ref()).unwrap(), 1);
+    let storage = gpu.recording_usage().unwrap().0;
+    let calls = Rc::new(Cell::new(0));
+    let stream = ComArc::<IRenderStreamAbi>::new(Repeat { owner, calls: calls.clone() });
+    let add = |gpu: &mut TestDevice<Backend>, batch: &mut ComBox<IRenderBatchAbi>, count| {
+        calls.set(0);
+        let pass = GpuPassInfo::window(size, 1, count, [0.; 4]);
+        assert_eq!(
+            gpu.add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None)
+                .into_result(),
+            Ok(0)
+        );
+        assert_eq!(calls.get(), count);
+    };
+    let mut reference = None;
+    for count in [1, 10, 100, 1_000] {
+        let mut batch = gpu.create_batch().into_result().unwrap();
+        let (_, heap) = measured(|| add(&mut gpu, &mut batch, count));
+        let charged = gpu.recording_usage().unwrap().0 - storage;
+        let repeated = u64::from(count) * (storage + size_of::<usize>() as u64);
+        let fixed = (heap.requests(), charged.checked_sub(repeated).unwrap());
+        assert_eq!(*reference.get_or_insert(fixed), fixed, "per-occurrence allocation or charge drift");
+        drop(batch);
+        gpu.maintain().unwrap();
+        assert_eq!(gpu.recording_usage().unwrap(), (storage, 0));
+        eprintln!("admit one sealed block occurrences={count} extra_pending_bytes={charged} {heap:?}");
+    }
+    warm("admit 1000 occurrences and release the builder", || {
+        let mut batch = gpu.create_batch().into_result().unwrap();
+        add(&mut gpu, &mut batch, 1_000);
+        drop(batch);
+        gpu.maintain().unwrap();
+        assert_eq!(gpu.recording_usage().unwrap(), (storage, 0));
+    });
+    let witness = Rc::downgrade(&calls);
+    drop(calls);
+    assert_eq!(witness.strong_count(), 1);
+    let (_, release) = measured(|| {
+        drop(stream);
+        gpu.maintain().unwrap();
+        assert_eq!(witness.strong_count(), 0);
+        drop(witness);
+        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+    });
+    eprintln!("sealed block drops=1 {release:?}");
+
+    // Keep all blocks live independently in a preallocated caller array.
+    // Use the live byte count to verify retirement after each group of drops.
+    const VIEWS: usize = 100;
+    let mut owners = Vec::with_capacity(VIEWS);
+    warm("100 independent views and 100 block drops", || {
+        let mut frame = gpu.begin_frame().into_result().unwrap();
+        for _ in 0..VIEWS {
+            owners.push(clear(&mut gpu, &mut frame));
+        }
+        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(frame);
+        assert_eq!(gpu.recording_usage().unwrap(), (VIEWS as u64 * storage, 0));
+        owners.truncate(VIEWS / 2);
+        assert_eq!(gpu.recording_usage().unwrap(), (owners.len() as u64 * storage, 0));
+        owners.clear();
+        gpu.maintain().unwrap();
+        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+    });
 }

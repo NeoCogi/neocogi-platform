@@ -1286,6 +1286,18 @@ and preserves earlier ordinals, storage and charges. Expired builders
 free capacity before the next add or recording, including a builder
 released inside a stream callback before replay admission.
 
+Synchronous window and image calls use the same per-occurrence cost.
+For example, a stream returning one sealed block twice keeps one physical
+block and reserves two uses. A pass holds that reservation until rejection
+or retirement of its last native use. The device also charges the reference
+array before asking the stream for blocks and charges its deferred copy
+until lowering ends. A cleared inspection array can be reused at the same
+capacity. Pending work can reclaim those idle bytes before any admission
+without an extra application call. Collect signalled work before the
+next synchronous inspection. If an immediate GL upload fails after
+writing, its completion record keeps the original capacity and replay
+cost even when no draw was reached.
+
 A standalone pass checks every required color, depth and stencil load
 against committed contents before asking the stream for any blocks.
 An explicit list checks loads against the preceding stores in order.

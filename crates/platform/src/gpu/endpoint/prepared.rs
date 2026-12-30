@@ -9,29 +9,40 @@ pub(super) fn validate_info(info: RenderInfo) -> Result<(), NcStatus> {
     Ok(())
 }
 
-/// Borrow only the recording scratch vector for the duration of one call.
-/// No device field is moved out. Dropping this borrow releases snapshots
-/// on success, partial reads, driver errors and Rust unwinding.
-pub(super) struct Submission<'a, B: NativeResources>(&'a mut Vec<Rc<Block<B>>>);
+/// The sole synchronous scratch vector is empty whenever it is parked.
+pub(crate) type Inspection<B> = std::cell::Cell<Vec<Rc<Block<B>>>>;
 
+/// No account borrow survives a stream callback. The active charge
+/// covers the complete vector on errors and normal returns alike.
+pub(crate) struct Submission<'a, B: NativeResources> {
+    /// The authenticated prefix and the exact capacity reserved for it.
+    blocks: batch::ChargedList<Rc<Block<B>>>,
+    /// Optional native cache, empty throughout this call.
+    cache: Option<(&'a Account, &'a Inspection<B>)>,
+}
 impl<B: NativeResources> Drop for Submission<'_, B> {
     fn drop(&mut self) {
-        self.0.clear()
+        self.blocks.items.clear();
+        if let Some((account, cache)) = self.cache {
+            account.park_inspection(cache, std::mem::take(&mut self.blocks.items));
+        }
     }
 }
+
 impl<'a, B: NativeResources> Submission<'a, B> {
-    /// The previous call released its snapshots but kept vector capacity.
-    pub(super) fn new(storage: &'a mut Vec<Rc<Block<B>>>) -> Self {
-        debug_assert!(storage.is_empty());
-        Self(storage)
+    /// Reserve an exact capacity before any stream callback, whether
+    /// starting cold or checking out a previous inspection's vector.
+    pub(super) fn new(account: &'a Rc<Account>, cache: Option<&'a Inspection<B>>, count: usize) -> Result<Self, NcStatus> {
+        let items = cache.map(|slot| account.take_inspection(slot)).unwrap_or_default();
+        let blocks = batch::ChargedList::with_storage(account, count, items)?;
+        Ok(Self {
+            blocks,
+            cache: cache.map(|slot| (account.as_ref(), slot)),
+        })
     }
-    /// Consume each interface while its stream borrow is live. Only immutable
-    /// snapshots survive the next provider call.
+    /// Only immutable snapshots survive the next provider call.
     pub(super) fn read(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &mut ResourceManager<B>) -> Result<(), RenderError> {
-        #[cfg(test)]
-        crate::gpu::testing::reservation()?;
-        self.0.try_reserve(info.block_count as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        Self::read_into(self.0, info, stream, resources)
+        Self::read_into(&mut self.blocks.items, info, stream, resources)
     }
 
     /// Read into an already reserved list. Its owner handles cleanup on every exit.
@@ -64,7 +75,9 @@ impl<'a, B: NativeResources> Submission<'a, B> {
     }
     /// Validate authenticated snapshots after all stream callbacks return.
     pub(super) fn validate(&self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>, account: &Rc<Account>) -> Result<ValidatedBlocks<'_, B>, RenderError> {
-        ValidatedBlocks::new(self.0, core, target, account)
+        let mut validated = ValidatedBlocks::new(&self.blocks.items, core, target, account)?;
+        validated.replay = crate::gpu::resource::batch::reserve_replay(&self.blocks.items, account)?;
+        Ok(validated)
     }
 }
 
@@ -90,7 +103,12 @@ pub(crate) struct ValidatedBlocks<'a, B: NativeResources> {
     destination: Destination,
     /// The device selects the allocation budget for links and per-execution results.
     account: Rc<Account>,
+    /// Batch entries and direct frames have their own replay owners.
+    replay: Option<PendingCharge>,
 }
+/// Owned admission charges follow the borrowed snapshots into compilation.
+type ValidatedParts<'a, B> = (&'a [Rc<Block<B>>], Destination, Rc<Account>, Option<PendingCharge>);
+
 impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     /// The test-only measurement path also receives immutable snapshots.
     /// Check the entire list before either caller selects a context.
@@ -122,6 +140,7 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
         Ok(ValidatedBlocks {
             blocks,
             account: account.clone(),
+            replay: None,
             destination: if matches!(target, SubmissionTarget::Exact(_)) {
                 Destination::Offscreen
             } else {
@@ -138,8 +157,8 @@ impl<'a, B: NativeResources> ValidatedBlocks<'a, B> {
     }
 
     /// Hand the accepted list and destination class to the selected renderer.
-    pub(super) fn into_parts(self) -> (&'a [Rc<Block<B>>], Destination, Rc<Account>) {
-        (self.blocks, self.destination, self.account)
+    pub(super) fn into_parts(self) -> ValidatedParts<'a, B> {
+        (self.blocks, self.destination, self.account, self.replay)
     }
 }
 

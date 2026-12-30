@@ -542,6 +542,7 @@ impl VulkanRenderer {
         block: &crate::gpu::record::Block<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> std::result::Result<PreparedBlock, RenderError> {
         let (pass, signature) = match output {
             Some(output) => {
@@ -554,7 +555,7 @@ impl VulkanRenderer {
             }
             None => (self.context.render_pass, self.context.signature()),
         };
-        self.generic.prepare_checked(block, pass, signature, outputs)
+        self.generic.prepare_checked(block, pass, signature, outputs, replay)
     }
     #[cfg(test)]
     /// Compiles immutable resources before acquiring or clearing a presentation target.
@@ -768,12 +769,8 @@ impl VulkanRenderer {
                 Passes::Direct(pass) => {
                     let replay = replay.expect("direct invocation");
                     if !replay.is_empty() {
-                        pass.blocks = replay.lower(|block, charge| {
-                            Ok(self
-                                .prepare_pass_block(block, pass.target.as_ref(), &[])
-                                .map_err(FrameError::from)?
-                                .retain_replay(charge)?)
-                        })?;
+                        pass.blocks =
+                            replay.lower(|block, charge| self.prepare_pass_block(block, pass.target.as_ref(), &[], charge).map_err(FrameError::from))?;
                     }
                 }
                 #[cfg(test)]

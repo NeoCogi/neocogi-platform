@@ -387,8 +387,9 @@ impl GLRenderer {
         block: &crate::gpu::record::Block<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
+        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
-        self.generic.prepare_inputs(block, output.is_some(), outputs)
+        self.generic.prepare_inputs(block, output.is_some(), outputs, replay)
     }
     /// Realizes exact immutable objects, checking driver ownership even for empty/clear-only blocks.
     #[cfg(all(test, feature = "glow"))]
@@ -862,7 +863,7 @@ impl RendererFrame for GlFrame<'_> {
         let result = (|| {
             let commands = backend.prepare_plan(1, &mut Default::default(), |renderer| {
                 replay
-                    .lower(|block, charge| Ok(renderer.prepare_pass_block(block, output.as_ref(), &[])?.retain_replay(charge)?))
+                    .lower(|block, charge| Ok(renderer.prepare_pass_block(block, output.as_ref(), &[], charge)?))
                     .map_err(Into::into)
             })?;
             let mut issued = match output {

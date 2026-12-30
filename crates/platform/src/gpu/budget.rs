@@ -3,11 +3,11 @@ use crate::gpu::abi::RenderBudget;
 use neocogi_com_sdk::{NC_E_OUT_OF_RANGE, NcStatus};
 use std::{cell::Cell, rc::Rc};
 #[cfg(any(feature = "glow", feature = "webgl"))]
-use crate::gpu::backends::glow::NativeRows;
+use crate::gpu::backends::glow::{Backend, NativeRows};
 #[cfg(feature = "wgpu")]
-use crate::gpu::backends::wgpu::NativeRows;
+use crate::gpu::backends::wgpu::{Backend, NativeRows};
 #[cfg(feature = "vulkan")]
-use crate::gpu::backends::vulkan::NativeRows;
+use crate::gpu::backends::vulkan::{Backend, NativeRows};
 
 /// Only cleared CPU arrays can live here. There is no callback into a renderer.
 #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
@@ -39,6 +39,10 @@ pub(crate) struct Account {
     /// Only the public account caches arrays. Private blits have independent limits.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     idle: Option<std::cell::RefCell<[Option<IdleRows>; 2]>>,
+    /// One empty inspection vector. Pending growth through a different
+    /// owner must be able to discard it without borrowing the renderer.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+    pub(crate) inspection: Cell<Vec<Rc<crate::gpu::record::Block<Backend>>>>,
     /// Fast path when ordinary pending growth needs no eviction.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
     idle_bytes: Cell<u64>,
@@ -106,6 +110,8 @@ impl Account {
             idle: _cache.then(|| std::cell::RefCell::new([None, None])),
             #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
             idle_bytes: Cell::new(0),
+            #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+            inspection: Cell::default(),
             views: Cell::new(0),
         }))
     }
@@ -246,6 +252,10 @@ impl Account {
         if self.idle_bytes.get() <= free {
             return;
         }
+        drop(self.take_inspection(&self.inspection));
+        if self.idle_bytes.get() <= free {
+            return;
+        }
         let Some(cache) = &self.idle else { return };
         for slot in cache.borrow_mut().iter_mut().rev() {
             if let Some(old) = slot.take() {
@@ -255,6 +265,24 @@ impl Account {
                 }
             }
         }
+    }
+
+    /// Transfer an empty vector out of the reclaimable byte count.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+    pub(crate) fn take_inspection<T>(&self, cache: &Cell<Vec<T>>) -> Vec<T> {
+        let storage = cache.take();
+        debug_assert!(storage.is_empty());
+        self.idle_bytes.set(self.idle_bytes.get() - (storage.capacity() * size_of::<T>()) as u64);
+        storage
+    }
+
+    /// Only the exclusive submitter can return this storage. The live
+    /// reservation still covers its exact capacity until transfer.
+    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu", feature = "vulkan"))]
+    pub(crate) fn park_inspection<T>(&self, cache: &Cell<Vec<T>>, storage: Vec<T>) {
+        debug_assert!(storage.is_empty());
+        self.idle_bytes.set(self.idle_bytes.get() + (storage.capacity() * size_of::<T>()) as u64);
+        cache.set(storage);
     }
 
     /// Reclaimable native CPU bytes are tracked separately from live commands.

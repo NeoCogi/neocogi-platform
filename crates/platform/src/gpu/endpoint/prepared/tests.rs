@@ -218,8 +218,8 @@ fn envelope_limits_precede_stream_callbacks() {
         assert_eq!(device.render_window(bad, stream.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
     }
     assert_eq!(calls.get(), 0);
-    let mut storage = Vec::new();
-    let mut batch = Submission::new(&mut storage);
+    let account = device.account().unwrap();
+    let mut batch = Submission::new(&account, None, 0).unwrap();
     batch.read(info(0), stream.as_com_ref(), device.tables()).unwrap();
     assert!(
         batch
@@ -288,9 +288,10 @@ fn ordered_snapshots_clear_after_a_driver_unwind() {
     let r = owner.clone();
     let other = Rect { width: 4, ..ROOT };
     let (stream, calls) = source(vec![block(&mut device, &r, ROOT), block(&mut device, &r, other)], None);
-    let mut storage = Vec::new();
+    let storage = Inspection::default();
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut submission = Submission::new(&mut storage);
+        let account = device.account().unwrap();
+        let mut submission = Submission::new(&account, Some(&storage), 2).unwrap();
         submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
         let batch = submission
             .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
@@ -302,6 +303,7 @@ fn ordered_snapshots_clear_after_a_driver_unwind() {
     }));
     assert_eq!(unwind.unwrap_err().downcast_ref::<&str>(), Some(&"injected driver failure"));
     assert_eq!(calls.get(), 2);
+    let storage = device.account().unwrap().take_inspection(&storage);
     assert!(storage.is_empty() && storage.capacity() >= 2);
     assert_eq!(device.recording_usage().unwrap(), (0, 0));
 }
@@ -315,7 +317,6 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
     let foreign = other.framebuffer().unwrap();
     let r = owner.clone();
     let f = foreign.clone();
-    let mut storage = Vec::new();
     for case in 0..4 {
         // Construct one candidate at a time so a later test case cannot
         // hold pending command quota while this case is being checked.
@@ -329,7 +330,8 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
         blocks.extend(bad);
         let (stream, calls) = source(blocks, None);
         assert_eq!(
-            Submission::new(&mut storage)
+            Submission::new(&device.account().unwrap(), None, 2)
+                .unwrap()
                 .read(info(2), stream.as_com_ref(), device.tables())
                 .unwrap_err()
                 .status,
@@ -337,7 +339,6 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
         );
         assert_eq!(calls.get(), 2);
         drop(stream);
-        assert!(storage.is_empty());
         assert_eq!(device.recording_usage().unwrap(), (0, 0));
     }
 }
@@ -359,9 +360,8 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
                 blocks.reverse()
             }
             let (stream, calls) = source(blocks, if release { Some(owner) } else { None });
-            let mut storage = Vec::new();
             {
-                let mut submission = Submission::new(&mut storage);
+                let mut submission = Submission::new(&account, None, 2).unwrap();
                 submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
                 let error = submission
                     .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
@@ -374,7 +374,6 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
             // The next maintenance boundary releases the table's charge.
             device.maintain().unwrap();
             assert_eq!(calls.get(), 2);
-            assert!(storage.is_empty());
             assert_eq!(account.pending_bytes(), 0);
         }
     }
@@ -840,11 +839,11 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
     let account = gpu.account().unwrap();
     let baseline = account.pending_bytes();
 
-    let mut storage = Vec::new();
     FAIL_AFTER.set(Some(0));
-    let error = Submission::new(&mut storage).read(info(1), stream.as_com_ref(), gpu.tables()).unwrap_err();
-    assert_eq!(error.status, NC_E_OUT_OF_MEMORY);
-    assert!(FAIL_AFTER.take().is_none() && storage.is_empty());
+    let error = Submission::<Backend>::new(&account, None, 1).err().unwrap();
+    assert_eq!(error, NC_E_OUT_OF_MEMORY);
+    assert!(FAIL_AFTER.take().is_none());
+    assert_eq!(account.pending_bytes(), baseline);
     assert_eq!(calls.get(), 0);
 
     gpu.tables().batches.fail_next_reservation = true;
@@ -890,4 +889,68 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
     }
     drop(stream);
     assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+}
+
+/// Both synchronous entry points inspect an exact reference list. The
+/// CPU fixture returns its deliberate driver error only after admission.
+#[test]
+fn synchronous_replay_reserves_each_occurrence_before_the_driver() {
+    for image in [false, true] {
+        let mut gpu = fixture();
+        let surface = if image {
+            gpu.create_surface(RenderSurfaceDesc::Image(info(2).size)).into_result().unwrap()
+        } else {
+            gpu.framebuffer().unwrap()
+        };
+        let src = ComArc::<IRenderStreamAbi>::new(ReleaseBuilder {
+            previous: Rc::new(Cell::new(None)),
+            block: block(&mut gpu, &surface, ROOT),
+        });
+        let account = gpu.account().unwrap();
+        let base = account.pending_bytes();
+        let exact = base * 3 + 2 * size_of::<Rc<Block<Backend>>>() as u64;
+        let pressure = account.pending((account.limits.pending_bytes - exact) as usize).unwrap();
+        let submit = |gpu: &mut Fixture| {
+            if image {
+                gpu.render_image(surface.as_com_ref(), info(2), src.as_com_ref()).err().unwrap().status
+            } else {
+                let size = gpu.synchronize_size().into_result().unwrap();
+                gpu.render_window(RenderInfo { size, ..info(2) }, src.as_com_ref()).err().unwrap().status
+            }
+        };
+        let short = account.pending(1).unwrap();
+        let before = account.pending_bytes();
+        assert_eq!(submit(&mut gpu), NC_E_OUT_OF_RANGE);
+        assert_eq!(account.pending_bytes(), before);
+        drop(short);
+        assert_eq!(submit(&mut gpu), RENDER_E_BACKEND);
+        assert_eq!(account.pending_bytes(), before - 1);
+        drop((pressure, src));
+        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+    }
+}
+
+/// The same buffer survives success and failed admission, but any pending
+/// allocation can reclaim its idle bytes before rejecting a smaller request.
+#[test]
+fn synchronous_scratch_reuses_exact_capacity_and_yields_to_recording() {
+    use crate::gpu::endpoint::execute::Backend as Native;
+    let account = Account::new(Default::default()).unwrap();
+    let cache = &account.inspection;
+    let inspect = |count| Submission::<Native>::new(&account, Some(cache), count).unwrap();
+    let ptr = {
+        let first = inspect(17);
+        assert_eq!(account.pending_bytes(), 17 * size_of::<Rc<Block<Native>>>() as u64);
+        first.blocks.items.as_ptr()
+    };
+    assert_eq!(account.pending_bytes(), 0);
+    assert_eq!(account.idle_bytes(), 17 * size_of::<Rc<Block<Native>>>() as u64);
+    assert_eq!(inspect(17).blocks.items.as_ptr(), ptr);
+    let pressure = account.pending(account.limits.pending_bytes as usize - size_of::<Rc<Block<Native>>>()).unwrap();
+    assert_eq!(account.idle_bytes(), 0);
+    let final_one = inspect(1);
+    assert_eq!(account.pending_bytes(), account.limits.pending_bytes);
+    drop((final_one, pressure));
+    assert_eq!(account.pending_bytes(), 0);
+    assert_eq!(account.idle_bytes(), size_of::<Rc<Block<Native>>>() as u64);
 }

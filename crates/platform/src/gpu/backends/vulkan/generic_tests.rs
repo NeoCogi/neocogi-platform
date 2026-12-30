@@ -1087,7 +1087,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
             },
             2,
             2,
-            &[prepared.clone()],
+            std::slice::from_ref(&prepared),
         )
         .unwrap();
         core.device.end_command_buffer(harness.command).unwrap();
@@ -1382,12 +1382,12 @@ fn large_descriptor_batch_checks_rows_before_pool_creation_and_replays_every_ran
     let bytes = NativeRows::bytes(counts).unwrap() as u64;
     let baseline = account.pending_bytes();
     let pressure = account.pending((account.limits.pending_bytes - baseline - bytes + 1) as usize).unwrap();
-    let error = executor.prepare_checked(&snapshot, target.pass, target.signature, &[]).err().unwrap();
+    let error = executor.prepare_checked(&snapshot, target.pass, target.signature, &[], None).err().unwrap();
     assert_eq!(error.status, neocogi_com_sdk::NC_E_OUT_OF_RANGE);
     assert_eq!(account.pending_bytes(), account.limits.pending_bytes - bytes + 1);
     assert!(executor.pools.cached.is_empty());
     drop(pressure);
-    let prepared = executor.prepare_checked(&snapshot, target.pass, target.signature, &[]).unwrap();
+    let prepared = executor.prepare_checked(&snapshot, target.pass, target.signature, &[], None).unwrap();
     assert_eq!(account.pending_bytes(), baseline + bytes);
     let rows = &prepared.0.rows;
     assert_eq!(rows.capacities(), counts);

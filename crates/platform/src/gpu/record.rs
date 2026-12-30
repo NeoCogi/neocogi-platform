@@ -312,8 +312,6 @@ pub(crate) struct RenderState<B: NativeResources> {
     recording: Recording<B>,
     /// One bounded stack and binding table shared by sequential views, never by blocks.
     scratch: RecorderScratch,
-    /// Reusable painter-ordered list, cleared at the end of submission.
-    pub(crate) prepared: Vec<Rc<Block<B>>>,
 }
 impl<B: NativeResources> RenderState<B> {
     /// Start without a device reference or identity.
@@ -321,7 +319,6 @@ impl<B: NativeResources> RenderState<B> {
         Self {
             recording: Recording::Idle,
             scratch: RecorderScratch::new(),
-            prepared: Vec::new(),
         }
     }
     /// Observe abandonment on entry and again after external callbacks.
