@@ -1,13 +1,7 @@
 //! Native WGPU realization of the shared immutable command vocabulary.
 //! No drawing callbacks or COM owners enter a render pass or completion collection.
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
-use crate::gpu::{
-    abi::*,
-    command::{DrawRange, CommandCharge},
-    resource::BackingCharge,
-    native::NativeResources,
-    scope::physical_rect,
-};
+use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, resource::BackingCharge, native::NativeResources, scope::physical_rect};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
@@ -112,7 +106,7 @@ fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
 
 type Block = crate::gpu::record::Block<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
-type Draw = crate::gpu::command::Draw<Backend>;
+type Draw<'a> = crate::gpu::command::DrawRef<'a, Backend>;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
 type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
@@ -185,7 +179,7 @@ impl PipelineKey {
         1u32 << (slot + if stage == GpuShaderStage::Vertex { 0 } else { 16 })
     }
     /// Resolve actual image formats before probing the pipeline cache.
-    fn new(signature: Signature, _draw: &Draw) -> Self {
+    fn new(signature: Signature, _draw: &Draw<'_>) -> Self {
         let nonfiltering = _draw.textures.iter().fold(0, |mask, pair| {
             if pair.texture.desc().format.info().expect("admitted format").filterable {
                 mask
@@ -581,7 +575,7 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     /// Actual native owners follow their real queue completion signals.
     submitted: Vec<Submitted>,
     /// One ordered issue retains preflight capacity even on a partial upload.
-    batch: Option<Vec<CommandCharge>>,
+    batch: Option<Vec<PendingCharge>>,
     /// Unpublished storage is retained before its first queued initialization use.
     uploads: Vec<Upload>,
     /// Inject one real mapped-buffer submission error after valid initialization has been issued.
@@ -624,7 +618,7 @@ struct PreparedData {
     /// Only native draw/clear operations, in exact painter order.
     commands: Vec<PreparedCommand>,
     /// Original recording capacity remains charged through native completion.
-    _capacity: Vec<CommandCharge>,
+    _capacity: PendingCharge,
 }
 /// Fully prepared native operations require no allocation or foreign reads in a pass.
 enum PreparedCommand {
@@ -683,7 +677,7 @@ struct Submitted {
     /// Native initialization is submitted separately from attachment rendering on the same queue.
     _uploads: Vec<Upload>,
     /// Partial preparation retains original capacity without retaining domain authority.
-    _capacity: Vec<CommandCharge>,
+    _capacity: Vec<PendingCharge>,
     /// Includes offscreen clear-only attachments until actual submission completion.
     _attachments: Vec<Rc<Image>>,
 }
@@ -761,16 +755,16 @@ impl Executor {
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
-        self.preflight(block.retain_capacity(), |executor| executor.prepare_inner(block, signature, outputs))
+        self.preflight(Some(block.retain_capacity()), |executor| executor.prepare_inner(block, signature, outputs))
     }
     /// A fresh copy destination follows the normal native upload path.
     pub(in crate::gpu::backends::wgpu) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))
+        self.preflight(None, |executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
     /// A second read can start only after the previous mapping has been
     /// consumed and unmapped. The page snapshot retains the primary and charge.
     pub(super) fn read_linear_page(&mut self, source: &BufferVersion, offset: usize) -> Result<Option<super::CompletionFence>, String> {
-        self.preflight(Vec::new(), |executor| {
+        self.preflight(None, |executor| {
             let native = source.native(&mut Preparation { executor })?;
             let staging = native.readback.as_ref().ok_or("missing dedicated readback storage")?;
             if Rc::strong_count(staging) != 1 {
@@ -793,7 +787,7 @@ impl Executor {
     }
     /// Native slots resolve all constructor scopes before publishing Ready; no global rollback exists.
     pub(in crate::gpu::backends::wgpu) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
-        self.preflight(Vec::new(), |executor| source.native(&mut Preparation { executor }).map(|_| ()))
+        self.preflight(None, |executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
     /// Begin after acquiring the only surface image. Queue writes and
     /// staging copies now belong to the same submit as every render pass.
@@ -817,17 +811,24 @@ impl Executor {
         self.submit(command, blocks, attachments, capacity).map(Some)
     }
     /// Even failed preparation seals queued initialization and retains its exact owners/receipts.
-    fn preflight<T>(&mut self, capacity: Vec<CommandCharge>, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+    fn preflight<T>(&mut self, capacity: Option<PendingCharge>, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         if let Some(held) = &mut self.batch {
-            held.try_reserve(capacity.len()).map_err(|e| e.to_string())?;
-            held.extend(capacity);
+            if let Some(charge) = capacity {
+                held.try_reserve(1).map_err(|e| e.to_string())?;
+                held.push(charge);
+            }
             return self.core.clone().scoped(|| operation(self));
         }
         self.collect()?;
         self.reserve_submission()?;
+        let mut held = Vec::new();
+        if let Some(charge) = capacity {
+            held.try_reserve_exact(1).map_err(|e| e.to_string())?;
+            held.push(charge);
+        }
         let core = self.core.clone();
         let result = core.scoped(|| operation(self));
-        let submission = self.finish_uploads(capacity);
+        let submission = self.finish_uploads(held);
         match result {
             Err(first) => Err(first),
             Ok(value) => {
@@ -842,7 +843,7 @@ impl Executor {
     }
     /// Makes queued uploads progress even after preparation/acquisition failure or abandonment.
     /// This uses the same device queue and emits no attachment commands or presentation.
-    fn finish_uploads(&mut self, capacity: Vec<CommandCharge>) -> Result<(), String> {
+    fn finish_uploads(&mut self, capacity: Vec<PendingCharge>) -> Result<(), String> {
         if self.uploads.is_empty() {
             return Ok(());
         }
@@ -855,7 +856,7 @@ impl Executor {
         command: Option<wgpu::CommandBuffer>,
         blocks: Vec<PreparedBlock>,
         attachments: Vec<Rc<Image>>,
-        capacity: Vec<CommandCharge>,
+        capacity: Vec<PendingCharge>,
     ) -> Result<wgpu::SubmissionIndex, String> {
         self.core.check()?;
         self.reserve_submission()?;
@@ -957,9 +958,9 @@ impl Executor {
     fn prepare_inner(&mut self, block: &Block, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
         let mut commands = Vec::new();
         commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
-        for command in block.commands() {
+        for (position, command) in block.commands().iter().enumerate() {
             commands.push(match command {
-                Command::Draw(draw) => PreparedCommand::Draw(self.draw(draw, signature, outputs)?),
+                Command::Draw(_) => PreparedCommand::Draw(self.draw(&block.draw_at(position).ok_or("invalid draw ranges")?, signature, outputs)?),
                 Command::ClearColor { rgba, clip, .. } => self.clear(
                     signature,
                     ClearKind::Color,
@@ -1137,7 +1138,7 @@ impl Executor {
     pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat, samples: u32) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, format, GpuTextureUpdate::Device);
         let native = attachment_format(format).ok_or("unsupported wgpu attachment format")?;
-        self.preflight(Vec::new(), |executor| executor.create_image(desc, 0, native, None, None, Some(samples)))
+        self.preflight(None, |executor| executor.create_image(desc, 0, native, None, None, Some(samples)))
     }
 
     /// Standalone ordinary/output construction owns initialization progress without a later frame.
@@ -1150,9 +1151,7 @@ impl Executor {
         target: bool,
     ) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
-        self.preflight(Vec::new(), |executor| {
-            executor.create_image(desc, 0, format, pixels, charge, target.then_some(1))
-        })
+        self.preflight(None, |executor| executor.create_image(desc, 0, format, pixels, charge, target.then_some(1)))
     }
     /// Generic textures, ordinary images and private outputs use exactly
     /// one owned native allocation. A nonzero base hides earlier mips
@@ -1242,7 +1241,7 @@ impl Executor {
     }
 
     /// Captures every binding owner before constructing borrowed bind-group descriptors.
-    fn draw(&mut self, draw: &Draw, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedDraw, String> {
+    fn draw(&mut self, draw: &Draw<'_>, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self };
         let pipeline = draw.pipeline.native(PipelineKey::new(signature, draw), &mut preparation)?;
         let textures: Vec<_> = draw

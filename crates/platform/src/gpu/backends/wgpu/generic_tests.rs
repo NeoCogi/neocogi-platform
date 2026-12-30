@@ -757,9 +757,7 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
     for _ in 0..8 {
         let owner = super::derivatives::block(&mut gpu, &resources, shader);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        let crate::gpu::command::Command::Draw(draw) = &snapshot.commands()[0] else {
-            panic!("draw")
-        };
+        let draw = snapshot.draw_at(0).unwrap();
         let source = Rc::downgrade(&draw.pipeline);
         assert!(other.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, false).is_err());
         let first = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, false).unwrap();

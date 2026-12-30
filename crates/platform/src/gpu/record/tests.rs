@@ -445,14 +445,12 @@ fn hundred_draws_share_one_refresh_and_replay_without_uploading() {
     };
     for _ in 0..2 {
         let mut count = 0;
-        for command in &block.commands {
-            if let Command::Draw(draw) = command {
-                let data = &draw.uniforms[0].data;
-                assert_eq!(data.offset() as usize, count * 256);
-                let _ = data.buffer.native(&mut Preparation::with_probe(&core, &mut probe)).unwrap();
-                assert_eq!(&probe.bytes[count * 256..count * 256 + 64], &[count as u8; 64]);
-                count += 1;
-            }
+        for draw in block.draws() {
+            let data = &draw.uniforms[0].data;
+            assert_eq!(data.offset() as usize, count * 256);
+            let _ = data.buffer.native(&mut Preparation::with_probe(&core, &mut probe)).unwrap();
+            assert_eq!(&probe.bytes[count * 256..count * 256 + 64], &[count as u8; 64]);
+            count += 1;
         }
         assert_eq!(count, 100);
         assert_eq!(core.created(), allocations);
@@ -471,22 +469,11 @@ fn same_frame_uniform_draws_capture_only_the_requested_revisions() {
     let resources = gpu.framebuffer().unwrap();
     let owner = crate::gpu::testing::sampled::uniform_update_block(&mut gpu, &resources);
     let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-    let draws: Vec<_> = block
-        .commands
-        .iter()
-        .filter_map(|command| match command {
-            Command::Draw(draw) => Some(&draw.uniforms[0].data.buffer),
-            _ => None,
-        })
-        .collect();
+    let draws: Vec<_> = block.draws().map(|draw| &draw.uniforms[0].data.buffer).collect();
     assert_eq!(draws.len(), 8);
     assert!(draws[..7].iter().all(|v| Rc::ptr_eq(v, draws[0])));
     assert_ne!(draws[0].key.storage, draws[7].key.storage);
-    let offsets: Vec<_> = block
-        .commands
-        .iter()
-        .filter_map(|c| if let Command::Draw(d) = c { Some(d.uniforms[0].data.offset()) } else { None })
-        .collect();
+    let offsets: Vec<_> = block.draws().map(|d| d.uniforms[0].data.offset()).collect();
     assert_eq!(offsets, [0, 256, 512, 768, 1024, 1280, 1280, 0]);
 }
 
@@ -535,11 +522,7 @@ fn two_vertex_ranges_share_a_page_and_one_automatic_seal() {
         .into_result()
         .unwrap();
     let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-    let offsets: Vec<_> = block
-        .commands
-        .iter()
-        .filter_map(|c| if let Command::Draw(d) = c { Some(d.vertex_buffers[0].offset) } else { None })
-        .collect();
+    let offsets: Vec<_> = block.draws().map(|d| d.vertex_buffers[0].offset).collect();
     assert_eq!(offsets, [0, 36]);
     assert_eq!(
         gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[4])).into_result().err(),
@@ -606,10 +589,8 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
     assert_eq!(block.commands.len(), 3); // One root depth init plus two generic draws.
-    let Command::Draw(a) = &block.commands[1] else { panic!("first generic draw") };
-    let Command::Draw(b) = &block.commands[2] else {
-        panic!("second generic draw")
-    };
+    let a = block.draw_at(1).unwrap();
+    let b = block.draw_at(2).unwrap();
     assert!(!Rc::ptr_eq(&a.vertex_buffers[0].buffer, &b.vertex_buffers[0].buffer));
     assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.0f32.to_le_bytes());
     assert_eq!(&b.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.25f32.to_le_bytes());
@@ -1051,9 +1032,7 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
             device.end_view(view.as_com_mut()).into_result().unwrap();
             let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
             let block = device.block_snapshot(owner.as_com_ref()).unwrap();
-            let Command::Draw(draw) = &block.commands[1] else {
-                panic!("generic instanced draw")
-            };
+            let draw = block.draw_at(1).unwrap();
             assert_eq!(draw.vertex_buffers.len(), 2);
             assert_eq!(draw.vertex_buffers.iter().find(|v| v.slot == 15).unwrap().offset, 8);
             assert!(matches!(draw.range, DrawRange::Vertices { instances: 2, .. }));
@@ -1213,11 +1192,10 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
     drop((page, next, uniform, texture, sampler, vertices, geometry, pipeline));
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let [Command::Draw(first), Command::Draw(repeat), Command::Draw(last)] = &block.commands()[1..] else {
-        panic!("expected three sampled draws after depth initialization")
-    };
+    let [first, repeat, last] = [1, 2, 3].map(|i| block.draw_at(i).unwrap());
+    assert_eq!(block.commands().len(), 4);
     {
-        let blocks = [first, repeat, last].map(|draw| {
+        let blocks = [&first, &repeat, &last].map(|draw| {
             assert_eq!(draw.uniforms.len(), 2);
             let private = &draw.uniforms[1];
             assert_eq!((private.stage, private.slot), (GpuShaderStage::Fragment, 12));
@@ -1235,7 +1213,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
             assert_eq!(block.bytes(), expected);
         }
     }
-    let ranges = [first, repeat, last].map(|draw| &draw.uniforms[0].data);
+    let ranges = [&first, &repeat, &last].map(|draw| &draw.uniforms[0].data);
     assert!(Rc::ptr_eq(&ranges[0].buffer, &ranges[1].buffer));
     assert!(!Rc::ptr_eq(&ranges[0].buffer, &ranges[2].buffer));
     for (data, expected) in ranges.into_iter().zip([&a, &a, &b]) {
@@ -1276,7 +1254,7 @@ fn pending_draw_capacity_tracks_the_selected_binding_kinds() {
           (vertex vs ((p vec3 (location 0))) (returns vec4 (builtin position)) (return (vec4 p 1.0)))
           (fragment fs () (returns vec4 (location 0)) (return {expression})))"
         );
-        let draw = size_of::<Draw<Backend>>()
+        let draw = size_of::<Command<Backend>>()
             + size_of::<VertexBinding<Backend>>()
             + usize::from(uniform) * size_of::<UniformBinding<Backend>>()
             + usize::from(sampled) * size_of::<SampledBinding<Backend>>()
@@ -1443,8 +1421,8 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         device.end_frame(frame.as_com_mut()).into_result().unwrap();
         let block = device.block_snapshot(owner.as_com_ref()).unwrap();
         assert_eq!(block.commands.len(), 1002);
-        let Command::Draw(a) = &block.commands[2] else { panic!("first version") };
-        let Command::Draw(b) = &block.commands[1001] else { panic!("final version") };
+        let a = block.draw_at(2).unwrap();
+        let b = block.draw_at(1001).unwrap();
         assert!(matches!(b.range, DrawRange::Indices { first: 3, count: 3, instances: 1 }));
         assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.5f32.to_le_bytes());
         let a = &a.index.as_ref().unwrap().buffer;
@@ -1595,11 +1573,10 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
     let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
-    let [Command::Draw(a), Command::Draw(b)] = &block.commands()[1..] else {
-        panic!("only the two nonempty draws should follow depth initialization")
-    };
-    let [a_position, b_position] = [a, b].map(|draw| draw.vertex_buffers.iter().find(|stream| stream.slot == 0).unwrap());
-    let [a_offset, b_offset] = [a, b].map(|draw| draw.vertex_buffers.iter().find(|stream| stream.slot == 15).unwrap());
+    let [a, b] = [1, 2].map(|i| block.draw_at(i).unwrap());
+    assert_eq!(block.commands().len(), 3);
+    let [a_position, b_position] = [&a, &b].map(|draw| draw.vertex_buffers.iter().find(|stream| stream.slot == 0).unwrap());
+    let [a_offset, b_offset] = [&a, &b].map(|draw| draw.vertex_buffers.iter().find(|stream| stream.slot == 15).unwrap());
     assert!(matches!(a.range, DrawRange::Indices { instances: 2, .. }));
     assert!(matches!(b.range, DrawRange::Indices { instances: 3, .. }));
     assert!(Rc::ptr_eq(&a_position.buffer, &b_position.buffer));
@@ -1775,12 +1752,10 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
-    let Command::Draw(draw) = &block.commands[2] else { panic!("paired streams") };
+    let draw = block.draw_at(2).unwrap();
     assert_eq!(draw.vertex_buffers.len(), 2);
     let second = draw.vertex_buffers.iter().find(|binding| binding.slot == 15).unwrap();
-    let Command::Draw(changed) = &block.commands[3] else {
-        panic!("shifted attribute")
-    };
+    let changed = block.draw_at(3).unwrap();
     let shifted = changed.vertex_buffers.iter().find(|binding| binding.slot == 15).unwrap();
     assert_eq!(draw.pipeline.attributes()[1].offset, 0);
     assert_eq!(changed.pipeline.attributes()[1].offset, 4);
@@ -1934,8 +1909,8 @@ fn strip_admission_charges_input_and_never_rechecks_indices() {
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop(mesh);
     let block = device.block_snapshot(owner.as_com_ref()).unwrap();
-    let Command::Draw(a) = &block.commands[1] else { panic!() };
-    let Command::Draw(b) = block.commands.last().unwrap() else { panic!() };
+    let a = block.draw_at(1).unwrap();
+    let b = block.draw_at(block.commands.len() - 1).unwrap();
     assert!(matches!(a.range, DrawRange::Indices { count: 9, .. }));
     assert!(matches!(b.range, DrawRange::Indices { count: 18, .. }));
     assert_ne!(a.index.as_ref().unwrap().buffer.key, b.index.as_ref().unwrap().buffer.key);
@@ -2200,14 +2175,7 @@ fn converted_instance_streams_cache_only_matching_revisions_and_spans() {
             .err(),
         Some(RENDER_E_STATE)
     );
-    let draws: Vec<_> = block
-        .commands()
-        .iter()
-        .filter_map(|c| match c {
-            Command::Draw(d) => Some(d),
-            _ => None,
-        })
-        .collect();
+    let draws: Vec<_> = block.draws().collect();
     assert_eq!(draws.len(), 5);
     let stream = |i: usize, slot: usize| &draws[i].vertex_buffers[slot].buffer;
     assert!(Rc::ptr_eq(stream(1, 1), stream(2, 1)));
@@ -2838,4 +2806,60 @@ fn invalid_initial_root_preserves_empty_scratch_and_permits_retry() {
     let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
     device.cancel_view(view.as_com_mut()).into_result().unwrap();
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
+}
+
+/// A speculative 4 -> 8 allocation could leave too little room to compact 8 -> 5.
+/// With twelve records available the fifth clear must grow tightly instead.
+#[test]
+fn tight_recording_guarantees_room_for_seal_and_releases_the_charge() {
+    type Backend = crate::gpu::testing::Backend;
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = device.framebuffer().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let _view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let unit = size_of::<Command<Backend>>() as u64;
+    let base = device.recording_usage().unwrap().0;
+    let mut device = Fixture::with_budget(
+        crate::gpu::testing::Core::new(),
+        RenderBudget {
+            pending_bytes: base + unit * 12,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let surface = device.framebuffer().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    for i in 0..5 {
+        device.clear_color(view.as_com_mut(), i).into_result().unwrap();
+    }
+    assert_eq!(device.recording_usage().unwrap().0, base + 5 * unit);
+    device.end_view(view.as_com_mut()).into_result().unwrap();
+    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
+    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    assert_eq!(block.replay_bytes() as u64, base + unit * 5);
+    assert_eq!(block.draws().count(), 0);
+    assert_eq!(block.bindings.lengths(), [0; 3]);
+    assert_eq!(block.commands().len(), 5);
+    drop((block, owner, view));
+    assert_eq!(device.recording_usage().unwrap(), (0, 0));
+}
+
+/// Binding metadata is constant in size even when no stage has active inputs.
+#[test]
+fn draw_record_layout_and_checked_ranges() {
+    type B = crate::gpu::testing::Backend;
+    let inline = size_of::<[Option<VertexBinding<B>>; 16]>() + size_of::<[Option<SampledBinding<B>>; 32]>() + size_of::<[Option<UniformBinding<B>>; 26]>();
+    eprintln!(
+        "inline bindings {inline}, draw {}, command {}, ranges {}",
+        size_of::<Draw<B>>(),
+        size_of::<Command<B>>(),
+        size_of::<BindingRanges>()
+    );
+    assert_eq!(size_of::<BindingRanges>(), 16);
+    assert!(size_of::<Command<B>>() < inline);
+    assert!(BindingRanges::new([0; 3], [0, 256, 0]).is_err());
+    let valid = BindingRanges::new([0, 4, 13], [16, 32, 26]).unwrap();
+    assert_eq!(valid.ranges(), [0..16, 4..36, 13..39]);
 }

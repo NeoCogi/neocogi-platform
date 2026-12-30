@@ -3,7 +3,7 @@
 //! Recording resolves public resources into immutable backing versions, without semantic geometry
 //! or native callbacks. Trusted UI imports capture actual native images directly. Native
 //! lowering retains their allocations and per-use receipts, without public-image COM owners.
-use crate::gpu::{abi::*, budget::PendingCharge, resource::*};
+use crate::gpu::{abi::*, resource::*};
 use std::rc::Rc;
 
 /// One captured vertex/instance stream, with its immutable version and byte base.
@@ -166,28 +166,73 @@ pub enum DrawRange {
     },
 }
 
-/// Complete immutable state for one draw; backends never re-read public resources.
+/// Three element ranges inside the owning block or native command list. The
+/// 64 MiB command ceiling bounds all offsets. Counts are per draw, including
+/// both shader stages and any privately supplied streams or uniforms.
+pub(crate) struct BindingRanges {
+    /// First vertex, sampled pair and uniform respectively.
+    start: [u32; 3],
+    /// Occupied records, never the highest shader slot.
+    count: [u8; 3],
+}
+
+impl BindingRanges {
+    /// Construct after emission has produced exactly the expected suffixes.
+    pub(crate) fn new(start: [usize; 3], count: [usize; 3]) -> Result<Self, neocogi_com_sdk::NcStatus> {
+        if start.iter().any(|&i| i > u32::MAX as usize) || count.iter().any(|&n| n > u8::MAX as usize) {
+            return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
+        }
+        Ok(Self {
+            start: start.map(|i| i as u32),
+            count: count.map(|n| n as u8),
+        })
+    }
+
+    /// Ranges stay meaningful through vector growth. Only the owner pairs
+    /// them with storage, and only after capturing all three arrays.
+    pub(crate) fn ranges(&self) -> [std::ops::Range<usize>; 3] {
+        std::array::from_fn(|i| {
+            let start = self.start[i] as usize;
+            start..start + self.count[i] as usize
+        })
+    }
+}
+
+/// Immutable draw state. Inspect its bindings through the owning block's draw_at.
 pub struct Draw<B: crate::gpu::native::NativeResources> {
     /// Captured logical pipeline and shader dependencies.
     pub pipeline: Rc<PipelineVersion<B>>,
     /// Only a discard-only capture command writes a subrange of a result.
     pub(crate) feedback: Option<crate::gpu::feedback::Segment>,
-    /// Only streams consumed by this pipeline, not stale unrelated binding state.
-    pub vertex_buffers: Vec<VertexBinding<B>>,
+    /// Ranges in the owning block's three binding arrays.
+    pub(crate) bindings: BindingRanges,
     /// Present exactly for indexed draws.
     pub index: Option<IndexBinding<B>>,
-    /// Only sampled slots required by the pipeline.
-    pub textures: Vec<SampledBinding<B>>,
-    /// Only uniform slots required by the pipeline, copied at draw admission.
-    pub uniforms: Vec<UniformBinding<B>>,
     /// Checked direct-draw counts and offsets.
     pub range: DrawRange,
     /// Host-bounded logical target mapping.
     pub viewport: Rect,
     /// Host-bounded effective logical raster clip.
     pub clip: Rect,
-    /// Command metadata/capacity follows this immutable snapshot until actual release.
-    pub(crate) _charge: PendingCharge,
+}
+
+/// Borrowed inspection of one draw. Growth has finished before any slice is lent.
+pub struct DrawRef<'a, B: crate::gpu::native::NativeResources> {
+    /// Immutable command data including pipeline, index and raster bounds.
+    pub draw: &'a Draw<B>,
+    /// Active streams in physical layout order.
+    pub vertex_buffers: &'a [VertexBinding<B>],
+    /// Sampled slots in shader binding order.
+    pub textures: &'a [SampledBinding<B>],
+    /// Public and private uniform ranges.
+    pub uniforms: &'a [UniformBinding<B>],
+}
+
+impl<B: crate::gpu::native::NativeResources> std::ops::Deref for DrawRef<'_, B> {
+    type Target = Draw<B>;
+    fn deref(&self) -> &Self::Target {
+        self.draw
+    }
 }
 
 /// One ordered generic operation; all coordinates are already flattened and bounded.
@@ -200,8 +245,6 @@ pub enum Command<B: crate::gpu::native::NativeResources> {
         rgba: u32,
         /// Authorized target clip; never an attachment-wide recorded clear.
         clip: Rect,
-        /// Retained record-capacity charge.
-        charge: CommandCharge,
     },
     /// Masked replacement inside the effective clip, independent of draw state.
     ClearStencil {
@@ -211,8 +254,6 @@ pub enum Command<B: crate::gpu::native::NativeResources> {
         mask: u8,
         /// Authorized target clip.
         clip: Rect,
-        /// Retained record-capacity charge.
-        charge: CommandCharge,
     },
     /// Exact finite normalized regional depth replacement.
     ClearDepth {
@@ -220,27 +261,7 @@ pub enum Command<B: crate::gpu::native::NativeResources> {
         depth: f32,
         /// Authorized target clip.
         clip: Rect,
-        /// Retained record-capacity charge.
-        charge: CommandCharge,
     },
-}
-
-/// Opaque capacity receipt; backends can move it but cannot manufacture admission.
-#[derive(Clone)]
-pub struct CommandCharge {
-    /// Opaque receipt is released with the containing command, never inspected by an adapter.
-    pub(crate) _charge: PendingCharge,
-}
-
-impl<B: crate::gpu::native::NativeResources> Command<B> {
-    /// Keeps accounting alive through native lowering/completion without retaining public registrations.
-    pub fn retain_capacity(&self) -> CommandCharge {
-        match self {
-            Self::Draw(draw) => CommandCharge { _charge: draw._charge.clone() },
-            Self::ClearStencil { charge, .. } => charge.clone(),
-            Self::ClearColor { charge, .. } | Self::ClearDepth { charge, .. } => charge.clone(),
-        }
-    }
 }
 
 impl<B: crate::gpu::native::NativeResources> UniformData<B> {

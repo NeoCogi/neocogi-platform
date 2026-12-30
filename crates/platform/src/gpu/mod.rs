@@ -114,6 +114,15 @@ pub use neocogi_platform::render::source;
 /// use neocogi_platform::gpu::{record::Block, resource::TextureVersion};
 /// fn inspect<B:neocogi_platform::gpu::native::NativeResources>(block: &Block<B>, image: &TextureVersion<B>) {
 ///     let _ = (block.root(), block.commands(), image.desc(), image.pixels());
+///     for draw in block.draws() {
+///         let _ = (draw.vertex_buffers, draw.textures, draw.uniforms, draw.clip);
+///     }
+/// }
+/// ```
+/// ```compile_fail,E0594
+/// use neocogi_platform::gpu::{native::NativeResources, record::Block};
+/// fn corrupt<B: NativeResources>(block: &Block<B>) {
+///     block.draw_at(0).unwrap().vertex_buffers[0].offset = 1;
 /// }
 /// ```
 pub mod immutable_storage_contract {}

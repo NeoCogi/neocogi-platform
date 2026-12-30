@@ -14,12 +14,19 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod storage;
+use storage::Bindings;
+
 /// Immutable captured commands, including a destination for empty work.
 pub struct Block<B: crate::gpu::native::NativeResources> {
     /// Captured final visible root, independent of later caller envelopes.
     pub(crate) root: RenderViewRoot,
     /// Ordered generic commands, never callbacks or mutable public resources.
     pub(crate) commands: Vec<Command<B>>,
+    /// Immutable binding arrays, indexed only by draws from this block.
+    bindings: Bindings<B>,
+    /// Logical bytes per occurrence, independent of the storage retained.
+    replay_bytes: usize,
     /// Source work retained for checking each submitted occurrence.
     cost: Cost,
     /// Balanced ranges into the immutable command list, in begin order.
@@ -27,7 +34,7 @@ pub struct Block<B: crate::gpu::native::NativeResources> {
     /// Exact destination survives even for empty or clear-only contributions.
     target: Rc<crate::gpu::target::SurfaceTarget<B>>,
     /// Capacity of the original bounded recorder, retained with its transferred data.
-    _base: PendingCharge,
+    capacity: PendingCharge,
 }
 impl<B: crate::gpu::native::NativeResources> Block<B> {
     /// Exact authenticated destination, independent of pipeline compatibility.
@@ -35,38 +42,40 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
         &self.target
     }
 
-    /// Retains original command capacity in native/in-flight representations without device authority.
-    /// These guards share only the underlying reservations.
-    pub fn retain_capacity(&self) -> Vec<CommandCharge> {
-        std::iter::once(CommandCharge { _charge: self._base.clone() })
-            .chain(self.commands.iter().map(Command::retain_capacity))
-            .collect()
+    /// Retain just the shared accounting guard through native completion.
+    pub(crate) fn retain_capacity(&self) -> PendingCharge {
+        self.capacity.clone()
     }
 
-    /// Sum pending work for each occurrence, even for duplicate blocks.
-    pub(crate) fn replay_bytes(&self) -> Result<usize, NcStatus> {
-        let base = self
-            ._base
-            .bytes()
-            .checked_add(size_of_val(self.operations.as_slice()))
-            .ok_or(NC_E_OUT_OF_RANGE)?;
-        self.commands
-            .iter()
-            .try_fold(base, |sum, c| sum.checked_add(c.retain_capacity()._charge.bytes()).ok_or(NC_E_OUT_OF_RANGE))
+    /// Charge every replay even when multiple occurrences share physical data.
+    pub(crate) fn replay_bytes(&self) -> usize {
+        self.replay_bytes
     }
+
+    /// Returns None for a clear or an out-of-range index. Binding ranges
+    /// always come from the same sealed block as the slices.
+    pub fn draw_at(&self, index: usize) -> Option<DrawRef<'_, B>> {
+        let Command::Draw(draw) = self.commands.get(index)? else { return None };
+        let [vertices, textures, uniforms] = draw.bindings.ranges();
+        Some(DrawRef {
+            draw,
+            vertex_buffers: self.bindings.vertices.get(vertices)?,
+            textures: self.bindings.textures.get(textures)?,
+            uniforms: self.bindings.uniforms.get(uniforms)?,
+        })
+    }
+
+    /// All captured draws, in command order, excluding clears.
+    pub fn draws(&self) -> impl Iterator<Item = DrawRef<'_, B>> {
+        (0..self.commands.len()).filter_map(|i| self.draw_at(i))
+    }
+
     /// Enumerate producer references without touching native images.
     pub(crate) fn inputs(&self) -> impl Iterator<Item = &PassInput> {
-        self.commands
-            .iter()
-            .filter_map(|command| match command {
-                Command::Draw(d) => Some(&d.textures),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|pair| match &pair.texture {
-                SampleSource::Pass(input) => Some(input.as_ref()),
-                SampleSource::Texture(_) => None,
-            })
+        self.bindings.textures.iter().filter_map(|pair| match &pair.texture {
+            SampleSource::Pass(input) => Some(input.as_ref()),
+            SampleSource::Texture(_) => None,
+        })
     }
     /// Native executors validate driver ownership even for clear-only blocks with no resources.
     pub fn admit_on(&self, core: &Rc<B::Core>) -> Result<(), NcStatus> {
@@ -156,20 +165,20 @@ impl<B: NativeResources> ResourceManager<B> {
         if self.writers.is_empty() {
             return;
         }
+        for vertex in &block.bindings.vertices {
+            self.writers.seal(&vertex.buffer);
+            if let Some(source) = &vertex.source {
+                self.writers.seal(source);
+            }
+        }
+        for uniform in &block.bindings.uniforms {
+            self.writers.seal(&uniform.data.buffer);
+        }
         for command in &block.commands {
-            if let Command::Draw(draw) = command {
-                for v in &draw.vertex_buffers {
-                    self.writers.seal(&v.buffer);
-                    if let Some(src) = &v.source {
-                        self.writers.seal(src);
-                    }
-                }
-                for u in &draw.uniforms {
-                    self.writers.seal(&u.data.buffer);
-                }
-                if let Some(index) = &draw.index {
-                    self.writers.seal(&index.buffer);
-                }
+            if let Command::Draw(draw) = command
+                && let Some(index) = &draw.index
+            {
+                self.writers.seal(&index.buffer);
             }
         }
     }
@@ -446,15 +455,19 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Seal exactly once. A failed balance check rejects the view.
     pub(crate) fn end_view(&mut self, key: &ViewKey) -> Result<(), NcStatus> {
-        self.command(key, |_, r| {
+        let replay_bytes = self.command(key, |_, r| {
             r.data.scopes.balanced()?;
-            if r.scratch.stack.depth() == 1 { Ok(()) } else { Err(RENDER_E_STATE) }
+            if r.scratch.stack.depth() != 1 {
+                return Err(RENDER_E_STATE);
+            }
+            r.data.compact()?;
+            r.data.replay_bytes()
         })?;
         let ActiveView { current, scratch, .. } = self.view(key)?;
         let CurrentView::Recording(k, r) = std::mem::replace(current, CurrentView::Empty) else {
             unreachable!()
         };
-        let block = r.into_block(scratch.stack.root());
+        let block = r.into_block(scratch.stack.root(), replay_bytes);
         scratch.clear();
         *current = CurrentView::Committed(k, Rc::new(block));
         Ok(())
@@ -653,13 +666,15 @@ struct ViewData<B: NativeResources> {
     scopes: crate::gpu::query::Scopes,
     /// Commands already contain immutable resource versions and flattened bounds.
     commands: Vec<Command<B>>,
+    /// Captured versions are appended directly to these contiguous arrays.
+    bindings: Bindings<B>,
     /// Exact destination is transferred to the block when the view is sealed.
     target: Rc<crate::gpu::target::SurfaceTarget<B>>,
     /// Detached layout is sufficient for checking pipeline bindings.
     layout: crate::gpu::target::PipelineTarget,
     /// Supplies command and transient storage reservations for this recording.
     account: Rc<Account>,
-    /// Bounded stack/binding metadata allocation.
+    /// Unique reservation for the base plus all four array capacities.
     base: PendingCharge,
 }
 impl<B: NativeResources> ViewData<B> {
@@ -688,6 +703,7 @@ impl<B: NativeResources> ViewData<B> {
             ramp: None,
             metadata: Default::default(),
             commands: Vec::new(),
+            bindings: Bindings::new(),
             scopes: Default::default(),
             cost: Cost::default(),
             layout,
@@ -698,14 +714,16 @@ impl<B: NativeResources> ViewData<B> {
     }
 
     /// Move the immutable payload, dropping all uncaptured state.
-    fn into_block(self, root: RenderViewRoot) -> Block<B> {
+    fn into_block(self, root: RenderViewRoot, replay_bytes: usize) -> Block<B> {
         Block {
             root,
             commands: self.commands,
             operations: self.scopes.operations,
             cost: self.cost,
             target: self.target,
-            _base: self.base,
+            capacity: self.base,
+            bindings: self.bindings,
+            replay_bytes,
         }
     }
 }
@@ -827,8 +845,8 @@ impl<B: NativeResources> Recorder<'_, B> {
         if instances > i32::MAX as u32 {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        // Admission bounds both stream and binding counts at sixteen. All terms
-        // below are small fixed-size records holding handles or scalar fields.
+        // Each stage has its own sampled and uniform limits. Include private
+        // metadata uniforms and the physical layout's optional constant stream.
         let (mut uniform_count, mut texture_count) = (0, 0);
         for binding in pipeline.native_bindings() {
             match binding.kind {
@@ -836,18 +854,6 @@ impl<B: NativeResources> Recorder<'_, B> {
                 GpuBindingKind::SampledTexture(_) => texture_count += 1,
             }
         }
-        let charge = self.data.account.pending(
-            std::mem::size_of::<Draw<B>>()
-                + pipeline.vertex_buffers().len() * std::mem::size_of::<VertexBinding<B>>()
-                + texture_count * std::mem::size_of::<SampledBinding<B>>()
-                + uniform_count * std::mem::size_of::<UniformBinding<B>>(),
-        )?;
-        let mut streams = Vec::new();
-        let mut textures = Vec::new();
-        let mut uniforms = Vec::new();
-        streams.try_reserve_exact(pipeline.vertex_buffers().len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        textures.try_reserve_exact(texture_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        uniforms.try_reserve_exact(uniform_count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let state = self.scratch.stack.current();
         let bounds = if feedback.is_some() {
             // Capture uses a discard-only pipeline and never touches an
@@ -860,6 +866,11 @@ impl<B: NativeResources> Recorder<'_, B> {
         };
         let (viewport, clip) = bounds;
         let empty = count == 0 || instances == 0 || clip.width == 0 || clip.height == 0;
+        let counts = [pipeline.vertex_buffers().len(), texture_count, uniform_count];
+        self.data.reserve_command(counts, empty)?;
+        let start = self.data.bindings.lengths();
+        // Any error below rejects this entire private recording. No partial
+        // suffix can escape to a block or a later view.
         if let Some((mesh, source_count)) = geometry {
             // Validated pipeline layouts use unique slots. Equal counts after
             // finding all required slots rule out additional vertex inputs.
@@ -874,7 +885,7 @@ impl<B: NativeResources> Recorder<'_, B> {
                         self.instance(&resources.pages, layout, if source_count == 0 { 0 } else { instances.div_ceil(divisor) }, empty)?
                     }
                 } {
-                    streams.push(stream);
+                    self.data.bindings.vertices.push(stream);
                 }
             }
             if matched != mesh.stream_count() {
@@ -900,7 +911,7 @@ impl<B: NativeResources> Recorder<'_, B> {
                         }
                         buffer.version.clone()
                     };
-                    uniforms.push(UniformBinding {
+                    self.data.bindings.uniforms.push(UniformBinding {
                         stage: bound.stage,
                         slot: bound.slot,
                         data: UniformData {
@@ -934,7 +945,10 @@ impl<B: NativeResources> Recorder<'_, B> {
                             )
                         }
                     };
-                    textures.push(SampledBinding {
+                    if empty {
+                        continue;
+                    }
+                    self.data.bindings.textures.push(SampledBinding {
                         stage: bound.stage,
                         slot: bound.slot,
                         swizzle: bound.selection.swizzle,
@@ -947,11 +961,11 @@ impl<B: NativeResources> Recorder<'_, B> {
         if empty {
             return Ok(());
         }
-        self.data.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let bindings = &mut self.data.bindings;
         for binding in pipeline.metadata_bindings() {
             let stage = binding.stage;
-            let data = metadata::StageMetadata::capture(stage, &textures, &pipeline);
-            uniforms.push(data.bind(
+            let data = metadata::StageMetadata::capture(stage, &bindings.textures[start[1]..], &pipeline);
+            bindings.uniforms.push(data.bind(
                 resources,
                 &self.data.target.core,
                 &self.data.account,
@@ -964,11 +978,12 @@ impl<B: NativeResources> Recorder<'_, B> {
             &self.data.account,
             self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?,
             &pipeline.input,
-            &mut streams,
+            &mut bindings.vertices,
+            start[0],
             instances,
         )?;
         #[cfg(any(test, feature = "test-support"))]
-        for stream in &streams {
+        for stream in &bindings.vertices[start[0]..] {
             if !stream.buffer.reusable() {
                 crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Draw {
                     storage: stream.buffer.key.storage,
@@ -977,17 +992,17 @@ impl<B: NativeResources> Recorder<'_, B> {
                 });
             }
         }
+        if bindings.lengths() != std::array::from_fn(|i| start[i] + counts[i]) {
+            return Err(RENDER_E_STATE);
+        }
         self.data.commands.push(Command::Draw(Draw {
             feedback,
             pipeline,
-            vertex_buffers: streams,
+            bindings: BindingRanges::new(start, counts)?,
             index,
-            textures,
-            uniforms,
             range,
             viewport,
             clip,
-            _charge: charge,
         }));
         Ok(())
     }
@@ -1014,6 +1029,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     }
     /// A logical capture starts at the current pipeline and no native destination.
     pub(crate) fn begin_capture(&mut self, resources: &ResourceManager<B>, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> Result<u32, NcStatus> {
+        self.data.reserve_scope()?;
         let binding = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?;
         let pipeline = resources.pipelines.resolve(binding)?;
         let plan = crate::gpu::feedback::Plan::new(&pipeline.current, primitive, capacities, &self.data.account)?;
@@ -1035,6 +1051,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     }
     /// Append an operation without allocating any native query.
     pub(crate) fn begin_query(&mut self, kind: GpuQuery) -> Result<u32, NcStatus> {
+        self.data.reserve_scope()?;
         self.data
             .scopes
             .begin::<B>(&self.data.target.core, &self.data.account, kind, self.data.commands.len())
@@ -1216,14 +1233,10 @@ impl<B: NativeResources> Recorder<'_, B> {
         if self.data.layout.color_format(0)?.info()?.class != GpuTextureClass::Float {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        let charge = CommandCharge {
-            _charge: self.data.account.pending(std::mem::size_of::<Command<B>>())?,
-        };
-        self.data.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.data.reserve_command([0; 3], false)?;
         self.data.commands.push(Command::ClearColor {
             rgba,
             clip: self.scratch.stack.target(self.scratch.stack.current().clip)?,
-            charge,
         });
         Ok(())
     }
@@ -1239,14 +1252,10 @@ impl<B: NativeResources> Recorder<'_, B> {
         if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
             return Err(NC_E_INVALID_ARG);
         }
-        let charge = CommandCharge {
-            _charge: self.data.account.pending(std::mem::size_of::<Command<B>>())?,
-        };
-        self.data.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.data.reserve_command([0; 3], false)?;
         self.data.commands.push(Command::ClearDepth {
             depth,
             clip: self.scratch.stack.target(self.scratch.stack.current().clip)?,
-            charge,
         });
         Ok(())
     }
@@ -1260,15 +1269,11 @@ impl<B: NativeResources> Recorder<'_, B> {
         if mask as u8 == 0 {
             return Ok(());
         }
-        let charge = CommandCharge {
-            _charge: self.data.account.pending(std::mem::size_of::<Command<B>>())?,
-        };
-        self.data.commands.try_reserve_exact(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.data.reserve_command([0; 3], false)?;
         self.data.commands.push(Command::ClearStencil {
             value: value as u8,
             mask: mask as u8,
             clip: self.scratch.stack.target(self.scratch.stack.current().clip)?,
-            charge,
         });
         Ok(())
     }

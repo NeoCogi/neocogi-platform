@@ -81,7 +81,7 @@ impl<B: NativeResources> Entry<B> {
         if let Op::Pass(_, _, blocks) = &op {
             bytes = bytes.checked_add(size_of_val(blocks.as_slice())).ok_or(NC_E_OUT_OF_RANGE)?;
             for block in blocks {
-                bytes = bytes.checked_add(block.replay_bytes()?).ok_or(NC_E_OUT_OF_RANGE)?;
+                bytes = bytes.checked_add(block.replay_bytes()).ok_or(NC_E_OUT_OF_RANGE)?;
             }
         }
         let charge = account.pending(bytes)?;

@@ -322,7 +322,27 @@ pub(crate) struct PendingCharge {
 }
 
 impl PendingCharge {
-    /// Size used for validating additional occurrences of a sealed command.
+    /// Budget headroom before the next pending allocation. The limit is at most 64 MiB.
+    pub(crate) fn available(&self) -> usize {
+        let account = &self._allocation.account;
+        (account.limits.pending_bytes - account.pending.get()) as usize
+    }
+
+    /// Change the byte count only while the recording is the sole owner. The
+    /// first native clone permanently ends the recording phase.
+    pub(crate) fn resize_unique(&mut self, bytes: usize) -> Result<(), NcStatus> {
+        let allocation = Rc::get_mut(&mut self._allocation).ok_or(crate::gpu::abi::RENDER_E_STATE)?;
+        let account = &allocation.account;
+        let next = (account.pending.get() - allocation.count)
+            .checked_add(bytes as u64)
+            .filter(|n| *n <= account.limits.pending_bytes)
+            .ok_or(NC_E_OUT_OF_RANGE)?;
+        account.pending.set(next);
+        allocation.count = bytes as u64;
+        Ok(())
+    }
+
+    /// Current reservation, including any charged spare capacity.
     pub(crate) fn bytes(&self) -> usize {
         self._allocation.count as usize
     }

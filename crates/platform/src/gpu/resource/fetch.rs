@@ -57,13 +57,14 @@ impl<B: NativeResources> ResourceManager<B> {
         pipeline: &Binding<IGpuPipelineAbi>,
         input: &crate::gpu::vertex::Input,
         streams: &mut Vec<VertexBinding<B>>,
+        first_stream: usize,
         instances: u32,
     ) -> Result<(), NcStatus> {
         // At most one new entry per physical slot. Keep the live cache intact
         // until every stream, including a possible constant stream, succeeds.
         let mut additions = Vec::new();
         for (index, layout) in input.layouts.iter().copied().enumerate() {
-            let bound = streams.get(index);
+            let bound = streams.get(first_stream + index);
             let logical = input.logical.get(index);
             let packed = logical.is_none() || input.packed & (1 << layout.slot) != 0;
             let divisor = match logical.map(|v| v.step) {
@@ -140,10 +141,10 @@ impl<B: NativeResources> ResourceManager<B> {
                 offset: 0,
                 records,
             };
-            if index == streams.len() {
+            if first_stream + index == streams.len() {
                 streams.push(vertex);
             } else {
-                streams[index] = vertex;
+                streams[first_stream + index] = vertex;
             }
         }
         if !additions.is_empty() {

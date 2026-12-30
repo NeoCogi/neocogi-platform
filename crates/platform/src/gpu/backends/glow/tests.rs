@@ -945,9 +945,7 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
     for _ in 0..8 {
         let owner = derivatives::block(&mut gpu, &resources, shader);
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        let crate::gpu::command::Command::Draw(draw) = &snapshot.commands()[0] else {
-            panic!("draw")
-        };
+        let draw = snapshot.draw_at(0).unwrap();
         let source = Rc::downgrade(&draw.pipeline);
         let window = renderer.prepare_block(&snapshot, false).unwrap();
         let texture = renderer.prepare_block(&snapshot, true).unwrap();

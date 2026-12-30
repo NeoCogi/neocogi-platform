@@ -1,13 +1,7 @@
 //! Owned native realizations and one driver-local retirement/completion path for GL and WebGL.
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use glow::HasContext;
-use crate::gpu::{
-    abi::*,
-    command::{DrawRange, CommandCharge},
-    native::NativeResources,
-    resource::BackingCharge,
-    scope::physical_rect,
-};
+use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, native::NativeResources, resource::BackingCharge, scope::physical_rect};
 use std::{
     ops::Deref,
     rc::Rc,
@@ -18,7 +12,7 @@ type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
 type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
 type PipelineVersion = crate::gpu::resource::PipelineVersion<Backend>;
-type Draw = crate::gpu::command::Draw<Backend>;
+type Draw<'a> = crate::gpu::command::DrawRef<'a, Backend>;
 /// WebGL builds a typed view into the byte slice. Verify alignment and
 /// whole element length before glow constructs a borrowed typed slice.
 /// Native GL accepts unaligned byte pointers with UNPACK_ALIGNMENT=1.
@@ -580,7 +574,7 @@ struct PreparedData {
     /// Exact painter-order native operations.
     commands: Vec<PreparedCommand>,
     /// Original source capacity, no admission authority.
-    _capacity: Vec<CommandCharge>,
+    _capacity: PendingCharge,
 }
 /// Real fence ownership covers draws, initialization and output attachments independently.
 struct Submitted {
@@ -593,7 +587,7 @@ struct Submitted {
     /// Destination owner remains present for clear-only and uncertain frames too.
     _targets: Vec<Rc<OutputState>>,
     /// Original capacity remains charged through asynchronous initialization.
-    _capacity: Vec<CommandCharge>,
+    _capacity: Vec<PendingCharge>,
 }
 /// Issued initialization tracks actual storage even before its source slot can be published.
 enum Upload {
@@ -658,7 +652,7 @@ pub(in crate::gpu::backends::glow) struct Executor {
     /// Real native fence/completion ownership.
     submitted: Vec<Submitted>,
     /// Source capacity follows preparatory native work through completion.
-    upload_capacity: Vec<CommandCharge>,
+    upload_capacity: Vec<PendingCharge>,
 }
 impl Executor {
     /// Creates only driver-private state and transport; resources remain lazy object-owned realizations.
@@ -811,12 +805,11 @@ impl Executor {
     ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|error| error.to_string())?;
         self.collect()?;
-        let capacity = block.retain_capacity();
-        self.upload_capacity.try_reserve(capacity.len()).map_err(|error| error.to_string())?;
+        self.upload_capacity.try_reserve(1).map_err(|error| error.to_string())?;
         let before = self.uploads.len();
         let result = self.prepare_inner(block, offscreen, outputs);
         if self.uploads.len() > before {
-            self.upload_capacity.extend(capacity);
+            self.upload_capacity.push(block.retain_capacity());
         }
         result
     }
@@ -824,12 +817,12 @@ impl Executor {
     fn prepare_inner(&mut self, block: &Block, offscreen: bool, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
         let mut commands = Vec::new();
         commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
-        for command in block.commands() {
+        for (position, command) in block.commands().iter().enumerate() {
             commands.push(match command {
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
                 Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(*value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => PreparedCommand::Depth(*depth, *clip),
-                Command::Draw(draw) => PreparedCommand::Draw(self.prepare_draw(draw, offscreen, outputs)?),
+                Command::Draw(_) => PreparedCommand::Draw(self.prepare_draw(&block.draw_at(position).ok_or("invalid draw ranges")?, offscreen, outputs)?),
             });
         }
         self.check()?;
@@ -844,12 +837,12 @@ impl Executor {
         })
     }
     /// Captures native owners and independent import receipts, never the source draw or sealed block.
-    fn prepare_draw(&mut self, draw: &Draw, offscreen: bool, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedDraw, String> {
+    fn prepare_draw(&mut self, draw: &Draw<'_>, offscreen: bool, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedDraw, String> {
         let mut preparation = Preparation { executor: self };
         let pipeline = draw.pipeline.native(offscreen, &mut preparation)?;
         let mut vertices = Vec::new();
         vertices.try_reserve_exact(draw.vertex_buffers.len()).map_err(|error| error.to_string())?;
-        for binding in &draw.vertex_buffers {
+        for binding in draw.vertex_buffers {
             vertices.push((binding.slot, binding.buffer.native(&mut preparation)?, binding.offset));
         }
         let index = draw
@@ -859,7 +852,7 @@ impl Executor {
             .transpose()?;
         let mut textures = Vec::new();
         textures.try_reserve_exact(draw.textures.len()).map_err(|error| error.to_string())?;
-        for binding in &draw.textures {
+        for binding in draw.textures {
             textures.push((
                 texture_unit(binding.stage, binding.slot),
                 binding.texture.native(&mut preparation, outputs)?,
@@ -869,7 +862,7 @@ impl Executor {
         }
         let mut uniforms = Vec::new();
         uniforms.try_reserve_exact(draw.uniforms.len()).map_err(|error| error.to_string())?;
-        for binding in &draw.uniforms {
+        for binding in draw.uniforms {
             let (buffer, offset, len) = Self::uniform(&binding.data, &mut preparation)?;
             uniforms.push((block_unit(binding.stage, binding.slot), buffer, offset, len));
         }
@@ -877,7 +870,7 @@ impl Executor {
             metadata: pipeline
                 .metadata
                 .iter()
-                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, &draw.textures, &draw.pipeline))
+                .map(|(stage, _)| crate::gpu::resource::metadata::StageMetadata::capture(*stage, draw.textures, &draw.pipeline))
                 .collect(),
             pipeline,
             vertices,

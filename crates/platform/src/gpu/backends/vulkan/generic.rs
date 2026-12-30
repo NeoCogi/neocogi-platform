@@ -5,13 +5,7 @@ use ash::{Entry, vk};
 pub(super) mod feedback;
 pub(super) mod readback;
 mod stencil;
-use crate::gpu::{
-    abi::*,
-    command::{DrawRange, CommandCharge},
-    resource::BackingCharge,
-    native::NativeResources,
-    scope::physical_rect,
-};
+use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, resource::BackingCharge, native::NativeResources, scope::physical_rect};
 use crate::gpu::resource_guard::ResourceGuard;
 use std::{
     cell::Cell,
@@ -85,7 +79,7 @@ pub(super) fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
 
 type Block = crate::gpu::record::Block<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
-type Draw = crate::gpu::command::Draw<Backend>;
+type Draw<'a> = crate::gpu::command::DrawRef<'a, Backend>;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
 type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
@@ -1274,7 +1268,7 @@ struct PreparedData {
     /// Descriptor storage is reclaimed only after the same submission completes.
     _pool: Option<Pool>,
     /// Device-free logical recording capacity remains charged through actual native use.
-    _capacity: Vec<CommandCharge>,
+    _capacity: PendingCharge,
 }
 /// Fully realized native operations require no drawing callbacks or allocations during replay.
 enum PreparedCommand {
@@ -1387,7 +1381,7 @@ struct Transfer {
     /// Generic allocations retain accounting; ordinary native images have no application charge.
     _receipt: Option<BackingCharge>,
     /// Original block capacity follows a failed preparatory upload through uncertain completion.
-    _capacity: Vec<CommandCharge>,
+    _capacity: Option<PendingCharge>,
 }
 impl Drop for Transfer {
     /// Successful wait or final device-idle/loss is required before this aggregate is released.
@@ -1493,7 +1487,7 @@ impl Executor {
         let result = self.prepare_inner(block, pass, signature, outputs);
         if result.is_err() {
             for transfer in &mut self.transfers[first..] {
-                transfer._capacity = block.retain_capacity();
+                transfer._capacity = Some(block.retain_capacity());
             }
         }
         result
@@ -1513,11 +1507,15 @@ impl Executor {
         let pool = self.pool(block)?;
         let mut commands = Vec::new();
         commands.try_reserve_exact(block.commands().len()).map_err(|error| error.to_string())?;
-        for command in block.commands() {
+        for (position, command) in block.commands().iter().enumerate() {
             commands.push(match command {
-                Command::Draw(draw) => {
-                    PreparedCommand::Draw(self.draw(draw, pass, signature, pool.as_ref().ok_or("missing graphics descriptor pool")?, outputs)?)
-                }
+                Command::Draw(_) => PreparedCommand::Draw(self.draw(
+                    &block.draw_at(position).ok_or("invalid draw ranges")?,
+                    pass,
+                    signature,
+                    pool.as_ref().ok_or("missing graphics descriptor pool")?,
+                    outputs,
+                )?),
                 Command::ClearColor { rgba, clip, .. } => PreparedCommand::Color(*rgba, *clip),
                 Command::ClearStencil { value, mask, clip, .. } => PreparedCommand::Stencil(self.stencil_pipeline(signature, pass)?, *value, *mask, *clip),
                 Command::ClearDepth { depth, clip, .. } => {
@@ -1543,12 +1541,10 @@ impl Executor {
         let mut draws = 0u32;
         let mut uniforms = 0u32;
         let mut images = 0u32;
-        for command in block.commands() {
-            if let Command::Draw(draw) = command {
-                draws = draws.checked_add(1).ok_or("descriptor draw count overflow")?;
-                uniforms = uniforms.checked_add(draw.uniforms.len() as u32).ok_or("uniform descriptor count overflow")?;
-                images = images.checked_add(draw.textures.len() as u32).ok_or("image descriptor count overflow")?;
-            }
+        for draw in block.draws() {
+            draws = draws.checked_add(1).ok_or("descriptor draw count overflow")?;
+            uniforms = uniforms.checked_add(draw.uniforms.len() as u32).ok_or("uniform descriptor count overflow")?;
+            images = images.checked_add(draw.textures.len() as u32).ok_or("image descriptor count overflow")?;
         }
         if draws == 0 {
             return Ok(None);
@@ -1595,7 +1591,7 @@ impl Executor {
     /// Captures concrete native owners before constructing descriptor writes into the private pool.
     fn draw(
         &mut self,
-        draw: &Draw,
+        draw: &Draw<'_>,
         pass: vk::RenderPass,
         signature: Signature,
         pool: &Pool,
@@ -1604,7 +1600,7 @@ impl Executor {
         let mut preparation = Preparation { executor: self, pass };
         let pipeline = draw.pipeline.native(signature, &mut preparation)?;
         let mut vertices = Vec::new();
-        for binding in &draw.vertex_buffers {
+        for binding in draw.vertex_buffers {
             vertices.push((binding.slot, binding.buffer.native(&mut preparation)?, binding.offset));
         }
         let index = draw
@@ -1624,7 +1620,7 @@ impl Executor {
             })
             .transpose()?;
         let mut textures = Vec::new();
-        for binding in &draw.textures {
+        for binding in draw.textures {
             let texture = binding.texture.native(&mut preparation, outputs)?;
             let sampler = binding.sampler.native(&mut preparation)?;
             textures.push(SampledBinding {
@@ -1639,7 +1635,7 @@ impl Executor {
             });
         }
         let mut uniforms = Vec::new();
-        for binding in &draw.uniforms {
+        for binding in draw.uniforms {
             uniforms.push((
                 uniform_group(binding.stage),
                 binding.slot,
@@ -2051,7 +2047,7 @@ impl Executor {
             _image: native.clone(),
             _published: published,
             _receipt: receipt,
-            _capacity: Vec::new(),
+            _capacity: None,
         });
         #[cfg(feature = "test-support")]
         crate::gpu::testing::submitting();

@@ -414,9 +414,7 @@ fn verify_shared_uniform(
             let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
             gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-            let Command::Draw(draw) = block.commands().last().unwrap() else {
-                panic!("missing logical draw")
-            };
+            let draw = block.draw_at(block.commands().len() - 1).unwrap();
             assert!(Rc::ptr_eq(&draw.vertex_buffers[0].buffer, &draw.uniforms[0].data.buffer));
             // Retire the invalidated copy from the previous rotation before
             // measuring this revision's independent charge.

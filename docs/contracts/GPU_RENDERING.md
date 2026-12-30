@@ -2472,6 +2472,22 @@ the root mapping and clip and keeps bindings, work and charges intact.
 Immutable blocks own captured resources independently. Applications need
 no additional reservation, handle recycling or cleanup protocol.
 
+Each block stores its vertex streams, sampled pairs and uniform ranges in
+three contiguous arrays. A draw names only its own ranges, including private
+shader inputs. A clear contributes no bindings. Empty draws still validate
+bindings and admission. They leave no producer or resource references behind.
+In Rust, use `block.draw_at(command_index)` or `block.draws()` to borrow the
+captured slices. The public per-command vectors and charge accessors are gone.
+The generated COM protocol is unchanged.
+
+A recording reserves one conservative base plus actual command and binding
+capacity. During replacement both arrays must fit. Growth falls back to the
+required length under pressure. Sealing removes optional spare space before
+sharing the capacity charge with native commands and uploads. Each occurrence
+of a block additionally counts its logical work including query operations,
+excluding spare capacity. Dropping a native charge cannot release the last
+logical query range and retaining the charge cannot pin its source page.
+
 The root in `encoder.view_info(view)` gives the visible rectangle in widget-local
 coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.
 The runtime derives both from committed content geometry and clipping; caller

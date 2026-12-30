@@ -1182,7 +1182,7 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
             &[255; 4],
         );
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-        let Command::Draw(draw) = &snapshot.commands()[0] else { panic!("draw") };
+        let draw = snapshot.draw_at(0).unwrap();
         // A texture-only stage must never allocate a metadata buffer.
         assert_eq!(draw.textures.len(), 1);
         assert!(draw.uniforms.is_empty());
