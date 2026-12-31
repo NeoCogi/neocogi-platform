@@ -6,7 +6,8 @@
 increments local strong counts. Preparing it gives the backend its own
 references to the native allocations. The submitted work owns those references
 until completion. No backend needs a public handle table, a release channel,
-a resource ID or a new per-draw counter for this.
+a resource ID or a new per-draw counter for this. The proposed change batches
+the driver calls triggered by final native release at frame end.
 
 ## One indexed draw
 
@@ -23,7 +24,8 @@ a resource ID or a new per-draw counter for this.
    may then drop the recorded block, or keep it and replay the original versions.
 4. **Retire.** Once the backend observes completion, it drops that operation's
    references. Another block, submission or storage owner may still use the
-   allocation. Rust runs the destructor when the last strong owner releases it.
+   allocation. Rust runs the destructor when the last strong owner releases
+   it. That destructor can queue native deletion without calling the driver.
 
 The index capture already contains the entire reference increment.
 
@@ -63,9 +65,9 @@ with temporary observers on `index_slots()[0]`, `page_snapshot` and
 
 ## When is a strong count enough?
 
-**Destruction** needs no explicit count check. Each backend must keep owning
+**Scheduling deletion** needs no explicit count check. Each backend must keep owning
 any allocation the GPU can still touch, including work whose caller saw an
-error after possible issue. Dropping the last `Rc` then suffices.
+error after possible issue. The last `Rc` drop can then enqueue the deletion.
 
 **Rewriting storage** requires exclusivity. The storage owner itself counts
 as one. In this renderer a CPU version and its prepared native buffer have
@@ -125,6 +127,77 @@ to choose an initialization worth waiting for under budget pressure.
 [Releasing that initialization](../../crates/platform/src/gpu/backends/wgpu/generic/creation.rs#L153)
 still requires acceptance and completion. Keep these two decisions separate.
 
+## Frame-end deletion on EGL
+
+The current [Glow buffer destructor](../../crates/platform/src/gpu/backends/glow/generic.rs#L395)
+[selects the context](../../crates/platform/src/gpu/backends/glow/context.rs#L614)
+on every deletion. An idle mesh can trigger it during recording. I measured
+the cost in an isolated build of `f114fb4` using the
+[EGL indexed mesh fixture](../../crates/platform/src/platform/window/egl/tests/callbacks.rs#L60).
+Each mesh owned three unused native index buffers. The test dropped 128
+meshes together inside an empty recording frame.
+
+| Policy | Context selections | Drop during recording | Drain after recording | Combined |
+| --- | ---: | ---: | ---: | ---: |
+| Immediate deletion | 384 | 188.4 µs | — | 188.4 µs |
+| Queue and select per buffer | 384 | 27.2 µs | 152.9 µs | 180.4 µs |
+| Queue and select once | 1 | 27.3 µs | 78.3 µs | 105.8 µs |
+
+**Batching context selection reduced combined CPU time by 43.9%** in this
+workload. Queueing alone moved most of the cost out of recording and saved
+4.3% overall. For one mesh, immediate and grouped totals were 1.26 µs and
+0.85 µs. The immediate path made one successful selection per buffer.
+The queued paths counted the buffer names in the drain.
+
+The temporary queue retained GL names, their owning context and backing
+charges in a preallocated vector. All three paths checked whether the test
+queue was enabled. The test drained it just after closing
+recording and checked that maintenance restored the initial resource and
+byte counts. The timed intervals exclude mesh creation, vector reservation,
+frame operations and subsequent maintenance. No drawing, GPU wait or
+presentation was involved. These numbers measure CPU release cost on
+software EGL. They do not predict frame rate or savings on other backends.
+
+[Process medians](../benchmarks/renderer-frame-retirement-2026-12-30.csv)
+come from five pinned Linux processes under surfaceless Mesa with software
+GL, release mode, optimization level 3, 16 codegen units and LTO disabled.
+Each process rotated through all six policy orders, discarded 12 warmup
+rounds and measured 60 rounds per mesh count. Each column reports the median
+of process medians. Combined time was summed per sample before aggregation.
+
+### Proposed backend changes
+
+- **Glow and WebGL** should collect ready names by owning context. Detach
+  the batch before selecting it. Delete the group while that context remains
+  live. Exercise nested drops and loss at the drain, including the existing
+  [immediate mesh deletion test](../../crates/platform/src/platform/window/egl/tests/callbacks/geometry.rs#L8)
+  whose callback currently runs inside `drop(mesh)`.
+- **Vulkan** should retain each allocation's destruction dependencies in
+  the batch. Destroy views before their images and buffers before freeing
+  bound memory. Keep in-flight batches with their fences.
+- **wgpu** should release the final owned API handles in the batch after
+  their users retire. Keep queue callbacks and map completion unchanged.
+  Avoid explicit destruction of resources that still have aliases.
+
+In all cases, keep the [frame-end batch](RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion)
+separate from work awaiting completion. An idle resource has no reason to
+wait for an unrelated fence. After the last drain, independent native
+owners release directly through their retained physical device or context.
+
+### A frame-end test assumption
+
+The [abandoned recording test](../../crates/platform/src/platform/window/egl/tests/callbacks/recording.rs#L112)
+failed in 16 of 16 optimized runs on the unmodified baseline. It expected
+zero pending bytes while an earlier image submission still held 8 bytes.
+In a diagnostic run, the charge went from 8 before recording to 5,344
+during recording and back to 8 after abandonment. All 5,336 recording
+bytes had been released.
+
+In a separate test-only experiment, scoping [a real fence wait](../../crates/platform/src/gpu/backends/glow/tests.rs#L78)
+to the setup image made all 16 repeats and the 37 EGL callback tests pass.
+Keep that synchronization local to test setup. Draining ready deletions
+must never force unrelated GPU work to finish.
+
 ## Implementation sequence
 
 1. Start with samplers, shaders and pipelines. Move typed state into revocable
@@ -133,7 +206,8 @@ still requires acceptance and completion. Keep these two decisions separate.
    has a weak address index. A count cannot authenticate a borrowed COM
    pointer or locate every surviving object during device destruction.
    Resolve that common ownership mechanism before expanding it to other types.
-2. Move buffers, pages and textures. Preserve revision selection, upload
+2. Establish frame-end native deletion before expanding direct ownership
+   to buffers, pages and textures. Preserve revision selection, upload
    capacity and independent native references. Check two submissions sharing
    a buffer, retiring just one, then retiring both. Include failed issue,
    copies and abandoned readbacks. No backend resource lookup is needed.
@@ -149,7 +223,7 @@ still requires acceptance and completion. Keep these two decisions separate.
 
 ## Validation scope
 
-On Linux x86-64, the baseline passed 57 Glow, 78 Vulkan and 74 wgpu tests
+On Linux x86-64, the debug baseline passed 57 Glow, 78 Vulkan and 74 wgpu tests
 under Xvfb with software rendering. A separate offscreen run passed 37 EGL
 callback tests and three ownership regressions. The Chromium WebGL, DOM and
 audio suite passed via `cargo xtask test-browser`. The two temporary CPU

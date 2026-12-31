@@ -1,6 +1,6 @@
 # Direct resource ownership and backend retirement
 
-**Target architecture.** At `dc654a9`, geometry already owns its mesh
+**Target architecture.** At `f114fb4`, geometry already owns its mesh
 directly. Other objects still use the [current registration tables](COMPONENTS.md#table-handle-release).
 This document defines the contract for removing those tables. The
 [backend study](RENDERER_RESOURCE_LIFETIME_STUDY.md) traces an indexed draw
@@ -21,8 +21,8 @@ by cloning its version's `Rc` locally. It sends no message to the backend.
 Dropping the geometry [seals its private index page](../../crates/platform/src/gpu/resource/geometry.rs#L418)
 and releases the mesh. An existing block can still replay that exact
 page. If the application drops the block after submission, the backend
-keeps the allocation alive through the last native use. With no other
-owner or outstanding work, destruction can happen immediately.
+keeps the allocation alive through the last native use. Final release of
+an idle native allocation queues its deletion for frame-end maintenance.
 
 ## Common renderer responsibilities
 
@@ -53,9 +53,9 @@ records in [Glow](../../crates/platform/src/gpu/backends/glow/generic.rs#L515),
 already retain those dependencies alongside completion evidence.
 
 If two submissions use the same buffer, each retains it directly or through
-shared prepared work. Retiring one releases only its ownership. The last
-owner's drop runs the destructor. This requires no resource ID lookup,
-per-resource list of submissions or separate deletion queue.
+shared prepared work. Retiring one releases only its ownership. The final
+native owner's destructor hands off the deletion exactly once. This requires
+no resource ID lookup or per-resource list of submissions.
 
 Check exclusivity when overwriting reusable storage. Both the logical version
 and its native backing must be available. Completion evidence tells the
@@ -67,8 +67,8 @@ the backend when the GPU has finished.
 | Prepare | Acquire the exact native allocations, staging storage and budget charges before issue. Release tentative ownership on cancellation or rejection before issue. |
 | Issue | Once an operation may have reached the GPU, retain everything it can still access, even if issue reports an error or the caller discards the receipt. This includes initialization, copies, maps and readback. |
 | Retire | Release each use only on evidence covering that work. Reuse or destroy storage only after every remaining use and independent owner permits it. A handle drop, an unrelated fence or a fixed number of frames proves nothing about completion. |
-| Destroy | Release each native object once on its owning device or context. Account for nested destruction, recording abandonment and device loss after provider calls. Never hold a mutable registry borrow across such a call. |
-| Shut down | Stop issue first. Keep dependencies alive while settling pending work or following the backend's loss rules. Revoke surviving payloads and release all device-owned resources before releasing the driver. Late public drops cannot issue commands, present or call a dead provider. |
+| Destroy | Batch native deletions on the issuing device or context. Keep the backing charged until deletion or terminal loss. |
+| Shut down | Stop issue first. Keep dependencies alive while settling pending work or following the backend's loss rules. Revoke surviving payloads and drain all resulting deletions before releasing the driver. Late public drops cannot issue commands, present or call a dead provider. |
 
 The existing [native completion rules](../contracts/GPU_RENDERING.md#immutable-native-preparation-data-and-identity)
 apply. Vulkan retains allocations through queue completion. Native GLES
@@ -76,6 +76,41 @@ selects the owning context and finishes outstanding work on shutdown.
 WebGL leaves completion to the browser. wgpu services pending submissions
 and maps before releasing device state. Terminal loss never authorizes
 deletion on a replacement context or converts a failed operation into success.
+
+## Frame-end deletion
+
+Keep two decisions separate. The final native reference decides **what is
+safe to delete**. The backend decides **when to pay the driver cost**.
+
+1. During recording, drop CPU ownership normally. On the last native drop,
+   append the native handle, its destruction dependencies and its charge to
+   a bounded batch for the issuing device. Reserve capacity before publishing
+   the allocation. Do no driver work, lookup, polling or allocation on this
+   path. A draw only captures its inputs.
+2. At native frame finish, collect completed work without waiting, then drain
+   ready deletions together. [Recording `end_frame`](../../crates/platform/src/gpu/record.rs#L355)
+   only closes recording. Neither boundary proves GPU completion. Work still
+   in flight stays with its submission until a later completion check.
+3. Also service the batch during explicit maintenance, including offscreen
+   and abandoned work, and before refusing a new allocation for lack of
+   capacity. Never depend on another presentation for progress.
+4. Detach the batch before provider callbacks. Nested drops append to the
+   next batch. Check device health and recording abandonment after callbacks
+   and preserve the first error. Under allocation pressure, drain nested
+   releases before refusing admission. At shutdown, finish the remaining
+   batches, including nested releases, then close the batch. Keep the
+   batch free of ownership cycles with the device.
+
+A [private native owner](COMPONENTS.md#device-destruction) can outlive the
+renderer. Once the batch is closed, its final drop releases the object
+directly through the retained physical device or original live context.
+Respect terminal loss. Never wait again, submit work or call a dead
+provider. Late public shells have already been revoked and do nothing.
+
+For Glow, select the live issuing context once per uninterrupted batch.
+The [EGL experiment](RENDERER_RESOURCE_LIFETIME_STUDY.md#frame-end-deletion-on-egl)
+measures how much this saves. A plain loop over the existing destructors
+would still select the context for each object.
 
 ## Acceptance checks
 
@@ -87,12 +122,18 @@ deletion on a replacement context or converts a failed operation into success.
    `NC_E_DROPPED` because the error rejects the whole view.
 2. Submit two uses of one buffer. Drop the public owners, blocks and receipts.
    Complete only the first use and verify that storage stays charged and
-   unavailable for reuse. Retire the second and verify a single refund.
+   unavailable for reuse. Retire the second, drain and verify a single refund.
    Exercise cancellation before issue and failure after possible issue separately.
 3. Destroy a device with live handles, recorded work and pending transfers.
-   Verify revocation and exactly one release of each owned allocation.
-   Drop surviving handles afterward without contacting the driver.
-4. Exercise nested release and context loss during callbacks. Preserve the
+   Verify revocation and exactly one release of each device-owned allocation.
+   Drop surviving public handles afterward without contacting the driver.
+   Separately retain a [private prepared block](../../crates/platform/src/gpu/backends/glow/tests.rs#L1000)
+   or [native image](../../crates/platform/src/gpu/backends/wgpu/tests.rs#L159)
+   through shutdown. Release it once with no further drain or submission.
+4. Release idle meshes and a bound pipeline while recording. Check immediate
+   binding expiry, no deletion callbacks until the drain, one GL selection
+   for the batch and full refund afterward. Repeat without presentation.
+   Exercise nested release and context loss during the drain. Preserve the
    first failure and reject further work on the lost device.
 5. Run the [recording benchmark](../benchmarks/renderer-handle-mpsc-2026-12-30.md#cost-of-checking-empty-channels).
    Verify that drawing no longer polls resource release queues. Keep GPU
