@@ -111,7 +111,9 @@ charge until teardown.
 
 The [direct fetch measurements](../benchmarks/renderer-direct-fetch-2026-12-30.md)
 compare the earlier preallocated release queue with the [original handle migration](../benchmarks/renderer-handle-release-2026-12-30.md).
-Those measurements predate the switch to standard channels.
+The [standard channel measurements](../benchmarks/renderer-handle-mpsc-2026-12-30.md)
+cover the subsequent change to fixed slots, including CPU timings and the
+unchanged provider size check.
 
 ### Linux verification at `64621d4`
 
