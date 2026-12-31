@@ -65,7 +65,14 @@ pub(crate) struct Scopes<B: NativeResources> {
 }
 impl<B: NativeResources> Default for Scopes<B> {
     fn default() -> Self {
-        Self { visibility: None, capture: None, queries: 0, capacity: 0, primitives: None, operations: Vec::new() }
+        Self {
+            visibility: None,
+            capture: None,
+            queries: 0,
+            capacity: 0,
+            primitives: None,
+            operations: Vec::new(),
+        }
     }
 }
 impl<B: NativeResources> Scopes<B> {

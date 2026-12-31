@@ -410,7 +410,11 @@ impl<B: NativeResources> ResourceManager<B> {
     /// base. Native drivers reupload only this interval from the shared
     /// canonical payload. Complete views and cache hits require no new
     /// identity. No GL object parameters on the root are changed.
-    pub(crate) fn select_mips(&mut self, handle: &Weak<Payload<crate::gpu::resource::TextureObject<B>>>, selection: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
+    pub(crate) fn select_mips(
+        &mut self,
+        handle: &Weak<Payload<crate::gpu::resource::TextureObject<B>>>,
+        selection: GpuTextureView,
+    ) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let texture = handle.upgrade().ok_or(NC_E_DROPPED)?;
         let mut texture = texture.edit();
         let source = texture.texture()?;

@@ -14,7 +14,8 @@ fn setup() -> Fixture {
 
 /// Take the exact byte snapshot a draw would retain, including the physical busy rule.
 fn snapshot(gpu: &mut Fixture, handle: &ComBox<IGpuGeometryAbi>) -> Rc<BufferVersion<Backend>> {
-    gpu.resources().get(handle.as_com_ref())
+    gpu.resources()
+        .get(handle.as_com_ref())
         .unwrap()
         .with(|mesh| mesh.capture(0, 1))
         .unwrap()
@@ -729,11 +730,7 @@ fn maximum_disabled_restart_index_survives_physical_conversion() {
 
 /// Decode just the submitted slice. Prefix and tail capacity stay private.
 fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> Vec<u32> {
-    let (range, binding) = gpu
-        .resources().get(mesh.as_com_ref())
-        .unwrap()
-        .with(|mesh| mesh.capture(ordinal, 1))
-        .unwrap();
+    let (range, binding) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(ordinal, 1)).unwrap();
     let DrawRange::Indices { first, count, .. } = range else {
         panic!("expected indexed list")
     };
@@ -808,11 +805,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
     )
     .unwrap();
     for (ordinal, expected) in [(0, 0), (1, 4)] {
-        let (range, _) = gpu
-            .resources().get(mesh.as_com_ref())
-            .unwrap()
-            .with(|mesh| mesh.capture(ordinal, 1))
-            .unwrap();
+        let (range, _) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(ordinal, 1)).unwrap();
         assert!(matches!(range, DrawRange::Indices { first, count: 4, .. } if first == expected));
         assert_eq!(
             gpu.geometry_range(mesh.as_com_ref(), ordinal).into_result().unwrap().first,

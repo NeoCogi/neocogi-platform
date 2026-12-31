@@ -91,7 +91,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Ordinary buffers and completed feedback both need native storage
     /// before the caller can receive a handle. The closure owns the candidate
     /// so failure releases it before the next storage admission.
-    fn reserve_and_register_buffer(&mut self, pending: Option<Pending<BufferObject<B>, ComBox<IGpuBufferAbi>>>, buffer: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn reserve_and_register_buffer(
+        &mut self,
+        pending: Option<Pending<BufferObject<B>, ComBox<IGpuBufferAbi>>>,
+        buffer: BufferObject<B>,
+    ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         (|| {
             self.reserve_slots(buffer.slots(), pending.is_some())?;
             let pending = match pending {
@@ -205,9 +209,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let (count, instances) = match &request {
                 DrawRequest::Procedural { count, instances, .. } => (Ok(*count), *instances),
                 DrawRequest::Geometry { geometry, range_index, instances } => {
-                    let count = self
-                        .resources.get(*geometry)
-                        .and_then(|slot| slot.with(|mesh| mesh.count(*range_index)));
+                    let count = self.resources.get(*geometry).and_then(|slot| slot.with(|mesh| mesh.count(*range_index)));
                     (count, *instances)
                 }
             };
@@ -222,7 +224,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.command(view, |work, r| match request {
             DrawRequest::Procedural { first, count, instances } => r.draw(&mut self.resources, DrawRequest::Procedural { first, count, instances }, work),
             DrawRequest::Geometry { geometry, range_index, instances } => self
-                .resources.get(geometry)?
+                .resources
+                .get(geometry)?
                 .with(|mesh| r.draw(&mut self.resources, DrawRequest::Geometry { geometry: mesh, range_index, instances }, work)),
         })
     }
@@ -511,9 +514,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         })
     }
     fn buffer_info(&mut self, buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferDesc, NcStatus> {
-        ComResult::from_fn(|| {
-            Ok(self.check_buffer(buffer)?.read().info())
-        })
+        ComResult::from_fn(|| Ok(self.check_buffer(buffer)?.read().info()))
     }
     fn acquire_upload_page(&mut self, buffer: ComMut<'_, IGpuBufferAbi>) -> ComResult<ComBox<IGpuBufferPageAbi>, NcStatus> {
         ComResult::from_fn(|| {
@@ -579,7 +580,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             self.select_storage()?;
             let page = self.resources.get(page)?;
             let previous = self
-                .resources.get(geometry.as_com_ref())?
+                .resources
+                .get(geometry.as_com_ref())?
                 .with(|mesh| mesh.set_stream(slot, &page.read(), stream))?;
             // The edit is committed. Release the old stream outside both
             // borrows, then settle any nested destruction before returning.

@@ -22,7 +22,10 @@ pub(crate) struct Images(Rc<()>);
 impl Images {
     /// No reservation or registration is needed for private storage.
     fn own<B: NativeResources>(&self, contents: Contents<B>) -> Attachment<B> {
-        Rc::new(Storage { domain: Rc::downgrade(&self.0), contents: RefCell::new(contents) })
+        Rc::new(Storage {
+            domain: Rc::downgrade(&self.0),
+            contents: RefCell::new(contents),
+        })
     }
 
     /// Authenticate the domain before borrowing any committed planes.
@@ -522,12 +525,7 @@ impl<B: NativeResources> StagedHeads<B> {
 
     /// Snapshot each aliased storage once. Cloning metadata does not duplicate
     /// an image or make an occupied weak slot available.
-    pub(crate) fn stage(
-        &mut self,
-        actual: &Images,
-        selected: &Selection<B>,
-        account: &Rc<Account>,
-    ) -> Result<&mut Contents<B>, NcStatus> {
+    pub(crate) fn stage(&mut self, actual: &Images, selected: &Selection<B>, account: &Rc<Account>) -> Result<&mut Contents<B>, NcStatus> {
         let old = actual.contents(&selected.storage)?;
         if let Some(i) = self.find(&selected.storage)? {
             return Ok(&mut self.rows[i].contents);
@@ -597,7 +595,6 @@ mod tests {
         let mut actual = Images::default();
         let mut foreign = Images::default();
         let create = |images: &mut Images| {
-
             let state = Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 1, revision: 0 }).unwrap();
             Selection {
                 storage: images.own::<Backend>(state),
@@ -631,10 +628,6 @@ mod tests {
         drop(heads);
         assert_eq!(witness.strong_count(), 0);
         assert_eq!(account.pending_bytes(), 0);
-
-
-
-
     }
 
     /// Two blits can touch both layers of the same storage. A read and
@@ -646,14 +639,12 @@ mod tests {
         desc.texture.dimension = GpuTextureDimension::D2Array;
         desc.texture.depth_or_layers = 2;
         let actual = Images::default();
-        let [pin, other] = [1, 2].map(|storage| {
-
-            actual.own::<Backend>(Contents::new(desc, ContentKey { storage, revision: 0 }).unwrap())
-        });
+        let [pin, other] = [1, 2].map(|storage| actual.own::<Backend>(Contents::new(desc, ContentKey { storage, revision: 0 }).unwrap()));
         let selected = [0, 1].map(|plane| Selection { storage: pin.clone(), plane });
         let extra = Selection { storage: other, plane: 0 };
-        let bytes =
-            (std::mem::size_of::<(Attachment<Backend>, Contents<Backend>)>() + std::mem::size_of::<(u64, usize)>() + 2 * std::mem::size_of::<Plane<Image>>()) as u64;
+        let bytes = (std::mem::size_of::<(Attachment<Backend>, Contents<Backend>)>()
+            + std::mem::size_of::<(u64, usize)>()
+            + 2 * std::mem::size_of::<Plane<Image>>()) as u64;
         let budget = |pending_bytes| Account::new(RenderBudget { pending_bytes, ..Default::default() }).unwrap();
         let short = budget(bytes - 1);
         let exact = budget(bytes);
@@ -691,9 +682,7 @@ mod tests {
         let mut planned = StagedHeads::default();
         let account = Account::new(RenderBudget::default()).unwrap();
         let targets = [1, 2].map(|storage| {
-
-            let id = actual.own::<Backend>(Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage, revision: 0 }).unwrap(),
-            );
+            let id = actual.own::<Backend>(Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage, revision: 0 }).unwrap());
             let target = Target {
                 info: color_info(size),
                 colors: [Some(Selection { storage: id, plane: 0 }), None, None, None],
@@ -702,7 +691,12 @@ mod tests {
             let plane = target.colors[0].as_ref().unwrap();
             let mut old = Image::ordinary(core.clone(), size, 1);
             Rc::get_mut(&mut old).unwrap().lose_on_release = storage == 1;
-            actual.contents_mut(&plane.storage).unwrap().write([Some(plane.plane),None,None,None]).unwrap().accept(&[Some(old), None, None, None], [GpuStore::Store; 4]);
+            actual
+                .contents_mut(&plane.storage)
+                .unwrap()
+                .write([Some(plane.plane), None, None, None])
+                .unwrap()
+                .accept(&[Some(old), None, None, None], [GpuStore::Store; 4]);
             planned.stage(&actual, plane, &account).unwrap();
             let new = Image::ordinary(core.clone(), size, 2);
             planned.blit_write(plane).unwrap().accept(&[Some(new), None, None, None], [GpuStore::Store; 4]);
@@ -732,8 +726,7 @@ mod tests {
         let core = Core::new();
         let actual = Images::default();
 
-        let id = actual.own::<Backend>(Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 2, revision: 0 }).unwrap(),
-        );
+        let id = actual.own::<Backend>(Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 2, revision: 0 }).unwrap());
         let target = Target {
             info: color_info(size),
             colors: [Some(Selection { storage: id, plane: 0 }), None, None, None],
@@ -741,14 +734,16 @@ mod tests {
         };
         let plane = target.colors[0].as_ref().unwrap();
         let original = Image::ordinary(core.clone(), size, 0);
-        actual.contents_mut(&plane.storage).unwrap().write([Some(plane.plane),None,None,None])
+        actual
+            .contents_mut(&plane.storage)
+            .unwrap()
+            .write([Some(plane.plane), None, None, None])
             .unwrap()
             .accept(&[Some(original.clone()), None, None, None], [GpuStore::Store; 4]);
         let mut planned = StagedHeads::default();
         let account = Account::new(RenderBudget::default()).unwrap();
         planned.stage(&actual, plane, &account).unwrap();
         // Staging pins the committed row until publication or cancellation.
-
 
         let mut retained = Vec::new();
         for i in 1..=2 {
@@ -766,9 +761,20 @@ mod tests {
         assert_eq!(account.pending_bytes(), 0);
         assert_eq!(actual.contents(&plane.storage).unwrap().key.revision, 1);
         assert!(Rc::ptr_eq(&actual.image(plane).unwrap().unwrap(), &original));
-        assert_eq!(actual.contents_mut(&plane.storage).unwrap().write([Some(plane.plane),None,None,None]).err(), Some(RENDER_E_BUSY));
+        assert_eq!(
+            actual.contents_mut(&plane.storage).unwrap().write([Some(plane.plane), None, None, None]).err(),
+            Some(RENDER_E_BUSY)
+        );
         retained.pop();
-        assert_eq!(actual.contents_mut(&plane.storage).unwrap().write([Some(plane.plane),None,None,None]).unwrap().revision, 2);
+        assert_eq!(
+            actual
+                .contents_mut(&plane.storage)
+                .unwrap()
+                .write([Some(plane.plane), None, None, None])
+                .unwrap()
+                .revision,
+            2
+        );
     }
     /// A fresh candidate must never overwrite a captured version. A failed
     /// attempt keeps both readability and the previous revision number.

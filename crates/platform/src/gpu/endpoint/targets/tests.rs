@@ -424,7 +424,7 @@ fn stencil_requires_the_right_aspect_and_supports_explicit_clear() {
         let surface = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
         let resources = device.resources();
         let owner = resources.get(surface.as_com_ref()).unwrap();
-    let target = &owner.read().target;
+        let target = &owner.read().target;
         assert!(target.pipeline_target().unwrap().has_stencil());
         assert_eq!(target.pipeline_target().unwrap().has_depth(), point == Point::DepthStencil);
         let mut pass = GpuPassInfo::window(SIZE, 7, 0, [0.; 4]);

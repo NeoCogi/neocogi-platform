@@ -191,7 +191,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             },
             Some(crate::gpu::resource::BufferSource::Data(data.as_com_ref())),
         )?;
-        let uniform = self.resources.register_page(self.identity.clone(), &account, self.resources.get(uniform.as_com_ref())?, false)?;
+        let uniform = self
+            .resources
+            .register_page(self.identity.clone(), &account, self.resources.get(uniform.as_com_ref())?, false)?;
         let imported = self.resources.import_texture(
             self.identity.clone(),
             self.driver.core_ref(),

@@ -33,8 +33,7 @@ use crate::render::shader::Shader;
 #[cfg(test)]
 use neocogi_com_sdk::com_object;
 use neocogi_com_sdk::{
-    ComResult, ComBox, ComInterface, ComArc, ComRef, NcOutputBuffer, NcStatus, NC_E_DROPPED, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY,
-    NC_E_OUT_OF_RANGE,
+    ComResult, ComBox, ComInterface, ComArc, ComRef, NcOutputBuffer, NcStatus, NC_E_DROPPED, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE,
 };
 use crate::gpu::native::{NativeResources, NativeSlot, check_core};
 use std::{

@@ -443,7 +443,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let mut destination = destination.edit();
             let plane = surface.selection.as_ref().map(|target| target.color(blit.dst)).transpose()?;
             let mut contents = plane.map(|p| self.resources.images.contents_mut(&p.storage)).transpose()?;
-            let write = contents.as_mut().zip(plane).map(|(c,p)| c.write([Some(p.plane), None, None, None])).transpose()?;
+            let write = contents
+                .as_mut()
+                .zip(plane)
+                .map(|(c, p)| c.write([Some(p.plane), None, None, None]))
+                .transpose()?;
             let mut passes = batch::ChargedList::new(&self.blit_account, 1)?;
             let mut outputs = batch::ChargedList::new(&self.blit_account, 1)?;
             passes.items.push(prepared);

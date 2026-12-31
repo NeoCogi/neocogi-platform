@@ -1296,7 +1296,9 @@ fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
         let images = [Some(image.clone()), None, None, None];
         d.resources
             .images
-            .contents_mut(&storage).unwrap().write([Some(plane), None, None, None])
+            .contents_mut(&storage)
+            .unwrap()
+            .write([Some(plane), None, None, None])
             .unwrap()
             .accept(&images, [GpuStore::Store; 4]);
         Rc::downgrade(&image)

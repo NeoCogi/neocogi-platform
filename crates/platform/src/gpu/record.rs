@@ -727,12 +727,7 @@ impl<B: NativeResources> ViewData<B> {
 impl<B: NativeResources> Recorder<'_, B> {
     /// Recheck the weak view binding at draw time. A surviving geometry
     /// reference cannot substitute for the public instance registration.
-    fn instance(
-        &self,
-        layout: &GpuVertexBufferLayout,
-        needed: u32,
-        empty: bool,
-    ) -> Result<Option<VertexBinding<B>>, NcStatus> {
+    fn instance(&self, layout: &GpuVertexBufferLayout, needed: u32, empty: bool) -> Result<Option<VertexBinding<B>>, NcStatus> {
         let bound = self.scratch.instances[layout.slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
         let object = bound.object.upgrade().ok_or(NC_E_DROPPED)?;
         if bound.stream.stride != layout.stride {

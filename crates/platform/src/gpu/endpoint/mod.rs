@@ -608,7 +608,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     }
     fn completed_image(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
         let result = self
-            .resources.get(surface)
+            .resources
+            .get(surface)
             .and_then(|record| record.read().completed.clone().ok_or(NC_E_NOT_FOUND));
         self.finish_local(result).into()
     }

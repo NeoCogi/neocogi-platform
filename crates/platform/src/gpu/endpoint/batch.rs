@@ -295,10 +295,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
     /// Consume a registered builder, including on preflight rejection.
     pub(super) fn submit_batch(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let entries = match self
-            .resources.get(batch.as_com_ref())
-            .and_then(|b| b.edit().list.take().ok_or(RENDER_E_STATE))
-        {
+        let entries = match self.resources.get(batch.as_com_ref()).and_then(|b| b.edit().list.take().ok_or(RENDER_E_STATE)) {
             Ok(entries) => entries,
             Err(e) => return completion::rejected(e.into()),
         };
