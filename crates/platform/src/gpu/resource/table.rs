@@ -65,7 +65,7 @@ pub(crate) struct Handle<I> {
     /// Late destruction cannot keep the queue or the device alive.
     sender: Weak<Releases>,
     /// Separate families even when their payloads have identical types.
-    interface: PhantomData<fn() -> I>,
+    interface: PhantomData<I>,
 }
 
 impl<I> Drop for Handle<I> {

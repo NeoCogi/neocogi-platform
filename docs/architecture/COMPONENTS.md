@@ -137,11 +137,11 @@ checks it before registering input, acquiring a drawable or creating a
 context. Private presentation and color blits use a separate bounded account.
 Application handles cannot select that account.
 
-Typed tables use device-local stable slots. A queued release unlinks the
-original registration before dropping its payload. Only one publication
-may reserve a table at a time. A binding keeps a weak generation and must
-resolve it again after a callback. Each upload version owns its writable
-prefix and moves it into immutable storage on first use.
+Typed tables use device-local stable slots. A binding keeps a weak reference
+to one generation and must resolve it again after a callback. See
+[table handle release](#table-handle-release) for publication and cleanup.
+Each upload version owns its writable prefix and moves it into immutable
+storage on first use.
 
 An [exclusive geometry handle](../contracts/GPU_RENDERING.md#geometry-ranges-and-instances)
 owns its streams and private indices. The device keeps a weak address
@@ -174,8 +174,9 @@ current context and use a final completion marker.
 
 Four lifetimes matter when changing the renderer.
 
-1. A public handle keeps a device registration live. Dropping the handle
+1. A public table handle keeps a device registration live. Final release
    allows the device to reclaim the registration on its next sweep.
+   Geometry releases its own metadata immediately.
 2. A sealed block owns immutable revisions and compact draw ranges. Those
    ranges address arrays in that same block. Device scratch is empty between
    recordings and cannot keep a handle or a revision live.
@@ -207,6 +208,68 @@ Isolate less trusted drawing code in application-owned interfaces.
 defines the exact rules for explicit clears, reuse, ownership and failure.
 Local tests and writes require matching attachments. A sampled depth image
 is a separate input and works on a color-only output.
+
+#### Table handle release
+
+In [`Table<I, T>`](../../crates/platform/src/gpu/resource/table.rs), `I`
+identifies the resource family and `T` is the device-owned payload.
+The zero-sized marker in `Handle<I>` keeps keys distinct even when the
+payloads match. For example, both the frame and view tables store `()`,
+but Rust rejects a [`FrameKey`](../../crates/platform/src/gpu/record.rs)
+passed to `views.resolve`. Within one family, the receiving table still
+checks that the slot belongs to the exact generation named by the key.
+Two devices can both have a live view in slot zero.
+
+`PhantomData<I>` is sufficient here. The handle already contains a
+single-threaded `std::rc::Weak`, so inheriting the interface's `Send` and
+`Sync` constraints leaves its threading guarantees unchanged.
+
+**Publication.** The table reserves capacity for one candidate at a time.
+It can create the public object before a fallible read or provider call.
+That call can release another owner, and collection can change which slot
+is free. On success, `commit` chooses the current free slot or appends a
+row, installs the registration and sets `slot: OnceCell<u32>` once.
+Dropping an unpublished candidate leaves the cell empty and sends nothing.
+Using a plain `u32` at construction would require assigning a slot early
+and returning it on every failure, or deferring construction until commit.
+
+**Final release.** A callback can drop the last owner while the device is
+already borrowed. The destructor only needs to append the slot number to
+the table's `RefCell<VecDeque<u32>>`. Each occupied row can send once and
+stays occupied until the device consumes that message. Reserving room for
+every slot when the table grows therefore covers even a burst that releases
+all remaining owners. Reservation failure can return `NC_E_OUT_OF_MEMORY`
+during creation. Destruction never needs to grow the queue or wait for
+the same thread to drain it.
+
+**Collection.** The device pops a slot and ends the queue borrow before
+running cleanup. It returns the slot to the free list and removes the
+address mapping only if it still points to that slot. A newer object may
+already use the address. Dropping the detached payload can enqueue more
+releases. Collection runs during device operations and maintenance, so
+an idle device has no fixed frame deadline for reclamation. Submitted
+work keeps its own references until [GPU completion](../contracts/GPU_RENDERING.md#one-device-owns-execution-and-resources).
+
+**Shutdown.** `SingleWindow` drops the app before the window. A host can
+still keep an owned texture returned from a tick through
+`Update::Continue(texture)` and `Step::Running(texture)`. The window loan
+ends when the update returns. The texture can outlive the runner and still
+report its size. During [device teardown](../../crates/platform/src/gpu/endpoint/mod.rs)
+each table drops its queue before its rows. The handle's `Weak<Releases>`
+keeps neither the queue buffer nor the device alive. A late destructor
+finds the queue gone and has nothing left to reclaim.
+
+**Why a local queue?** A standard `mpsc::Sender<u32>` would also handle
+shutdown correctly. Once the receiver is gone, the sender can discard the
+disconnection error. The choice concerns delivery while the table is live.
+`mpsc::channel` can allocate during `send` and has no capacity reservation
+API. A `sync_channel` has fixed capacity. A full channel could block its
+own consumer, and ignoring `try_send`'s `Full` error would strand a live
+table's slot. A bounded channel would need a proven capacity up front.
+The local queue grows with the table and needs no cross-thread coordination.
+The [release tests](../contracts/RENDERER_QUALIFICATION.md#gpu-handle-release)
+cover reentrant cleanup and check for zero allocator requests during
+sampler release and collection.
 
 ### SDL input ownership
 
