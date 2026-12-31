@@ -1773,17 +1773,22 @@ never changes. The device rejects a foreign or rejected handle with
 The backend records the first actual native fence attempt. A failure
 before it returns an unaccepted receipt without a report or fallback
 marker. The error code alone cannot identify this boundary. A pixel
-read that may have issued retains its source and staging allowance
+read that may have issued retains its source and staging storage
 until completion or terminal teardown. A fallback fence only proves
 retirement. It cannot turn a failed read into usable pixels. Private
 import reads and export strips reserve their owners independently
 before issue and never create a public completion report. A different
 source version or rectangle cancels eligibility for the previous read
-even while its fence is pending. Maintenance can then release its
-allowance without requiring the client to drop the old source.
-Dropping a receipt makes its result inaccessible. The device retains its
-native proof while work is outstanding. Maintenance and further submissions
-poll this table, and shutdown retires or safely abandons native work.
+even while its fence is pending. Maintenance can release that staging
+as soon as the read completes.
+
+The device retains pending proofs, mappings and unresolved query readers
+even if the application drops its receipt. Once all results resolve, the
+receipt owns the CPU bytes and query answers. Its final release frees them
+immediately, except for data independently retained by a later transfer.
+Maintenance and further submissions poll only outstanding work. A failed
+wait preserves its first diagnostic while the device continues to seek
+proof of retirement. Shutdown retires or safely abandons native work.
 
 The native wgpu implementation observes loss delivered by the device-lost
 callback. wgpu 30 can itself terminate execution on a fatal HAL error inside

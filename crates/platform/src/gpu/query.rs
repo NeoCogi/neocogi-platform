@@ -233,8 +233,8 @@ pub(crate) struct Binding<Q> {
     pub(crate) slots: Slots,
 }
 
-/// Results stay on the exclusive device. No command block retains the
-/// submission, a native query or a promise of future execution.
+/// The device owns unresolved readers until every pass is ready. The receipt
+/// then takes the detached CPU values. Command blocks own neither.
 #[derive(Default)]
 pub(crate) struct Results {
     /// One pool per subsequent pass. Blits retain an empty position.

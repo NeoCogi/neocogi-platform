@@ -12,30 +12,88 @@ pub(super) enum Window<'a> {
     Blit(ComRef<'a, IRenderSurfaceAbi>, GpuBlit),
 }
 
-#[com_object(persist = false, interfaces(IGpuSubmission), ownership = exclusive)]
-/// The unique lifetime token prevents object address reuse from authenticating old work.
+use neocogi_com_sdk::{ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner};
+use std::{cell::OnceCell, ffi::c_void, ptr::NonNull};
+
+/// A rejected receipt has no issuing queue. A live receipt owns its final
+/// CPU data and diagnostic independently of the lifetime of the device.
 struct Receipt {
-    /// Immutable even if a device is lost after issue.
+    /// Default acceptance or rejection report.
     immediate: ComArc<IRenderOutcomeAbi>,
-    /// Sole strong reference to this registration.
-    _lifetime: Rc<Report>,
-    /// Registration is independent of the immediate status code.
-    accepted: bool,
+    /// Unique issuing queue for accepted work.
+    issuer: Option<Rc<()>>,
+    /// Single owner once the reservation has returned.
+    report: Rc<Report>,
 }
-/// A preallocated receipt cannot know about late issue failures until
-/// native issue returns. The queue sets this once before returning it.
-type Report = std::cell::OnceCell<ComArc<IRenderOutcomeAbi>>;
+
+/// Reserved before issue. Neither cell can be overwritten during retirement.
+#[derive(Default)]
+struct Report {
+    /// Failure between the first native call and returning the receipt.
+    immediate: OnceCell<ComArc<IRenderOutcomeAbi>>,
+    /// Only successful resolution can transfer query and capture data here.
+    terminal: OnceCell<Result<Completed, ComArc<IRenderOutcomeAbi>>>,
+}
+
+/// No native reader survives query resolution. The last receipt frees these bytes.
+struct Completed {
+    /// Optional resolved bytes.
+    result: Option<transfer::Readback>,
+    /// Fully resolved native-independent pass values.
+    queries: query::Results,
+}
+
+impl Report {
+    /// Access is repeatable and never polls the driver.
+    fn completed(&self) -> Result<&Completed, NcStatus> {
+        self.terminal.get().ok_or(RENDER_E_BUSY)?.as_ref().map_err(|_| RENDER_E_BACKEND)
+    }
+}
+
+/// A named, address-distinct table authenticates the concrete allocation.
+/// As for resource handles, only its address is taken, with no writes.
+static mut RECEIPT: <IGpuSubmissionAbi as ComInterface>::VTable = IGpuSubmissionVtblFor::<Receipt>::VTABLE;
+
+// SAFETY: All projections borrow the same boxed Receipt. The private root
+// table appears in the class catalog so interface round trips preserve it.
+unsafe impl ComObject for Receipt {
+    const UNKNOWN_VTABLE: &'static NcObjectUnknownVTable = &NcObjectUnknownVTable::ordinary("neocogi.renderer.Receipt");
+    const VTABLES: &'static [*const IUnknownVTable] = &[
+        Self::UNKNOWN_VTABLE.as_unknown_ptr(),
+        (&raw const RECEIPT).cast(),
+        &IRenderOutcomeVtblFor::<Self>::VTABLE as *const _ as *const IUnknownVTable,
+    ];
+    unsafe fn borrow_abi_ref<'a>(object: NonNull<c_void>) -> Result<&'a Self, NcStatus> {
+        // SAFETY: the caller supplies a shared borrow of this exact boxed class.
+        Ok(unsafe { __ComBoxedInner::<Self>::borrow_ref(object) })
+    }
+}
+// SAFETY: the SDK boxed owner grants exclusive borrows of the same class.
+unsafe impl neocogi_com_sdk::ComExclusiveObject for Receipt {
+    unsafe fn borrow_abi_mut<'a>(object: NonNull<c_void>) -> Result<&'a mut Self, NcStatus> {
+        // SAFETY: the caller has exclusive access to this live SDK box.
+        Ok(unsafe { __ComBoxedInner::<Self>::borrow_mut(object) })
+    }
+}
+impl Receipt {
+    /// Select the private projection before issuing work.
+    fn boxed(self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        // SAFETY: the catalog contains the boxed class's IUnknown projection.
+        let owner = unsafe { __ComBoxedInner::try_into_exclusive::<neocogi_com_sdk::IUnknown>(self) }?;
+        owner.query().map_err(|(error, _)| error)
+    }
+}
 impl IRenderOutcome for Receipt {
     fn status(&self) -> ComResult<i32, NcStatus> {
-        self._lifetime.get().unwrap_or(&self.immediate).status()
+        self.report.immediate.get().unwrap_or(&self.immediate).status()
     }
     fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
-        self._lifetime.get().unwrap_or(&self.immediate).message()
+        self.report.immediate.get().unwrap_or(&self.immediate).message()
     }
 }
 impl IGpuSubmission for Receipt {
     fn accepted(&self) -> ComResult<bool, NcStatus> {
-        ComResult::Ok(self.accepted)
+        ComResult::Ok(self.issuer.is_some())
     }
 }
 
@@ -116,24 +174,40 @@ impl<F: Fence> State<F> {
     }
 }
 
-/// The device authenticates a live receipt by address and lifetime together.
+/// Only unproven work lives in the queue. It survives early receipt release.
 struct Work<F> {
-    /// Canonical COM identity, never dereferenced.
-    address: usize,
-    /// Expires on the last public release even if the address gets recycled.
+    /// The public owner may already have abandoned its results.
     lifetime: Weak<Report>,
     /// Reserved before any native operation for asynchronous fault reporting.
     fallback: ComArc<IRenderOutcomeAbi>,
-    /// Device-owned driver proof and terminal result.
+    /// Pending proof or unresolved retirement after a failure.
     state: State<F>,
-    /// An immutable result remains available until the caller drops its receipt.
+    /// Staging moves to the receipt on successful completion.
     result: Option<transfer::Readback>,
     /// Independent of the optional capture on the same submission.
     queries: query::Results,
 }
 
-/// A reserved slot and unique public lifetime. While this is outstanding
-/// the exclusive device may retire work but must not start another issue.
+impl<F> Work<F> {
+    /// Publish exactly once. A failure may still need a later proof of retirement.
+    fn publish(&mut self) {
+        let Some(report) = self.lifetime.upgrade() else { return };
+        if report.terminal.get().is_some() {
+            return;
+        }
+        let outcome = match &self.state {
+            State::Pending(_) => return,
+            State::Failed(error, _) => Err(error.clone()),
+            State::Complete => Ok(Completed {
+                result: self.result.take(),
+                queries: std::mem::take(&mut self.queries),
+            }),
+        };
+        let _ = report.terminal.set(outcome);
+    }
+}
+
+/// Reserve the public owner and its result space before native issue.
 pub(super) struct Reservation {
     /// Prepared success object, still invisible to application code.
     receipt: ComBox<IGpuSubmissionAbi>,
@@ -144,22 +218,23 @@ pub(super) struct Reservation {
 }
 /// Failed immediate outcomes never enter the completion table.
 pub(super) fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-    ComBox::try_new(Receipt {
+    Receipt {
         immediate: operation_result(Err(error)),
-        _lifetime: Rc::new(Report::new()),
-        accepted: false,
-    })
+        report: Rc::default(),
+        issuer: None,
+    }
+    .boxed()
 }
 
 /// The receipt and its private result share a completion boundary.
 pub(super) type Payload<F> = (F, Option<transfer::Readback>);
 
-/// Small bounded table. Entries remain here after early release until retirement.
-pub(super) struct Queue<F>(Vec<Work<F>>, Option<ComArc<IRenderOutcomeAbi>>);
+/// Pending proofs, a fallback diagnostic and the unique issuer token.
+pub(super) struct Queue<F>(Vec<Work<F>>, Option<ComArc<IRenderOutcomeAbi>>, Rc<()>);
 impl<F: Fence> Queue<F> {
-    /// A device with no submissions needs no allocation.
+    /// All receipts from this queue share one issuing identity.
     pub(super) fn new() -> Self {
-        Self(Vec::new(), None)
+        Self(Vec::new(), None, Rc::new(()))
     }
 
     /// Allocate the return object and table space before issuing any work.
@@ -202,13 +277,14 @@ impl<F: Fence> Queue<F> {
         #[cfg(test)]
         crate::gpu::testing::reservation()?;
         self.0.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        let lifetime = Rc::new(Report::new());
-        let marker = Rc::downgrade(&lifetime);
-        let receipt = ComBox::try_new(Receipt {
+        let report = Rc::new(Report::default());
+        let marker = Rc::downgrade(&report);
+        let receipt = Receipt {
             immediate: success.clone(),
-            _lifetime: lifetime,
-            accepted: true,
-        })?;
+            report,
+            issuer: Some(self.2.clone()),
+        }
+        .boxed()?;
         Ok(Reservation {
             receipt,
             marker,
@@ -225,7 +301,6 @@ impl<F: Fence> Queue<F> {
         match result {
             Ok((fence, result)) => {
                 self.0.push(Work {
-                    address: receipt.as_raw().object as usize,
                     lifetime: marker,
                     state: State::Pending(fence),
                     fallback: self.1.as_ref().unwrap().clone(),
@@ -245,9 +320,10 @@ impl<F: Fence> Queue<F> {
         }
         let Reservation { receipt, marker, queries } = reservation;
         let report = try_operation_error(error).unwrap_or_else(|_| self.1.as_ref().unwrap().clone());
-        let _ = marker.upgrade().expect("unreleased receipt").set(report.clone());
+        let target = marker.upgrade().expect("unreleased receipt");
+        let _ = target.immediate.set(report.clone());
+        let _ = target.terminal.set(Err(report.clone()));
         self.0.push(Work {
-            address: receipt.as_raw().object as usize,
             lifetime: marker,
             state: State::Failed(report, Some(fence)),
             fallback: self.1.as_ref().unwrap().clone(),
@@ -256,81 +332,88 @@ impl<F: Fence> Queue<F> {
         });
         receipt
     }
-    /// A foreign implementation cannot authorize itself via callback data.
-    fn lookup(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<&mut Work<F>, NcStatus> {
-        let address = work.as_raw().object as usize;
+    /// Authenticate the borrowed object locally. Never call a foreign getter
+    /// or trust an address that could have been recycled after release.
+    fn report<'a>(&self, work: ComRef<'a, IGpuSubmissionAbi>) -> Result<&'a Rc<Report>, NcStatus> {
+        let raw = work.as_raw();
+        if raw.vtable != &raw const RECEIPT {
+            return Err(RENDER_E_OWNER);
+        }
+        // SAFETY: the original live object/table pair is required by the trusted
+        // ABI. Only a boxed Receipt has this exact private dispatch table.
+        let receipt: &'a Receipt = unsafe { Receipt::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)? };
+        if !receipt.issuer.as_ref().is_some_and(|id| Rc::ptr_eq(id, &self.2)) {
+            return Err(RENDER_E_OWNER);
+        }
+        Ok(&receipt.report)
+    }
+    /// Completed receipts never require a search.
+    fn pending(&self, report: &Rc<Report>) -> Result<usize, NcStatus> {
         self.0
-            .iter_mut()
-            .find(|entry| entry.address == address && entry.lifetime.strong_count() != 0)
+            .iter()
+            .position(|entry| entry.lifetime.as_ptr() == Rc::as_ptr(report))
             .ok_or(RENDER_E_OWNER)
     }
-    /// A zero timeout is valid on all targets, including a browser's main thread.
+    /// Poll once, detaching terminal data before removing the proven work.
     pub(super) fn wait(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, timeout_ns: u64) -> Result<GpuCompletion, NcStatus> {
-        let entry = self.lookup(work)?;
+        let report = self.report(work)?;
         #[cfg(target_arch = "wasm32")]
         if timeout_ns != 0 {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        Ok(entry.state.advance(timeout_ns, entry.result.as_mut(), &mut entry.queries, &entry.fallback))
+        if let Some(outcome) = report.terminal.get() {
+            return Ok(if outcome.is_ok() { GpuCompletion::Complete } else { GpuCompletion::Failed });
+        }
+        let index = self.pending(report)?;
+        let entry = &mut self.0[index];
+        let status = entry.state.advance(timeout_ns, entry.result.as_mut(), &mut entry.queries, &entry.fallback);
+        entry.publish();
+        if matches!(entry.state, State::Complete | State::Failed(_, None)) {
+            self.0.swap_remove(index);
+        }
+        Ok(status)
     }
     /// Enqueue a dependency without a CPU wait or a change in observed status.
     pub(super) fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> Result<(), NcStatus> {
-        match &self.lookup(work)?.state {
-            State::Pending(fence) => fence.wait_gpu().map_err(|_| RENDER_E_BACKEND),
-            State::Complete => Ok(()),
-            State::Failed(..) => Err(RENDER_E_BACKEND),
+        let report = self.report(work)?;
+        if let Some(outcome) = report.terminal.get() {
+            return outcome.as_ref().map(|_| ()).map_err(|_| RENDER_E_BACKEND);
         }
+        let State::Pending(fence) = &self.0[self.pending(report)?].state else {
+            return Err(RENDER_E_BACKEND);
+        };
+        fence.wait_gpu().map_err(|_| RENDER_E_BACKEND)
     }
-    /// Read a previously observed result without polling the driver.
+    /// Retrieve the first terminal diagnostic, even during uncertain retirement.
     pub(super) fn outcome(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, success: &ComArc<IRenderOutcomeAbi>) -> Result<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        match &self.lookup(work)?.state {
-            State::Pending(_) => Err(RENDER_E_BUSY),
-            State::Complete => Ok(success.clone()),
-            State::Failed(result, _) => Ok(result.clone()),
-        }
+        Ok(match self.report(work)?.terminal.get().ok_or(RENDER_E_BUSY)? {
+            Ok(_) => success.clone(),
+            Err(error) => error.clone(),
+        })
     }
     /// Only a successful terminal proof makes individual results observable.
     pub(super) fn query_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex) -> Result<u64, NcStatus> {
-        let entry = self.lookup(work)?;
-        match &entry.state {
-            State::Pending(_) => Err(RENDER_E_BUSY),
-            State::Failed(..) => Err(RENDER_E_BACKEND),
-            State::Complete => entry.queries.at(index)?.get(index),
-        }
+        self.report(work)?.completed()?.queries.at(index)?.get(index)
     }
     /// Only completed occurrences may lend their immutable output storage.
-    pub(super) fn feedback(
-        &mut self,
-        work: ComRef<'_, IGpuSubmissionAbi>,
+    pub(super) fn feedback<'a>(
+        &self,
+        work: ComRef<'a, IGpuSubmissionAbi>,
         index: GpuResultIndex,
         slot: u32,
-    ) -> Result<&crate::gpu::feedback::Output, NcStatus> {
-        let entry = self.lookup(work)?;
-        match &entry.state {
-            State::Pending(_) => Err(RENDER_E_BUSY),
-            State::Failed(..) => Err(RENDER_E_BACKEND),
-            State::Complete => entry.queries.at(index)?.output(index, slot),
-        }
+    ) -> Result<&'a crate::gpu::feedback::Output, NcStatus> {
+        self.report(work)?.completed()?.queries.at(index)?.output(index, slot)
     }
     /// Inspect a completed result without driving the native queue or revisiting the source.
     pub(super) fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        let entry = self.lookup(work)?;
-        match &entry.state {
-            State::Pending(_) => Err(RENDER_E_BUSY),
-            State::Failed(..) => Err(RENDER_E_BACKEND),
-            State::Complete => entry.result.as_ref().ok_or(RENDER_E_STATE)?.read(output),
-        }
+        self.report(work)?.completed()?.result.as_ref().ok_or(RENDER_E_STATE)?.read(output)
     }
-    /// A live handle pins its outcome. An unfinished operation pins its proof.
+    /// Keep unresolved proofs even if the public receipt has gone away.
     pub(super) fn maintain(&mut self) {
         self.0.retain_mut(|entry| {
             let retired = entry.state.retired(entry.result.as_mut(), &mut entry.queries, &entry.fallback);
-            if retired && matches!(entry.state, State::Failed(..)) {
-                // Unreadable staging still counts toward the shared byte
-                // ceiling until the private proof actually retires.
-                entry.result = None;
-            }
-            !retired || entry.lifetime.strong_count() != 0
+            entry.publish();
+            !retired
         });
     }
 }
@@ -477,6 +560,45 @@ mod tests {
         assert!(queue.0.is_empty());
     }
 
+    /// Live completed receipts cost no reservation scans. Their private
+    /// readback belongs to the receipt until its last release, with no maintenance.
+    #[test]
+    fn completed_bytes_are_owned_only_by_the_receipt() {
+        struct Ready;
+        impl Fence for Ready {
+            fn wait(&mut self, _: u64) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn wait_gpu(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut queue = Queue::new();
+        let success = operation_result(Ok(()));
+        let mut held = Vec::new();
+        for byte in 0..64u8 {
+            let receipt = queue
+                .issue_result(&success, |_| Ok((Ready, Some(transfer::Readback::Ready(vec![byte; 17])))))
+                .unwrap();
+            if byte % 2 == 0 {
+                queue.maintain();
+            }
+            assert_eq!(queue.wait(receipt.as_com_ref(), 0), Ok(GpuCompletion::Complete));
+            assert!(queue.0.is_empty());
+            held.push(receipt);
+        }
+        for (byte, receipt) in held.into_iter().enumerate() {
+            let report = queue.report(receipt.as_com_ref()).unwrap();
+            let witness = Rc::downgrade(report);
+            let Some(transfer::Readback::Ready(bytes)) = &report.completed().unwrap().result else {
+                panic!()
+            };
+            assert_eq!(bytes, &[byte as u8; 17]);
+            drop(receipt);
+            assert!(witness.upgrade().is_none());
+        }
+    }
+
     /// An abandoned receipt must keep its pending proof alive alongside newer submissions.
     #[test]
     fn abandoned_fences_survive_until_retirement() {
@@ -505,7 +627,7 @@ mod tests {
         assert_eq!(Rc::strong_count(&held), 2);
         drop(held);
         queue.maintain();
-        assert!(queue.0[0].result.is_none());
+        assert!(queue.0.is_empty());
         assert_eq!(queue.wait(failed.as_com_ref(), 0), Ok(GpuCompletion::Failed));
         drop(failed);
         let blockers: Vec<_> = (0..129).map(|_| Rc::new(())).collect();
@@ -514,8 +636,7 @@ mod tests {
         }
         assert_eq!(queue.0.len(), blockers.len());
         let denied = rejected(RENDER_E_OWNER.into()).unwrap();
-        // Model a stale address collision. No provider callbacks or stale authorization.
-        queue.0[0].address = denied.as_raw().object as usize;
+        // None of the abandoned proofs can authenticate a new, rejected receipt.
         assert_eq!(queue.wait(denied.as_com_ref(), 0), Err(RENDER_E_OWNER));
         drop(blockers);
         queue.maintain();
