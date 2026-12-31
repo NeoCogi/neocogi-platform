@@ -2,19 +2,22 @@
 
 **Target architecture.** At `dc654a9`, geometry already owns its mesh
 directly. Other objects still use the [current registration tables](COMPONENTS.md#table-handle-release).
-This document defines the contract for removing those tables.
+This document defines the contract for removing those tables. The
+[backend study](RENDERER_RESOURCE_LIFETIME_STUDY.md) traces an indexed draw
+and measures which owners prevent reuse.
 
 ## What disappears
 
 Each public resource owns its typed state. Its final release invalidates
-weak bindings immediately. Each backend tracks the native allocations its
-work still needs. The common renderer can then remove the registration
+weak bindings immediately. Each operation retains the native allocations
+it uses. The common renderer can then remove the registration
 slots, free lists, release channels and per-draw polling in
 [`ResourceManager`](../../crates/platform/src/gpu/resource.rs).
-There is no requirement to replace them with a unified arena or to send a
-COM object to a queue for destruction.
+Do not move these tables into the backends, combine them into an arena
+or queue public COM objects for destruction.
 
-For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs#L217).
+For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs#L488)
+by cloning its version's `Rc` locally. It sends no message to the backend.
 Dropping the geometry [seals its private index page](../../crates/platform/src/gpu/resource/geometry.rs#L418)
 and releases the mesh. An existing block can still replay that exact
 page. If the application drops the block after submission, the backend
@@ -42,10 +45,22 @@ owner or outstanding work, destruction can happen immediately.
 
 ## Contract for every backend
 
-The [driver](../../crates/platform/src/gpu/endpoint/mod.rs) and its
-[native resource types](../../crates/platform/src/gpu/native.rs) must meet
-the following guarantees. Each backend chooses how it tracks outstanding
-uses and proves completion.
+**No backend resource table.** Keep typed references in the existing
+prepared work, submission or transfer that uses them. The submission
+records in [Glow](../../crates/platform/src/gpu/backends/glow/generic.rs#L515),
+[Vulkan](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1375) and
+[wgpu](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L627)
+already retain those dependencies alongside completion evidence.
+
+If two submissions use the same buffer, each retains it directly or through
+shared prepared work. Retiring one releases only its ownership. The last
+owner's drop runs the destructor. This requires no resource ID lookup,
+per-resource list of submissions or separate deletion queue.
+
+Check exclusivity when overwriting reusable storage. Both the logical version
+and its native backing must be available. Completion evidence tells the
+backend when it can drop its references. A strong count alone cannot tell
+the backend when the GPU has finished.
 
 | Boundary | Required behavior |
 | --- | --- |
@@ -70,9 +85,10 @@ deletion on a replacement context or converts a failed operation into success.
    the original bytes even after address reuse. In the second, draw again
    with the expired binding. Both that draw and `take_block` must return
    `NC_E_DROPPED` because the error rejects the whole view.
-2. Delay completion and drop the block and receipt. Verify that storage stays
-   charged and unavailable for reuse until its last use completes. Exercise
-   cancellation before issue and failure after possible issue separately.
+2. Submit two uses of one buffer. Drop the public owners, blocks and receipts.
+   Complete only the first use and verify that storage stays charged and
+   unavailable for reuse. Retire the second and verify a single refund.
+   Exercise cancellation before issue and failure after possible issue separately.
 3. Destroy a device with live handles, recorded work and pending transfers.
    Verify revocation and exactly one release of each owned allocation.
    Drop surviving handles afterward without contacting the driver.
