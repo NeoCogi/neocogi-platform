@@ -122,7 +122,7 @@ pub(crate) struct Occlusion {
     /// The same solid surfaces occlude and receive light.
     geometry: Geometry,
     /// Sealed, immutable projection table shared across both stages.
-    sky: Page,
+    sky: Buffer,
     /// Camera, ball displacement, strength and inspection mode.
     frame: Uniform<8>,
     /// View-independent backdrop behind the model.
@@ -153,20 +153,20 @@ impl Occlusion {
         .into_iter()
         .all(|v| v != GpuSupport::Unsupported))
     }
-    /// Upload the model and light table once. Their registered pages
+    /// Upload the model and light table once. Their immutable handles
     /// outlive the temporary buffer owners.
     pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let atlas = Target::new(d, SIZE, &[(GpuAttachmentPoint::Depth, DEPTH)], 1)?;
-        let frame = Uniform::new(d, GpuShaderStage::Vertex)?;
+        let frame = Uniform::new(GpuShaderStage::Vertex);
         let (geometry, sky, compare) = {
             let mut enc = d.encoder().into_result()?;
             let data = Arcade::build().vertices;
             let count = data.len() as u32 / STRIDE;
-            let mesh = gpu::buffer(&mut enc, GpuBufferUsage::VERTEX, GpuMemory::Device, data.len(), Some(data))?;
+            let mesh = gpu::buffer(&mut enc, GpuBufferUsage::VERTEX, data)?;
             let geometry = gpu::geometry(&mut enc, &mesh, STRIDE, None, Default::default(), GpuDrawRange { first: 0, count })?;
             let bytes = gpu::floats(hemisphere().into_iter().flatten().flatten());
-            let table = gpu::buffer(&mut enc, GpuBufferUsage::UNIFORM, GpuMemory::Device, bytes.len(), Some(bytes))?;
-            let sky = enc.current_buffer_page(table.as_com_ref()).into_result()?;
+            let table = gpu::buffer(&mut enc, GpuBufferUsage::UNIFORM, bytes)?;
+            let sky = table;
             let compare = gpu::sampler(
                 &mut enc,
                 GpuSamplerDesc {
@@ -243,12 +243,12 @@ impl Occlusion {
 }
 
 /// The vertex and fragment bindings read exactly the same projection table.
-fn bind_sky(d: &mut Device, v: &mut View, sky: &Page, stage: GpuShaderStage) -> Result<()> {
+fn bind_sky(d: &mut Device, v: &mut View, sky: &Buffer, stage: GpuShaderStage) -> Result<()> {
     d.bind_uniform_buffer(
         v.as_com_mut(),
         stage,
         1,
-        sky.as_com_ref(),
+        sky.query_ref::<IGpuBufferAbi>()?,
         GpuBufferRange {
             offset: 0,
             byte_len: size_of::<Sky>() as u64,

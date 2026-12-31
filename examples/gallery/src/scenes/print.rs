@@ -116,12 +116,8 @@ impl Print {
         let data = artwork();
         let buffer = gpu::buffer(
             &mut d.encoder().into_result()?,
-            GpuBufferUsage::COPY_SRC,
-            GpuMemory::Device,
-            data.len(),
-            Some(data),
-        )?;
-        let buffer = d.encoder().into_result()?.current_buffer_page(buffer.as_com_ref()).into_result()?;
+            GpuBufferUsage::NONE,
+            data)?;
         let texture = GpuTextureDesc {
             mip_count: 5,
             usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
@@ -146,13 +142,13 @@ impl Print {
         // the next call, even if a later step fails to construct this scene.
         attempt.submit(Purpose::PosterUpload, || {
             Ok(transfer
-                .copy_buffer_to_texture_result(buffer.as_com_ref(), layout, ink.as_com_mut(), region)
+                .copy_buffer_to_texture_result(buffer.query_ref::<IGpuBufferAbi>()?, layout, ink.as_com_mut(), region)
                 .into_result()?)
         })?;
         attempt.submit(Purpose::PosterMips, || {
             Ok(transfer.generate_mipmaps_result(ink.as_com_mut(), 0, 4).into_result()?)
         })?;
-        let params = Params::new(d, GpuShaderStage::Vertex)?;
+        let params = Params::new(GpuShaderStage::Vertex);
         let sampler = GpuShaderBinding {
             stage: GpuShaderStage::Fragment,
             slot: 0,

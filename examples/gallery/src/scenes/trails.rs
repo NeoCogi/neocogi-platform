@@ -61,7 +61,7 @@ pub(crate) struct Trails {
 impl Trails {
     /// Declare the exact capture order consumed by the replay geometry.
     pub(super) fn new(d: &mut Window, surface: &Surface, feedback: bool) -> Result<Self> {
-        let params = Params::new(d, GpuShaderStage::Vertex)?;
+        let params = Params::new(GpuShaderStage::Vertex);
         let state = GpuPipelineInfo { blend: additive(), ..Default::default() };
         let mut desc = PipelineDesc {
             state,

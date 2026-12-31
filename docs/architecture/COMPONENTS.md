@@ -150,15 +150,14 @@ and compatible pipelines. They cannot submit each other's image blocks, even
 if they select exactly the same attachment. Views of one window framebuffer
 share its logical target.
 
-A linear buffer reserves its full capacity when created. `GpuMemory::Device`
-starts with initialized bytes, `Upload` has three append-only pages and
-`Readback` serves ordered copy destinations. A page retains one generation
-of a slot. Capturing a range does not prevent further appends. Explicit
-sealing or first preparation closes the generation. Only the last reference
-and native retirement together allow slot reuse. Keep the logical data
-limit separate from the cost of host bytes, native storage, alignment and
-any staging allocations. Geometry retains its vertex pages and owns its
-index sets. Validate changed streams and complete index sets before drawing.
+The encoder creates immutable buffers with exact source data and writable
+buffers with initialized zeroes. Both reserve native storage and support
+ordered host reads. Each append returns a transient owner of one logical
+slice in a shared stream. The first native use freezes the backing and a
+later append can start a fresh one. Each concrete owner exposes an
+`IGpuBuffer` borrow for binding and copying. Only writable buffers receive
+device writes. Geometry captures vertex versions and owns separate index
+sets. Recorded draws retain their inputs across later replacements.
 
 The device accepts an ordered batch of explicit passes and blits with at
 most one window pass, always last. Its private attachment versions let
@@ -342,7 +341,9 @@ and the viewer's camera fit checks still apply.
 
 `cargo xtask stage-platform --backend glow` builds the normal Platform library
 and installs the exact output reported by Cargo under the profile's `lib/`.
-Dynamic examples compile with only `dynamic`. The private loader checks both
+Dynamic examples select `dynamic` and optionally `shader-python`. The provider
+must support the client's shader language across backend switches.
+The private loader checks both
 files before assembly registers serialization. The same assembly binds its
 factory once and asks the loader to acquire Platform. The Platform descriptor
 identifies the backend. Optional `--backend` verifies it. Application Cargo backend features select

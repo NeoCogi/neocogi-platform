@@ -20,7 +20,7 @@ enum ReadMode {
     /// Drop an unrelated surface during a foreign read.
     Release(Cell<Option<ComArc<IRenderSurfaceAbi>>>),
     /// Destroy a resource owner while an update is copying outside its local gate.
-    DropBuffer(Rc<RefCell<Option<ComBox<IGpuBufferAbi>>>>),
+    DropBuffer(Rc<RefCell<Option<ComBox<IImmutableGpuBufferAbi>>>>),
     /// Release a resource or a surface while providing a header.
     DropOnHeader(Cell<Option<ComBox<neocogi_com_sdk::IUnknown>>>),
     ReleaseOnHeader(Cell<Option<ComArc<IRenderSurfaceAbi>>>),
@@ -130,17 +130,13 @@ fn image_import_shares_native_storage_without_public_com_cycles() {
 }
 
 /// Complete buffer descriptor for a supplied byte payload.
-fn buffer(device: &mut Fixture, bytes: &[u8]) -> ComBox<IGpuBufferAbi> {
+fn buffer(device: &mut Fixture, bytes: &[u8]) -> ComBox<IImmutableGpuBufferAbi> {
     let (source, _, _) = source(bytes.to_vec(), ReadMode::Exact);
     device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: bytes.len() as u64,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
+            }, source.as_com_ref())
         .into_result()
         .unwrap()
 }
@@ -155,14 +151,10 @@ fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
     let bytes: Vec<_> = (0..SOURCE_CHUNK * 2 + 20).map(|n| n as u8).collect();
     let (source, reads, largest) = source(bytes.clone(), ReadMode::Exact);
     let owner = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: bytes.len() as u64,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
+            }, source.as_com_ref())
         .into_result()
         .unwrap();
     assert_eq!(reads.get(), 3);
@@ -170,7 +162,7 @@ fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
     assert!(owner.query_ref::<IRenderDeviceAbi>().is_err());
     assert!(owner.query_ref::<IRenderSurfaceAbi>().is_err());
     assert!(surface.query::<IRenderHostAbi>().is_err());
-    assert_eq!(device.buffer_snapshot(owner.as_com_ref()).unwrap().bytes.as_slice(), bytes);
+    assert_eq!(device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().bytes.as_slice(), bytes);
 }
 
 /// No public owner promotion occurs; captured A/B versions determine actual byte retirement.
@@ -180,26 +172,14 @@ fn weak_expiry_does_not_invalidate_snapshots_of_retained_versions() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
-    let mut owner = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let first = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[1, 2, 3, 4]).unwrap();
-    let weak = device.resources().observe(owner.as_com_ref()).unwrap();
-    let before = device.page_snapshot(first.as_com_ref()).unwrap();
-    let second = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[9; 4]).unwrap();
-    let after = device.page_snapshot(second.as_com_ref()).unwrap();
+    let first = crate::gpu::testing::upload(&mut device, GpuBufferUsage::VERTEX, &[1, 2, 3, 4]).unwrap();
+    let weak = Rc::downgrade(device.resources().input(first.as_com_ref()).unwrap());
+    let before = device.input_snapshot(first.as_com_ref()).unwrap();
+    let second = crate::gpu::testing::upload(&mut device, GpuBufferUsage::VERTEX, &[9; 4]).unwrap();
+    let after = device.input_snapshot(second.as_com_ref()).unwrap();
     drop((first, second));
     assert!(!Rc::ptr_eq(&before, &after));
 
-    drop(owner);
     assert!(weak.strong_count() == 0);
     assert_eq!(before.bytes().as_slice(), &[1, 2, 3, 4]);
     assert_eq!(after.bytes().as_slice(), &[9; 4]);
@@ -207,35 +187,6 @@ fn weak_expiry_does_not_invalidate_snapshots_of_retained_versions() {
     drop(before);
 
     drop(after);
-}
-
-/// A public page owns a registration independently of its mutable allocation.
-#[test]
-fn page_registration_failure_does_not_consume_a_slot() {
-    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
-    let mut buffer = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 4,
-                memory: GpuMemory::Upload,
-                usage: GpuBufferUsage::VERTEX,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    device.resources().fail_next_reservation::<IGpuBufferPageAbi>();
-    assert_eq!(device.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
-    let mut pages = (0..3)
-        .map(|_| device.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap())
-        .collect::<Vec<_>>();
-    drop(buffer);
-    device
-        .append_buffer(pages[0].as_com_mut(), NcCopyFromBufferOffset::new(0, &[3]))
-        .into_result()
-        .unwrap();
-
-    drop(pages);
 }
 
 /// Exercise failures at both reservation boundaries.
@@ -248,21 +199,12 @@ fn failed_vertex_registration_leaves_neither_entry() {
 
     {
         device.fail_next_buffer_registration();
-        assert!(matches!(
-            device.create_buffer(
-                GpuBufferDesc {
-                    byte_len: 4,
-                    usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Upload
-                },
-                neocogi_com_sdk::ComOption::None
-            ),
-            ComResult::Err(NC_E_OUT_OF_MEMORY)
-        ));
+        let data = crate::render::source::Bytes::source(vec![1; 4]);
+        let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
+        assert!(matches!(device.create_immutable_buffer(desc, data.as_com_ref()), ComResult::Err(NC_E_OUT_OF_MEMORY)));
 
         let tables = device.resources();
-        assert_eq!(tables.occupied::<IGpuBufferAbi>(), 0);
-        assert_eq!(tables.occupied::<IGpuBufferPageAbi>(), 0);
+        assert_eq!(tables.occupied::<IImmutableGpuBufferAbi>(), 0);
     }
 }
 
@@ -274,23 +216,19 @@ fn failed_sources_preserve_current_buffer_and_discard_candidates() {
     ));
 
     let owner = buffer(&mut device, &[1, 2, 3, 4]);
-    let before = device.buffer_snapshot(owner.as_com_ref()).unwrap();
+    let before = device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
     for mode in [ReadMode::Short, ReadMode::Fail, ReadMode::Changing] {
         let (input, _, _) = source(vec![9; 4], mode);
         assert!(
             device
-                .create_buffer(
-                    GpuBufferDesc {
+                .create_immutable_buffer(GpuBufferDesc {
                         byte_len: 4,
                         usage: GpuBufferUsage::VERTEX,
-                        memory: GpuMemory::Device
-                    },
-                    neocogi_com_sdk::ComOption::Some(input.as_com_ref())
-                )
+                    }, input.as_com_ref())
                 .into_result()
                 .is_err()
         );
-        let after = device.buffer_snapshot(owner.as_com_ref()).unwrap();
+        let after = device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
         assert!(Rc::ptr_eq(&before, &after));
     }
 }
@@ -308,7 +246,9 @@ fn different_devices_and_forged_buffers_reject() {
             ComResult::Ok(self.identity.clone())
         }
     }
-    impl IGpuBuffer for Forged {}
+    impl IGpuBuffer for Forged {
+        fn desc(&self) -> ComResult<GpuBufferDesc, NcStatus> { panic!("foreign getters must not be called") }
+    }
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -320,10 +260,9 @@ fn different_devices_and_forged_buffers_reject() {
     let forged: ComBox<IGpuBufferAbi> = ComBox::new(Forged {
         identity: device.driver_identity().into_result().unwrap(),
     });
-    assert!(matches!(device.buffer_info(forged.as_com_ref()), ComResult::Err(RENDER_E_OWNER)));
-    assert!(matches!(other.buffer_snapshot(owner.as_com_ref()), Err(RENDER_E_OWNER)));
-    device.buffer_snapshot(owner.as_com_ref()).unwrap();
-    assert!(matches!(device.buffer_snapshot(forged.as_com_ref()), Err(RENDER_E_OWNER)));
+    assert!(matches!(other.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()), Err(RENDER_E_OWNER)));
+    device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
+    assert!(matches!(device.input_snapshot(forged.as_com_ref()), Err(RENDER_E_OWNER)));
 }
 
 /// A provider error bypasses final selection. It still has to release a
@@ -356,14 +295,10 @@ fn failed_static_read_discards_an_abandoned_frame() {
             );
         } else {
             assert!(matches!(
-                device.create_buffer(
-                    GpuBufferDesc {
+                device.create_immutable_buffer(GpuBufferDesc {
                         byte_len: 4,
                         usage: GpuBufferUsage::VERTEX,
-                        memory: GpuMemory::Device
-                    },
-                    neocogi_com_sdk::ComOption::Some(input.as_com_ref())
-                ),
+                    }, input.as_com_ref()),
                 ComResult::Err(NC_E_INVALID_ARG)
             ));
         }
@@ -380,18 +315,14 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
 
     let owner = buffer(&mut device, &[1; 4]);
     let weak = device.resources().observe(owner.as_com_ref()).unwrap();
-    let captured = device.buffer_snapshot(owner.as_com_ref()).unwrap();
+    let captured = device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
     let owner = Rc::new(RefCell::new(Some(owner)));
     let (input, _, _) = source(vec![2; 4], ReadMode::DropBuffer(owner.clone()));
     let created = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(input.as_com_ref()),
-        )
+            }, input.as_com_ref())
         .into_result()
         .unwrap();
     assert!(owner.borrow().is_none());
@@ -411,18 +342,14 @@ fn resources_cannot_expose_an_encoder_and_the_outer_copy_remains_valid() {
     let status = Rc::new(Cell::new(None));
     let (input, _, _) = source(vec![7; 4], ReadMode::Reenter(surface.clone(), status.clone()));
     let owner = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(input.as_com_ref()),
-        )
+            }, input.as_com_ref())
         .into_result()
         .unwrap();
     assert_eq!(status.get(), Some(neocogi_com_sdk::NC_E_NOINTERFACE));
-    assert_eq!(device.buffer_snapshot(owner.as_com_ref()).unwrap().bytes.as_slice(), [7; 4]);
+    assert_eq!(device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().bytes.as_slice(), [7; 4]);
 }
 
 /// Rectangle composition crosses pixel rows without changing other dynamic texels.
@@ -469,17 +396,15 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
         GpuBufferDesc {
             byte_len: 0,
             usage: GpuBufferUsage::VERTEX,
-            memory: GpuMemory::Device,
         },
         GpuBufferDesc {
             byte_len: u64::from(u32::MAX) * 4,
             usage: GpuBufferUsage::VERTEX,
-            memory: GpuMemory::Device,
         },
     ] {
         assert!(
             device
-                .create_buffer(desc, neocogi_com_sdk::ComOption::Some(input.as_com_ref()))
+                .create_immutable_buffer(desc, input.as_com_ref())
                 .into_result()
                 .is_err()
         );
@@ -501,28 +426,15 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
         );
     }
     assert_eq!(reads.get(), 0);
-    let mut owner = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let mut page = device.acquire_upload_page(owner.as_com_mut()).into_result().unwrap();
     for (offset, bytes) in [(1, &[1; 4][..]), (u64::MAX, &[2; 2][..]), (0, &[][..])] {
         assert_eq!(
             device
-                .append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(offset, bytes))
+                .append_buffer(GpuBufferUsage::VERTEX, NcCopyFromBufferOffset::new(offset, bytes))
                 .into_result()
                 .err(),
-            Some(NC_E_INVALID_ARG)
+            Some(if bytes.is_empty() { NC_E_OUT_OF_RANGE } else { NC_E_INVALID_ARG })
         );
     }
-    assert_eq!(device.page_info(page.as_com_ref()).into_result().unwrap().initialized, 0);
 }
 
 /// Captured native owners keep the physical core alive after the execution device drops.
@@ -538,7 +450,7 @@ fn native_backing_keeps_only_the_physical_core_alive() {
     let surface = device.framebuffer().unwrap();
 
     let owner = buffer(&mut device, &[1, 2, 3, 4]);
-    let captured = device.buffer_snapshot(owner.as_com_ref()).unwrap();
+    let captured = device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
     let native = captured.native(&mut crate::gpu::testing::Preparation::new(&core)).unwrap();
     drop((captured, owner, surface, device, core));
     assert!(weak_device.upgrade().is_none());
@@ -929,7 +841,7 @@ fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
     ));
 
     let owner = buffer(&mut device, &[1, 2, 3, 4]);
-    let source = device.buffer_snapshot(owner.as_com_ref()).unwrap();
+    let source = device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
     let core = device.core();
     core.fail_next();
     assert!(source.native(&mut crate::gpu::testing::Preparation::new(&core)).is_err());
@@ -952,21 +864,16 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
-    let (input, reads, _) = source(vec![1; 4], ReadMode::Exact);
     let desc = GpuBufferDesc {
         byte_len: 4,
         usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory(255),
     };
-    let result = device.create_buffer(desc, neocogi_com_sdk::ComOption::Some(input.as_com_ref())).into_result();
-    assert!(matches!(result, Err(neocogi_com_sdk::NC_E_INVALID_TAG)));
-    assert_eq!(reads.get(), 0);
     for len in [0, 3, 5] {
         let (input, reads, _) = source(vec![4; len], ReadMode::Exact);
         let source = neocogi_com_sdk::ComOption::Some(input.as_com_ref());
         let texture = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
         assert!(matches!(
-            device.create_buffer(GpuBufferDesc { memory: GpuMemory::Device, ..desc }, source),
+            device.create_immutable_buffer(desc, input.as_com_ref()),
             ComResult::Err(NC_E_INVALID_ARG)
         ));
         assert!(matches!(device.create_texture(texture, source), ComResult::Err(NC_E_INVALID_ARG)));
@@ -986,14 +893,10 @@ fn driver_identity_is_stable_without_owning_the_driver() {
     let second_id = second.driver_identity().into_result().unwrap();
     let surface = first.framebuffer().unwrap();
     let resource = first
-        .create_buffer(
-            GpuBufferDesc {
+        .create_writable_buffer(GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
+            })
         .into_result()
         .unwrap();
     assert_eq!(first_id.as_raw().object, surface.driver_identity().into_result().unwrap().as_raw().object);
@@ -1280,14 +1183,10 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
         let len = SOURCE_CHUNK * 2;
         let (data, reads, _) = source(vec![1; len], mode);
         let buffer = device
-            .create_buffer(
-                GpuBufferDesc {
+            .create_immutable_buffer(GpuBufferDesc {
                     byte_len: len as u64,
                     usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device,
-                },
-                neocogi_com_sdk::ComOption::Some(data.as_com_ref()),
-            )
+                }, data.as_com_ref())
             .into_result()
             .unwrap();
         device.maintain().unwrap();
@@ -1373,10 +1272,10 @@ fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
     let newest = buffer(&mut device, &[4; 4]);
     drop(oldest);
     let next = buffer(&mut device, &[5; 4]);
-    assert_eq!(device.buffer_snapshot(newest.as_com_ref()).unwrap().bytes().as_slice(), &[4; 4]);
+    assert_eq!(device.input_snapshot(newest.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().bytes().as_slice(), &[4; 4]);
     drop((middle, next));
 
-    assert_eq!(device.resources().occupied::<IGpuBufferAbi>(), 1);
+    assert_eq!(device.resources().occupied::<IImmutableGpuBufferAbi>(), 1);
     drop(newest);
 }
 
@@ -1393,12 +1292,11 @@ fn immutable_buffer_registration_can_retry_after_allocation_failure() {
     let desc = GpuBufferDesc {
         byte_len: 8,
         usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory::Device,
     };
     device.fail_next_buffer_registration();
     assert_eq!(
         device
-            .create_buffer(desc, neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()))
+            .create_immutable_buffer(desc, bytes.as_com_ref())
             .into_result()
             .err(),
         Some(NC_E_OUT_OF_MEMORY)
@@ -1406,7 +1304,7 @@ fn immutable_buffer_registration_can_retry_after_allocation_failure() {
     assert_eq!(reads.get(), 1);
 
     let owner = device
-        .create_buffer(desc, neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()))
+        .create_immutable_buffer(desc, bytes.as_com_ref())
         .into_result()
         .unwrap();
 

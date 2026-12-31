@@ -29,9 +29,9 @@ type Encoder<'a> = neocogi_com_sdk::ComMut<'a, IRenderEncoderAbi>;
 type Window = IPlatformWindowWrapper;
 type View = ComBox<IRenderViewAbi>;
 type Pipeline = ComBox<IGpuPipelineAbi>;
-type Buffer = ComBox<IGpuBufferAbi>;
+type Buffer = ComBox<IImmutableGpuBufferAbi>;
 /// A single initialized generation held through record time.
-type Page = ComBox<IGpuBufferPageAbi>;
+type Transient = ComBox<ITransientGpuBufferAbi>;
 type Texture = ComBox<IGpuTextureAbi>;
 type Sampler = ComBox<IGpuSamplerAbi>;
 type Geometry = ComBox<IGpuGeometryAbi>;

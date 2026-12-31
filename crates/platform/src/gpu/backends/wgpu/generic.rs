@@ -14,7 +14,7 @@ use std::{
 };
 use super::{
     Core, Image,
-    completion::{ReadPage, Staging},
+    completion::Staging,
 };
 mod rows;
 pub(crate) use rows::NativeRows;
@@ -354,14 +354,8 @@ impl NativeResources for Backend {
     fn image_size(image: &Image) -> Size {
         image.size
     }
-    fn buffer_needs_upload(native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> bool {
-        let stale = native.retry.get();
-        // A standalone remap after a rejected plan still owns the staging
-        // page. Let normal exclusive refresh reject without submitting.
-        if stale && (Rc::strong_count(native) != 1 || Rc::weak_count(native) != 0) {
-            preparation.executor.upload_status.get_or_insert(RENDER_E_BUSY);
-        }
-        stale
+    fn buffer_needs_upload(native: &Rc<Buffer>, _: &mut Preparation<'_>) -> bool {
+        native.retry.get()
     }
     fn image_needs_upload(native: &Image) -> bool {
         native.retry.get()
@@ -370,8 +364,7 @@ impl NativeResources for Backend {
         let core = preparation.executor.core.clone();
         core.scoped(|| preparation.executor.buffer(source))
     }
-    /// Fill an idle upload page once. Queue submission encodes the copy
-    /// before any consumer, then remaps staging independently of the primary.
+    /// Stage a single immutable upload before the first consumer.
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         let executor = &mut preparation.executor;
         let core = executor.core.clone();
@@ -422,12 +415,8 @@ impl NativeResources for Backend {
 pub struct Buffer {
     /// Native destination retained through the final GPU use.
     raw: wgpu::Buffer,
-    /// Writable upload mapping for reusable linear storage.
-    staging: Option<std::cell::Cell<Option<wgpu::Buffer>>>,
     /// A pre-issue abort must replay the whole current version on next use.
     retry: std::cell::Cell<bool>,
-    /// Read-only mapping for feedback.
-    readback: Option<Rc<ReadPage>>,
 
     /// Compatible device without execution or presentation authority.
     _core: Rc<Core>,
@@ -447,13 +436,6 @@ impl Buffer {
     /// Let native tests read the actual destination after its staging copy
     /// in the same queue submission, without granting mutable map access.
     pub(super) fn read_into(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) {
-        assert!(self.staging.is_some());
-        assert!(!self.raw.usage().contains(wgpu::BufferUsages::MAP_WRITE));
-        encoder.copy_buffer_to_buffer(&self.raw, 0, target, 0, self.raw.size());
-    }
-    /// One-shot staging never becomes a permanent mutable page.
-    pub(super) fn read_immutable_into(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) {
-        assert!(self.staging.is_none());
         assert!(self.raw.usage().contains(wgpu::BufferUsages::COPY_DST));
         assert!(!self.raw.usage().contains(wgpu::BufferUsages::MAP_WRITE));
         encoder.copy_buffer_to_buffer(&self.raw, 0, target, 0, self.raw.size());
@@ -598,8 +580,6 @@ struct PreparedDraw {
 }
 /// Native success permits signal-based collection; uncertain submission requires final idle/loss.
 enum Completion {
-    /// Only standalone remaps were scheduled. No queue command was submitted.
-    Cancelled,
     /// One queue signal. Every map also has an independent per-use flag.
     Pending(Arc<AtomicUsize>),
     /// A submit error leaves execution uncertain even after a callback.
@@ -676,7 +656,6 @@ impl Executor {
                         || entry._blocks.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
                         || entry._uploads.iter().any(Upload::pending)
                 }
-                Completion::Cancelled => entry._uploads.iter().any(Upload::pending),
                 Completion::Uncertain => true,
             }
         });
@@ -720,28 +699,22 @@ impl Executor {
         Ok(())
     }
 
-    /// A second read must wait for the previous mapping to be consumed and unmapped. The page snapshot
-    /// retains the primary buffer.
-    pub(super) fn read_linear_page(&mut self, source: &BufferVersion, offset: usize) -> Result<Option<super::CompletionFence>, String> {
+    /// Realize lazy uploads before the ordered copy to private staging.
+    pub(super) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<super::CompletionFence, String> {
         self.preflight(|executor| {
             let native = source.native(&mut Preparation { executor })?;
-            let staging = native.readback.as_ref().ok_or("missing dedicated readback storage")?;
             let core = executor.core.clone();
-            let Some(staging) = staging.acquire(&core, native.raw.size(), offset)? else {
-                return Ok(None);
-            };
-            let command = core.scoped(|| {
+            let (staging, command) = core.scoped(|| {
                 let mut encoder = core.device.create_command_encoder(&Default::default());
-                staging.record_linear(&mut encoder, &native.raw);
-                Ok(encoder.finish())
+                let staging = Staging::linear(&core, &mut encoder, &native.raw, offset, len)?;
+                Ok((staging, encoder.finish()))
             })?;
-            // Register a strong native owner even for a resident page. This
-            // retains its staging on an uncertain submit, before any receipt.
+            // Preserve both owners even on uncertain issue.
             executor.reserve_uploads(2)?;
             executor.hold_read(&staging)?;
             executor.uploads.push(Upload::Buffer { _resource: native });
             let index = executor.submit(Some(command), Vec::new(), Vec::new())?;
-            Ok(Some(staging.map(core, index)))
+            Ok(staging.map(core, index))
         })
     }
     /// Native slots resolve all constructor scopes before publishing Ready; no global rollback exists.
@@ -962,11 +935,8 @@ impl Executor {
     /// Reserve the same physical usage for both eager and internal allocations.
     fn allocate_buffer(&mut self, source: &BufferVersion, bytes: Option<&[u8]>) -> Result<Rc<Buffer>, String> {
         // Immutable buffers use the same first-use copy as internal inputs.
-        // Only reusable pages keep a mapped staging allocation between edits.
         let usage = match source.role() {
             LinearRole::Index => wgpu::BufferUsages::INDEX,
-            // Internal COPY_SRC only. Public readback never grants a copy capability.
-            LinearRole::Readback => wgpu::BufferUsages::COPY_SRC,
             LinearRole::Buffer(mask) => {
                 let mut flags = wgpu::BufferUsages::empty();
                 if mask.contains(GpuBufferUsage::VERTEX) {
@@ -975,46 +945,28 @@ impl Executor {
                 if mask.contains(GpuBufferUsage::UNIFORM) {
                     flags |= wgpu::BufferUsages::UNIFORM;
                 }
-                if mask.contains(GpuBufferUsage::COPY_SRC) {
-                    flags |= wgpu::BufferUsages::COPY_SRC;
-                }
-                if mask.contains(GpuBufferUsage::COPY_DST) {
-                    flags |= wgpu::BufferUsages::COPY_DST;
-                }
-                flags
+                flags | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
             }
         };
         let size = source.bytes().len().checked_next_multiple_of(4).ok_or("linear size overflow")? as u64;
-        let reusable = source.reusable();
         if size > self.core.device.limits().max_buffer_size {
             return Err("allocation exceeds the maximum buffer size".into());
         }
         // Resolve validation/OOM scopes before touching mapped memory.
         // A failed create_buffer may return a placeholder handle.
-        let (raw, staging, readback) = self.core.scoped(|| {
-            let readback = matches!(source.role(), LinearRole::Readback).then(|| ReadPage::new(&self.core, size));
-            let staging = reusable.then(|| {
-                self.core.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("neocogi.staging"),
-                    size,
-                    usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: true,
-                })
-            });
+        let raw = self.core.scoped(|| {
             let raw = self.core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("neocogi.storage"),
                 size,
                 usage: usage | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            Ok((raw, staging, readback))
+            Ok(raw)
         })?;
         let value = Rc::new(Buffer {
             _core: self.core.clone(),
             raw,
-            staging: reusable.then(|| std::cell::Cell::new(staging)),
             retry: std::cell::Cell::new(false),
-            readback,
         });
         if let Some(bytes) = bytes {
             self.fill_buffer(&value, bytes, 0..bytes.len())?;

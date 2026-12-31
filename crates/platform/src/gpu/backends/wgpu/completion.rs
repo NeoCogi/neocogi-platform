@@ -52,61 +52,24 @@ impl ReadMap {
     }
 }
 
-/// The owner is empty during a read. A failed map discards its buffer. Allocate a replacement on the next
-/// use.
-pub(super) struct ReadPage(Cell<Option<wgpu::Buffer>>);
-impl ReadPage {
-    /// Called under device validation and allocation scopes.
-    fn allocate(core: &Core, size: u64) -> wgpu::Buffer {
-        core.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("neocogi.readback.page"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        })
-    }
-
-    /// Reserve the dedicated readback at page creation.
-    pub(super) fn new(core: &Core, size: u64) -> Rc<Self> {
-        Rc::new(Self(Cell::new(Some(Self::allocate(core, size)))))
-    }
-
-    /// No overlapping use of any interval of one mapped buffer.
-    pub(super) fn acquire(self: &Rc<Self>, core: &Core, size: u64, offset: usize) -> Result<Option<Staging>, String> {
-        if Rc::strong_count(self) != 1 {
-            return Ok(None);
-        }
-        let buffer = match self.0.take() {
-            Some(buffer) => buffer,
-            None => core.scoped(|| Ok(Self::allocate(core, size)))?,
-        };
-        Ok(Some(Staging::from_buffer(buffer, Layout::Bytes(offset, self.clone()))))
-    }
-}
-
 /// Both the submission and its receipt retain this exact mapping use.
 struct Readback {
     /// Layout used only after a successful mapping callback.
     layout: Layout,
-    /// Taken only on successful return of a dedicated read page.
-    buffer: Option<wgpu::Buffer>,
+    /// Request-local staging allocation.
+    buffer: wgpu::Buffer,
     /// Progress remains observable when the public receipt is abandoned.
     map: ReadMap,
 }
 impl Readback {
     /// Only an unconsumed mapping owns its native buffer.
     fn buffer(&self) -> &wgpu::Buffer {
-        self.buffer.as_ref().expect("live readback")
+        &self.buffer
     }
 }
 impl Drop for Readback {
     fn drop(&mut self) {
         self.map.unmap(self.buffer());
-        if let Layout::Bytes(_, page) = &self.layout
-            && (!self.map.scheduled.get() || self.map.unmapped.get())
-        {
-            page.0.set(self.buffer.take());
-        }
     }
 }
 
@@ -114,8 +77,8 @@ impl Drop for Readback {
 enum Layout {
     /// Rows may require orientation and channel conversion.
     Pixels(PixelRead, usize),
-    /// Whole page copied, requested interval may start between words.
-    Bytes(usize, Rc<ReadPage>),
+    /// Byte skip within the first copied word.
+    Bytes(usize),
 }
 use crate::gpu::native::Fence;
 use std::{rc::Rc, time::Duration};
@@ -295,16 +258,23 @@ impl Staging {
     fn from_buffer(buffer: wgpu::Buffer, layout: Layout) -> Self {
         Self(Rc::new(RefCell::new(Some(Readback {
             layout,
-            buffer: Some(buffer),
+            buffer,
             map: ReadMap::default(),
         }))))
     }
 
-    /// A dedicated readback page always receives the entire aligned primary.
-    pub(super) fn record_linear(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer) {
-        let owner = self.0.borrow();
-        let record = owner.as_ref().expect("unissued linear readback");
-        encoder.copy_buffer_to_buffer(source, 0, record.buffer(), 0, source.size());
+    /// Copy the enclosing words. Resolve exposes only the requested subrange.
+    pub(super) fn linear(core: &Core, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Buffer, offset: usize, len: usize) -> Result<Self, String> {
+        let skip = offset % 4;
+        let size = len.checked_add(skip).and_then(|n| n.checked_next_multiple_of(4)).ok_or("read extent overflow")? as u64;
+        let buffer = core.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("neocogi.readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(source, (offset - skip) as u64, &buffer, 0, size);
+        Ok(Self::from_buffer(buffer, Layout::Bytes(skip)))
     }
 
     /// Only the issuing executor can schedule this read.
@@ -344,7 +314,7 @@ impl Fence for CompletionFence {
         let mapped = pixels.buffer().slice(..).get_mapped_range().map_err(|e| e.to_string())?;
         let result = match pixels.layout {
             Layout::Pixels(read, stride) => read.pack(&mapped, stride, bytes),
-            Layout::Bytes(start, _) => {
+            Layout::Bytes(start) => {
                 let end = start.checked_add(bytes.len()).ok_or("readback overflow")?;
                 bytes.copy_from_slice(mapped.get(start..end).ok_or("readback range")?);
                 Ok(())

@@ -30,17 +30,13 @@ fn every_family_expires_immediately_without_collection() {
             )
             .unwrap();
         let buffer = gpu
-            .create_buffer(
-                GpuBufferDesc {
+            .create_immutable_buffer(GpuBufferDesc {
                     byte_len: 36,
                     usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device,
-                },
-                ComOption::Some(bytes(vec![0; 36]).as_com_ref()),
-            )
+                }, bytes(vec![0; 36]).as_com_ref())
             .into_result()
             .unwrap();
-        let page = gpu.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
+        let page = buffer.upcast::<IGpuBufferAbi>();
         let mesh = triangle(&mut gpu, &page);
         let texture = gpu
             .create_texture(
@@ -65,8 +61,9 @@ fn every_family_expires_immediately_without_collection() {
 
         // Shared COM clones retain one owner until the last reference drops.
         drop((surface.clone(), attachment.clone(), exported.clone()));
-        release!(buffer);
-        release!(page);
+        let observed = Rc::downgrade(gpu.resources().input(page.as_com_ref()).unwrap());
+        drop(page);
+        assert!(observed.upgrade().is_none());
         release!(mesh);
         release!(texture);
         release!(sampler);
@@ -122,18 +119,8 @@ fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
         let mut frame = gpu.begin_frame().into_result().unwrap();
         let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        let mut buffer = gpu
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: 64,
-                    usage: GpuBufferUsage::UNIFORM,
-                    memory: GpuMemory::Upload,
-                },
-                ComOption::None,
-            )
-            .into_result()
-            .unwrap();
-        let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[42; 64]).unwrap();
+
+        let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[42; 64]).unwrap();
         gpu.bind_uniform_buffer(
             view.as_com_mut(),
             GpuShaderStage::Vertex,
@@ -154,8 +141,8 @@ fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
         .unwrap();
         drop(unused);
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-        let observer = gpu.resources().observe(page.as_com_ref()).unwrap();
-        drop((page, buffer));
+        let observer = Rc::downgrade(gpu.resources().input(page.as_com_ref()).unwrap());
+        drop(page);
         assert_eq!(observer.strong_count(), 0);
         if second_draw {
             assert_eq!(gpu.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
@@ -163,7 +150,7 @@ fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
             gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
         } else {
             drop(pipeline);
-            assert_eq!(gpu.resources().occupied::<IGpuBufferPageAbi>(), 0);
+            assert_eq!(gpu.resources().occupied::<ITransientGpuBufferAbi>(), 0);
             gpu.end_view(view.as_com_mut()).into_result().unwrap();
             let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
             gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
@@ -187,14 +174,14 @@ fn indexed_draws_retain_only_the_captured_versions() {
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
-                page: page.as_com_ref(),
+                buffer: page.as_com_ref(),
                 offset: 0,
                 stride: 12,
                 element_count: 3,
             })],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 0,
+                editable: false,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
@@ -207,7 +194,7 @@ fn indexed_draws_retain_only_the_captured_versions() {
         .with(|g| Ok(Rc::downgrade(&g.index_slots()[0])))
         .unwrap();
     let selected = Rc::downgrade(&gpu.pipeline_snapshot(pipeline.as_com_ref()).unwrap());
-    let vertex = Rc::downgrade(&gpu.page_snapshot(page.as_com_ref()).unwrap());
+    let vertex = Rc::downgrade(&gpu.input_snapshot(page.as_com_ref()).unwrap());
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
     let counts = || [index.strong_count(), vertex.strong_count(), selected.strong_count()];

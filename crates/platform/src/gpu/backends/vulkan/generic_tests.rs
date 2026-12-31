@@ -434,7 +434,7 @@ fn pipeline_state(gpu: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>, stat
         .unwrap()
 }
 /// Explicit initialized uniform bytes never borrow Rust structure storage.
-fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferPageAbi>> {
+fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferAbi>> {
     let bytes: Vec<_> = color.into_iter().chain([depth, 0., 0., 0.]).flat_map(f32::to_le_bytes).collect();
     [GpuShaderStage::Vertex, GpuShaderStage::Fragment]
         .into_iter()
@@ -742,21 +742,15 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     }
     let source = Bytes::source(vertex_bytes);
     let vertices = gpu
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
+            }, source.as_com_ref())
         .into_result()
         .unwrap();
     use neocogi_platform::render::geometry::{GpuGeometryDesc, GpuIndexData, GpuIndexDesc, GpuVertexStream, create_geometry};
     let vertices = {
-        let page = gpu.current_buffer_page(vertices.as_com_ref()).into_result().unwrap();
-        drop(vertices);
-        page
+        vertices.upcast::<IGpuBufferAbi>()
     };
     // A nonzero first index exercises element-to-byte conversion in native replay.
     let geometry = create_geometry(
@@ -768,7 +762,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
                 None,
                 None,
                 Some(GpuVertexStream {
-                    page: vertices.as_com_ref(),
+                    buffer: vertices.as_com_ref(),
                     offset: 0,
                     stride: 12,
                     element_count: 4,
@@ -776,7 +770,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             ],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[3, 0, 1, 2, 0, 2, 3]),
-                sets_per_page: 0,
+                editable: false,
             }),
             ranges: &[GpuDrawRange { first: 1, count: 6 }],
         },
@@ -1286,19 +1280,9 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
 
-    let mut buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 16,
-                usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[0; 16]).unwrap();
-    let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+
+    let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[0; 16]).unwrap();
+    let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
     drop(page);
     let native = source
         .native(&mut Preparation {
@@ -1321,7 +1305,7 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
             })
             .is_err()
     );
-    drop((source, buffer, native));
+    drop((source, native));
     gpu.maintain().unwrap();
     assert!(executor.collect().is_err());
     assert_eq!(core.live_allocations(), 0, "final release must destroy native backing even after terminal loss");
@@ -1519,22 +1503,12 @@ fn native_buffer_padding_rejects_unrepresentable_host_lengths() {
 /// Native clones block CPU admission even after the recorded source snapshot is released.
 #[test]
 #[ignore = "requires a native Vulkan device"]
-fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
+fn uploads_keep_independent_linear_versions_and_reuse_idle_textures() {
     let core = core();
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
 
-    let mut buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 32,
-                usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
+
     // Repeated uploads to level one exercise the same native
     // names and staging capacity with a nonzero byte offset.
     let mip = 1;
@@ -1549,15 +1523,14 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         )
         .into_result()
         .unwrap();
-    // Pin two linear captures and the first texture. The last slot
-    // cannot be reused while its native owner survives.
-    let pin = |gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::vulkan::Backend>, buffer: &mut neocogi_com_sdk::ComBox<IGpuBufferAbi>| {
-        let page = crate::gpu::testing::upload_page(gpu, buffer.as_com_mut(), &[0; 16]).unwrap();
-        gpu.page_snapshot(page.as_com_ref()).unwrap()
+    // Keep earlier uploads and the first texture live through subsequent submissions.
+    let pin = |gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::vulkan::Backend>| {
+        let page = crate::gpu::testing::upload(gpu, GpuBufferUsage::UNIFORM, &[0; 16]).unwrap();
+        gpu.input_snapshot(page.as_com_ref()).unwrap()
     };
     let pinned = (
-        pin(&mut gpu, &mut buffer),
-        pin(&mut gpu, &mut buffer),
+        pin(&mut gpu),
+        pin(&mut gpu),
         gpu.texture_snapshot(image.as_com_ref()).unwrap(),
     );
     // Reserving native capacity must leave each unused slot immediately writable.
@@ -1567,9 +1540,9 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     }
     let mut handles = None;
     for fill in 1..=8u8 {
-        let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 16]).unwrap();
+        let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 16]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
-        let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+        let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
         drop(page);
         let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         if handles.is_none() {
@@ -1640,7 +1613,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
                 // recorded or pending operation can access these mappings yet.
                 unsafe {
                     assert_eq!(*texture.upload.as_ref().unwrap().memory.pointer.as_ptr().add(64), 1);
-                    assert_eq!(*linear.allocation.memory.pointer.as_ptr(), 1);
+                    // The new linear allocation is uninitialized until the plan is committed.
                     let cmd = core
                         .device
                         .allocate_command_buffers(
@@ -1700,7 +1673,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         drop(accepted);
         assert!(!source.plan_native().unwrap().1 && !pixels.plan_native().unwrap().1);
         let upload = texture.upload.as_ref().unwrap();
-        let current = (native.allocation.raw, texture.native.raw, upload.raw);
+        let current = (texture.native.raw, upload.raw);
         assert_eq!(*handles.get_or_insert(current), current);
         assert_eq!(core.live_allocations(), 5);
         // SAFETY: Synchronous upload completion has ended all device accesses, and
@@ -1717,19 +1690,18 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             &[fill; 16]
         );
         drop((source, pixels));
-        assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
         if fill == 8 {
             // A retained native owner forces a new texture revision.
             crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
             assert!(gpu.texture_snapshot(image.as_com_ref()).unwrap().native.idle());
         }
         drop((native, texture));
-        crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 4]).unwrap();
+        crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
     // The last upload has completed. The two unused native slots stay
     // alive through their captures, then expire without polling the executor.
-    drop((buffer, image));
+    drop(image);
 
     drop(pinned);
     assert_eq!(core.live_allocations(), 0);

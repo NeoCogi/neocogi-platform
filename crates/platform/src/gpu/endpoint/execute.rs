@@ -411,10 +411,9 @@ impl Driver<Backend> for Renderer {
         state: &mut IssueState,
         source: &crate::gpu::resource::BufferVersion<Backend>,
         offset: usize,
+        len: usize,
     ) -> Result<Option<Self::Fence>, RenderError> {
-        self.track_upload(state, |renderer| renderer.read_linear_page(source, offset))?
-            .map(Some)
-            .ok_or_else(|| RENDER_E_BUSY.into())
+        self.track_upload(state, |renderer| renderer.read_linear(source, offset, len)).map(Some)
     }
     fn prepare_buffer(&mut self, state: &mut IssueState, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), RenderError> {
         self.track_upload(state, |renderer| renderer.prepare_transfer_buffer(source))

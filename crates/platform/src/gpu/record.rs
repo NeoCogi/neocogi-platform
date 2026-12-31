@@ -31,21 +31,14 @@ pub struct Block<B: crate::gpu::native::NativeResources> {
 }
 impl<B: crate::gpu::native::NativeResources> Block<B> {
     /// Freeze only the versions read by this block. An ended view may
-    /// still share an open index page with a later recording until now.
-    pub(crate) fn seal_pages(&self) {
+    /// share an open upload with later recordings until this point.
+    pub(crate) fn freeze_uploads(&self) {
         self.sealed.get_or_init(|| {
             for vertex in &self.bindings.vertices {
                 vertex.buffer.seal();
             }
             for uniform in &self.bindings.uniforms {
                 uniform.data.buffer.seal();
-            }
-            for command in &self.commands {
-                if let Command::Draw(draw) = command
-                    && let Some(index) = &draw.index
-                {
-                    index.buffer.seal();
-                }
             }
         });
     }
@@ -450,7 +443,7 @@ pub(crate) enum DrawRequest<M> {
 /// A weak view binding. Geometry can retain the same storage independently.
 struct BoundInstance<B: NativeResources> {
     /// Exact public registration at the time of binding.
-    object: Weak<Payload<Page<B>>>,
+    object: Weak<Payload<BufferObject<B>>>,
     /// Byte offset, stride and count, independent of the shader's instance ID.
     stream: GpuVertexStreamInfo,
 }
@@ -486,7 +479,7 @@ struct BoundUniform<B: NativeResources> {
     /// Validated stage-local uniform index.
     slot: u32,
     /// Actual registered buffer; wrappers pass their underlying driver resource.
-    object: Weak<Payload<Page<B>>>,
+    object: Weak<Payload<BufferObject<B>>>,
     /// Aligned fixed-allocation byte base.
     offset: usize,
     /// Exact reflected shader byte extent.
@@ -629,10 +622,12 @@ impl<B: NativeResources> Recorder<'_, B> {
         if empty {
             return Ok(None);
         }
+        let input = object.read();
+        input.current.ready()?;
         Ok(Some(VertexBinding {
             slot: layout.slot,
-            buffer: object.read().version.clone(),
-            offset: bound.stream.offset,
+            buffer: input.current.clone(),
+            offset: input.base + bound.stream.offset,
         }))
     }
 
@@ -777,17 +772,19 @@ impl<B: NativeResources> Recorder<'_, B> {
                     if bound.len != byte_len as usize {
                         return Err(NC_E_INVALID_ARG);
                     }
-                    let page = bound.object.upgrade().ok_or(NC_E_DROPPED)?;
+                    let owner = bound.object.upgrade().ok_or(NC_E_DROPPED)?;
                     if empty {
                         continue;
                     }
-                    let buffer = page.read().version.clone();
+                    let input = owner.read();
+                    input.current.ready()?;
+                    let buffer = input.current.clone();
                     self.data.bindings.uniforms.push(UniformBinding {
                         stage: bound.stage,
                         slot: bound.slot,
                         data: UniformData {
                             buffer,
-                            offset: bound.offset,
+                            offset: input.base as usize + bound.offset,
                             len: bound.len,
                         },
                     });
@@ -837,7 +834,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         }
         #[cfg(any(test, feature = "test-support"))]
         for stream in &bindings.vertices[start[0]..] {
-            if !stream.buffer.reusable() {
+            if !stream.buffer.transient() {
                 crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Draw {
                     storage: stream.buffer.key.storage,
                     revision: stream.buffer.key.revision,
@@ -922,13 +919,13 @@ impl<B: NativeResources> Recorder<'_, B> {
         &mut self,
         resources: &ResourceManager<B>,
         slot: u32,
-        buffer: ComRef<'_, IGpuBufferPageAbi>,
+        buffer: ComRef<'_, IGpuBufferAbi>,
         stream: GpuVertexStreamInfo,
     ) -> Result<(), NcStatus> {
         let dst = self.scratch.instances.get_mut(slot as usize).ok_or(NC_E_INVALID_ARG)?;
-        let page = resources.get(buffer)?;
-        let object = Rc::downgrade(page);
-        let value = page.read().initialized()?;
+        let input = resources.input(buffer)?;
+        let object = Rc::downgrade(input);
+        let value = input.read().initialized()?;
         crate::gpu::vertex::validate_span(stream, value)?;
         *dst = Some(BoundInstance { object, stream });
         Ok(())
@@ -1026,7 +1023,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         resources: &ResourceManager<B>,
         stage: GpuShaderStage,
         slot: u32,
-        buffer: ComRef<'_, IGpuBufferPageAbi>,
+        buffer: ComRef<'_, IGpuBufferAbi>,
         offset: u64,
         byte_len: u64,
     ) -> Result<(), NcStatus> {
@@ -1034,9 +1031,9 @@ impl<B: NativeResources> Recorder<'_, B> {
         if byte_len == 0 || byte_len > MAX_UNIFORM_BYTES || !offset.is_multiple_of(u64::from(crate::gpu::UNIFORM_ALIGNMENT)) {
             return Err(NC_E_INVALID_ARG);
         }
-        let page = resources.get(buffer)?;
-        let object = Rc::downgrade(page);
-        let buffer = page.read().initialized()?;
+        let input = resources.input(buffer)?;
+        let object = Rc::downgrade(input);
+        let buffer = input.read().initialized()?;
         if !buffer.usage.contains(GpuBufferUsage::UNIFORM) {
             return Err(RENDER_E_PERMISSION);
         }

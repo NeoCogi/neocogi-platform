@@ -162,7 +162,7 @@ impl Operation<'_> {
         let dst = || target.ok_or(NC_E_INVALID_ARG);
         let rows = match *self {
             Self::Read(_, start, len) => {
-                let src = interval(start, len, source.bytes()?.len() as u64)?;
+                let src = interval(start, len, source.len()? as u64)?;
                 Rows {
                     src: Address::at(src.start),
                     dst: Address::at(0),
@@ -173,8 +173,8 @@ impl Operation<'_> {
                 }
             }
             Self::Copy(ref distinct, _, r) => {
-                let src = interval(r.src_offset, r.byte_len, source.bytes()?.len() as u64)?;
-                let to = interval(r.dst_offset, r.byte_len, dst()?.bytes()?.len() as u64)?;
+                let src = interval(r.src_offset, r.byte_len, source.len()? as u64)?;
+                let to = interval(r.dst_offset, r.byte_len, dst()?.len()? as u64)?;
                 if distinct.is_none() && src.start < to.end && to.start < src.end {
                     return Err(NC_E_INVALID_ARG);
                 }
@@ -190,7 +190,7 @@ impl Operation<'_> {
             Self::ReadTexture(_, r, layout) | Self::Pack(_, r, _, layout) => {
                 let foot = source.desc()?.footprint(r, layout)?;
                 let capacity = match target {
-                    Some(t) => t.bytes()?.len(),
+                    Some(t) => t.len()?,
                     None => MAX_IMAGE_BYTES,
                 };
                 Rows::region(Address::image(foot), Address::buffer(layout, foot, capacity)?, foot, r)
@@ -198,7 +198,7 @@ impl Operation<'_> {
             Self::Unpack(_, layout, _, r) => {
                 let desc = dst()?.desc()?;
                 let foot = desc.footprint(r, layout)?;
-                let mut rows = Rows::region(Address::buffer(layout, foot, source.bytes()?.len())?, Address::image(foot), foot, r);
+                let mut rows = Rows::region(Address::buffer(layout, foot, source.len()?)?, Address::image(foot), foot, r);
                 rows.validate = Some(desc.format);
                 rows
             }

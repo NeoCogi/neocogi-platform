@@ -89,8 +89,6 @@ struct GpuMaterial {
 
 /// Rendering state separate from imported scene semantics and camera interaction.
 struct Graphics {
-    /// Append all palettes for this recording to as few pages as the device allows.
-    palettes: Palettes,
     /// Animation is the only plugin state retained after GPU upload.
     pose: scene::Sampler,
     /// Ordinary winding for rigid and skinned geometry.
@@ -111,7 +109,7 @@ struct Graphics {
     environment: ComBox<IGpuTextureAbi>,
     /// Nearest sampling is required before shader-side decode and bilinear interpolation.
     sampler: ComBox<IGpuSamplerAbi>,
-    /// Camera and environment values retain independent bounded upload slots.
+    /// Camera and environment values retain their current upload owners.
     camera: Uniform,
     /// Background has a different camera matrix and therefore its own storage.
     sky: Uniform,
@@ -128,76 +126,24 @@ fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
 /// complete record is already a multiple of the uniform offset alignment.
 const PALETTE_BYTES: usize = MAX_JOINTS * 64;
 
-/// Consecutive primitives share one upload page. Only very large scenes
-/// require multiple buffers. The last buffer reserves just its own records.
-struct Palettes {
-    /// Each allocation holds at most this many complete shader blocks.
-    per_buffer: usize,
-    /// One page per buffer for the current frame. Draws pin earlier ranges.
-    blocks: Vec<Uniform>,
-}
-impl Palettes {
-    /// Size each allocation in 4 KiB records, never individual uniform bytes.
-    fn new(mut encoder: ComMut<'_, IRenderEncoderAbi>, count: usize) -> Result<Self, NcStatus> {
-        let limit = encoder.capabilities().into_result()?.limits().into_result()?.max_buffer_bytes;
-        let per_buffer = usize::try_from(limit / (PALETTE_BYTES as u64)).unwrap_or(usize::MAX);
-        if per_buffer == 0 {
-            return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
-        }
-        let mut blocks = Vec::new();
-        blocks
-            .try_reserve_exact(count.div_ceil(per_buffer))
-            .map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
-        for start in (0..count).step_by(per_buffer) {
-            let bytes = (count - start).min(per_buffer) as u64 * PALETTE_BYTES as u64;
-            blocks.push(Uniform::new(encoder.as_com_mut(), bytes)?);
-        }
-        Ok(Self { per_buffer, blocks })
-    }
-    /// The caller visits consecutive mesh ordinals starting at zero each
-    /// frame. Starting a group also discards any partial previous recording.
-    fn bind(&mut self, index: usize, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderViewAbi>, data: &[u8]) -> Result<(), NcStatus> {
-        let uniform = &mut self.blocks[index / self.per_buffer];
-        if index.is_multiple_of(self.per_buffer) {
-            uniform.upload(encoder.as_com_mut(), data)?;
-        } else {
-            let (page, range) = uniform.current.as_mut().ok_or(RENDER_E_STATE)?;
-            *range = encoder.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, data)).into_result()?;
-        }
-        uniform.bind(encoder, view, GpuShaderStage::Vertex, 1)
-    }
-}
-
-/// One selected shader block per binding. The byte count is the complete block
-/// size, including the entire skin palette, not the number of separate binds.
+/// Keep the current weakly bound input live until the last dependent draw.
+#[derive(Default)]
 struct Uniform {
-    /// Fixed capacity shared by three generations.
-    buffer: ComBox<IGpuBufferAbi>,
-    /// Reusable by every draw and pass referencing this block.
-    current: Option<(ComBox<IGpuBufferPageAbi>, GpuBufferRange)>,
+    /// Empty until the first successful append.
+    current: Option<ComBox<ITransientGpuBufferAbi>>,
 }
 impl Uniform {
-    /// Storage is reserved at scene load.
-    fn new(mut encoder: ComMut<'_, IRenderEncoderAbi>, byte_len: u64) -> Result<Self, NcStatus> {
-        let desc = GpuBufferDesc {
-            byte_len,
-            usage: GpuBufferUsage::UNIFORM,
-            memory: GpuMemory::Upload,
-        };
-        let buffer = encoder.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result()?;
-        Ok(Self { buffer, current: None })
-    }
-    /// Acquire a free page and retain its exact returned range.
+    /// Replacing the owner leaves earlier recordings intact.
     fn upload(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, bytes: &[u8]) -> Result<(), NcStatus> {
-        let mut page = encoder.acquire_upload_page(self.buffer.as_com_mut()).into_result()?;
-        let range = encoder.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, bytes)).into_result()?;
-        self.current = Some((page, range));
+        self.current = Some(encoder.append_buffer(GpuBufferUsage::UNIFORM, NcCopyFromBufferOffset::new(0, bytes)).into_result()?);
         Ok(())
     }
-    /// Draw recording retains a separate strong reference.
+
+    /// Bind only this append, regardless of its location in physical storage.
     fn bind(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32) -> Result<(), NcStatus> {
-        let (page, range) = self.current.as_ref().ok_or(RENDER_E_STATE)?;
-        encoder.bind_uniform_buffer(view, stage, slot, page.as_com_ref(), *range).into_result()
+        let input = self.current.as_ref().ok_or(RENDER_E_STATE)?;
+        let range = GpuBufferRange { offset: 0, byte_len: input.desc().into_result()?.byte_len };
+        encoder.bind_uniform_buffer(view, stage, slot, input.query_ref::<IGpuBufferAbi>()?, range).into_result()
     }
 }
 
@@ -216,7 +162,7 @@ fn upload_materials(mut encoder: ComMut<'_, IRenderEncoderAbi>, layouts: Vec<Atl
             description: atlas.description,
             texture: texture(encoder.as_com_mut(), size, atlas.pixels)?,
             tiles: atlas.tiles,
-            parameters: Uniform::new(encoder.as_com_mut(), u64::from(material::UNIFORM_BYTES))?,
+            parameters: Uniform::default(),
         });
     }
     Ok(materials)
@@ -330,7 +276,6 @@ impl Graphics {
         let mesh_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::Back)?;
         let mesh_two_sided_ccw = pipeline(GpuFrontFace::Ccw, GpuCullMode::None)?;
         let mesh_two_sided_cw = pipeline(GpuFrontFace::Cw, GpuCullMode::None)?;
-        let uniform = Uniform::new;
         let mut meshes = Vec::new();
         for primitive in &scene.primitives {
             let mut vertices = Vec::with_capacity(primitive.vertices.len() * VERTEX_STRIDE as usize);
@@ -339,12 +284,10 @@ impl Graphics {
             let shape = GpuBufferDesc {
                 byte_len: vertices.len() as u64,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
             };
             let vertices = buffer(encoder.as_com_mut(), shape, vertices)?;
-            let vertices = encoder.current_buffer_page(vertices.as_com_ref()).into_result()?;
             let streams = [Some(GpuVertexStream {
-                page: vertices.as_com_ref(),
+                buffer: vertices.query_ref::<IGpuBufferAbi>()?,
                 offset: 0,
                 stride: VERTEX_STRIDE,
                 element_count,
@@ -357,7 +300,7 @@ impl Graphics {
                     streams: &streams,
                     indices: Some(GpuIndexDesc {
                         data: GpuIndexData::U32(&primitive.indices),
-                        sets_per_page: 0,
+                        editable: false,
                     }),
                     ranges: &[GpuDrawRange { first: 0, count }],
                 },
@@ -400,10 +343,9 @@ impl Graphics {
             .into_result()?;
         Ok(Self {
             pose: scene.sampler()?,
-            palettes: Palettes::new(encoder.as_com_mut(), meshes.len())?,
-            camera: uniform(encoder.as_com_mut(), 64)?,
-            sky: uniform(encoder.as_com_mut(), 64)?,
-            lighting: uniform(encoder.as_com_mut(), u64::from(environment::UNIFORM_BYTES))?,
+            camera: Uniform::default(),
+            sky: Uniform::default(),
+            lighting: Uniform::default(),
             mesh_ccw,
             mesh_cw,
             mesh_two_sided_ccw,
@@ -461,7 +403,9 @@ impl Graphics {
             for _ in 0..MAX_JOINTS {
                 matrix_bytes(&mut skin, palette.next().unwrap_or_else(rs_math3d::Mat4f::identity));
             }
-            self.palettes.bind(index, encoder.as_com_mut(), view.as_com_mut(), &skin)?;
+            let mut joints = Uniform::default();
+            joints.upload(encoder.as_com_mut(), &skin)?;
+            joints.bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Vertex, 1)?;
             gpu_material
                 .parameters
                 .bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Fragment, 0)?;
@@ -523,9 +467,9 @@ impl Graphics {
 }
 
 /// Publishes complete initialized buffer bytes; the caller retains the returned exclusive owner.
-fn buffer(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: GpuBufferDesc, bytes: Vec<u8>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+fn buffer(mut encoder: ComMut<'_, IRenderEncoderAbi>, desc: GpuBufferDesc, bytes: Vec<u8>) -> Result<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
     encoder
-        .create_buffer(desc, neocogi_com_sdk::ComOption::Some(Bytes::source(bytes).as_com_ref()))
+        .create_immutable_buffer(desc, Bytes::source(bytes).as_com_ref())
         .into_result()
 }
 

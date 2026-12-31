@@ -21,7 +21,7 @@ impl IRenderStream for Tokens {
     }
 }
 
-/// Immutable vertices leave no open public upload to force an index seal.
+/// Keep vertex data fixed while replacing private index sets.
 fn indexed(gpu: &mut Fixture) -> ComBox<IGpuGeometryAbi> {
     let vertices = positions(gpu, vec![0; 36]);
     create_geometry(
@@ -29,14 +29,14 @@ fn indexed(gpu: &mut Fixture) -> ComBox<IGpuGeometryAbi> {
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
-                page: vertices.as_com_ref(),
+                buffer: vertices.as_com_ref(),
                 offset: 0,
                 stride: 12,
                 element_count: 3,
             })],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 3,
+                editable: true,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
@@ -79,7 +79,7 @@ fn failed_batch_add_seals_only_the_accepted_prefix() {
             gpu.end_view(view.as_com_mut()).into_result().unwrap();
             let handle = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
             gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-            // Driver-facing test snapshots would already seal this page.
+            // Inspect the recorded block before driver preparation seals it.
             let raw = gpu.resources().block_snapshot(handle.as_com_ref()).unwrap();
             (handle, raw)
         };
@@ -89,12 +89,7 @@ fn failed_batch_add_seals_only_the_accepted_prefix() {
             .unwrap();
         let (b, second) = capture(&mut gpu, &mesh);
         let original = index(&first, 0);
-        assert!(Rc::ptr_eq(original, index(&second, 4)));
-        let VersionBytes::Page(prefix) = original.bytes() else {
-            panic!("expected a private page")
-        };
-        assert!(prefix.get().is_none());
-
+        assert!(!Rc::ptr_eq(original, index(&second, 0)));
         let calls = Rc::new(Cell::new(0));
         let stream: ComArc<IRenderStreamAbi> = ComArc::new(Tokens { blocks: [a, b], calls: calls.clone() });
         let mut batch = gpu.create_batch().into_result().unwrap();
@@ -110,16 +105,14 @@ fn failed_batch_add_seals_only_the_accepted_prefix() {
 
         assert_eq!(add(&mut gpu, 0), Err(NC_E_INVALID_ARG));
 
-        assert!(prefix.get().is_none());
-
         if release_first {
             drop(mesh);
-            assert_eq!(original.bytes().as_slice(), SETS);
+            assert_eq!(original.bytes().as_slice(), &SETS[..8]);
         } else {
             assert_eq!(add(&mut gpu, 1), Err(NC_E_INVALID_ARG));
 
             assert!(first.sealed.get().is_some() && second.sealed.get().is_none());
-            assert_eq!(original.bytes().as_slice(), SETS);
+            assert_eq!(original.bytes().as_slice(), &SETS[..8]);
             gpu.append_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1, 2, 0]))
                 .into_result()
                 .unwrap();
@@ -130,16 +123,15 @@ fn failed_batch_add_seals_only_the_accepted_prefix() {
         for ordinal in 0..2 {
             assert_eq!(add(&mut gpu, 2), Ok(ordinal));
             assert!(first.sealed.get().is_some() && second.sealed.get().is_some());
-            assert_eq!(index(&first, 0).bytes().as_slice(), SETS);
-            assert_eq!(index(&second, 4).bytes().as_slice(), SETS);
+            assert_eq!(index(&first, 0).bytes().as_slice(), &SETS[..8]);
+            assert_eq!(index(&second, 0).bytes().as_slice(), &SETS[8..]);
         }
     }
 }
 
-/// Releasing the geometry between draw and end closes the allocation
-/// independently of both the public page table and the eventual submission.
+/// Draws own their immutable indices before the view is sealed.
 #[test]
-fn mesh_release_seals_indices_of_an_unfinished_view() {
+fn mesh_release_preserves_indices_of_an_unfinished_view() {
     let mut gpu = Fixture::new(Core::new()).unwrap();
     let owner = gpu.framebuffer().unwrap();
     let pipeline = vertex_pipeline(&mut gpu, &owner);

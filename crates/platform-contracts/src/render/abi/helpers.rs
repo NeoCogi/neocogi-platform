@@ -47,15 +47,15 @@ pub const RENDER_E_UNSUPPORTED: NcStatus = NcStatus::from_code(-1008);
 
 /// Each distinct type retains its own legal mask across ABI calls.
 macro_rules! usage_mask {
-    ($ty:ident, $($name:ident = $bit:expr => $doc:literal),+) => {
+    ($ty:ident, $empty:literal, $($name:ident = $bit:expr => $doc:literal),+) => {
         impl $ty {
             $(#[doc = $doc] pub const $name: Self = Self { bits: 1u32 << $bit };)+
             /// All valid operation bits for this resource family.
             pub const ALL_BITS:u32 = 0 $(|Self::$name.bits)+;
             /// True if every requested permission was included.
             pub const fn contains(self, mask:Self)->bool { self.bits & mask.bits == mask.bits }
-            /// Empty and unknown masks are invalid on every device.
-            pub const fn valid(self)->bool { self.bits != 0 && self.bits & !Self::ALL_BITS == 0 }
+            /// Check recognized roles and the resource family’s empty-mask policy.
+            pub const fn valid(self)->bool { ($empty || self.bits != 0) && self.bits & !Self::ALL_BITS == 0 }
         }
         impl std::ops::BitOr for $ty {
             type Output = Self;
@@ -64,29 +64,23 @@ macro_rules! usage_mask {
     };
 }
 
-usage_mask!(GpuBufferUsage,
+usage_mask!(GpuBufferUsage, true,
     VERTEX=0 => "Vertex or instance stream input.",
-    UNIFORM=1 => "Reflected uniform block input.",
-    COPY_SRC=2 => "Source of a copy or readback.",
-    COPY_DST=3 => "Destination of a GPU copy.",
-    TRANSFORM_FEEDBACK=4 => "Destination of captured vertex outputs.");
-usage_mask!(GpuTextureUsage,
+    UNIFORM=1 => "Reflected uniform block input.");
+impl GpuBufferUsage {
+    /// Transfer-only storage with no shader binding roles.
+    pub const NONE: Self = Self { bits: 0 };
+}
+usage_mask!(GpuTextureUsage, false,
     SAMPLED=0 => "Bind as a sampled texture.",
     COPY_SRC=1 => "Source of a texture copy or readback.",
     COPY_DST=2 => "Destination of a texture copy or mip generation.",
     RENDER_ATTACHMENT=3 => "Host-owned attachment storage.");
 
 impl GpuBufferDesc {
-    /// Check logical capacity and GPU write permissions before reading caller data.
+    /// Check logical capacity and binding roles before reading caller data.
     pub fn checked_len(self) -> Result<usize, NcStatus> {
-        let destination = self.usage.contains(GpuBufferUsage::COPY_DST) || self.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
-        let allowed = match self.memory {
-            GpuMemory::Device => true,
-            GpuMemory::Upload => !destination,
-            GpuMemory::Readback => self.usage.bits == GpuBufferUsage::COPY_DST.bits,
-            _ => return Err(neocogi_com_sdk::NC_E_INVALID_TAG),
-        };
-        if !self.usage.valid() || !allowed {
+        if !self.usage.valid() {
             return Err(NC_E_INVALID_ARG);
         }
         if self.byte_len == 0 || self.byte_len > MAX_BUFFER_BYTES as u64 {

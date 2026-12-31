@@ -2,7 +2,7 @@
 use super::*;
 use crate::platform::tests::native_session;
 use khronos_egl as api;
-use neocogi_com_sdk::{NC_E_DROPPED, NcOutputBuffer};
+use neocogi_com_sdk::NC_E_DROPPED;
 use crate::platform::testing::NativeProbe;
 mod callbacks;
 /// A foreign call can release independently owned values. Take the closure

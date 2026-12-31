@@ -262,8 +262,8 @@ successful native allocation.
 
 A trusted application should bound its own queued work and account for
 CPU copies, padding, staging and old revisions retained by recorded draws.
-Reusing a page still in use can return `RENDER_E_BUSY`. Release unused
-captures and observe completion before retrying. `maintain` polls pending
+Retained versions do not block new appends. Read a pending writable
+buffer only after observing completion of its producer. `maintain` polls pending
 work without acquiring a frame. It provides no guarantee that work has
 finished.
 

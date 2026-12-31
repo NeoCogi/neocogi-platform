@@ -342,13 +342,11 @@ impl<B: NativeResources> TestDevice<B> {
         self.owner.query_mut().unwrap()
     }
     /// The test host borrows exactly the production transfer interface.
-    #[cfg(test)]
-    pub(crate) fn transfer(&mut self) -> ComMut<'_, IRenderTransferAbi> {
+    pub fn transfer(&mut self) -> ComMut<'_, IRenderTransferAbi> {
         self.owner.query_mut().unwrap()
     }
     /// Observe work through the same optional projection as a native caller.
-    #[cfg(test)]
-    pub(crate) fn completion(&mut self) -> ComMut<'_, IRenderCompletionAbi> {
+    pub fn completion(&mut self) -> ComMut<'_, IRenderCompletionAbi> {
         self.owner.query_mut().unwrap()
     }
     /// Test-only access to the exact object we allocated. There is no cast
@@ -367,7 +365,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Fail allocation after validating the buffer and its source.
     #[cfg(test)]
     pub(crate) fn fail_next_buffer_registration(&mut self) {
-        self.local().unwrap().resources.fail_next_reservation::<IGpuBufferAbi>();
+        self.local().unwrap().resources.fail_next_reservation::<IImmutableGpuBufferAbi>();
     }
     /// Force rollback after validating all initial index values and range metadata.
     #[cfg(test)]
@@ -412,7 +410,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Inspect the exact block the driver would prepare.
     pub(crate) fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
-        snapshot.seal_pages();
+        snapshot.freeze_uploads();
         // Direct native tests prepare this snapshot without passing through
         // the production stream. Do the same CPU linking before driver use.
         snapshot.prepare_links().map_err(|error| error.status)?;
@@ -439,17 +437,17 @@ impl<B: NativeResources> TestDevice<B> {
         device.finish_export(Ok(TextureRecord::output(image))).map_err(|error| error.status)
     }
     /// Capture the same immutable version used in command validation.
-    pub fn page_snapshot(&mut self, handle: ComRef<'_, IGpuBufferPageAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
+    pub fn input_snapshot(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let resources = &mut self.local()?.resources;
-        let value = resources.get(handle)?.read().version.clone();
+        let value = resources.input(handle)?.read().current.clone();
         value.seal();
         Ok(value)
     }
     /// Inspect a fixed device destination.
-    pub fn buffer_snapshot(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
+    pub fn buffer_snapshot(&mut self, handle: ComRef<'_, IWritableGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let value = self.local()?.resources.get(handle)?;
         let value = value.read();
-        value.linear().cloned()
+        Ok(value.current.clone())
     }
     /// Capture the same immutable version used in command validation.
     pub fn texture_snapshot(&mut self, handle: ComRef<'_, IGpuTextureAbi>) -> Result<Rc<TextureVersion<B>>, NcStatus> {
@@ -616,7 +614,6 @@ fn direct_layout_boundaries_and_exact_storage_constraints() {
 fn direct_stream_checks_whole_records_and_overflow() {
     let buffer = GpuBufferDesc {
         usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory::Device,
         byte_len: 508,
     };
     let span = GpuVertexStreamInfo { offset: 4, stride: 252, element_count: 2 };
@@ -838,16 +835,11 @@ fn resource_capabilities_match_all_device_usage_masks() {
         Ok(_) => panic!("unknown support tag"),
         Err(status) => assert_eq!(actual, Err(status)),
     };
-    for memory in [GpuMemory::Device, GpuMemory::Readback, GpuMemory::Upload] {
-        for bits in 0..=32 {
-            let usage = GpuBufferUsage { bits };
-            let desc = GpuBufferDesc { memory, usage, byte_len: 4 };
-            let immutable = memory == GpuMemory::Device && !usage.contains(GpuBufferUsage::COPY_DST) && !usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
-            compare(
-                report.buffer_support(desc).into_result(),
-                device.create_buffer(desc, immutable.then(|| data.as_com_ref()).into()).into_result().map(drop),
-            );
-        }
+    for bits in 0..=32 {
+        let usage = GpuBufferUsage { bits };
+        let desc = GpuBufferDesc { usage, byte_len: 4 };
+        compare(report.buffer_support(desc).into_result(), device.create_immutable_buffer(desc, data.as_com_ref()).into_result().map(drop));
+        compare(report.buffer_support(desc).into_result(), device.create_writable_buffer(desc).into_result().map(drop));
     }
     for update in [
         GpuTextureUpdate::Static,

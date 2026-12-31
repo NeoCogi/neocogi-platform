@@ -8,16 +8,19 @@ type Resources = ComArc<IRenderSurfaceAbi>;
 type Work = ComBox<IGpuSubmissionAbi>;
 
 /// Ordered readback through COPY_SRC checks the actual immutable registration.
-pub(super) fn bytes(device: &mut Device, buffer: &ComBox<IGpuBufferAbi>) -> Vec<u8> {
-    let len = device.buffer_info(buffer.as_com_ref()).into_result().unwrap().byte_len;
-    let page = device.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
+pub(super) fn bytes(device: &mut Device, buffer: &ComBox<IImmutableGpuBufferAbi>) -> Vec<u8> {
+    let len = buffer.desc().into_result().unwrap().byte_len;
     let read = device
         .query_mut::<IRenderTransferAbi>()
         .unwrap()
-        .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len })
+        .read_immutable_buffer_result(buffer.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len })
         .into_result()
         .unwrap();
-    wait(device, &read, NC_OK);
+    result_bytes(device, &read, len)
+}
+
+fn result_bytes(device: &mut Device, read: &Work, len: u64) -> Vec<u8> {
+    wait(device, read, NC_OK);
     let mut data = NcOutputBuffer::new();
     device
         .query_mut::<IRenderCompletionAbi>()
@@ -283,22 +286,17 @@ fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32
         (expected.len() as u64, expected.len() as u32 / 9, 9)
     );
     let buffer = completion.feedback_buffer(work.as_com_ref(), index, slot).into_result().unwrap();
-    let desc = device.buffer_info(buffer.as_com_ref()).into_result().unwrap();
-    assert_eq!(desc.usage, GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC);
-    assert_eq!(desc.memory, GpuMemory::Device);
+    let desc = buffer.desc().into_result().unwrap();
+    assert_eq!(desc.usage, GpuBufferUsage::VERTEX);
     assert_eq!(bytes(device, &buffer), expected);
     let mut dst = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_writable_buffer(GpuBufferDesc {
                 byte_len: info.byte_len + 8,
-                memory: GpuMemory::Device,
-                usage: GpuBufferUsage::TRANSFORM_FEEDBACK | GpuBufferUsage::COPY_SRC,
-            },
-            ComOption::None,
-        )
+                usage: GpuBufferUsage::NONE,
+            })
         .into_result()
         .unwrap();
-    let attempt = |device: &mut Device, dst: &mut ComBox<IGpuBufferAbi>, operation, offset| {
+    let attempt = |device: &mut Device, dst: &mut ComBox<IWritableGpuBufferAbi>, operation, offset| {
         device
             .query_mut::<IRenderCompletionAbi>()
             .unwrap()
@@ -308,24 +306,19 @@ fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32
     };
     // No other use supplies a native usage flag in this case.
     let mut only = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_writable_buffer(GpuBufferDesc {
                 byte_len: info.byte_len,
-                memory: GpuMemory::Device,
-                usage: GpuBufferUsage::TRANSFORM_FEEDBACK,
-            },
-            ComOption::None,
-        )
+                usage: GpuBufferUsage::NONE,
+            })
         .into_result()
         .unwrap();
     let dedicated = attempt(device, &mut only, 1, 0);
     wait(device, &dedicated, NC_OK);
-    let page = device.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
     let ordinary = device
         .query_mut::<IRenderTransferAbi>()
         .unwrap()
         .copy_buffer_result(
-            page.as_com_ref(),
+            buffer.query_ref::<IGpuBufferAbi>().unwrap(),
             only.as_com_mut(),
             GpuBufferCopy {
                 src_offset: 0,
@@ -335,7 +328,7 @@ fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32
         )
         .into_result()
         .unwrap();
-    wait(device, &ordinary, RENDER_E_PERMISSION);
+    wait(device, &ordinary, NC_OK);
     let bad = attempt(device, &mut dst, 1, 1);
     wait(device, &bad, NC_E_INVALID_ARG);
     let overflow = attempt(device, &mut dst, 1, 12);
@@ -351,7 +344,9 @@ fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32
     padded[4..4 + expected.len()].copy_from_slice(expected);
     let noop = attempt(device, &mut dst, 3, info.byte_len + 8);
     wait(device, &noop, NC_OK);
-    assert_eq!(bytes(device, &dst), padded);
+    let len = padded.len() as u64;
+    let read = device.query_mut::<IRenderTransferAbi>().unwrap().read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len }).into_result().unwrap();
+    assert_eq!(result_bytes(device, &read, len), padded);
 }
 
 /// Rebind a captured prefix as geometry, then release the public buffer
@@ -359,19 +354,18 @@ fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32
 fn replay_positions(
     device: &mut Device,
     resources: &Resources,
-    buffer: ComBox<IGpuBufferAbi>,
+    buffer: ComBox<IImmutableGpuBufferAbi>,
     separate: bool,
     element_count: u32,
 ) -> ComBox<IRenderViewBlockAbi> {
     use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream};
-    let page = device.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
     let (stride, offset) = if separate { (16, 0) } else { (24, 8) };
     let geometry = create_geometry(
         &mut device.query_mut::<IRenderEncoderAbi>().unwrap(),
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
-                page: page.as_com_ref(),
+                buffer: buffer.query_ref::<IGpuBufferAbi>().unwrap(),
                 offset: 0,
                 stride,
                 element_count,
@@ -446,7 +440,7 @@ fn invalid_feedback_rejects_before_sealing() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 0,
+                editable: false,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
@@ -553,17 +547,13 @@ fn completed_feedback_and_queries_outlive_the_scene() {
         .feedback_buffer(work.as_com_ref(), at(1), 0)
         .into_result()
         .unwrap();
-    assert_eq!(device.buffer_info(buffer.as_com_ref()).into_result().unwrap().byte_len, 216);
+    assert_eq!(buffer.desc().into_result().unwrap().byte_len, 216);
     drop(buffer);
     let mut dst = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_writable_buffer(GpuBufferDesc {
                 byte_len: 216,
-                usage: GpuBufferUsage::TRANSFORM_FEEDBACK,
-                memory: GpuMemory::Device,
-            },
-            ComOption::None,
-        )
+                usage: GpuBufferUsage::NONE,
+            })
         .into_result()
         .unwrap();
     for operation in [3, 1] {
@@ -599,10 +589,9 @@ fn supported_feedback_accepts_destinations_and_capture() {
     }
     let desc = GpuBufferDesc {
         byte_len: 216,
-        usage: GpuBufferUsage::TRANSFORM_FEEDBACK,
-        memory: GpuMemory::Device,
+        usage: GpuBufferUsage::NONE,
     };
-    let _buffer = device.create_buffer(desc, ComOption::None).into_result().unwrap();
+    let _buffer = device.create_writable_buffer(desc).into_result().unwrap();
     let target = color_target(device, F::Rgba8Unorm);
     let program = pipeline(device, &target, GpuFeedbackMode::Interleaved, false);
     let mut frame = device.begin_frame().into_result().unwrap();

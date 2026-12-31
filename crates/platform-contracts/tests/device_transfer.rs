@@ -121,7 +121,13 @@ impl IRenderEncoder for Device {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
         ComResult::Err(RENDER_E_UNSUPPORTED)
     }
-    fn create_buffer(&mut self, _desc: GpuBufferDesc, _initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn create_immutable_buffer(&mut self, _desc: GpuBufferDesc, _data: ComRef<'_, IGpuDataSourceAbi>) -> ComResult<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn create_writable_buffer(&mut self, _desc: GpuBufferDesc) -> ComResult<ComBox<IWritableGpuBufferAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn append_buffer(&mut self, _: GpuBufferUsage, _: NcCopyFromBufferOffset<'_, u8>) -> ComResult<ComBox<ITransientGpuBufferAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_texture(
@@ -129,9 +135,6 @@ impl IRenderEncoder for Device {
         _desc: GpuTextureDesc,
         _initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn texture_info(&mut self, _texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<GpuTextureDesc, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn upload_texture(
@@ -163,35 +166,11 @@ impl IRenderEncoder for Device {
     ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn buffer_info(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<GpuBufferDesc, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn acquire_upload_page(&mut self, _buffer: ComMut<'_, IGpuBufferAbi>) -> ComResult<ComBox<IGpuBufferPageAbi>, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn current_buffer_page(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>) -> ComResult<ComBox<IGpuBufferPageAbi>, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn check_buffer_page(&mut self, _buffer: ComRef<'_, IGpuBufferAbi>, _page: ComRef<'_, IGpuBufferPageAbi>) -> ComResult<(), NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn page_info(&mut self, _page: ComRef<'_, IGpuBufferPageAbi>) -> ComResult<GpuPageInfo, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn append_buffer(&mut self, _page: ComMut<'_, IGpuBufferPageAbi>, _data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<GpuBufferRange, NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn seal_upload_page(&mut self, _page: ComMut<'_, IGpuBufferPageAbi>) -> ComResult<(), NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
-    fn read_page(&mut self, _page: ComRef<'_, IGpuBufferPageAbi>, _range: GpuBufferRange, _output: NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
-        ComResult::Err(RENDER_E_UNSUPPORTED)
-    }
     fn set_geometry_stream(
         &mut self,
         _geometry: ComMut<'_, IGpuGeometryAbi>,
         _slot: u32,
-        _page: ComRef<'_, IGpuBufferPageAbi>,
+        _buffer: ComRef<'_, IGpuBufferAbi>,
         _stream: GpuVertexStreamInfo,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(RENDER_E_UNSUPPORTED)
@@ -263,14 +242,14 @@ impl IRenderEncoder for Device {
     fn create_geometry(
         &mut self,
         _primitive: GpuPrimitiveState,
-        _slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _streams: [GpuVertexStreamInfo; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
@@ -279,17 +258,17 @@ impl IRenderEncoder for Device {
     fn create_indexed_geometry_u8(
         &mut self,
         _primitive: GpuPrimitiveState,
-        _slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _streams: [GpuVertexStreamInfo; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        _sets_per_page: u32,
+        _editable: bool,
         _indices: NcCopyFromBufferOffset<'_, u8>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
@@ -297,17 +276,17 @@ impl IRenderEncoder for Device {
     fn create_indexed_geometry_u16(
         &mut self,
         _primitive: GpuPrimitiveState,
-        _slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _streams: [GpuVertexStreamInfo; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        _sets_per_page: u32,
+        _editable: bool,
         _indices: NcCopyFromBufferOffset<'_, u16>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
@@ -315,17 +294,17 @@ impl IRenderEncoder for Device {
     fn create_indexed_geometry_u32(
         &mut self,
         _primitive: GpuPrimitiveState,
-        _slot0: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot1: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot2: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot3: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot4: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot5: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot6: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
-        _slot7: ComOption<ComRef<'_, IGpuBufferPageAbi>>,
+        _slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot1: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot2: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot3: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot4: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot5: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot6: ComOption<ComRef<'_, IGpuBufferAbi>>,
+        _slot7: ComOption<ComRef<'_, IGpuBufferAbi>>,
         _streams: [GpuVertexStreamInfo; 8],
         _ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
-        _sets_per_page: u32,
+        _editable: bool,
         _indices: NcCopyFromBufferOffset<'_, u32>,
     ) -> ComResult<ComBox<IGpuGeometryAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
@@ -352,7 +331,7 @@ impl IRenderEncoder for Device {
         &mut self,
         _view: ComMut<'_, IRenderViewAbi>,
         _slot: u32,
-        _buffer: ComRef<'_, IGpuBufferPageAbi>,
+        _buffer: ComRef<'_, IGpuBufferAbi>,
         _stream: GpuVertexStreamInfo,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
@@ -395,7 +374,7 @@ impl IRenderEncoder for Device {
         _view: ComMut<'_, IRenderViewAbi>,
         _stage: GpuShaderStage,
         _slot: u32,
-        _buffer: ComRef<'_, IGpuBufferPageAbi>,
+        _buffer: ComRef<'_, IGpuBufferAbi>,
         _range: GpuBufferRange,
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)

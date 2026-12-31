@@ -110,10 +110,8 @@ pub(crate) struct Orbit {
     sky: Screen,
     /// Two topologies share one set of vertex attributes.
     shapes: [Shape; 2],
-    /// Three affine rows and a normalized tint per instance.
-    transforms: Buffer,
     /// Latest instance records.
-    page: Option<Page>,
+    current: Option<Transient>,
 }
 impl Orbit {
     /// Compile both variants only on scene selection.
@@ -122,21 +120,11 @@ impl Orbit {
         let vertices = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
-            GpuMemory::Device,
-            data.len(),
-            Some(data),
-        )?;
+            data)?;
         Ok(Self {
             sky: Screen::new(d, surface, SKY, &[], Default::default())?,
             shapes: [Shape::new(d, surface, &vertices, false)?, Shape::new(d, surface, &vertices, true)?],
-            page: None,
-            transforms: gpu::buffer(
-                &mut d.encoder().into_result()?,
-                GpuBufferUsage::VERTEX,
-                GpuMemory::Upload,
-                (STRIDE * COUNT) as usize,
-                None,
-            )?,
+            current: None,
         })
     }
     /// Rotate each vane around its tangent, then tilt the complete ring.
@@ -160,7 +148,7 @@ impl Orbit {
             let hue = 0.5 + 0.5 * (phase * 2. + 0.4 * c.time).sin();
             data.extend_from_slice(&[(50. + 205. * hue) as u8, (249. - 152. * hue.powi(3)) as u8, (240. - 168. * hue) as u8, 123]);
         }
-        self.page = Some(gpu::upload(&mut d.encoder().into_result()?, &mut self.transforms, &data)?);
+        self.current = Some(gpu::upload(&mut d.encoder().into_result()?, GpuBufferUsage::VERTEX, &data)?);
         Ok(())
     }
     /// Switching between wire and solid requires no per-frame index reads.
@@ -171,7 +159,7 @@ impl Orbit {
         d.bind_instance_buffer(
             v.as_com_mut(),
             1,
-            self.page.as_ref().ok_or(RENDER_E_STATE)?.as_com_ref(),
+            self.current.as_ref().ok_or(RENDER_E_STATE)?.query_ref::<IGpuBufferAbi>()?,
             GpuVertexStreamInfo {
                 offset: 0,
                 stride: STRIDE,

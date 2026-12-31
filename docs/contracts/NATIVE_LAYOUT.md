@@ -29,8 +29,10 @@ Both tasks build Platform with Cargo's target and build directories set to
 `.neocogi-platform/` under the active target directory. This cache is shared
 across task invocations. The task strips the private root
 before mapping Cargo's target and profile suffix to the public application.
-The optional `--shader-python` switch applies to the provider and to static examples. Dynamic examples
-use the same interfaces and do not need to be rebuilt to switch providers.
+The optional `--shader-python` switch enables the provider parser and selects
+Python shaders in the examples, including dynamic clients. When switching
+backends, stage a provider with the same shader support. Changing only
+the backend leaves the dynamic client reusable.
 The first private build can recompile dependencies already
 present in the application's cache. Cargo reports the selected library path.
 The task preserves the target and profile directories relative to the cache
@@ -90,9 +92,9 @@ The viewer prepares a session from a borrowed scene. The host releases both
 the scene and the viewer root before running the session with its Platform.
 The session keeps the first attempt's bounded diagnostic after an argument or
 presentation failure. A repeat run is rejected without changing that result.
-During presentation, each mesh owns its sampled palette stream and each
-selected dense material owns one parameter stream. The viewer uploads every
-selected material's factors, atlas tiles and frame eye before recording draws.
+During presentation, the viewer appends a joint palette for each draw and
+one parameter block for each selected material. Each material retains its
+current parameters across all dependent draws in the frame.
 Each draw captures its mesh palette and its material's parameter version.
 Both modes require `nc_viewer` and the selected importer. NCB playback uses
 `nc_scene_ncb` and `nc_serialization` independently of `nc_gltf`. Conversion

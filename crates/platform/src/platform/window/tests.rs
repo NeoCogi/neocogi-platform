@@ -196,14 +196,10 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         .device()
         .into_result()
         .unwrap()
-        .create_buffer(
-            GpuBufferDesc {
-                usage: GpuBufferUsage::COPY_SRC | GpuBufferUsage::COPY_DST,
+        .create_writable_buffer(GpuBufferDesc {
+                usage: GpuBufferUsage::NONE,
                 byte_len: 7,
-                memory: GpuMemory::Device,
-            },
-            ComOption::None,
-        )
+            })
         .into_result()
         .unwrap();
     let mut queue = window.transfer().into_result().unwrap();
@@ -228,17 +224,7 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         .into_result()
         .unwrap();
     let pixels = queue.read_texture_result(texture.as_com_ref(), last, layout).into_result().unwrap();
-    let page = window
-        .encoder()
-        .into_result()
-        .unwrap()
-        .current_buffer_page(packed.as_com_ref())
-        .into_result()
-        .unwrap();
-    // A captured Device page pins the destination version. Its ordered
-    // write must complete successfully before a dependent buffer read.
-    // Drop the original handles first to exercise independent ownership.
-    drop((source, texture, packed));
+    drop((source, texture));
     for work in [&copy, &mips, &pack] {
         wait_transfer(window, work, "texture transfer");
     }
@@ -246,10 +232,10 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         .transfer()
         .into_result()
         .unwrap()
-        .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 7 })
+        .read_writable_buffer_result(packed.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 7 })
         .into_result()
         .unwrap();
-    drop(page);
+    drop(packed);
     for work in [&pixels, &buffer] {
         wait_transfer(window, work, "texture readback");
     }
@@ -376,56 +362,30 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         let projection = window.encoder().into_result().unwrap();
         assert_eq!(projection.as_raw().object, address);
         assert_eq!(identity(&first), identity(&projection.driver_identity().into_result().unwrap()));
-        // Append and read through the same borrowed encoder on this device.
-        use crate::render::abi::{GpuBufferDesc, GpuMemory, GpuBufferRange};
+        // Append through the borrowed encoder and use the final logical slice.
+        use crate::render::abi::{GpuBufferDesc, IGpuBufferAbi, GpuBufferRange};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
-        let mut buffer = window
-            .device()
-            .into_result()
-            .unwrap()
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: 16,
-                    usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
-                    memory: GpuMemory::Upload,
-                },
-                neocogi_com_sdk::ComOption::None,
-            )
-            .into_result()
-            .unwrap();
         let mut encoder = window.encoder().into_result().unwrap();
-        let mut page = None;
+        let mut inputs = Vec::new();
         for value in 1..=3 {
-            let mut token = encoder.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
             let mut input = [0; 16];
             input[6..9].fill(value);
-            encoder
-                .append_buffer(token.as_com_mut(), NcCopyFromBufferOffset::new(0, &input))
-                .into_result()
-                .unwrap();
-            let mut bytes = NcOutputBuffer::new();
-            encoder
-                .read_page(token.as_com_ref(), GpuBufferRange { offset: 5, byte_len: 5 }, bytes.output(0, 5))
-                .into_result()
-                .unwrap();
-            assert_eq!(bytes.as_slice(), &[0, value, value, value, 0]);
-            page = Some(token);
+            inputs.push(encoder.append_buffer(GpuBufferUsage::UNIFORM, NcCopyFromBufferOffset::new(0, &input)).into_result().unwrap());
         }
-        let buffer = page.unwrap();
+        let buffer = inputs.pop().unwrap().upcast::<IGpuBufferAbi>();
         texture_transfers(&mut window);
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::GpuBufferCopy;
         let desc = GpuBufferDesc {
             byte_len: 13,
-            usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC | GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
-            memory: GpuMemory::Device,
+            usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
         };
         let mut dst = window
             .device()
             .into_result()
             .unwrap()
-            .create_buffer(desc, neocogi_com_sdk::ComOption::None)
+            .create_writable_buffer(desc)
             .into_result()
             .unwrap();
         let mut transfer = window.transfer().into_result().unwrap();
@@ -458,20 +418,13 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             )
             .into_result()
             .unwrap();
-        let current = window
-            .encoder()
-            .into_result()
-            .unwrap()
-            .current_buffer_page(dst.as_com_ref())
-            .into_result()
-            .unwrap();
-        drop(dst);
+        let current = dst;
         wait_transfer(&mut window, &second, "disjoint self-copy");
         let read = window
             .transfer()
             .into_result()
             .unwrap()
-            .read_buffer_result(current.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 13 })
+            .read_writable_buffer_result(current.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 13 })
             .into_result()
             .unwrap();
         drop(current);
@@ -486,7 +439,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .device()
             .into_result()
             .unwrap()
-            .create_buffer(GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
+            .create_writable_buffer(GpuBufferDesc { byte_len: 8, ..desc })
             .into_result()
             .unwrap();
         for _ in 0..9 {

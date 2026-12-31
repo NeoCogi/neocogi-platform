@@ -127,14 +127,18 @@ pub(crate) trait Class<B: NativeResources>: ComInterface + Sized + 'static {
 // take its address, never modify it, and install it in the SDK class catalog
 // so all queries and reborrows preserve this exact projection.
 macro_rules! local_backend {
-    ($backend:ty; $($name:ident $abi:ident $dispatch:ident),*) => {
+    ($backend:ty; $($name:ident $abi:ident $dispatch:ident $($input:ident)?),*) => {
         // SAFETY: each ROOT is a separate static for exactly one concrete
         // Handle. Only the generated dispatch is installed, with no writes.
         unsafe impl LocalBackend for $backend {
             $(const $name: *const <$abi as ComInterface>::VTable = {
                 static mut ROOT: <$abi as ComInterface>::VTable = $dispatch::<Handle<$backend, $abi>>::VTABLE;
                 &raw const ROOT
-            };)*
+            };
+            $(const $input: *const <IGpuBufferAbi as ComInterface>::VTable = {
+                static mut BASE: <IGpuBufferAbi as ComInterface>::VTable = IGpuBufferVtblFor::<Handle<$backend, $abi>>::VTABLE;
+                &raw const BASE
+            };)?)*
         }
     }
 }
@@ -165,7 +169,7 @@ macro_rules! exclusive {
 
 macro_rules! classes {
     ($($name:ident $abi:ident $dispatch:ident $storage:ident $allocate:ident $owner:ident
-       ($data:ty, $metadata:ty) $(+ $parent:ident)?;)*) => {
+       ($data:ty, $metadata:ty) $(=> $input:ident)? $(+ $parent:ident)?;)*) => {
         /// Sealed to the built-in backend families. Each implementation has
         /// distinct static COM dispatch even when its method bodies coincide.
         ///
@@ -174,16 +178,18 @@ macro_rules! classes {
         /// vtable for Handle<Self, I> of this exact backend and interface.
         pub unsafe trait LocalBackend {
             $(#[doc = stringify!($abi)]
-              const $name: *const <$abi as ComInterface>::VTable;)*
+              const $name: *const <$abi as ComInterface>::VTable;
+              $(#[doc = "Private common buffer projection for this concrete class."]
+                const $input: *const <IGpuBufferAbi as ComInterface>::VTable;)?)*
         }
         #[cfg(any(test, feature = "test-support"))]
-        local_backend!(crate::gpu::testing::Backend; $($name $abi $dispatch),*);
+        local_backend!(crate::gpu::testing::Backend; $($name $abi $dispatch $($input)?),*);
         #[cfg(any(feature = "glow", feature = "webgl"))]
-        local_backend!(crate::gpu::backends::glow::Backend; $($name $abi $dispatch),*);
+        local_backend!(crate::gpu::backends::glow::Backend; $($name $abi $dispatch $($input)?),*);
         #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
-        local_backend!(crate::gpu::backends::vulkan::Backend; $($name $abi $dispatch),*);
+        local_backend!(crate::gpu::backends::vulkan::Backend; $($name $abi $dispatch $($input)?),*);
         #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
-        local_backend!(crate::gpu::backends::wgpu::Backend; $($name $abi $dispatch),*);
+        local_backend!(crate::gpu::backends::wgpu::Backend; $($name $abi $dispatch $($input)?),*);
 
         $(
         // SAFETY: the generated thunks and all inherited projections borrow
@@ -192,7 +198,7 @@ macro_rules! classes {
             const UNKNOWN_VTABLE: &'static NcObjectUnknownVTable =
                 &NcObjectUnknownVTable::ordinary(concat!(module_path!(), "::", stringify!($abi)));
             const VTABLES: &'static [*const IUnknownVTable] = &[
-                Self::UNKNOWN_VTABLE.as_unknown_ptr(), B::$name.cast(),
+                Self::UNKNOWN_VTABLE.as_unknown_ptr(), B::$name.cast(), $(B::$input.cast(),)?
                 $((&$parent::<Self>::VTABLE as *const _ as *const IUnknownVTable),)?
             ];
             unsafe fn borrow_abi_ref<'a>(object: NonNull<c_void>) -> Result<&'a Self, NcStatus> {
@@ -235,10 +241,11 @@ macro_rules! classes {
 }
 
 classes! {
-    BUFFER IGpuBufferAbi IGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (BufferObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    PAGE IGpuBufferPageAbi IGpuBufferPageVtblFor __ComBoxedInner try_into_exclusive ComBox (Page<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
+    IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (BufferObject<B>, (DriverIdentity, GpuBufferDesc)) => IMMUTABLE_INPUT + IRenderDriverBoundVtblFor;
+    WRITABLE IWritableGpuBufferAbi IWritableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (BufferObject<B>, (DriverIdentity, GpuBufferDesc)) => WRITABLE_INPUT + IRenderDriverBoundVtblFor;
+    TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (BufferObject<B>, (DriverIdentity, GpuBufferDesc)) => TRANSIENT_INPUT + IRenderDriverBoundVtblFor;
     MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (Geometry<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (TextureObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
+    TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (TextureObject<B>, (DriverIdentity, GpuTextureDesc)) + IRenderDriverBoundVtblFor;
     SAMPLER IGpuSamplerAbi IGpuSamplerVtblFor __ComBoxedInner try_into_exclusive ComBox (SamplerObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
     SHADER IGpuShaderAbi IGpuShaderVtblFor __ComBoxedInner try_into_exclusive ComBox (ShaderObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
     PIPELINE IGpuPipelineAbi IGpuPipelineVtblFor __ComBoxedInner try_into_exclusive ComBox (PipelineObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
@@ -251,6 +258,54 @@ classes! {
     BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<Block<B>>, ());
 }
 
+/// Keep descriptors in the shell so queries survive payload revocation.
+macro_rules! described {
+    ($abi:ident, $interface:ident, $desc:ident $(, $leaf:ident)?) => {
+        $(impl<B: NativeResources> $leaf for Handle<B, $abi> {})?
+        impl<B: NativeResources> $interface for Handle<B, $abi> {
+            fn desc(&self) -> ComResult<$desc, NcStatus> {
+                ComResult::Ok(self.meta.1)
+            }
+        }
+        impl<B: NativeResources> IRenderDriverBound for Handle<B, $abi> {
+            fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
+                ComResult::Ok(self.meta.0.clone())
+            }
+        }
+    };
+}
+described!(IGpuTextureAbi, IGpuTexture, GpuTextureDesc);
+described!(IImmutableGpuBufferAbi, IGpuBuffer, GpuBufferDesc, IImmutableGpuBuffer);
+described!(IWritableGpuBufferAbi, IGpuBuffer, GpuBufferDesc, IWritableGpuBuffer);
+described!(ITransientGpuBufferAbi, IGpuBuffer, GpuBufferDesc, ITransientGpuBuffer);
+
+impl<B: NativeResources> ResourceManager<B> {
+    /// Authenticate the concrete allocation before accessing its shared input.
+    /// No client-supplied getter participates in identity or bounds checks.
+    pub(crate) fn input<'a>(&self, object: ComRef<'a, IGpuBufferAbi>) -> Result<&'a Rc<Payload<BufferObject<B>>>, NcStatus> {
+        let raw = object.as_raw();
+        macro_rules! accept {
+            ($table:ident, $leaf:ident) => {
+                if raw.vtable == B::$table {
+                    // SAFETY: Only the indicated leaf installs this private base
+                    // table. ComRef guarantees a live matching object for 'a.
+                    let handle: &'a Handle<B, $leaf> = unsafe {
+                        Handle::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)?
+                    };
+                    if !Rc::ptr_eq(&handle.issuer, &self.lifetime.issuer) {
+                        return Err(RENDER_E_OWNER);
+                    }
+                    return Ok(&handle.payload);
+                }
+            };
+        }
+        accept!(IMMUTABLE_INPUT, IImmutableGpuBufferAbi);
+        accept!(WRITABLE_INPUT, IWritableGpuBufferAbi);
+        accept!(TRANSIENT_INPUT, ITransientGpuBufferAbi);
+        Err(RENDER_E_OWNER)
+    }
+}
+
 macro_rules! bound {
     ($($interface:ident $abi:ident),*) => {$(
         impl<B: NativeResources> $interface for Handle<B, $abi> {}
@@ -261,8 +316,8 @@ macro_rules! bound {
         }
     )*};
 }
-bound!(IGpuBuffer IGpuBufferAbi, IGpuBufferPage IGpuBufferPageAbi, IGpuGeometry IGpuGeometryAbi,
-    IGpuTexture IGpuTextureAbi, IGpuSampler IGpuSamplerAbi, IGpuShader IGpuShaderAbi,
+bound!(IGpuGeometry IGpuGeometryAbi,
+    IGpuSampler IGpuSamplerAbi, IGpuShader IGpuShaderAbi,
     IGpuPipeline IGpuPipelineAbi, IRenderBatch IRenderBatchAbi, IRenderAttachment IRenderAttachmentAbi);
 impl<B: NativeResources> IRenderRecordingFrame for Handle<B, IRenderRecordingFrameAbi> {}
 impl<B: NativeResources> IRenderView for Handle<B, IRenderViewAbi> {}

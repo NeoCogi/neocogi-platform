@@ -163,9 +163,7 @@ impl Picking {
         };
         #[cfg(feature = "test-support")]
         assert!(
-            d.device()
-                .into_result()?
-                .texture_info(source.as_com_ref())
+            source.desc()
                 .into_result()?
                 .usage
                 .contains(GpuTextureUsage::COPY_SRC)

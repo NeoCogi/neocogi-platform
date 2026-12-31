@@ -384,14 +384,10 @@ fn shutdown_with_unobserved_queries_capture_and_idle_buffer() {
 
     let bytes = Bytes::source(vec![1; 5]);
     let buffer = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: 5,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            ComOption::Some(bytes.as_com_ref()),
-        )
+            }, bytes.as_com_ref())
         .into_result()
         .unwrap();
     // Each pass allocates and schedules its own query pool. Submit both

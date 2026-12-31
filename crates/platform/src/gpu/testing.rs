@@ -139,16 +139,13 @@ pub struct Core {
     available: Cell<bool>,
 }
 
-/// Append one complete fixture payload to a fresh upload page.
-pub fn upload_page(
+/// Return an input-only projection for fixture binding and copy tests.
+pub fn upload(
     gpu: &mut IRenderDeviceWrapper,
-    buffer: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>,
+    usage: GpuBufferUsage,
     bytes: &[u8],
-) -> Result<neocogi_com_sdk::ComBox<IGpuBufferPageAbi>, neocogi_com_sdk::NcStatus> {
-    let mut page = gpu.acquire_upload_page(buffer).into_result()?;
-    gpu.append_buffer(page.as_com_mut(), neocogi_com_sdk::NcCopyFromBufferOffset::new(0, bytes))
-        .into_result()?;
-    Ok(page)
+) -> Result<neocogi_com_sdk::ComBox<IGpuBufferAbi>, neocogi_com_sdk::NcStatus> {
+    Ok(gpu.append_buffer(usage, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, bytes)).into_result()?.upcast())
 }
 
 /// Copy a tightly packed rectangle through the production texture upload path.
@@ -190,19 +187,8 @@ pub fn bind_uniform(
     stage: GpuShaderStage,
     slot: u32,
     bytes: &[u8],
-) -> Result<neocogi_com_sdk::ComBox<IGpuBufferPageAbi>, neocogi_com_sdk::NcStatus> {
-    let source = neocogi_platform::render::source::Bytes::source(bytes.to_vec());
-    let buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: bytes.len() as u64,
-                usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
-        .into_result()?;
-    let buffer = gpu.current_buffer_page(buffer.as_com_ref()).into_result()?;
+) -> Result<neocogi_com_sdk::ComBox<IGpuBufferAbi>, neocogi_com_sdk::NcStatus> {
+    let buffer = upload(gpu, GpuBufferUsage::UNIFORM, bytes)?;
     gpu.bind_uniform_buffer(
         view.as_com_mut(),
         stage,
@@ -255,41 +241,15 @@ impl Core {
 }
 /// Virtual backend type remains binary-local and is never transported through COM.
 pub struct Backend;
-/// Observe one fixed-size virtual allocation without retaining a native owner.
-/// The mirror changes only for the intervals a successful refresh actually copies.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct RefreshProbe {
-    /// One-shot refusal after admission but before copying any bytes.
-    pub(crate) fail_next: bool,
-    /// Attempted byte spans, including failed uploads.
-    pub(crate) attempts: Vec<std::ops::Range<usize>>,
-    /// Native contents after the latest successful upload.
-    pub(crate) bytes: Vec<u8>,
-}
-
 /// Explicit preparation capability for this virtual driver; no hidden fallback selection.
 pub struct Preparation<'a> {
     /// Narrow native identity/lifetime selected for this transaction.
     core: &'a Rc<Core>,
-    /// Borrowed for this attempt only, so no new owner delays storage reuse.
-    #[cfg(test)]
-    probe: Option<&'a mut RefreshProbe>,
 }
 impl<'a> Preparation<'a> {
     /// Establishes the concrete virtual preparation instance for an ownership test.
     pub fn new(core: &'a Rc<Core>) -> Self {
-        Self {
-            core,
-            #[cfg(test)]
-            probe: None,
-        }
-    }
-
-    /// Attach an upload probe to a single buffer preparation on this driver.
-    #[cfg(test)]
-    pub(crate) fn with_probe(core: &'a Rc<Core>, probe: &'a mut RefreshProbe) -> Self {
-        Self { core, probe: Some(probe) }
+        Self { core }
     }
 }
 /// Virtual native storage used for buffer/sampler/uniform ownership, without source back-references.
@@ -394,19 +354,7 @@ impl NativeResources for Backend {
         Ok(Rc::new(Storage { core: preparation.core.clone() }))
     }
     fn update_buffer(_source: &BufferVersion<Self>, _: &Rc<Storage>, preparation: &mut Preparation<'_>) -> Result<(), String> {
-        Self::check(preparation)?;
-        #[cfg(test)]
-        if let Some(probe) = preparation.probe.as_deref_mut() {
-            let bytes = _source.bytes.as_slice();
-            probe.bytes.resize(bytes.len(), 0);
-            let span = _source.dirty_range();
-            probe.attempts.push(span.clone());
-            if std::mem::take(&mut probe.fail_next) {
-                return Err("injected buffer refresh failure".into());
-            }
-            probe.bytes[span.clone()].copy_from_slice(&bytes[span]);
-        }
-        Ok(())
+        Self::check(preparation)
     }
     fn update_image(_: &TextureVersion<Self>, _: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)

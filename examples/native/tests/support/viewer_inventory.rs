@@ -339,27 +339,7 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
         )
         .unwrap();
         assert_eq!((graphics.materials.len(), graphics.meshes.len()), (3, 4));
-        // The four draws append complete palettes to a single generation.
-        // One palette occupies 4,096 bytes, including identity padding.
-        assert_eq!(graphics.palettes.blocks.len(), 1);
-        let desc = owner
-            .encoder()
-            .into_result()
-            .unwrap()
-            .buffer_info(graphics.palettes.blocks[0].buffer.as_com_ref())
-            .into_result()
-            .unwrap();
-        assert_eq!((desc.memory, desc.byte_len), (GpuMemory::Upload, 4 * 4096));
-        let single = Palettes::new(owner.encoder().into_result().unwrap(), 1).unwrap();
-        let desc = owner
-            .encoder()
-            .into_result()
-            .unwrap()
-            .buffer_info(single.blocks[0].buffer.as_com_ref())
-            .into_result()
-            .unwrap();
-        assert_eq!((desc.byte_len, desc.byte_len * 3), (4096, 12288));
-        drop(single);
+        assert!(graphics.materials.iter().all(|material| material.parameters.current.is_none()));
         let pixels = std::array::from_fn(|frame| {
             if frame == 1 {
                 camera.input(UiInput::Scroll(Point { x: 0, y: -160 }));
@@ -415,8 +395,8 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     /// First refuse the second material upload. Then reject one recording
     /// boundary per frame and let the next frame reach the real GPU.
     struct FailedUpload {
-        /// Valid while the scene owns its parameter buffer.
-        address: Option<usize>,
+        /// The fourth append is the second material after lighting and camera.
+        appends: usize,
         /// One armed method, reset as soon as the error is delivered.
         fail: Rc<std::cell::Cell<Option<&'static str>>>,
         /// Observations consumed after the expected error.
@@ -424,6 +404,13 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     }
     impl observer::Observe for FailedUpload {
         fn before(&mut self, name: &'static str) -> Result<(), NcStatus> {
+            if name == "append_buffer" {
+                self.appends += 1;
+                if self.appends == 4 {
+                    self.calls.borrow_mut().push("uniform upload");
+                    return Err(NC_E_INVALID_ARG);
+                }
+            }
             if self.fail.get() == Some(name) {
                 self.fail.set(None);
                 self.calls.borrow_mut().push(name);
@@ -434,21 +421,13 @@ fn failed_material_upload_stops_before_any_palette_capture() {
             }
             Ok(())
         }
-        fn upload(&mut self, address: usize) -> Result<(), NcStatus> {
-            if Some(address) == self.address {
-                self.address = None;
-                self.calls.borrow_mut().push("uniform upload");
-                return Err(NC_E_INVALID_ARG);
-            }
-            Ok(())
-        }
     }
     let fail = Rc::new(std::cell::Cell::new(None));
     owner = observer::observe(
         owner,
         FailedUpload {
             fail: fail.clone(),
-            address: Some(graphics.materials[1].parameters.buffer.as_com_ref().as_raw().object as usize),
+            appends: 0,
             calls: calls.clone(),
         },
     );
@@ -469,7 +448,6 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     for boundary in [
         "begin_frame",
         "begin_view",
-        "acquire_upload_page",
         "append_buffer",
         "draw_geometry",
         "end_view",
@@ -578,8 +556,8 @@ fn failed_environment_upload_releases_scene_owners() {
     }
 }
 
-/// Each selected mesh still holds one geometry registration. Palette pages
-/// are shared and the temporary vertex and page handles expire during setup.
+/// Each selected mesh still holds one geometry registration. Palette uploads
+/// are shared and the temporary vertex and input handles expire during setup.
 #[cfg(feature = "test-support")]
 #[test]
 #[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]

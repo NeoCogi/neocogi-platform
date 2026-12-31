@@ -4,7 +4,7 @@
 mod buffer;
 mod link;
 pub(crate) mod metadata;
-mod page;
+
 mod texture;
 #[cfg(feature = "vulkan")]
 pub(crate) use texture::depth::planes;
@@ -21,7 +21,7 @@ pub(crate) use geometry::{primitive_list, Ramp};
 
 pub(crate) mod attachment;
 pub(crate) mod batch;
-pub(crate) use page::Page;
+
 pub(crate) use buffer::{BufferObject, BufferSource};
 
 use crate::gpu::{abi::*};
@@ -67,6 +67,8 @@ fn next_content_key(last: &mut u64) -> Result<ContentKey, NcStatus> {
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
+    /// One append cursor across encoder borrows. Only consumers retain its bytes.
+    open: Weak<BufferVersion<B>>,
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
     pub(crate) blits: Vec<Rc<BlitResources<B>>>,
@@ -148,6 +150,7 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn new() -> Self {
         Self {
             last_storage: 0,
+            open: Weak::new(),
             blits: Vec::new(),
             lifetime: Default::default(),
             images: Default::default(),
@@ -166,7 +169,11 @@ impl<B: NativeResources> ResourceManager<B> {
         Ok(value.read().current.clone())
     }
 
-    register!(register_gpu_texture, IGpuTextureAbi, TextureObject);
+    /// Publish the visible descriptor, including any restricted import rights.
+    pub(crate) fn register_gpu_texture(&mut self, identity: DriverIdentity, value: TextureObject<B>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
+        let desc = value.texture()?.desc();
+        Ok(self.prepare::<IGpuTextureAbi>((identity, desc))?.commit(value))
+    }
     register!(register_sampler, IGpuSamplerAbi, SamplerObject);
     register!(register_shader, IGpuShaderAbi, ShaderObject);
     register!(register_pipeline, IGpuPipelineAbi, PipelineObject);
@@ -252,8 +259,8 @@ pub enum VersionBytes {
     Owned(Vec<u8>),
     /// Fixed initialized authoring/upload capacity reused after all captures end.
     Upload(buffer::UploadBytes),
-    /// A page publishes its initialized prefix here once per generation.
-    Page(std::cell::OnceCell<buffer::UploadBytes>),
+    /// A transient backing publishes its initialized prefix here once per generation.
+    Transient(std::cell::OnceCell<buffer::UploadBytes>),
 }
 impl VersionBytes {
     /// Admitted logical size, excluding allocation padding.
@@ -269,7 +276,7 @@ impl VersionBytes {
         match self {
             Self::Owned(bytes) => bytes,
             Self::Upload(bytes) => bytes.bytes(),
-            Self::Page(sealed) => sealed.get().expect("page must be sealed before native use").bytes(),
+            Self::Transient(sealed) => sealed.get().expect("upload must be sealed before native use").bytes(),
         }
     }
     /// Copies the complete defined contents into an already admitted output allocation.
@@ -293,14 +300,12 @@ impl VersionBytes {
 pub enum LinearRole {
     /// Any permitted combination of public operations.
     Buffer(GpuBufferUsage),
-    /// COPY_DST with an internal native map-read path where required.
-    Readback,
     /// Private topology, interpreted by the draw's index format.
     Index,
 }
 
 /// Initialization is immediately readable. An ordered write has a single
-/// terminal outcome shared by the submitted proof and any page snapshots.
+/// terminal outcome shared by the submitted proof and any recorded snapshots.
 /// A later successful retirement cannot turn an inconclusive wait into data.
 enum Contents {
     /// Initialized by the CPU before exposure.
@@ -311,7 +316,7 @@ enum Contents {
 }
 
 /// An open allocation cannot have a pending native upload. Reuse the
-/// space for the byte interval once the page publishes its prefix.
+/// space for the byte interval once the backing publishes its prefix.
 #[derive(Default)]
 enum UploadState {
     /// No native update is pending.
@@ -333,8 +338,6 @@ pub struct BufferVersion<B: NativeResources> {
     contents: Contents,
     /// Fixed native target. Logical length is the initialized byte length.
     role: LinearRole,
-    /// Native allocation policy is fixed independently of the role.
-    pub(crate) reusable: bool,
     /// Scoped CPU access only. No borrow crosses a native operation.
     upload: RefCell<UploadState>,
     /// Initialized fixed contents, immutable while any draw or native owner retains this slot.
@@ -661,9 +664,9 @@ pub(crate) mod compiler_tests;
 mod target_tests;
 
 impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
-    /// Fixed creation/update policy used by native allocation hints.
-    pub fn reusable(&self) -> bool {
-        self.reusable
+    /// Identify shared appends independently of the binding mask.
+    pub fn transient(&self) -> bool {
+        matches!(self.bytes, VersionBytes::Transient(_))
     }
     /// Selects a native upload target independently of the public descriptor.
     pub fn role(&self) -> LinearRole {

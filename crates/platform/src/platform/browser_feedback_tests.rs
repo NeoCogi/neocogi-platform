@@ -151,19 +151,13 @@ pub(super) async fn run() {
             .feedback_buffer(work.as_com_ref(), at(1), slot)
             .into_result()
             .unwrap();
-        let page = device
-            .query_mut::<IRenderEncoderAbi>()
-            .unwrap()
-            .current_buffer_page(buffer.as_com_ref())
-            .into_result()
-            .unwrap();
         let read = device
             .query_mut::<IRenderTransferAbi>()
             .unwrap()
-            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: bytes.len() as u64 })
+            .read_immutable_buffer_result(buffer.as_com_ref(), GpuBufferRange { offset: 0, byte_len: bytes.len() as u64 })
             .into_result()
             .unwrap();
-        drop((page, buffer));
+        drop(buffer);
         complete(device, &read).await;
         let mut actual = NcOutputBuffer::new();
         device

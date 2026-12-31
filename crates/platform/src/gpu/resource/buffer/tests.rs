@@ -8,258 +8,94 @@ fn setup() -> testing::TestDevice<Backend> {
     testing::TestDevice::new(testing::Core::new()).unwrap()
 }
 
-use neocogi_com_sdk::{ComOption, NC_E_INVALID_TAG};
 use crate::render::source::Bytes;
 
-/// Test fixture with no implicit first epoch.
-fn upload(gpu: &mut testing::TestDevice<Backend>, usage: GpuBufferUsage, byte_len: u64) -> ComBox<IGpuBufferAbi> {
-    gpu.create_buffer(
-        GpuBufferDesc {
-            usage,
-            byte_len,
-            memory: GpuMemory::Upload,
-        },
-        ComOption::None,
-    )
-    .into_result()
-    .unwrap()
+#[test]
+fn growth_keeps_exact_extents_and_does_not_copy_older_appends() {
+    let mut gpu = setup();
+    let mut owners = Vec::new();
+    let mut versions = Vec::new();
+    for i in 0..5 {
+        let bytes = vec![i; 4096 << i];
+        let input = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &bytes).unwrap();
+        let payload = gpu.resources().input(input.as_com_ref()).unwrap().read();
+        assert_eq!(payload.base, 0);
+        assert_eq!(payload.current.with_prefix(<[u8]>::len), bytes.len());
+        versions.push(Rc::downgrade(&payload.current));
+        drop(payload);
+        owners.push(input);
+    }
+    for (i, owner) in owners.iter().enumerate() {
+        let version = gpu.input_snapshot(owner.as_com_ref()).unwrap();
+        assert_eq!(version.bytes.as_slice(), vec![i as u8; 4096 << i]);
+        assert_eq!(owner.desc().into_result().unwrap().byte_len, 4096 << i);
+    }
+    let after = testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1]).unwrap();
+    assert_eq!(gpu.resources().input(after.as_com_ref()).unwrap().read().base, 0);
+    drop(owners);
+    assert!(versions.iter().all(|v| v.upgrade().is_none()));
 }
 
-/// Repeated seal and drop of a pinned generation leave its successor open.
 #[test]
-fn sealing_an_older_page_preserves_its_replacement() {
+fn alignment_gaps_and_failed_registration_are_private() {
     let mut gpu = setup();
-    let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX, 8);
-    let mut older = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[7; 4]).unwrap();
-    gpu.seal_upload_page(older.as_com_mut()).into_result().unwrap();
-    let mut newer = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[2; 4]).unwrap();
-    gpu.seal_upload_page(older.as_com_mut()).into_result().unwrap();
-    assert_eq!(
-        gpu.append_buffer(older.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])).into_result().err(),
-        Some(RENDER_E_STATE)
-    );
-    let before = gpu.page_snapshot(older.as_com_ref()).unwrap();
-    drop(older);
-    gpu.maintain().unwrap();
-    assert!(!gpu.page_info(newer.as_com_ref()).into_result().unwrap().sealed);
-    gpu.append_buffer(newer.as_com_mut(), NcCopyFromBufferOffset::new(0, &[3; 4]))
-        .into_result()
-        .unwrap();
-    let after = gpu.page_snapshot(newer.as_com_ref()).unwrap();
-    assert_eq!(before.bytes.as_slice(), &[7; 4]);
-    assert_eq!(after.bytes.as_slice(), &[2, 2, 2, 2, 3, 3, 3, 3]);
+    let first = testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1, 2, 3]).unwrap();
+    gpu.resources().fail_next_reservation::<ITransientGpuBufferAbi>();
+    assert_eq!(testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[99]).err(), Some(NC_E_OUT_OF_MEMORY));
+    let second = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[4]).unwrap();
+    let third = testing::upload(&mut gpu, GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM, &[5]).unwrap();
+    assert_eq!(gpu.resources().input(second.as_com_ref()).unwrap().read().base, 4);
+    assert_eq!(gpu.resources().input(third.as_com_ref()).unwrap().read().base, 256);
+    let version = gpu.input_snapshot(first.as_com_ref()).unwrap();
+    assert!(Rc::ptr_eq(&version, &gpu.input_snapshot(third.as_com_ref()).unwrap()));
+    let bytes = version.bytes.as_slice();
+    assert_eq!(&bytes[..5], &[1, 2, 3, 0, 4]);
+    assert!(bytes[5..256].iter().all(|b| *b == 0));
+    assert_eq!(&bytes[256..], &[5]);
+    let later = testing::upload(&mut gpu, GpuBufferUsage::NONE, &[6]).unwrap();
+    assert!(!Rc::ptr_eq(&version, &gpu.input_snapshot(later.as_com_ref()).unwrap()));
 }
 
-/// Gaps are readable zeroes. Padding after the last payload is inaccessible.
 #[test]
-fn mixed_usage_alignment_overflow_sealing_and_exact_read() {
+fn buffer_authority_is_a_single_leaf_and_metadata_survives_shutdown() {
     let mut gpu = setup();
-    let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM, 260);
-    let mut page = gpu.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
-    let info = gpu.page_info(page.as_com_ref()).into_result().unwrap();
-    assert_eq!((info.capacity, info.initialized, info.sealed), (260, 0, false));
-    for (offset, bytes) in [(0, &[][..]), (1, &[1])] {
-        assert_eq!(
-            gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(offset, bytes))
-                .into_result()
-                .err(),
-            Some(NC_E_INVALID_ARG)
-        )
+    let desc = GpuBufferDesc { usage: GpuBufferUsage::NONE, byte_len: 3 };
+    let data = Bytes::source(vec![1, 2, 3]);
+    let immutable = gpu.create_immutable_buffer(desc, data.as_com_ref()).into_result().unwrap();
+    let writable = gpu.create_writable_buffer(desc).into_result().unwrap();
+    let transient = gpu.append_buffer(desc.usage, NcCopyFromBufferOffset::new(0, &[4, 5, 6])).into_result().unwrap();
+    assert!(immutable.query_ref::<IWritableGpuBufferAbi>().is_err());
+    assert!(immutable.query_ref::<ITransientGpuBufferAbi>().is_err());
+    assert!(writable.query_ref::<IImmutableGpuBufferAbi>().is_err());
+    assert!(writable.query_ref::<ITransientGpuBufferAbi>().is_err());
+    assert!(transient.query_ref::<IImmutableGpuBufferAbi>().is_err());
+    assert!(transient.query_ref::<IWritableGpuBufferAbi>().is_err());
+    let id = gpu.driver_identity().into_result().unwrap();
+    drop(gpu);
+    for owner in [immutable.upcast::<IGpuBufferAbi>(), writable.upcast(), transient.upcast()] {
+        assert_eq!(owner.desc().into_result().unwrap().byte_len, 3);
+        assert_eq!(owner.driver_identity().into_result().unwrap().as_raw().object, id.as_raw().object);
     }
-    let (_, trace) = testing::trace_uniform_uploads(|| {
-        for (offset, payload) in [(0, &[9u8][..]), (256, &[1, 2, 3, 4])] {
-            let r = gpu
-                .append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, payload))
-                .into_result()
-                .unwrap();
-            assert_eq!((r.offset, r.byte_len), (offset, payload.len() as u64));
-        }
-        assert_eq!(
-            gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[5])).into_result().err(),
-            Some(NC_E_OUT_OF_RANGE)
-        );
-    });
-    assert_eq!(trace, [1, 4]);
-    assert_eq!(gpu.page_info(page.as_com_ref()).into_result().unwrap().initialized, 260);
-    let mut out = NcOutputBuffer::new();
-    for (offset, byte_len, base, n) in [(0, 0, 0, 0), (0, 3, 0, 4), (0, 3, 1, 3), (260, 1, 0, 1), (u64::MAX, 2, 0, 2)] {
-        assert!(
-            gpu.read_page(page.as_com_ref(), GpuBufferRange { offset, byte_len }, out.output(base, n))
-                .into_result()
-                .is_err()
-        );
-        assert!(out.as_slice().is_empty());
-    }
-    for _ in 0..2 {
-        gpu.seal_upload_page(page.as_com_mut()).into_result().unwrap();
-    }
-    assert!(gpu.page_info(page.as_com_ref()).into_result().unwrap().sealed);
-    assert_eq!(
-        gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])).into_result().err(),
-        Some(RENDER_E_STATE)
-    );
-    drop(buffer);
-    gpu.read_page(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 260 }, out.output(0, 260))
-        .into_result()
-        .unwrap();
-    drop((page, gpu));
-    assert_eq!(out.as_slice()[0], 9);
-    assert_eq!(&out.as_slice()[1..256], &[0; 255]);
-    assert_eq!(&out.as_slice()[256..], &[1, 2, 3, 4]);
 }
 
-/// No staging growth, no overwrite under pressure, no alias through a second device.
 #[test]
-fn three_pinned_pages_become_reusable_after_their_last_owner() {
+fn native_reservation_and_mask_errors_leave_no_owner() {
     let mut gpu = setup();
-    let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX, 9);
-    let other = upload(&mut gpu, GpuBufferUsage::VERTEX, 9);
-    let mut pins = Vec::new();
-    for i in 0..3 {
-        let mut page = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[i; 3]).unwrap();
-        gpu.check_buffer_page(buffer.as_com_ref(), page.as_com_ref()).into_result().unwrap();
-        assert_eq!(
-            gpu.check_buffer_page(other.as_com_ref(), page.as_com_ref()).into_result().err(),
-            Some(RENDER_E_OWNER)
-        );
-        assert_eq!(setup().page_info(page.as_com_ref()).into_result().err(), Some(RENDER_E_OWNER));
-        let r = gpu
-            .append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[i; 5]))
-            .into_result()
-            .unwrap();
-        assert_eq!((r.offset, r.byte_len), (4, 5));
-        let capture = gpu.page_snapshot(page.as_com_ref()).unwrap();
-        assert_eq!(capture.bytes.as_slice()[3], 0);
-        pins.push(capture);
+    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::NONE };
+    for bit in 2..32 {
+        let usage = GpuBufferUsage { bits: 1 << bit };
+        assert_eq!(gpu.create_writable_buffer(GpuBufferDesc { usage, ..desc }).into_result().err(), Some(NC_E_INVALID_ARG));
     }
-    assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
-    let old = pins.pop().unwrap().key;
-    let page = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[7]).unwrap();
-    let new = gpu.page_snapshot(page.as_com_ref()).unwrap();
-    assert_ne!(old, new.key);
-    assert_eq!(new.bytes.as_slice(), &[7]);
-    drop((page, buffer, other));
-
-    drop((pins, new));
-}
-
-/// A failed refresh retries the full initialized prefix, including gaps.
-#[test]
-fn native_owners_and_failed_uploads_preserve_exact_epochs() {
-    let mut gpu = setup();
+    gpu.fail_buffer_reservation_after(0);
+    assert!(gpu.create_writable_buffer(desc).into_result().is_err());
+    assert_eq!(gpu.resources().occupied::<IWritableGpuBufferAbi>(), 0);
+    let buffer = gpu.create_writable_buffer(desc).into_result().unwrap();
+    let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+    assert_eq!(version.bytes.as_slice(), &[0; 4]);
     let core = gpu.core();
-    let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX, 16);
-    let mut page = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[8; 16]).unwrap();
-    let first = gpu.page_snapshot(page.as_com_ref()).unwrap();
-    let native = first.native(&mut Preparation::new(&core)).unwrap();
-    let key = first.key;
-    drop((page, first));
-    let second = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[7; 16]).unwrap();
-    let third = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[6; 16]).unwrap();
-    assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
-    drop(native);
-    page = testing::upload_page(&mut gpu, buffer.as_com_mut(), &[1; 3]).unwrap();
-    gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2; 3]))
-        .into_result()
-        .unwrap();
-    let value = gpu.page_snapshot(page.as_com_ref()).unwrap();
-    assert_ne!(value.key, key);
-    assert_eq!(value.dirty_range(), 0..7);
-    let mut probe = testing::RefreshProbe { fail_next: true, ..Default::default() };
-    assert!(value.native(&mut Preparation::with_probe(&core, &mut probe)).is_err());
-    assert_eq!(value.dirty_range(), 0..7);
-    let _ = value.native(&mut Preparation::with_probe(&core, &mut probe)).unwrap();
-    assert_eq!(probe.attempts, [0..7, 0..7]);
-    assert_eq!(&probe.bytes[..7], &[1, 1, 1, 0, 2, 2, 2]);
-    assert_eq!(core.created(), 1);
-    drop((second, third));
-}
-
-#[test]
-fn failed_native_reservation_releases_all_slots() {
-    for successful in 0..3 {
-        let mut gpu = setup();
-        gpu.fail_buffer_reservation_after(successful);
-        assert_eq!(
-            gpu.create_buffer(
-                GpuBufferDesc {
-                    byte_len: 16,
-                    usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Upload
-                },
-                ComOption::None
-            )
-            .into_result()
-            .err(),
-            Some(RENDER_E_BACKEND)
-        );
-    }
-}
-
-#[test]
-fn memory_policy_and_initialization_are_distinct_from_usage() {
-    let mut gpu = setup();
-    let src = Bytes::source(vec![1; 4]);
-    for (memory, usage, supplied, status) in [
-        (GpuMemory::Device, GpuBufferUsage::VERTEX, false, NC_E_INVALID_ARG),
-        (GpuMemory::Upload, GpuBufferUsage::VERTEX, true, NC_E_INVALID_ARG),
-        (GpuMemory::Readback, GpuBufferUsage::COPY_SRC, false, NC_E_INVALID_ARG),
-        (GpuMemory::Readback, GpuBufferUsage::COPY_DST, true, NC_E_INVALID_ARG),
-        (GpuMemory::Device, GpuBufferUsage::COPY_DST, true, NC_E_INVALID_ARG),
-        (GpuMemory(99), GpuBufferUsage::VERTEX, false, NC_E_INVALID_TAG),
-    ] {
-        let result = gpu
-            .create_buffer(GpuBufferDesc { byte_len: 4, memory, usage }, supplied.then(|| src.as_com_ref()).into())
-            .into_result();
-        assert_eq!(result.err(), Some(status));
-    }
-}
-
-#[test]
-fn validate_masks_and_initial_contents_on_the_generated_interfaces() {
-    use neocogi_com_sdk::ComOption;
-    let mut gpu = setup();
-    let desc = GpuBufferDesc {
-        byte_len: 4,
-        usage: GpuBufferUsage::UNIFORM,
-        memory: GpuMemory::Upload,
-    };
-    for usage in [
-        GpuBufferUsage { bits: 0 },
-        GpuBufferUsage { bits: 1 << 31 },
-        GpuBufferUsage::COPY_DST,
-        GpuBufferUsage::TRANSFORM_FEEDBACK,
-    ] {
-        assert!(matches!(
-            gpu.create_buffer(GpuBufferDesc { usage, ..desc }, ComOption::None),
-            ComResult::Err(NC_E_INVALID_ARG)
-        ));
-    }
-    let image = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
-    for usage in [
-        GpuTextureUsage { bits: 0 },
-        GpuTextureUsage { bits: 1 << 31 },
-        GpuTextureUsage::COPY_DST,
-        GpuTextureUsage::RENDER_ATTACHMENT,
-    ] {
-        assert!(matches!(
-            gpu.create_texture(GpuTextureDesc { usage, ..image }, ComOption::None),
-            ComResult::Err(NC_E_INVALID_ARG)
-        ));
-    }
-
-    let provider = neocogi_platform::render::source::Bytes::source(vec![1, 2, 3, 4]);
-    let source = ComOption::Some(provider.as_com_ref());
-    let buffer = gpu
-        .create_buffer(GpuBufferDesc { memory: GpuMemory::Device, ..desc }, source)
-        .into_result()
-        .unwrap();
-    let texture = gpu.create_texture(image, source).into_result().unwrap();
-    assert!(buffer.query_ref::<IGpuTextureAbi>().is_err());
-    assert!(texture.query_ref::<IGpuBufferAbi>().is_err());
-    assert_eq!(gpu.texture_info(texture.as_com_ref()).into_result(), Ok(image));
-    assert_eq!(gpu.texture_snapshot(texture.as_com_ref()).unwrap().pixels().unwrap(), &[1, 2, 3, 4]);
-    assert_eq!(gpu.buffer_snapshot(buffer.as_com_ref()).unwrap().bytes().as_slice(), &[1, 2, 3, 4]);
+    core.fail_next();
+    assert!(version.native(&mut Preparation::new(&core)).is_err());
+    version.native(&mut Preparation::new(&core)).unwrap();
 }
 
 #[test]
@@ -319,14 +155,11 @@ fn pitched_texture_transfers_validate_before_replacing_rows() {
 #[test]
 fn observed_native_loss_rejects_transfers() {
     let mut gpu = setup();
-    let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX, 4);
-    let mut page = gpu.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
     gpu.core().lose();
     assert_eq!(
-        gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1])).into_result().err(),
+        gpu.append_buffer(GpuBufferUsage::VERTEX, NcCopyFromBufferOffset::new(0, &[1])).into_result().err(),
         Some(RENDER_E_BACKEND)
     );
-    assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BACKEND));
 }
 
 /// Texture mapping uses the existing slot without separate scratch.

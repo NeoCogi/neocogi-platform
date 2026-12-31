@@ -33,7 +33,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_survive_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |
 | Ordered linear copy, disjoint self-copy and retained readback | Emulated | Emulated | Emulated | Pending |
-| CPU mapping, explicit flush and readback through the same device | Emulated | Emulated | Emulated | Pending |
+| Typed appends and ordered persistent readback | Emulated | Emulated | Emulated | Pending |
 | Texture copy, linear-light mip generation and offset pack with readback after owner release | Emulated | Emulated | Emulated | Pitched upload and mip generation only |
 | `three_queued_texture_revisions_keep_their_pitched_readbacks`, reverse order after owner drop | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified |
 | Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Native pixels |
@@ -78,11 +78,11 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 
 Run `gpu::record::tests::release::` on each native feature set. Run the
 ignored `gpu::backends::` tests on a graphics adapter, one test at a time.
-Check the generated interfaces for all 14
+Check the generated interfaces for all
 handle families, including exclusive and shared interface round trips.
 Final release must expire observers without any device call. An indexed
 draw retains one reference to each captured backing. Dropping the last
-block releases both draws. A uniform page released before sealing leaves
+block releases both draws. A transient uniform released before sealing leaves
 its recorded bytes intact and causes a later dependent draw to fail.
 
 The Glow `gpu_allocations` test `sampler_release_burst_needs_no_allocation`
@@ -90,7 +90,7 @@ drops 512 public samplers in two groups and repeats on the same device.
 Release and observation must allocate nothing.
 
 `device_drop_reclaims_resources_before_surviving_handles_are_released`
-destroys a device with an unfinished view and live geometry, page and
+destroys a device with an unfinished view and live geometry, buffer and
 surface handles. The physical core must expire. Releasing surviving
 handles must remain safe. See [device destruction](../architecture/COMPONENTS.md#device-destruction).
 
@@ -135,15 +135,15 @@ separately on submissions that actually reach the queue.
 ### Direct vertex fetch and geometry release checks
 
 Run `direct_draws_keep_exact_revisions`
-and `instance_spans_share_the_source_and_pin_only_recorded_pages` with each
+and `instance_spans_share_the_source_and_pin_only_recorded_inputs` with each
 backend. Check storage lifetime after geometry replacement, parent release and
-page expiry. Verify that differently based draws share the original buffer revision. Exercise both [shader syntaxes](SHADER_COMPILATION.md#vertex-input-types)
+input expiry. Verify that differently based draws share the original buffer revision. Exercise both [shader syntaxes](SHADER_COMPILATION.md#vertex-input-types)
 through compilation, reflection, import and execution. Require a `snorm8x4`
 declaration to reject `Unorm8x4` and a plain `vec4` to accept either encoding.
 
-Observe native release before collecting resources or sealing pages. Verify
-that recorded draws retain their bytes, two views can share a private index
-page until submission preparation, and an old geometry handle cannot delay
+Observe native release before collecting resources or freezing uploads. Verify
+that recorded draws retain their bytes, two views can share an immutable index
+version, and an old geometry handle cannot delay
 EGL reacquisition. Drop twelve idle indexed meshes without another
 device call. Require one selection per physical index buffer.
 Release another mesh during selection. Verify nested
@@ -162,7 +162,7 @@ native store before the next device call.
 Run the viewer inventory regression with 1,025 live geometries. Exercise
 257 operations against one target, retain completed receipts across later
 submissions and verify that old images remain readable. Verify rejected
-descriptors before bulk copies, occupied page reuse, native allocation
+descriptors before bulk copies, growth while earlier versions remain live, native allocation
 failure and completion after public release.
 
 In optimized builds run `interface_round_trips_recover_the_same_payload`
@@ -183,21 +183,17 @@ readback in `unsubmitted_target_variants_release_the_source_on_drop`
 on GLES, `independent_texture_frames_preserve_pixels_and_native_surface_configuration`
 on Vulkan and wgpu, and `cargo xtask test-browser` on WebGL 2.
 
-Each column of the 8×8 target holds one draw. Six 16-byte values on
-one upload page produce red, yellow, cyan, magenta, transparent green
-and blue. A further append exceeds capacity. The seventh draw still
-uses the previous blue range. A rejected append to a device page
-leaves its original magenta visible in column eight. The test checks
-all four channels on every row.
+Each column of the 8×8 target holds one draw. Six transient uniforms
+produce red, yellow, cyan, magenta, transparent green and blue. The
+seventh draw reuses the final blue input and the eighth binds an
+immutable magenta value. Check every channel on every row.
 
-The recorder's `hundred_draws_share_one_refresh_and_replay_without_uploading`
-checks 100 distinct 64-byte values with 256-byte offsets. Its resident test
-allocation receives one 25,408-byte prefix and zero refreshes on the second
-traversal. A pending CPU fence still returns its initial pending result
-after recording all 100 draws, with no driver retirements. The viewer
-appends one entire 4,096-byte skin palette per draw,
-sharing a page between meshes. The allocation test checks both a single
-palette (12,288 logical bytes over three pages) and four in the same frame.
+`uniform_draws_share_backings_and_replay_after_three_growths` checks 128
+distinct 64-byte values at aligned offsets. The first traversal prepares
+four backings and the second reuses all four. The application releases
+the logical handles while recording. No append retires an outstanding
+fence. The viewer appends a complete 4,096-byte skin palette per draw.
+Count logical appends separately from native allocations.
 
 The [Gallery integration test](../../examples/native/tests/gallery.rs)
 rejects six consecutive windows in each multipass scene. No render
@@ -243,7 +239,7 @@ thread-local allocation fixture. Keep tracing disabled inside the counted
 interval. Run each native backend separately and serialize the graphics
 fixtures. The two-slot test deliberately holds retirement even after a
 report is dropped. It checks a third receipt request before allowing
-completion and reuse. The browser fixture separately checks page-owned
+completion and reuse. The browser fixture separately checks transient
 bindings and byte-for-byte upload results after reuse of dynamic and
 streamed textures.
 

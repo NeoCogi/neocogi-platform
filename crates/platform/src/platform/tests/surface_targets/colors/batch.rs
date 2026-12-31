@@ -256,17 +256,7 @@ fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure()
             .create_pipeline(target, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result()
             .unwrap();
-        let mut buffer = gpu
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: bytes,
-                    usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
-                    memory: GpuMemory::Upload,
-                },
-                ComOption::None,
-            )
-            .into_result()
-            .unwrap();
+
 
         let root = FULL;
         let red: u8 = 20;
@@ -278,13 +268,13 @@ fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure()
         for row in data.chunks_mut(256) {
             row[..prefix.len()].copy_from_slice(&prefix);
         }
-        let page = crate::gpu::testing::upload_page(gpu, buffer.as_com_mut(), &data).unwrap();
+        let page = crate::gpu::testing::upload(gpu, GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM, &data).unwrap();
         let mesh = create_geometry(
             &mut gpu.query_mut::<IRenderEncoderAbi>().unwrap(),
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[Some(GpuVertexStream {
-                    page: page.as_com_ref(),
+                    buffer: page.as_com_ref(),
                     offset: 20,
                     stride: 8,
                     element_count: 3,

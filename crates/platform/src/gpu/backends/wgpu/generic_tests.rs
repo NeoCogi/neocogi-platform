@@ -75,7 +75,7 @@ fn pipeline(gpu: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>, mask: u8) 
 }
 
 /// Explicit little-endian bytes, independent of semantic Rust structure layout.
-fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferPageAbi>> {
+fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferAbi>> {
     let bytes: Vec<_> = color.into_iter().chain([depth, 0., 0., 0.]).flat_map(f32::to_le_bytes).collect();
     [GpuShaderStage::Vertex, GpuShaderStage::Fragment]
         .into_iter()
@@ -308,21 +308,15 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     }
     let source = Bytes::source(vertex_bytes);
     let vertices = gpu
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
+            }, source.as_com_ref())
         .into_result()
         .unwrap();
     use neocogi_platform::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
     let vertices = {
-        let page = gpu.current_buffer_page(vertices.as_com_ref()).into_result().unwrap();
-        drop(vertices);
-        page
+        vertices.upcast::<IGpuBufferAbi>()
     };
     // A nonzero first index exercises element-to-byte conversion in native replay.
     let geometry = create_geometry(
@@ -334,7 +328,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
                 None,
                 None,
                 Some(GpuVertexStream {
-                    page: vertices.as_com_ref(),
+                    buffer: vertices.as_com_ref(),
                     offset: 0,
                     stride: 12,
                     element_count: 4,
@@ -342,7 +336,7 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
             ],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[3, 0, 1, 2, 0, 2, 3]),
-                sets_per_page: 0,
+                editable: false,
             }),
             ranges: &[GpuDrawRange { first: 1, count: 6 }],
         },
@@ -579,14 +573,10 @@ fn partial_preparation_failure_discards_tentative_uploads() {
             .into_result()
             .unwrap();
         let vertices = gpu
-            .create_buffer(
-                GpuBufferDesc {
+            .create_immutable_buffer(GpuBufferDesc {
                     byte_len: 512,
                     usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device,
-                },
-                neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 512]).as_com_ref()),
-            )
+                }, Bytes::source(vec![0; 512]).as_com_ref())
             .into_result()
             .unwrap();
         let image = gpu
@@ -611,16 +601,14 @@ fn partial_preparation_failure_discards_tentative_uploads() {
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         use neocogi_platform::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream};
         let vertices = {
-            let page = gpu.current_buffer_page(vertices.as_com_ref()).into_result().unwrap();
-            drop(vertices);
-            page
+            vertices.upcast::<IGpuBufferAbi>()
         };
         let geometry = create_geometry(
             &mut gpu.encoder(),
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[Some(GpuVertexStream {
-                    page: vertices.as_com_ref(),
+                    buffer: vertices.as_com_ref(),
                     offset: 0,
                     stride: 12,
                     element_count: 3,
@@ -653,10 +641,9 @@ fn partial_preparation_failure_discards_tentative_uploads() {
         let oversized = GpuBufferDesc {
             byte_len: 516,
             usage: GpuBufferUsage::VERTEX,
-            memory: GpuMemory::Device,
         };
         assert_eq!(
-            gpu.create_buffer(oversized, neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 516]).as_com_ref()))
+            gpu.create_immutable_buffer(oversized, Bytes::source(vec![0; 516]).as_com_ref())
                 .into_result()
                 .err(),
             Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
@@ -839,17 +826,13 @@ fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
     let before = native.generate_allocator_report();
     for _ in 0..20 {
         let buffer = gpu
-            .create_buffer(
-                GpuBufferDesc {
+            .create_immutable_buffer(GpuBufferDesc {
                     byte_len: 4096,
                     usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device,
-                },
-                neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-            )
+                }, source.as_com_ref())
             .into_result()
             .unwrap();
-        let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+        let version = gpu.input_snapshot(buffer.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
         executor.reserve_buffer(&version).unwrap();
         let weak = Rc::downgrade(&version);
         drop((buffer, version));
@@ -871,17 +854,13 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     let source = Bytes::source(vec![1, 2, 3, 4, 5]);
 
     let buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: 5,
-                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
+                usage: GpuBufferUsage::VERTEX,
+            }, source.as_com_ref())
         .into_result()
         .unwrap();
-    let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
+    let version = gpu.input_snapshot(buffer.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
     executor.reserve_buffer(&version).unwrap();
     let backing = version.native(&mut executor.test_preparation()).unwrap();
     let alias = version.native(&mut executor.test_preparation()).unwrap();
@@ -894,7 +873,7 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
         mapped_at_creation: false,
     });
     let mut encoder = native.create_command_encoder(&Default::default());
-    backing.read_immutable_into(&mut encoder, &readback);
+    backing.read_into(&mut encoder, &readback);
     executor.submit(Some(encoder.finish()), Vec::new(), Vec::new()).unwrap();
     readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -907,7 +886,7 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     assert!(pollster::block_on(scope.pop()).is_none());
 }
 
-/// Pending remaps pin their native destination. Once signalled, the same pair can be reused.
+/// Independent linear uploads and dynamic texture revisions retain the correct native data.
 #[test]
 #[ignore = "requires a native WGPU adapter, including a software adapter"]
 fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
@@ -916,17 +895,7 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
 
-    let mut buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 17,
-                usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_SRC,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
+
     // Repeated uploads to level one exercise the same native
     // names and staging capacity with a nonzero byte offset.
     let mip = 1;
@@ -941,15 +910,14 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         )
         .into_result()
         .unwrap();
-    // Pin two linear captures and the first texture. The last slot
-    // cannot be reused while its native owner survives.
-    let pin = |gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::wgpu::Backend>, buffer: &mut neocogi_com_sdk::ComBox<IGpuBufferAbi>| {
-        let page = crate::gpu::testing::upload_page(gpu, buffer.as_com_mut(), &[0; 17]).unwrap();
-        gpu.page_snapshot(page.as_com_ref()).unwrap()
+    // Keep earlier uploads and the first texture live through subsequent submissions.
+    let pin = |gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::wgpu::Backend>| {
+        let page = crate::gpu::testing::upload(gpu, GpuBufferUsage::UNIFORM, &[0; 17]).unwrap();
+        gpu.input_snapshot(page.as_com_ref()).unwrap()
     };
     let pinned = (
-        pin(&mut gpu, &mut buffer),
-        pin(&mut gpu, &mut buffer),
+        pin(&mut gpu),
+        pin(&mut gpu),
         gpu.texture_snapshot(image.as_com_ref()).unwrap(),
     );
     // Reserving native capacity must leave each unused slot immediately writable.
@@ -965,9 +933,9 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
     });
     let mut expected = None;
     for fill in 1..=8u8 {
-        let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 17]).unwrap();
+        let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 17]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
-        let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+        let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
         drop(page);
         let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         if expected.is_none() {
@@ -977,10 +945,9 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         }
         let backing = source.native(&mut executor.test_preparation()).unwrap();
         let texture = pixels.native(&mut executor.test_preparation()).unwrap();
-        let identity = (Rc::as_ptr(&backing), Rc::as_ptr(&texture));
+        let identity = Rc::as_ptr(&texture);
         assert_eq!(*expected.get_or_insert(identity), identity);
         drop((source, pixels));
-        assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
         if fill == 8 {
             // A retained native owner forces a new texture revision.
             crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
@@ -999,12 +966,12 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
             assert_eq!(&bytes[17..], &[0; 3]);
         }
         readback.unmap();
-        crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 4]).unwrap();
+        crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
     // The last upload has completed. The two unused native slots stay
     // alive through their captures, then expire without polling the executor.
-    drop((buffer, image));
+    drop(image);
 
     drop(pinned);
 
@@ -1500,25 +1467,17 @@ fn gl_sample_coverage(gpu: &mut Fixture, executor: &mut crate::gpu::backends::wg
     }
 }
 
-/// Copy a non-word-sized page through its preallocated MAP_READ storage.
-/// A second mapping waits for the first proof to release its mapped view.
+/// Concurrent odd intervals receive separate request-local staging.
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
+fn odd_readbacks_use_independent_mappings() {
     use crate::gpu::native::Fence;
     let (native, queue) = device();
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
-    let create = |gpu: &mut Fixture, usage, memory| {
-        gpu.create_buffer(GpuBufferDesc { byte_len: 7, usage, memory }, neocogi_com_sdk::ComOption::None)
-            .into_result()
-            .unwrap()
-    };
-    let mut dst = create(&mut gpu, GpuBufferUsage::COPY_DST, GpuMemory::Readback);
-
-    let mut src = create(&mut gpu, GpuBufferUsage::COPY_SRC, GpuMemory::Upload);
-    let page = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[1, 2, 3, 4, 5, 6, 7]).unwrap();
+    let mut dst = gpu.create_writable_buffer(GpuBufferDesc { byte_len: 7, usage: GpuBufferUsage::NONE }).into_result().unwrap();
+    let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
     let proof = gpu
         .transfer()
         .copy_buffer_result(
@@ -1536,11 +1495,15 @@ fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
     let value = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     executor.reserve_buffer(&value).unwrap();
     for _ in 0..2 {
-        let mut read = executor.read_linear_page(&value, 1).unwrap().unwrap();
+        let mut read = executor.read_linear(&value, 1, 5).unwrap();
         let alive = read.readback_witness();
         assert!(read.resolve_pixels(&mut [0; 5]).is_err());
         assert!(alive());
-        assert!(executor.read_linear_page(&value, 0).unwrap().is_none());
+        let mut sibling = executor.read_linear(&value, 5, 2).unwrap();
+        assert!(sibling.wait(5_000_000_000).unwrap());
+        let mut tail = [0; 2];
+        sibling.resolve_pixels(&mut tail).unwrap();
+        assert_eq!(tail, [6, 7]);
         assert!(read.wait(5_000_000_000).unwrap());
         assert!(alive());
         let mut bytes = [0; 5];
@@ -1550,68 +1513,50 @@ fn dedicated_readback_reuses_staging_and_excludes_overlapping_maps() {
         assert!(read.resolve_pixels(&mut bytes).is_err());
         assert_eq!(bytes, [2, 3, 4, 5, 6]);
     }
-    let mut observed = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    let mut observed = executor.read_linear(&value, 0, 7).unwrap();
     let observed_alive = observed.readback_witness();
     assert!(observed.wait(5_000_000_000).unwrap());
     drop(observed);
     assert!(!observed_alive(), "a failed result can skip pixel delivery");
     // Emulate a failed outer scope discarding the proof before its
     // callback is observed. A stale mapping cannot be recycled.
-    let abandoned = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    let abandoned = executor.read_linear(&value, 0, 7).unwrap();
     let abandoned_alive = abandoned.readback_witness();
     drop(abandoned);
     assert!(abandoned_alive());
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     executor.collect().unwrap();
     assert!(!abandoned_alive());
-    let mut retry = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    let mut retry = executor.read_linear(&value, 0, 7).unwrap();
     assert!(retry.wait(5_000_000_000).unwrap());
     let mut bytes = [0; 7];
     retry.resolve_pixels(&mut bytes).unwrap();
     assert_eq!(bytes, [1, 2, 3, 4, 5, 6, 7]);
     drop(retry);
-    let pending = executor.read_linear_page(&value, 0).unwrap().unwrap();
+    let pending = executor.read_linear(&value, 0, 7).unwrap();
     executor.shutdown();
     executor.shutdown();
-    assert!(executor.read_linear_page(&value, 0).is_err());
+    assert!(executor.read_linear(&value, 0, 7).is_err());
     drop((executor, pending, value));
     assert!(pollster::block_on(scope.pop()).is_none());
 }
 
-/// A partial compile must restore the dirty revision and remap without a queue call.
+/// A partial compile must restore the dirty revision without a queue call.
 #[test]
 #[ignore = "requires a native WGPU adapter"]
-fn rejected_linear_plan_remaps_then_retries_the_complete_revision() {
+fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     let (native, queue) = device();
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
-    let mut buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 5,
-                usage: GpuBufferUsage::COPY_SRC,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[1, 2, 3, 4, 5]).unwrap();
-    let source = gpu.page_snapshot(page.as_com_ref()).unwrap();
+
+    let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1, 2, 3, 4, 5]).unwrap();
+    let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
     executor.reserve_buffer(&source).unwrap();
     executor.begin_batch().unwrap();
     executor.prepare_transfer_buffer(&source).unwrap();
     assert!(executor.end_batch(None, Vec::new(), Vec::new()).unwrap().is_none());
     assert!(!executor.upload_state.attempted());
-    assert!(!source.native.idle(), "remap still owns the page");
-    // Retry before polling the cancelled map. Exclusive refresh must
-    // report temporary occupancy without exposing stale primary bytes.
-    assert!(source.native(&mut executor.test_preparation()).is_err());
-    assert_eq!(executor.upload_status, Some(RENDER_E_BUSY));
-    assert!(!executor.upload_state.attempted());
-    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    executor.collect().unwrap();
     assert!(source.native.idle());
     executor.prepare_transfer_buffer(&source).unwrap();
     assert_eq!(executor.upload_status, None);

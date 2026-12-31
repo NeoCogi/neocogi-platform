@@ -323,7 +323,7 @@ impl Meadow {
         let planes = &[(COLOR, RGBA), (GpuAttachmentPoint::Depth, DEPTH)];
         let base = Target::new(d, SIZE, planes, 1)?;
         let ms = Target::new(d, SIZE, planes, 4)?;
-        let wind = Params::new(d, GpuShaderStage::Vertex)?;
+        let wind = Params::new(GpuShaderStage::Vertex);
         let desc = GpuTextureDesc::sampled_2d(
             Size {
                 width: MASK_SIZE as i32,

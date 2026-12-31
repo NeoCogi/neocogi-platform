@@ -7,7 +7,7 @@ use typed_contracts::{ICompositor, ICompositorAbi, ICompositorVtblFor, IWidget, 
 /// Paint one layer using a typed buffer without retaining device access.
 struct Widget {
     /// Typed vertex storage created by the application for this widget.
-    points: TypedGpuBuffer<Point>,
+    points: Option<TypedGpuBuffer<Point, ITransientGpuBufferAbi>>,
     /// Packed color for the current layer.
     color: u32,
 }
@@ -15,14 +15,10 @@ impl IWidget for Widget {
     fn paint(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             let root = encoder.view_info(view.as_com_mut()).into_result()?.root;
-            let mut page = self.points.acquire(encoder.as_com_mut())?;
-            page.append(
-                encoder.as_com_mut(),
-                &[Point {
-                    x: root.width as f32,
-                    y: root.height as f32,
-                }],
-            )?;
+            self.points = Some(TypedGpuBuffer::append(
+                encoder.as_com_mut(), GpuBufferUsage::VERTEX,
+                &[Point { x: root.width as f32, y: root.height as f32 }],
+            )?);
             encoder.clear_color(view.as_com_mut(), self.color).into_result()?;
             encoder.end_view(view).into_result()
         })
@@ -143,8 +139,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
     let mut encoder = window.encoder().into_result().unwrap();
     let mut blocks = Vec::new();
     for (x, color) in [(0, 0xff0000ff), (size.width / 2, 0xffff0000)] {
-        let points = TypedGpuBuffer::create_upload(encoder.as_com_mut(), TypedGpuBufferDesc::Vertex { element_count: 1 }).unwrap();
-        let mut widget = ComBox::<IWidgetAbi>::new(Widget { points, color });
+        let mut widget = ComBox::<IWidgetAbi>::new(Widget { points: None, color });
         let target = Rect {
             x,
             y: 0,

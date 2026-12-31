@@ -24,19 +24,8 @@ fn snapshot(gpu: &mut Fixture, handle: &ComBox<IGpuGeometryAbi>) -> Rc<BufferVer
         .buffer
 }
 /// Create an initialized page independent of its public allocation.
-fn records(gpu: &mut Fixture, usage: GpuBufferUsage, byte_len: u64) -> ComBox<IGpuBufferPageAbi> {
-    let mut owner = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len,
-                usage,
-                memory: GpuMemory::Upload,
-            },
-            ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    crate::gpu::testing::upload_page(gpu, owner.as_com_mut(), &vec![0; byte_len as usize]).unwrap()
+fn records(gpu: &mut Fixture, usage: GpuBufferUsage, byte_len: u64) -> ComBox<IGpuBufferAbi> {
+    crate::gpu::testing::upload(gpu, usage, &vec![0; byte_len as usize]).unwrap()
 }
 
 /// Remaining capacity is the minimum across independent sparse streams.
@@ -56,7 +45,7 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
     ] {
         let streams = [
             Some(GpuVertexStream {
-                page: a.as_com_ref(),
+                buffer: a.as_com_ref(),
                 offset: u64::from(first) * 252,
                 stride: 252,
                 element_count: 5u32.saturating_sub(first).max(1),
@@ -68,7 +57,7 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
             None,
             None,
             Some(GpuVertexStream {
-                page: b.as_com_ref(),
+                buffer: b.as_com_ref(),
                 offset: u64::from(second) * 8,
                 stride: 8,
                 element_count: 8u32.saturating_sub(second).max(1),
@@ -79,7 +68,7 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
             streams: &streams,
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 0, index]),
-                sets_per_page: 0,
+                editable: false,
             }),
             ranges: TRIANGLE,
         };
@@ -106,7 +95,7 @@ fn direct_ranges_accept_the_exact_end_and_reject_one_past_it() {
     let b = records(&mut gpu, GpuBufferUsage::VERTEX, 40);
     let streams = [
         Some(GpuVertexStream {
-            page: a.as_com_ref(),
+            buffer: a.as_com_ref(),
             offset: 8,
             stride: 4,
             element_count: 6,
@@ -118,7 +107,7 @@ fn direct_ranges_accept_the_exact_end_and_reject_one_past_it() {
         None,
         None,
         Some(GpuVertexStream {
-            page: b.as_com_ref(),
+            buffer: b.as_com_ref(),
             offset: 8,
             stride: 8,
             element_count: 4,
@@ -145,7 +134,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     let v = records(&mut gpu, GpuBufferUsage::VERTEX, 32);
     let streams = [
         Some(GpuVertexStream {
-            page: v.as_com_ref(),
+            buffer: v.as_com_ref(),
             offset: 8,
             stride: 4,
             element_count: 6,
@@ -157,7 +146,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         None,
         None,
         Some(GpuVertexStream {
-            page: v.as_com_ref(),
+            buffer: v.as_com_ref(),
             offset: 16,
             stride: 4,
             element_count: 4,
@@ -173,7 +162,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         streams: &streams,
         indices: Some(GpuIndexDesc {
             data: GpuIndexData::U16(indices),
-            sets_per_page: 1,
+            editable: true,
         }),
         ranges: &ranges,
     };
@@ -201,15 +190,12 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         .into_result()
         .unwrap();
     let third = snapshot(&mut gpu, &a);
-    assert_eq!(
-        gpu.append_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2, 1, 2, 3])),
-        ComResult::Err(RENDER_E_BUSY)
-    );
+    gpu.append_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2, 1, 2, 3])).into_result().unwrap();
     drop(before);
     gpu.append_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2, 3]))
         .into_result()
         .unwrap();
-    assert_eq!(snapshot(&mut gpu, &a).key.revision, 3);
+    assert_eq!(snapshot(&mut gpu, &a).key.revision, 4);
     drop((second, third));
     for (first, data, status) in [
         (0, &[3u16, 2, 4, 1][..], NC_E_OUT_OF_RANGE),
@@ -226,8 +212,8 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         gpu.append_indices_u32(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 1, 2, 3])),
         ComResult::Err(NC_E_INVALID_ARG)
     );
-    assert!(snapshot(&mut gpu, &a).pending_upload().is_some());
-    assert_eq!(snapshot(&mut gpu, &a).key.revision, 3);
+    assert_eq!(snapshot(&mut gpu, &a).bytes.len(), 8);
+    assert_eq!(snapshot(&mut gpu, &a).key.revision, 4);
     assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     gpu.append_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 3, 0, 3]))
         .into_result()
@@ -237,7 +223,7 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     drop((a, b));
 }
 
-/// Odd-width index sets share a page but preserve independent draw bases.
+/// Full replacements preserve previous draws even across many live versions.
 #[test]
 fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     let mut gpu = setup();
@@ -248,7 +234,7 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 2,
+                editable: true,
             }),
             ranges: TRIANGLE,
         },
@@ -262,25 +248,17 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     assert_eq!(append(&mut gpu, &mut mesh, &[4]), Err(NC_E_INVALID_ARG));
     append(&mut gpu, &mut mesh, &[2, 1, 0]).unwrap();
     let (range, binding) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
-    assert!(matches!(range, DrawRange::Indices { first: 4, count: 3, .. }));
-    assert!(Rc::ptr_eq(&binding.unwrap().buffer, &a));
-    assert_eq!(physical(&mut gpu, &mesh, 0), [2, 1, 0]);
-    append(&mut gpu, &mut mesh, &[3, 4, 5]).unwrap();
-    assert_eq!(&a.bytes.as_slice()[..6], &[0, 0, 1, 0, 2, 0]);
-    let b = snapshot(&mut gpu, &mesh);
-    b.seal();
-    append(&mut gpu, &mut mesh, &[6, 7, 8]).unwrap();
-    let c = snapshot(&mut gpu, &mesh);
-    append(&mut gpu, &mut mesh, &[9, 10, 11]).unwrap();
-    assert_eq!(append(&mut gpu, &mut mesh, &[12, 13, 14]), Err(RENDER_E_BUSY));
-    assert_eq!(physical(&mut gpu, &mesh, 0), [9, 10, 11]);
-    let address = Rc::as_ptr(&a);
-    drop(a);
-    append(&mut gpu, &mut mesh, &[12, 13, 14]).unwrap();
-    assert_eq!(Rc::as_ptr(&snapshot(&mut gpu, &mesh)), address);
-    assert_eq!(physical(&mut gpu, &mesh, 0), [12, 13, 14]);
+    assert!(matches!(range, DrawRange::Indices { first: 0, count: 3, .. }));
+    assert!(!Rc::ptr_eq(&binding.unwrap().buffer, &a));
+    let mut retained = vec![a];
+    for i in 2..18 {
+        retained.push(snapshot(&mut gpu, &mesh));
+        append(&mut gpu, &mut mesh, &[i, i + 1, i + 2]).unwrap();
+        assert_eq!(physical(&mut gpu, &mesh, 0), [u32::from(i), u32::from(i + 1), u32::from(i + 2)]);
+    }
+    assert_eq!(&retained[0].bytes.as_slice()[..6], &[0, 0, 1, 0, 2, 0]);
+    assert_eq!(&retained[1].bytes.as_slice()[..6], &[2, 0, 1, 0, 0, 0]);
 
-    drop((b, c, mesh));
 }
 
 /// Both index widths allow updates on their own device.
@@ -294,7 +272,7 @@ fn construction_limits_and_updates_apply_to_both_widths() {
         (&[], NC_E_INVALID_ARG),
     ] {
         assert!(
-            matches!(create_geometry(&mut gpu.encoder(), GpuGeometryDesc{primitive:Default::default(),streams:&[],indices:Some(GpuIndexDesc{data:GpuIndexData::U32(data),sets_per_page:0}),ranges:TRIANGLE}),Err(e) if e==error)
+            matches!(create_geometry(&mut gpu.encoder(), GpuGeometryDesc{primitive:Default::default(),streams:&[],indices:Some(GpuIndexDesc{data:GpuIndexData::U32(data),editable: false}),ranges:TRIANGLE}),Err(e) if e==error)
         );
     }
     for ranges in [&[][..], &[GpuDrawRange { first: u32::MAX, count: 1 }], &[GpuDrawRange { first: 1, count: 3 }]] {
@@ -306,7 +284,7 @@ fn construction_limits_and_updates_apply_to_both_widths() {
                     streams: &[],
                     indices: Some(GpuIndexDesc {
                         data: GpuIndexData::U16(&[0, 1, 2]),
-                        sets_per_page: 1
+                        editable: true
                     }),
                     ranges
                 }
@@ -322,7 +300,7 @@ fn construction_limits_and_updates_apply_to_both_widths() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 1,
+                editable: true,
             }),
             ranges: TRIANGLE,
         },
@@ -335,7 +313,7 @@ fn construction_limits_and_updates_apply_to_both_widths() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U32(&[0, 1, 2]),
-                sets_per_page: 1,
+                editable: true,
             }),
             ranges: TRIANGLE,
         },
@@ -373,7 +351,7 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
         drop(frame);
 
         let ranges = NcCopyFromBufferOffset::new(range_offset, TRIANGLE);
-        let update = 0;
+        let update = false;
         let result = if wide {
             let indices = NcCopyFromBufferOffset::new(index_offset, &[0, 1, 2]);
             gpu.create_indexed_geometry_u32(
@@ -443,7 +421,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
         .into_result()
         .err()
     };
-    let update = 0;
+    let update = false;
     let mut other = setup();
     let foreign = records(&mut other, GpuBufferUsage::VERTEX, 12);
     assert_eq!(attempt(foreign.as_com_ref(), 0, 0, 0, update), Some(RENDER_E_OWNER));
@@ -451,7 +429,6 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
     for (first, range_offset, data_offset, mode) in [(0, 1, 0, update), (0, 0, 1, update), (1, 0, 0, update)] {
         assert_eq!(attempt(v.as_com_ref(), first, range_offset, data_offset, mode), Some(NC_E_INVALID_ARG));
     }
-    assert_eq!(attempt(v.as_com_ref(), 0, 0, 0, u32::MAX), Some(NC_E_OUT_OF_RANGE));
     let streams = [None; MAX_VERTEX_STREAMS + 1];
     assert!(matches!(
         create_geometry(
@@ -466,7 +443,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
         Err(NC_E_INVALID_ARG)
     ));
     let stream = Some(GpuVertexStream {
-        page: v.as_com_ref(),
+        buffer: v.as_com_ref(),
         offset: 0,
         stride: 4,
         element_count: 3,
@@ -480,7 +457,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
                 streams: &[stream],
                 indices: Some(GpuIndexDesc {
                     data: GpuIndexData::U32(&[0, 1, 2]),
-                    sets_per_page: 1
+                    editable: true
                 }),
                 ranges: TRIANGLE
             }
@@ -498,7 +475,7 @@ fn simultaneous_geometries_are_limited_by_actual_allocations() {
         streams: &[],
         indices: Some(GpuIndexDesc {
             data: GpuIndexData::U16(&[0, 1, 2]),
-            sets_per_page: 1,
+            editable: true,
         }),
         ranges: TRIANGLE,
     };
@@ -555,7 +532,7 @@ fn byte_indices_and_sparse_metadata_use_source_units() {
     let v = records(&mut gpu, GpuBufferUsage::VERTEX, 1028);
     let mut streams = [None; MAX_VERTEX_STREAMS];
     streams[7] = Some(GpuVertexStream {
-        page: v.as_com_ref(),
+        buffer: v.as_com_ref(),
         offset: 4,
         stride: 4,
         element_count: 256,
@@ -567,7 +544,7 @@ fn byte_indices_and_sparse_metadata_use_source_units() {
             streams: &streams,
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U8(&[255, 1, 2, 3]),
-                sets_per_page: 1,
+                editable: true,
             }),
             ranges: &[GpuDrawRange { first: 1, count: 3 }, GpuDrawRange { first: 0, count: 2 }],
         },
@@ -582,7 +559,7 @@ fn byte_indices_and_sparse_metadata_use_source_units() {
     assert!(matches!(meta.vertex_capacity, ComOption::Some(256)));
     let ComOption::Some(info) = meta.indices else { panic!() };
     assert_eq!(info.format, GpuIndexFormat::U8);
-    assert_eq!(info.sets_per_page, 1);
+    assert!(info.editable);
     assert_eq!(info.element_count, 4);
     let span = gpu.geometry_stream(mesh.as_com_ref(), 7).into_result().unwrap();
     assert_eq!((span.offset, span.stride, span.element_count), (4, 4, 256));
@@ -658,7 +635,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
                     topology: GpuPrimitiveTopology::Points,
                     restart: false,
                 },
-                indices: Some(GpuIndexDesc { data, sets_per_page: 0 }),
+                indices: Some(GpuIndexDesc { data, editable: false }),
                 ranges: &ranges,
             },
         )
@@ -687,7 +664,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
             },
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U8(&[0, 1, 2, 3, 4, 5]),
-                sets_per_page: 0,
+                editable: false,
             }),
             ranges: &ranges,
         },
@@ -742,7 +719,7 @@ fn declared_widths_and_modes_assemble_the_same_primitives() {
                     GpuGeometryDesc {
                         streams: &[],
                         primitive: GpuPrimitiveState { topology, restart },
-                        indices: Some(GpuIndexDesc { data, sets_per_page: 0 }),
+                        indices: Some(GpuIndexDesc { data, editable: false }),
                         ranges: &ranges,
                     },
                 )
@@ -777,7 +754,7 @@ fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
             &mut gpu.encoder(),
             GpuGeometryDesc {
                 streams: &[Some(GpuVertexStream {
-                    page: v.as_com_ref(),
+                    buffer: v.as_com_ref(),
                     offset: 0,
                     stride: 4,
                     element_count: 7,
@@ -788,7 +765,7 @@ fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
                 },
                 indices: Some(GpuIndexDesc {
                     data: GpuIndexData::U8(&[0, 1, 2, 3, 255, 4, 5, 6]),
-                    sets_per_page: 1,
+                    editable: true,
                 }),
                 ranges: &ranges,
             },
@@ -811,14 +788,10 @@ fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
         let current = snapshot(&mut gpu, &mesh);
         append_indices(&mut gpu.encoder(), &mut mesh, GpuIndexData::U8(&[0, 1, 2, 3, 2, 4, 5, 6])).unwrap();
         let _third = snapshot(&mut gpu, &mesh);
-        assert_eq!(
-            append_indices(&mut gpu.encoder(), &mut mesh, GpuIndexData::U8(&[0, 1, 2, 3, 255, 4, 5, 6])),
-            Err(RENDER_E_BUSY)
-        );
         assert_eq!(physical(&mut gpu, &mesh, 0).len(), 18);
-        drop(current);
         append_indices(&mut gpu.encoder(), &mut mesh, GpuIndexData::U8(&[0, 1, 2, 3, 255, 4, 5, 6])).unwrap();
         assert_eq!(physical(&mut gpu, &mesh, 0), [0, 1, 2, 2, 1, 3, 4, 5, 6]);
+        drop(current);
         assert_eq!(old.bytes.as_slice(), old_bytes);
     }
 }
@@ -859,10 +832,9 @@ fn direct_loops_use_original_numbers_and_sum_overlapping_ranges() {
     );
 }
 
-/// Closing a private index page without ever recording a draw publishes
-/// its original allocation. No table cleanup or native read intervenes.
+/// An unrecorded index snapshot is independent of geometry lifetime.
 #[test]
-fn an_unrecorded_index_prefix_moves_on_mesh_release() {
+fn index_snapshot_survives_mesh_release() {
     let mut gpu = setup();
     let mesh = create_geometry(
         &mut gpu.encoder(),
@@ -871,18 +843,13 @@ fn an_unrecorded_index_prefix_moves_on_mesh_release() {
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 3,
+                editable: true,
             }),
             ranges: TRIANGLE,
         },
     )
     .unwrap();
-    let page = snapshot(&mut gpu, &mesh);
-    let address = page.with_prefix(<[u8]>::as_ptr);
-    assert!(page.is_open());
+    let version = snapshot(&mut gpu, &mesh);
     drop(mesh);
-    assert!(!page.is_open());
-    assert_eq!(page.bytes.as_slice().as_ptr(), address);
-    assert_eq!(page.dirty_range(), 0..8);
-    drop(page);
+    assert_eq!(version.bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 0, 0]);
 }

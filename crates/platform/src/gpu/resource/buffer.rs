@@ -1,8 +1,4 @@
-//! Persistent public buffers and fixed reusable upload slots.
-//!
-//! A slot can be rewritten only when neither a recorded snapshot nor a concrete
-//! prepared/submitted native owner retains it. Transfers copy bytes synchronously.
-//! Callers never receive a pointer, borrow or mapping into the buffer's storage.
+//! Immutable storage versions and a weak device-local append cursor.
 
 use super::*;
 
@@ -32,7 +28,7 @@ impl VersionBytes {
     pub(super) fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
         match self {
             Self::Upload(data) => Ok(data.bytes_mut()),
-            Self::Owned(_) | Self::Page(_) => Err(RENDER_E_PERMISSION),
+            Self::Owned(_) | Self::Transient(_) => Err(RENDER_E_PERMISSION),
         }
     }
 }
@@ -53,12 +49,11 @@ impl<B: NativeResources> BufferVersion<B> {
         let _ = result.set(outcome);
     }
     /// Start one linear version. Install native storage before publication.
-    pub(super) fn linear(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, reusable: bool, bytes: VersionBytes) -> Self {
+    pub(super) fn linear(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, bytes: VersionBytes) -> Self {
         Self {
             core: core.clone(),
             key,
             role,
-            reusable,
             contents: Contents::Ready,
             upload: RefCell::default(),
             bytes,
@@ -95,18 +90,6 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
     }
 }
 
-/// Only the device can select another generation. Draws and page handles retain their exact storage.
-pub(super) struct LinearStorage<B: NativeResources> {
-    /// Immutable capacity. Reuse also requires the native allocation to be idle.
-    pub(super) slots: Vec<Rc<BufferVersion<B>>>,
-    /// Last committed destination or selected index set.
-    pub(super) current: usize,
-    /// Unique across every slot of this logical allocation, including failed copies.
-    revision: u64,
-    /// Payload limit per epoch, excluding padding for the backend.
-    pub(super) len: usize,
-}
-
 /// Public immutable inputs, including read-only results already on the host.
 #[derive(Clone, Copy)]
 pub(crate) enum BufferSource<'a> {
@@ -116,118 +99,50 @@ pub(crate) enum BufferSource<'a> {
     Feedback(&'a [u8]),
 }
 
-impl<B: NativeResources> LinearStorage<B> {
-    /// Allocate every page before consulting an external source.
-    pub(super) fn new(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, len: usize, reusable: bool) -> Result<Self, NcStatus> {
-        if len == 0 || len as u64 > B::max_buffer_bytes(core) {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
-        let count = if reusable { 3 } else { 1 };
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        for _ in 0..count {
-            let bytes = VersionBytes::Upload(UploadBytes::new(len)?);
-            slots.push(Rc::new(BufferVersion::linear(core, key, role, reusable, bytes)));
-        }
-        Ok(Self { slots, current: 0, revision: 0, len })
-    }
-
-    /// Construction-only initialization, before native realization or capture.
-    pub(super) fn initial(&mut self) -> &mut [u8] {
-        Rc::get_mut(&mut self.slots[0])
-            .expect("unpublished")
-            .bytes
-            .writable()
-            .expect("initial allocation")
-    }
-
-    /// Select only idle pages. A private index selection and a copy destination
-    /// must preserve their previous value through all fallible preparation.
-    pub(super) fn fresh(&mut self, preserve: bool) -> Result<usize, NcStatus> {
-        let slot = self
-            .slots
-            .iter()
-            .enumerate()
-            .position(|(i, v)| (!preserve || i != self.current) && Rc::strong_count(v) == 1 && Rc::weak_count(v) == 0 && v.native.idle())
-            .ok_or(RENDER_E_BUSY)?;
-        let v = Rc::get_mut(&mut self.slots[slot]).expect("exclusive idle slot");
-        self.revision = self.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-        v.key.revision = self.revision;
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        v.native.clear_uniforms();
-        *v.upload.get_mut() = UploadState::Clean;
-        Ok(slot)
-    }
-    /// Pin the selected contents for recording or transfer.
-    pub(super) fn capture(&self) -> &Rc<BufferVersion<B>> {
-        &self.slots[self.current]
-    }
-}
-
-/// One fixed allocation. A page may outlive this registration.
+/// Logical slice and current storage. Only the writable projection can replace it.
 pub(crate) struct BufferObject<B: NativeResources> {
-    /// Shape and access rights checked before allocation.
-    info: GpuBufferDesc,
-    /// CPU and native storage shared by snapshots of this buffer.
-    pub(super) storage: LinearStorage<B>,
+    /// Public length and permitted shader bindings.
+    pub(crate) desc: GpuBufferDesc,
+    /// Physical start within a shared upload, zero for persistent allocations.
+    pub(crate) base: u64,
+    /// Snapshots independently retain this revision.
+    pub(crate) current: Rc<BufferVersion<B>>,
 }
 impl<B: NativeResources> BufferObject<B> {
-    /// All slots are realized before publication.
-    pub(crate) fn slots(&self) -> &[Rc<BufferVersion<B>>] {
-        &self.storage.slots
-    }
-    /// Validate access, reserve storage, then copy immutable input exactly once.
+    /// Reserve all bytes before consulting an external provider.
     pub(crate) fn create(core: &Rc<B::Core>, key: ContentKey, desc: GpuBufferDesc, source: Option<BufferSource<'_>>) -> Result<Self, NcStatus> {
         let len = desc.checked_len()?;
-        let feedback = desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
-        let reusable = desc.memory != GpuMemory::Device || feedback || desc.usage.contains(GpuBufferUsage::COPY_DST);
-        if reusable == source.is_some() {
-            return Err(NC_E_INVALID_ARG);
+        if desc.byte_len > B::max_buffer_bytes(core) {
+            return Err(NC_E_OUT_OF_RANGE);
         }
-        if feedback && B::max_feedback_buffer_bytes(core).is_none() {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
-
-        let role = if desc.memory == GpuMemory::Readback {
-            LinearRole::Readback
-        } else {
-            LinearRole::Buffer(desc.usage)
-        };
-        let mut storage = LinearStorage::new(core, key, role, len, desc.memory == GpuMemory::Upload)?;
+        let mut bytes = zeroed(len)?;
         match source {
             Some(BufferSource::Data(source)) => {
                 if source.byte_count().into_result()? != desc.byte_len {
                     return Err(NC_E_INVALID_ARG);
                 }
-                read_bytes(source, storage.initial())?;
+                read_bytes(source, &mut bytes)?;
             }
-            Some(BufferSource::Feedback(bytes)) if bytes.len() == len => storage.initial().copy_from_slice(bytes),
+            Some(BufferSource::Feedback(data)) if data.len() == len => bytes.copy_from_slice(data),
             Some(BufferSource::Feedback(_)) => return Err(NC_E_INVALID_ARG),
             None => {}
         }
-        Ok(Self { info: desc, storage })
+        let current = Rc::new(BufferVersion::linear(core, key, LinearRole::Buffer(desc.usage), VersionBytes::Owned(bytes)));
+        Ok(Self { desc, base: 0, current })
     }
-    /// Logical identity is shared by all epochs.
-    pub(crate) fn content_key(&self) -> ContentKey {
-        self.storage.capture().key
+
+    /// Check readiness before exposing the logical extent to a binding.
+    pub(crate) fn initialized(&self) -> Result<GpuBufferDesc, NcStatus> {
+        self.current.ready()?;
+        Ok(self.desc)
     }
-    /// Uploads have independent writers, never a global current value.
-    pub(crate) fn linear(&self) -> Result<&Rc<BufferVersion<B>>, NcStatus> {
-        if self.info.memory == GpuMemory::Upload {
-            return Err(RENDER_E_PERMISSION);
-        }
-        Ok(self.storage.capture())
-    }
-    /// Original allocation descriptor.
-    pub(crate) fn info(&self) -> GpuBufferDesc {
-        self.info
-    }
+
     /// Build an independent version. A full overwrite never needs to read the
     /// previous generation and can recover a failed or still pending buffer.
     pub(crate) fn copy_candidate(&self, written: usize, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
-        let old = self.linear()?;
+        let old = &self.current;
         let key = old.key.next()?;
-        let len = self.info.byte_len as usize;
+        let len = self.desc.byte_len as usize;
         if written != len {
             old.ready()?;
         }
@@ -236,13 +151,78 @@ impl<B: NativeResources> BufferObject<B> {
             data.copy_from_slice(old.bytes.as_slice());
         }
         write(&mut data)?;
-        let mut version = BufferVersion::linear(&old.core, key, old.role, false, VersionBytes::Owned(data));
+        let mut version = BufferVersion::linear(&old.core, key, old.role, VersionBytes::Owned(data));
         version.contents = Contents::Submitted(Default::default());
         Ok(Rc::new(version))
     }
     /// Publish only after successful issue. Existing consumers own their revisions.
     pub(crate) fn install_copy(&mut self, value: Rc<BufferVersion<B>>) {
-        self.storage.slots[0] = value;
+        self.current = value;
+    }
+}
+
+impl<B: NativeResources> BufferVersion<B> {
+    /// Local reads of an initialized prefix cannot keep a borrowed slice.
+    pub(crate) fn with_prefix<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
+        match &*self.upload.borrow() {
+            UploadState::Open(bytes) => read(bytes.bytes()),
+            _ => read(self.bytes.as_slice()),
+        }
+    }
+
+    /// First consumption moves the allocation once. Later consumers use
+    /// immutable native bytes without borrowing the open state.
+    pub(crate) fn seal(&self) {
+        let VersionBytes::Transient(sealed) = &self.bytes else { return };
+        if sealed.get().is_some() {
+            return;
+        }
+        let UploadState::Open(bytes) = self.upload.take() else {
+            unreachable!("missing open allocation")
+        };
+        let len = bytes.bytes.len();
+        assert!(sealed.set(bytes).is_ok(), "one publication per version");
+        if len != 0 {
+            self.upload.replace(UploadState::Dirty(0, len));
+        }
+    }
+}
+
+
+impl<B: NativeResources> ResourceManager<B> {
+    /// Append after shell reservation. A failed allocation cannot move the cursor.
+    /// Growth leaves every preceding interval on its original backing.
+    pub(crate) fn append(&mut self, core: &Rc<B::Core>, desc: GpuBufferDesc, data: &[u8]) -> Result<BufferObject<B>, NcStatus> {
+        let limit = B::max_buffer_bytes(core).min(MAX_BUFFER_BYTES as u64) as usize & !3;
+        let minimum = data.len().checked_next_multiple_of(4).filter(|n| *n <= limit).ok_or(NC_E_OUT_OF_RANGE)?;
+        // A small initial reserve amortizes common uniform and instance streams.
+        let mut hint = 4096;
+        if let Some(current) = self.open.upgrade() {
+            let mut state = current.upload.borrow_mut();
+            if let UploadState::Open(upload) = &mut *state {
+                let bytes = &mut upload.bytes;
+                let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
+                let base = bytes.len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
+                let end = base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)?;
+                if end <= bytes.capacity().min(limit) {
+                    bytes.resize(base, 0);
+                    bytes.extend_from_slice(data);
+                    drop(state);
+                    return Ok(BufferObject { desc, base: base as u64, current });
+                }
+                hint = bytes.capacity().saturating_mul(2);
+            }
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(hint.max(minimum).min(limit))
+            .or_else(|_| bytes.try_reserve_exact(minimum)).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        bytes.extend_from_slice(data);
+        let role = LinearRole::Buffer(GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM);
+        let mut version = BufferVersion::linear(core, self.content_key()?, role, VersionBytes::Transient(Default::default()));
+        *version.upload.get_mut() = UploadState::Open(UploadBytes { bytes });
+        let current = Rc::new(version);
+        self.open = Rc::downgrade(&current);
+        Ok(BufferObject { desc, base: 0, current })
     }
 }
 

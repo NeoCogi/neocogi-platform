@@ -115,7 +115,7 @@ pub(crate) struct Glitter {
     /// Four indexed corners repeated per particle.
     quad: Geometry,
     /// Random initial angle, radius, brightness and phase.
-    orbits: Page,
+    orbits: Buffer,
     /// Time, brightness, occlusion mode and viewport aspect ratio.
     clock: Params,
     /// Filtering softens transitions at the limb.
@@ -135,19 +135,12 @@ impl Glitter {
         let orbits = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
-            GpuMemory::Device,
-            data.len(),
-            Some(data),
-        )?;
-        let orbits = d.encoder().into_result()?.current_buffer_page(orbits.as_com_ref()).into_result()?;
+            data)?;
         let data = gpu::floats([-1., -1., 1., -1., -1., 1., 1., 1.]);
         let corners = gpu::buffer(
             &mut d.encoder().into_result()?,
             GpuBufferUsage::VERTEX,
-            GpuMemory::Device,
-            data.len(),
-            Some(data),
-        )?;
+            data)?;
         let quad = gpu::geometry(
             &mut d.encoder().into_result()?,
             &corners,
@@ -156,7 +149,7 @@ impl Glitter {
             Default::default(),
             GpuDrawRange { first: 0, count: 6 },
         )?;
-        let clock = Params::new(d, GpuShaderStage::Vertex)?;
+        let clock = Params::new(GpuShaderStage::Vertex);
         let sampler = gpu::sampler(
             &mut d.encoder().into_result()?,
             GpuSamplerDesc {
@@ -227,7 +220,7 @@ impl Glitter {
         d.bind_instance_buffer(
             v.as_com_mut(),
             1,
-            self.orbits.as_com_ref(),
+            self.orbits.query_ref::<IGpuBufferAbi>()?,
             GpuVertexStreamInfo {
                 offset: 0,
                 stride: 16,

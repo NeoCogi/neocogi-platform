@@ -148,7 +148,7 @@ impl Mesh {
 
     /// The geometry owns the static records after setup.
     fn upload(self, d: &mut Encoder<'_>) -> Result<Geometry> {
-        let vertices = gpu::buffer(d, GpuBufferUsage::VERTEX, GpuMemory::Device, self.vertices.len(), Some(self.vertices))?;
+        let vertices = gpu::buffer(d, GpuBufferUsage::VERTEX, self.vertices)?;
         let count = self.indices.len() as u32;
         gpu::geometry(d, &vertices, STRIDE, Some(&self.indices), Default::default(), GpuDrawRange { first: 0, count })
     }
@@ -169,7 +169,7 @@ pub(crate) struct Skinning {
 impl Skinning {
     /// Compile one shader for all surfaces and both display modes.
     pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
-        let palette = Palette::new(d, GpuShaderStage::Vertex)?;
+        let palette = Palette::new(GpuShaderStage::Vertex);
         let mut desc = PipelineDesc {
             vertex_buffers: vec![GpuVertexBufferLayout {
                 slot: 0,

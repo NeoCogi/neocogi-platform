@@ -34,10 +34,8 @@ type Params = Uniform<4>;
 /// A slot-zero block of N floats in shader order. Its upload, reflected
 /// binding and bound range must all describe exactly the same bytes.
 struct Uniform<const N: usize> {
-    /// Same layout for both shader stages.
-    buffer: Buffer,
     /// May be bound more than once, including across passes.
-    page: Option<Page>,
+    current: Option<Transient>,
     /// Shader that consumes slot zero.
     stage: GpuShaderStage,
 }
@@ -45,18 +43,8 @@ impl<const N: usize> Uniform<N> {
     /// All Gallery blocks contain whole vec4 rows or matrix columns.
     const BYTES: usize = N * size_of::<f32>();
     /// Create a new independently updated table.
-    fn new(device: &mut Window, stage: GpuShaderStage) -> Result<Self> {
-        Ok(Self {
-            page: None,
-            buffer: gpu::buffer(
-                &mut device.encoder().into_result()?,
-                GpuBufferUsage::UNIFORM,
-                GpuMemory::Upload,
-                Self::BYTES,
-                None,
-            )?,
-            stage,
-        })
+    fn new(stage: GpuShaderStage) -> Self {
+        Self { current: None, stage }
     }
     /// The pipeline's shader interface must agree with the exact block size.
     fn binding(&self) -> GpuShaderBinding {
@@ -68,7 +56,7 @@ impl<const N: usize> Uniform<N> {
     }
     /// Update without invalidating a previously submitted frame.
     fn set(&mut self, device: &mut Window, data: [f32; N]) -> Result<()> {
-        self.page = Some(gpu::upload(&mut device.encoder().into_result()?, &mut self.buffer, &gpu::floats(data))?);
+        self.current = Some(gpu::upload(&mut device.encoder().into_result()?, GpuBufferUsage::UNIFORM, &gpu::floats(data))?);
         Ok(())
     }
     /// Bind within the lifetime of the current pipeline.
@@ -78,7 +66,7 @@ impl<const N: usize> Uniform<N> {
                 view.as_com_mut(),
                 self.stage,
                 0,
-                self.page.as_ref().ok_or(RENDER_E_STATE)?.as_com_ref(),
+                self.current.as_ref().ok_or(RENDER_E_STATE)?.query_ref::<IGpuBufferAbi>()?,
                 GpuBufferRange { offset: 0, byte_len: Self::BYTES as u64 },
             )
             .into_result()?;
@@ -95,7 +83,7 @@ struct Screen {
 impl Screen {
     /// Fragment source defines its sampled inputs and entry point.
     fn new(device: &mut Window, surface: &Surface, fragment: &str, textures: &[GpuSampledType], state: GpuPipelineInfo) -> Result<Self> {
-        let params = Params::new(device, GpuShaderStage::Fragment)?;
+        let params = Params::new(GpuShaderStage::Fragment);
         let mut bindings = vec![params.binding()];
         for (i, &ty) in textures.iter().enumerate() {
             bindings.push(GpuShaderBinding {

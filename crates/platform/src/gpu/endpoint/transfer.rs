@@ -117,7 +117,7 @@ impl<B: NativeResources, F: Fence> Fence for SubmissionFence<B, F> {
         let result = fence.wait(timeout_ns);
         if !matches!(result, Ok(false)) {
             match &self._inputs {
-                Inputs::Feedback { written, .. } | Inputs::Copy { written: Capture::Buffer(written), .. } => {
+                Inputs::Feedback { written, .. } | Inputs::Copy { written: Capture::Buffer(written, _), .. } => {
                     written.complete_write(result.as_ref().map(|_| ()).map_err(|_| RENDER_E_BACKEND))
                 }
                 _ => {}
@@ -143,17 +143,17 @@ fn interval(offset: u64, len: u64, capacity: u64) -> Result<Range<usize>, NcStat
 /// supplies it once and reads the immutable previous revision.
 enum Operation<'a> {
     /// Stage one contiguous buffer interval.
-    Read(ComRef<'a, IGpuBufferPageAbi>, u64, u64),
+    Read(Handle<'a>, u64, u64),
     /// A distinct buffer or the same destination's old contents.
-    Copy(Option<ComRef<'a, IGpuBufferPageAbi>>, ComMut<'a, IGpuBufferAbi>, GpuBufferCopy),
+    Copy(Option<ComRef<'a, IGpuBufferAbi>>, ComMut<'a, IWritableGpuBufferAbi>, GpuBufferCopy),
     /// A canonical region with explicit output pitches.
     ReadTexture(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, GpuImageLayout),
     /// Equal boxes in the same format, with independent origins and mips.
     Texture(Option<ComRef<'a, IGpuTextureAbi>>, ComMut<'a, IGpuTextureAbi>, GpuTextureCopy),
     /// Write only active block rows of a destination buffer.
-    Pack(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, ComMut<'a, IGpuBufferAbi>, GpuImageLayout),
+    Pack(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, ComMut<'a, IWritableGpuBufferAbi>, GpuImageLayout),
     /// Consume only active bytes in a source buffer.
-    Unpack(ComRef<'a, IGpuBufferPageAbi>, GpuImageLayout, ComMut<'a, IGpuTextureAbi>, GpuTextureRegion),
+    Unpack(ComRef<'a, IGpuBufferAbi>, GpuImageLayout, ComMut<'a, IGpuTextureAbi>, GpuTextureRegion),
     /// Read the base mip internally without authorizing export.
     Generate(ComMut<'a, IGpuTextureAbi>, u32, u32),
 }
@@ -163,9 +163,11 @@ enum Operation<'a> {
 #[derive(Clone, Copy)]
 enum Handle<'a> {
     /// An exclusive destination or self-copy.
-    Buffer(ComRef<'a, IGpuBufferAbi>),
-    /// One pinned source epoch.
-    Page(ComRef<'a, IGpuBufferPageAbi>),
+    Writable(ComRef<'a, IWritableGpuBufferAbi>),
+    /// Persistent immutable readback.
+    Immutable(ComRef<'a, IImmutableGpuBufferAbi>),
+    /// Common source for a copy.
+    Input(ComRef<'a, IGpuBufferAbi>),
     /// A texture registration, never a public image handle.
     Texture(ComRef<'a, IGpuTextureAbi>),
 }
@@ -173,23 +175,28 @@ enum Handle<'a> {
 /// Pin exactly the submitted version until the queue proof retires.
 enum Capture<B: NativeResources> {
     /// Linear bytes in the submitted allocation.
-    Buffer(Rc<BufferVersion<B>>),
+    Buffer(Rc<BufferVersion<B>>, Range<usize>),
     /// All levels of one image version.
     Texture(Rc<TextureVersion<B>>),
 }
 impl<B: NativeResources> Capture<B> {
-    /// Native-only imports have no canonical byte source.
-    fn bytes(&self) -> Result<&[u8], NcStatus> {
+    /// Pin a logical interval without closing the append cursor.
+    fn buffer(input: &crate::gpu::resource::BufferObject<B>) -> Self {
+        let start = input.base as usize;
+        Self::Buffer(input.current.clone(), start..start + input.desc.byte_len as usize)
+    }
+    /// Layout checks see only the declared input or output interval.
+    fn len(&self) -> Result<usize, NcStatus> {
         match self {
-            Self::Buffer(b) => Ok(b.bytes.as_slice()),
-            Self::Texture(t) => t.pixels().ok_or(RENDER_E_UNSUPPORTED),
+            Self::Buffer(_, range) => Ok(range.len()),
+            Self::Texture(t) => t.pixels().map(<[u8]>::len).ok_or(RENDER_E_UNSUPPORTED),
         }
     }
     /// Image operations need the admitted shape and format.
     fn desc(&self) -> Result<GpuTextureDesc, NcStatus> {
         match self {
             Self::Texture(t) => Ok(t.desc),
-            Self::Buffer(_) => Err(NC_E_INVALID_ARG),
+            Self::Buffer(..) => Err(NC_E_INVALID_ARG),
         }
     }
 }
@@ -197,30 +204,30 @@ impl<B: NativeResources> Capture<B> {
 impl Operation<'_> {
     /// Read and write roots for authorization and late capture.
     fn endpoints(&self) -> (Handle<'_>, Option<Handle<'_>>) {
-        use Handle::{Buffer, Texture, Page};
+        use Handle::{Writable, Texture, Input};
         match self {
-            Self::Read(b, ..) => (Page(*b), None),
+            Self::Read(b, ..) => (*b, None),
             Self::ReadTexture(t, ..) => (Texture(*t), None),
             Self::Copy(source, dst, _) => {
                 let to = dst.as_com_ref();
-                (source.map_or(Buffer(to), Page), Some(Buffer(to)))
+                (source.map_or(Writable(to), Input), Some(Writable(to)))
             }
             Self::Texture(source, dst, _) => {
                 let to = dst.as_com_ref();
                 (Texture(source.unwrap_or(to)), Some(Texture(to)))
             }
-            Self::Pack(t, _, b, _) => (Texture(*t), Some(Buffer(b.as_com_ref()))),
-            Self::Unpack(b, _, t, _) => (Page(*b), Some(Texture(t.as_com_ref()))),
+            Self::Pack(t, _, b, _) => (Texture(*t), Some(Writable(b.as_com_ref()))),
+            Self::Unpack(b, _, t, _) => (Input(*b), Some(Texture(t.as_com_ref()))),
             Self::Generate(t, ..) => (Texture(t.as_com_ref()), Some(Texture(t.as_com_ref()))),
         }
     }
     /// Distinct-root entry points must never stand in for self-copy.
-    fn aliases<B: NativeResources>(&self, resources: &ResourceManager<B>) -> Result<bool, NcStatus> {
-        Ok(match self {
-            Self::Copy(Some(src), dst, _) => resources.get(*src)?.read().version.key.storage == resources.get(dst.as_com_ref())?.read().content_key().storage,
+    fn aliases(&self) -> bool {
+        match self {
+            Self::Copy(Some(src), dst, _) => src.as_raw().object == dst.as_com_ref().as_raw().object,
             Self::Texture(Some(src), dst, _) => src.as_raw().object == dst.as_com_ref().as_raw().object,
             _ => false,
-        })
+        }
     }
 }
 
@@ -240,14 +247,17 @@ impl Handle<'_> {
     /// reads a sampled level internally and cannot export bytes.
     fn check<B: NativeResources>(self, resources: &ResourceManager<B>, access: Access) -> Result<(), NcStatus> {
         let allowed = match self {
-            Self::Page(handle) => resources.get(handle)?.read().desc.usage.contains(GpuBufferUsage::COPY_SRC),
-            Self::Buffer(handle) => {
-                let desc = resources.get(handle)?.read().info();
-                match access {
-                    Access::Read => desc.usage.contains(GpuBufferUsage::COPY_SRC),
-                    Access::Generate => false,
-                    Access::Write => desc.usage.contains(GpuBufferUsage::COPY_DST),
-                }
+            Self::Input(handle) => {
+                resources.input(handle)?;
+                matches!(access, Access::Read)
+            }
+            Self::Immutable(handle) => {
+                resources.get(handle)?;
+                matches!(access, Access::Read)
+            }
+            Self::Writable(handle) => {
+                resources.get(handle)?;
+                !matches!(access, Access::Generate)
             }
             Self::Texture(handle) => {
                 let desc = resources.get(handle)?.read().texture()?.desc;
@@ -263,12 +273,9 @@ impl Handle<'_> {
     /// Lookup occurs after storage selection and retirement callbacks.
     fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
         Ok(match self {
-            Self::Page(handle) => {
-                let version = resources.get(handle)?.read().version.clone();
-                version.seal();
-                Capture::Buffer(version)
-            }
-            Self::Buffer(b) => Capture::Buffer(resources.get(b)?.edit().linear()?.clone()),
+            Self::Input(b) => Capture::buffer(&resources.input(b)?.read()),
+            Self::Writable(b) => Capture::buffer(&resources.get(b)?.read()),
+            Self::Immutable(b) => Capture::buffer(&resources.get(b)?.read()),
             Self::Texture(t) => Capture::Texture(resources.get(t)?.read().texture()?.clone()),
         })
     }
@@ -343,24 +350,20 @@ pub(super) fn finish_read<B: NativeResources, F>(
     finish(failed, proof, Inputs::Render { _images: images }, Some(result))
 }
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Feedback stores require their own usage bit. Ordinary copy rights
-    /// cannot authorize them and they do not grant ordinary copy rights.
+    /// Copy the completed prefix into an exclusively borrowed writable buffer.
     pub(super) fn store_feedback(
         &mut self,
         work: ComRef<'_, IGpuSubmissionAbi>,
         index: GpuResultIndex,
         slot: u32,
-        dst: ComRef<'_, IGpuBufferAbi>,
+        dst: ComRef<'_, IWritableGpuBufferAbi>,
         offset: u64,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let authorization = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
             let data = self.work.feedback(work, index, slot)?.data.clone();
             let target = self.resources.get(dst)?;
-            let info = target.read().info();
-            if info.memory != GpuMemory::Device || !info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
-                return Err(RENDER_E_PERMISSION.into());
-            }
+            let info = target.read().desc;
             if !offset.is_multiple_of(4) {
                 return Err(NC_E_INVALID_ARG.into());
             }
@@ -380,7 +383,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
                 let target = self.resources.get(dst)?;
                 let mut target = target.edit();
-                let previous = target.linear()?.clone();
+                let previous = target.current.clone();
                 if range.is_empty() {
                     let proof = issue(failed, &mut self.driver, |d, state| d.fence(state).map_err(failure))?;
                     return Ok((SubmissionFence::standalone(proof), None));
@@ -417,12 +420,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             } else {
                 Access::Read
             };
-            if !matches!(&op, Operation::Read(page,..) if self.resources.get(*page)?.read().desc.memory==GpuMemory::Readback) {
-                from.check(&self.resources, access)?;
-            }
+            from.check(&self.resources, access)?;
             if let Some(dest) = to {
                 dest.check(&self.resources, Access::Write)?;
-                if op.aliases(&self.resources)? {
+                if op.aliases() {
                     return Err(NC_E_INVALID_ARG.into());
                 }
             }
@@ -438,7 +439,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
                 Staging::collect(&mut self.staging);
                 let source = from.capture(&mut self.resources)?;
-                if let Capture::Buffer(version) = &source {
+                if let Capture::Buffer(version, _) = &source {
                     version.ready()?;
                 }
                 let previous = to.map(|target| target.capture(&mut self.resources)).transpose()?;
@@ -446,8 +447,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 // Native snapshots have no canonical shadow. Issue a normal
                 // asynchronous readback for a host read. For a staged device
                 // copy fetch only the selected source rectangle.
-                let staged;
-                let bytes = if let Capture::Texture(version) = &source
+                let mut staged = None;
+                if let Capture::Texture(version) = &source
                     && let Some(image) = version.imported_image()
                 {
                     let read = op.import_read(version.desc, &mut edit)?;
@@ -460,19 +461,24 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         return Err(RENDER_E_PERMISSION.into());
                     };
                     let binding = self.resources.observe(handle)?;
-                    staged = Staging::copy(&mut self.staging, &mut self.driver, version, binding, read)?;
-                    staged.bytes.as_slice()
-                } else {
-                    source.bytes()?
+                    staged = Some(Staging::copy(&mut self.staging, &mut self.driver, version, binding, read)?);
+                }
+                // Depth validation may still reject the copy. Read open bytes
+                // in a scoped borrow and freeze only once preparation begins.
+                let write = |target: &mut [u8]| match &source {
+                    Capture::Buffer(version, range) => version.with_prefix(|bytes| edit.apply(&bytes[range.clone()], target)),
+                    Capture::Texture(version) => {
+                        let bytes = staged.as_ref().map(|s| s.bytes.as_slice()).or_else(|| version.pixels()).ok_or(RENDER_E_UNSUPPORTED)?;
+                        edit.apply(bytes, target)
+                    }
                 };
-                let write = |target: &mut [u8]| edit.apply(bytes, target);
                 let fence = |driver: &mut D, state: &mut IssueState| driver.fence(state).map_err(failure);
                 let (accepted, written) = match (to, &previous) {
                     (None, None) => {
                         let mut bytes = zeroed(edit.read_len()?)?;
                         let native = match (&op, &source) {
-                            (Operation::Read(_, start, _), Capture::Buffer(page)) if matches!(page.role(), crate::gpu::resource::LinearRole::Readback) => {
-                                issue(failed, &mut self.driver, |d, state| d.read_linear(state, page, *start as usize))
+                            (Operation::Read(_, start, _), Capture::Buffer(buffer, _)) => {
+                                issue(failed, &mut self.driver, |d, state| d.read_linear(state, buffer, *start as usize, bytes.len()))
                             }
                             _ => Ok(None),
                         };
@@ -486,10 +492,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         };
                         return finish(failed, proof, Inputs::Read { _source: source }, Some(result));
                     }
-                    (Some(Handle::Buffer(handle)), Some(Capture::Buffer(_))) => {
+                    (Some(Handle::Writable(handle)), Some(Capture::Buffer(..))) => {
                         let target = self.resources.get(handle)?;
                         let mut target = target.edit();
                         let candidate = target.copy_candidate(edit.buffer_write_len()?, write)?;
+                        if let Capture::Buffer(input, _) = &source {
+                            input.seal();
+                        }
                         let proof = issue(failed, &mut self.driver, |d, state| {
                             d.prepare_buffer(state, &candidate)?;
                             fence(d, state)
@@ -497,12 +506,15 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         if proof.is_ok() {
                             target.install_copy(candidate.clone());
                         }
-                        (proof, Capture::Buffer(candidate))
+                        (proof, Capture::Buffer(candidate, 0..target.desc.byte_len as usize))
                     }
                     (Some(Handle::Texture(handle)), Some(Capture::Texture(_))) => {
                         let target = self.resources.get(handle)?;
                         let mut target = target.edit();
                         let candidate = target.copy_candidate(write)?;
+                        if let Capture::Buffer(input, _) = &source {
+                            input.seal();
+                        }
                         let proof = issue(failed, &mut self.driver, |d, state| {
                             d.prepare_image(state, candidate.clone())?;
                             fence(d, state)
@@ -541,14 +553,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderTransfer for Device<B, D> {
         &mut self,
         src: ComRef<'_, IGpuTextureAbi>,
         region: GpuTextureRegion,
-        dst: ComMut<'_, IGpuBufferAbi>,
+        dst: ComMut<'_, IWritableGpuBufferAbi>,
         layout: GpuImageLayout,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.transfer(Operation::Pack(src, region, dst, layout))
     }
     fn copy_buffer_to_texture_result(
         &mut self,
-        src: ComRef<'_, IGpuBufferPageAbi>,
+        src: ComRef<'_, IGpuBufferAbi>,
         layout: GpuImageLayout,
         dst: ComMut<'_, IGpuTextureAbi>,
         region: GpuTextureRegion,
@@ -568,17 +580,20 @@ impl<B: NativeResources, D: Driver<B>> IRenderTransfer for Device<B, D> {
     }
     fn copy_buffer_result(
         &mut self,
-        src: ComRef<'_, IGpuBufferPageAbi>,
-        dst: ComMut<'_, IGpuBufferAbi>,
+        src: ComRef<'_, IGpuBufferAbi>,
+        dst: ComMut<'_, IWritableGpuBufferAbi>,
         region: GpuBufferCopy,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.transfer(Operation::Copy(Some(src), dst, region))
     }
-    fn copy_within_buffer_result(&mut self, buffer: ComMut<'_, IGpuBufferAbi>, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+    fn copy_within_buffer_result(&mut self, buffer: ComMut<'_, IWritableGpuBufferAbi>, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.transfer(Operation::Copy(None, buffer, region))
     }
-    fn read_buffer_result(&mut self, src: ComRef<'_, IGpuBufferPageAbi>, range: GpuBufferRange) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.transfer(Operation::Read(src, range.offset, range.byte_len))
+    fn read_immutable_buffer_result(&mut self, src: ComRef<'_, IImmutableGpuBufferAbi>, range: GpuBufferRange) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Read(Handle::Immutable(src), range.offset, range.byte_len))
+    }
+    fn read_writable_buffer_result(&mut self, src: ComRef<'_, IWritableGpuBufferAbi>, range: GpuBufferRange) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.transfer(Operation::Read(Handle::Writable(src), range.offset, range.byte_len))
     }
 }
 

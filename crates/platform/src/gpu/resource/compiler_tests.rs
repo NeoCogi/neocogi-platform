@@ -40,14 +40,10 @@ fn foreign_fixed_format_is_rejected_without_publishing_a_shader() {
     // Rejection restores the operation gate and all input/provider reservations.
     let bytes = crate::render::source::Bytes::source(vec![0; 4]);
     let buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()),
-        )
+            }, bytes.as_com_ref())
         .into_result()
         .unwrap();
     drop(buffer);

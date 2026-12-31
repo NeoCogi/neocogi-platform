@@ -2,47 +2,15 @@
 use super::*;
 
 use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_RANGE};
-use std::sync::OnceLock;
 
-/// One whole-buffer mapping generation. Never share a callback across retries.
+/// One-shot upload retained through submission completion.
 pub(super) struct LinearCopy {
-    /// Retains the destination and any reusable page until completion.
+    /// Destination associated with the exact revision.
     buffer: Rc<Buffer>,
-    /// Taken on a successful write remap, otherwise disposed with this use.
-    staging: Option<wgpu::Buffer>,
+    /// Unmapped after initialization and released after the copy.
+    staging: wgpu::Buffer,
     /// Word-aligned source and destination interval.
     span: std::ops::Range<u64>,
-    /// One-use copies do not request a remap.
-    remap: Option<Arc<OnceLock<Result<(), wgpu::BufferAsyncError>>>>,
-}
-impl LinearCopy {
-    /// Issue only after the last GPU copy or after discarding an unsubmitted encoder.
-    fn remap(&self) {
-        if let Some(progress) = &self.remap {
-            let progress = progress.clone();
-            self.source().map_async(wgpu::MapMode::Write, .., move |outcome| {
-                let _ = progress.set(outcome);
-            });
-        }
-    }
-
-    /// A failed callback disposes the page. The next edit allocates a replacement.
-    fn pending(&self) -> bool {
-        self.remap.as_ref().is_some_and(|map| map.get().is_none())
-    }
-
-    /// The staging buffer lives until this generation can be dropped.
-    fn source(&self) -> &wgpu::Buffer {
-        self.staging.as_ref().expect("live page copy")
-    }
-}
-
-impl Drop for LinearCopy {
-    fn drop(&mut self) {
-        if matches!(self.remap.as_ref().and_then(|state| state.get()), Some(Ok(()))) {
-            self.buffer.staging.as_ref().expect("reusable page").set(self.staging.take());
-        }
-    }
 }
 
 /// Region in an aligned, dedicated staging buffer, using block units for rows.
@@ -305,21 +273,15 @@ impl Executor {
         Ok(())
     }
 
-    /// An immutable private input uses a one-use page. A mutable linear page
-    /// reuses its mapping after both the queue and the map callback complete.
+    /// One initialization per physical version. No CPU remap is needed.
     pub(super) fn fill_buffer(&mut self, buffer: &Rc<Buffer>, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
         self.reserve_uploads(1)?;
-        let staging = match buffer.staging.as_ref().and_then(std::cell::Cell::take) {
-            Some(staging) => staging,
-            None => self.staging(buffer.raw.size())?,
-        };
+        let staging = self.staging(buffer.raw.size())?;
         let span = Self::write_mapped(&staging, bytes, dirty)?;
-        let remap = buffer.staging.as_ref().map(|_| Arc::default());
         self.uploads.push(Upload::Copy(LinearCopy {
             buffer: buffer.clone(),
-            staging: Some(staging),
+            staging,
             span,
-            remap,
         }));
         buffer.retry.set(false);
         Ok(())
@@ -360,7 +322,7 @@ impl Executor {
                 match upload {
                     Upload::Copy(copy) => {
                         let span = &copy.span;
-                        encoder.copy_buffer_to_buffer(copy.source(), span.start, &copy.buffer.raw, span.start, span.end - span.start);
+                        encoder.copy_buffer_to_buffer(&copy.staging, span.start, &copy.buffer.raw, span.start, span.end - span.start);
                     }
                     Upload::Image(copy) => copy.encode(encoder),
                     Upload::Clear { raw, staging, .. } => encoder.copy_buffer_to_buffer(staging, 0, raw, 0, raw.size()),
@@ -371,57 +333,31 @@ impl Executor {
         })
     }
 
-    /// Discard every tentative upload. Unmapped reusable pages need a real
-    /// remap even though the encoder was never submitted. No dummy queue call.
+    /// Discard tentative uploads. A resident allocation must retry before use.
     pub(in crate::gpu::backends::wgpu) fn cancel_batch(&mut self) {
         self.batch = false;
-        self.uploads.retain(|upload| match upload {
-            Upload::Copy(copy) => {
-                copy.buffer.retry.set(true);
-                copy.remap.is_some()
+        for upload in self.uploads.drain(..) {
+            match upload {
+                Upload::Copy(copy) => copy.buffer.retry.set(true),
+                Upload::Compressed(copy) => copy.image.retry.set(true),
+                Upload::Image(copy) => copy.image.retry.set(true),
+                _ => {}
             }
-            Upload::Compressed(copy) => {
-                copy.image.retry.set(true);
-                false
-            }
-            Upload::Image(copy) => {
-                copy.image.retry.set(true);
-                false
-            }
-            _ => false,
-        });
-        if self.uploads.is_empty() {
-            // Release the upload records with their submission.
-            self.uploads = Vec::new();
-            return;
-        }
-        self.submitted.push(Submitted {
-            completion: Completion::Cancelled,
-            _blocks: Vec::new(),
-            _uploads: std::mem::take(&mut self.uploads),
-
-            _attachments: Vec::new(),
-        });
-        for upload in &self.submitted.last().expect("installed remaps")._uploads {
-            upload.start();
         }
     }
 }
 
 impl Upload {
-    /// Each use schedules at most one mapping request, after issue or on cancellation.
+    /// Only a readback requires a mapping callback after submission.
     pub(super) fn start(&self) {
-        match self {
-            Self::Copy(copy) => copy.remap(),
-            Self::Read(read) => read.start(),
-            _ => {}
+        if let Self::Read(read) = self {
+            read.start();
         }
     }
 
     /// Queue completion alone cannot release a delayed map generation.
     pub(super) fn pending(&self) -> bool {
         match self {
-            Self::Copy(copy) => copy.pending(),
             Self::Read(read) => read.pending(),
             _ => false,
         }

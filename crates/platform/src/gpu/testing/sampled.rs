@@ -78,7 +78,7 @@ fn record_fragment(
     sampling: GpuSamplerDesc,
     expression: &str,
 ) -> ComBox<IRenderViewBlockAbi> {
-    let desc = gpu.texture_info(texture).into_result().unwrap();
+    let desc = texture.desc().into_result().unwrap();
     let (suffix, sample) = match desc.format.info().unwrap().class {
         GpuTextureClass::Depth | GpuTextureClass::DepthStencil => {
             if matches!(sampling.compare, neocogi_com_sdk::ComOption::Some(_)) {
@@ -1398,34 +1398,19 @@ pub(crate) fn tint_pipeline(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<I
 /// just once. A draw must keep the bytes visible at that draw, even if the
 /// same buffer changes before the driver sees any commands.
 pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
-    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
     let stage = GpuShaderStage::Fragment;
     let pipeline = tint_pipeline(gpu, resources);
     let initial = Bytes::source([1.0f32, 0., 1., 1.].into_iter().flat_map(f32::to_ne_bytes).collect());
-    let mut upload = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 5 * 256 + 16,
-                usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Upload,
-            },
-            ComOption::None,
-        )
-        .into_result()
-        .unwrap();
     let fixed = gpu
-        .create_buffer(
+        .create_immutable_buffer(
             GpuBufferDesc {
                 byte_len: 16,
                 usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Device,
             },
-            ComOption::Some(initial.as_com_ref()),
+            initial.as_com_ref(),
         )
         .into_result()
         .unwrap();
-    let mut page = gpu.acquire_upload_page(upload.as_com_mut()).into_result().unwrap();
-    let mut fixed = gpu.current_buffer_page(fixed.as_com_ref()).into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu
@@ -1449,28 +1434,15 @@ pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &C
     ];
     for (x, color) in colors.into_iter().enumerate() {
         let bytes = color.into_iter().flat_map(f32::to_ne_bytes).collect::<Vec<_>>();
-        let range = gpu
-            .append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &bytes))
-            .into_result()
-            .unwrap();
-        assert_eq!(range.offset, x as u64 * 256);
-        gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, page.as_com_ref(), range)
-            .into_result()
-            .unwrap();
+        let _owner = super::bind_uniform(gpu, &mut view, stage, 0, &bytes).unwrap();
         column(gpu, &mut view, x as _);
+        if x == 5 {
+            column(gpu, &mut view, 6);
+        }
     }
-    assert_eq!(
-        gpu.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])).into_result().err(),
-        Some(NC_E_OUT_OF_RANGE)
-    );
-    column(gpu, &mut view, 6);
-    gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, fixed.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 16 })
+    gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, fixed.query_ref::<IGpuBufferAbi>().unwrap(), GpuBufferRange { offset: 0, byte_len: 16 })
         .into_result()
         .unwrap();
-    assert_eq!(
-        gpu.append_buffer(fixed.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0])).into_result().err(),
-        Some(RENDER_E_PERMISSION)
-    );
     column(gpu, &mut view, 7);
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
@@ -1530,18 +1502,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut vertices = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 16 * 65536,
-                // A uniform-capable allocation must also work as a vertex stream.
-                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
+    let usage = GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM;
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let ranges = [GpuDrawRange { first: 0, count: 3 }];
     let mut streams = [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS];
@@ -1550,7 +1511,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         stride: 16,
         element_count: 65536,
     };
-    let first = super::upload_page(gpu, vertices.as_com_mut(), &vec![0; 16 * 65536]).unwrap();
+    let first = super::upload(gpu, usage, &vec![0; 16 * 65536]).unwrap();
     let direct = gpu
         .create_geometry(
             Default::default(),
@@ -1583,7 +1544,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             Empty,
             streams,
             NcCopyFromBufferOffset::new(0, &middle),
-            2,
+            true,
             NcCopyFromBufferOffset::new(0, &[0; 9]),
         )
         .into_result()
@@ -1614,17 +1575,16 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
             .collect(),
     );
     let instances = gpu
-        .create_buffer(
+        .create_immutable_buffer(
             GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
             },
-            neocogi_com_sdk::ComOption::Some(colors.as_com_ref()),
+            colors.as_com_ref(),
         )
         .into_result()
         .unwrap();
-    let instances = gpu.current_buffer_page(instances.as_com_ref()).into_result().unwrap();
+    let instances = instances.upcast::<IGpuBufferAbi>();
     // Both 255 and 65535 select position zero via i % 3. Treating either
     // as a restart marker loses a row band. All draws must be solid blue.
     // Include a degenerate prefix as its own range. This keeps a nonzero
@@ -1644,7 +1604,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
                 Empty,
                 [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS],
                 NcCopyFromBufferOffset::new(0, &bands),
-                0,
+                false,
                 NcCopyFromBufferOffset::new(0, &[0, 0, 0, $first, 1, 2]),
             )
             .into_result()
@@ -1678,7 +1638,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         red[i * 16..i * 16 + 4].copy_from_slice(&1f32.to_le_bytes());
         red[i * 16 + 12..i * 16 + 16].copy_from_slice(&1f32.to_le_bytes());
     }
-    let red = super::upload_page(gpu, vertices.as_com_mut(), &red).unwrap();
+    let red = super::upload(gpu, usage, &red).unwrap();
     gpu.set_geometry_stream(indexed.as_com_mut(), 0, red.as_com_ref(), streams[0])
         .into_result()
         .unwrap();
@@ -1872,7 +1832,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
                         Empty,
                         [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS],
                         NcCopyFromBufferOffset::new(0, &[GpuDrawRange { first, count }]),
-                        0,
+                        false,
                         NcCopyFromBufferOffset::new(0, &[7, 7, $marker, 7, 8, 9, $marker]),
                     )
                     .into_result()
@@ -2023,17 +1983,16 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfac
     let byte_len = values.len() as u64;
     let data = Bytes::source(values);
     let buffer = gpu
-        .create_buffer(
+        .create_immutable_buffer(
             GpuBufferDesc {
                 byte_len,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
             },
-            Stream(data.as_com_ref()),
+            data.as_com_ref(),
         )
         .into_result()
         .unwrap();
-    let buffer = gpu.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
+    let buffer = buffer.upcast::<IGpuBufferAbi>();
     let mut spans = [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS];
     spans[0] = GpuVertexStreamInfo { offset: 0, stride: 4, element_count: 1 };
     spans[2] = GpuVertexStreamInfo { offset: 4, stride: 4, element_count: 1 };

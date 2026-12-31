@@ -3,19 +3,19 @@ use crate::gpu::{
     abi::*,
     source::{Bytes, PipelineDesc},
 };
-use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset, NcOutputBuffer};
+use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
 
 /// One recorded public-COM draw and its still-owned logical uniform buffer.
 pub struct Fixture {
     /// Sealed commands retain the exact selected logical bytes.
     pub block: ComBox<IRenderViewBlockAbi>,
     /// Public storage remains exact even when its native backing has private padding.
-    pub buffer: ComBox<IGpuBufferPageAbi>,
+    pub buffer: ComBox<IGpuBufferAbi>,
 }
 
 /// Compile and record a scalar-member block ending exactly at public capacity.
 /// The final member supplies red=1; a prefix before an offset binding contains sentinel bytes.
-pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, members: u32, offset: u64, memory: GpuMemory) -> Fixture {
+pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, members: u32, offset: u64, transient: bool) -> Fixture {
     assert!((1..=8).contains(&members));
     let fields = (0..members).map(|index| format!("(v{index} f32)")).collect::<String>();
     let source = Bytes::source(
@@ -57,37 +57,22 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurface
         byte_len: capacity,
         // Exercise uniform bindings from shared vertex storage, including
         // logical ranges shorter than the driver's alignment requirements.
-        usage: if memory == GpuMemory::Upload {
+        usage: if transient {
             GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM
         } else {
             GpuBufferUsage::UNIFORM
         },
-        memory,
     };
     let mut bytes = vec![0xa5; capacity as usize];
     bytes[offset as usize..].fill(0);
     bytes[capacity as usize - 4..].copy_from_slice(&1f32.to_le_bytes());
-    let source = Bytes::source(bytes.clone());
-    let initial = if memory == GpuMemory::Device {
-        neocogi_com_sdk::ComOption::Some(source.as_com_ref())
+    let buffer = if transient {
+        super::upload(gpu, desc.usage, &bytes).unwrap()
     } else {
-        neocogi_com_sdk::ComOption::None
+        let source = Bytes::source(bytes);
+        gpu.create_immutable_buffer(desc, source.as_com_ref()).into_result().unwrap().upcast()
     };
-    let mut buffer = gpu.create_buffer(desc, initial).into_result().unwrap();
-    let buffer = if memory == GpuMemory::Upload {
-        super::upload_page(gpu, buffer.as_com_mut(), &bytes).unwrap()
-    } else {
-        gpu.current_buffer_page(buffer.as_com_ref()).into_result().unwrap()
-    };
-    let mut read = NcOutputBuffer::new();
-    gpu.read_page(
-        buffer.as_com_ref(),
-        GpuBufferRange { offset: 0, byte_len: capacity },
-        read.output(0, capacity as usize),
-    )
-    .into_result()
-    .unwrap();
-    assert_eq!(read.as_slice(), bytes, "native padding must not enter public contents");
+    assert_eq!(buffer.desc().into_result().unwrap().byte_len, capacity);
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     let mut frame = gpu.begin_frame().into_result().unwrap();
     let mut view = gpu

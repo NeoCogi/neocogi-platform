@@ -124,17 +124,16 @@ pub(crate) fn block(gpu: &mut IRenderDeviceWrapper, surface: &ComArc<IRenderSurf
     for (y, formats) in GpuVertexFormat::ALL.as_chunks::<8>().0.iter().enumerate() {
         let (bytes, desc, code) = row(y, formats);
         let buffer = gpu
-            .create_buffer(
+            .create_immutable_buffer(
                 GpuBufferDesc {
                     byte_len: bytes.len() as u64,
                     usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device,
                 },
-                Stream(Bytes::source(bytes).as_com_ref()),
+                Bytes::source(bytes).as_com_ref(),
             )
             .into_result()
             .unwrap();
-        let page = gpu.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
+        let page = buffer.upcast::<IGpuBufferAbi>();
         let mut spans = [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS];
         spans[7] = GpuVertexStreamInfo { offset: 4, stride: 252, element_count: 1 };
         let mesh = gpu

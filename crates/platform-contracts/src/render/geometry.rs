@@ -7,7 +7,7 @@ use neocogi_com_sdk::{ComBox, ComMut, ComOption, ComRef, NcCopyFromBufferOffset,
 #[derive(Clone, Copy)]
 pub struct GpuVertexStream<'a> {
     /// Vertex storage registered on the same device.
-    pub page: ComRef<'a, IGpuBufferPageAbi>,
+    pub buffer: ComRef<'a, IGpuBufferAbi>,
     /// First record in bytes.
     pub offset: u64,
     /// Byte distance between consecutive records.
@@ -39,8 +39,8 @@ pub enum GpuIndexData<'a> {
 pub struct GpuIndexDesc<'a> {
     /// Complete typed input including gaps between named ranges.
     pub data: GpuIndexData<'a>,
-    /// Complete sets per page. Zero permits only construction.
-    pub sets_per_page: u32,
+    /// Allow full replacement after construction.
+    pub editable: bool,
 }
 /// All borrows expire after construction. The device retains the selected buffers.
 pub struct GpuGeometryDesc<'a> {
@@ -63,7 +63,7 @@ pub fn create_geometry(encoder: &mut ComMut<'_, IRenderEncoderAbi>, desc: GpuGeo
     let mut rows = [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS];
     for (slot, stream) in desc.streams.iter().enumerate() {
         if let Some(stream) = stream {
-            roots[slot] = ComOption::Some(stream.page);
+            roots[slot] = ComOption::Some(stream.buffer);
             rows[slot] = stream.info();
         }
     }
@@ -75,17 +75,17 @@ pub fn create_geometry(encoder: &mut ComMut<'_, IRenderEncoderAbi>, desc: GpuGeo
                 rows,ranges $(, $arg)*).into_result()
         };
     }
-    let Some(GpuIndexDesc { data, sets_per_page }) = desc.indices else {
+    let Some(GpuIndexDesc { data, editable }) = desc.indices else {
         return create!(create_geometry);
     };
     match data {
-        GpuIndexData::U8(v) => create!(create_indexed_geometry_u8, sets_per_page, NcCopyFromBufferOffset::new(0, v)),
-        GpuIndexData::U16(v) => create!(create_indexed_geometry_u16, sets_per_page, NcCopyFromBufferOffset::new(0, v)),
-        GpuIndexData::U32(v) => create!(create_indexed_geometry_u32, sets_per_page, NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U8(v) => create!(create_indexed_geometry_u8, editable, NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U16(v) => create!(create_indexed_geometry_u16, editable, NcCopyFromBufferOffset::new(0, v)),
+        GpuIndexData::U32(v) => create!(create_indexed_geometry_u32, editable, NcCopyFromBufferOffset::new(0, v)),
     }
 }
 
-/// Select a new validated page interval without changing the stream layout.
+/// Select a new validated buffer interval without changing the stream layout.
 pub fn set_geometry_stream(
     encoder: &mut ComMut<'_, IRenderEncoderAbi>,
     geometry: &mut ComBox<IGpuGeometryAbi>,
@@ -93,7 +93,7 @@ pub fn set_geometry_stream(
     stream: GpuVertexStream<'_>,
 ) -> Result<(), NcStatus> {
     encoder
-        .set_geometry_stream(geometry.as_com_mut(), slot, stream.page, stream.info())
+        .set_geometry_stream(geometry.as_com_mut(), slot, stream.buffer, stream.info())
         .into_result()
 }
 

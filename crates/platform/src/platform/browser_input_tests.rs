@@ -557,35 +557,30 @@ fn buffer_publication_requires_live_storage() {
     let desc = GpuBufferDesc {
         byte_len: 4,
         usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory::Device,
     };
     assert!(matches!(
-        device.create_buffer(desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
+        device.create_immutable_buffer(desc, source.as_com_ref()),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "the final header caused context loss");
     assert!(matches!(
-        device.create_buffer(desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref())),
+        device.create_immutable_buffer(desc, source.as_com_ref()),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert_eq!(headers.get(), 2, "known loss stops before calling the source");
     assert!(matches!(
-        device.create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None),
+        device.create_writable_buffer(desc),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
-        device.create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None),
+        device.create_writable_buffer(desc),
         ComResult::Err(RENDER_E_BACKEND)
     ));
     assert!(matches!(
-        device.create_buffer(
-            GpuBufferDesc {
+        device.create_writable_buffer(GpuBufferDesc {
                 byte_len: 0,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload
-            },
-            neocogi_com_sdk::ComOption::None
-        ),
+            }),
         ComResult::Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE)
     ));
     let failure = device.import_texture(image.as_com_ref()).err().unwrap();
@@ -622,24 +617,14 @@ async fn browser_texture_refresh(
     for update in [GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed] {
         let desc = GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, update);
         let mut buffer = gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
-        let slots = if update == GpuTextureUpdate::Dynamic { 2 } else { 3 };
+        const PINNED: usize = 4;
         let mut names = Vec::new();
         let mut retained_versions = Vec::new();
         for fill in 1..=8u8 {
             // Unequal rows and partial alpha detect accidental flip/premultiplication as well as bad strides.
             let bytes = [fill, 47, 83, 128, 11, 31, fill, 255, 17, fill, 71, 255, 99, 51, 23, 128];
-            // WebGL exposes completed fences only after a browser task boundary. Keep
-            // the real in-flight exclusion and wait for ordinary maintenance to retire it.
-            for attempt in 0..200 {
-                match crate::gpu::testing::write_pixels(gpu, buffer.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &bytes) {
-                    Ok(()) => break,
-                    Err(crate::render::abi::RENDER_E_BUSY) if attempt < 199 => {
-                        wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
-                        renderer.maintain().unwrap();
-                    }
-                    Err(error) => panic!("upload did not become writable: {error}"),
-                }
-            }
+            // Four captured versions must never prevent the next edit.
+            crate::gpu::testing::write_pixels(gpu, buffer.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &bytes).unwrap();
             // A four-byte unpack buffer cannot supply a complete 2x2 image.
             // Upload must temporarily isolate it and the nondefault strides.
             native.active_texture(WebGl::TEXTURE3);
@@ -679,12 +664,12 @@ async fn browser_texture_refresh(
             // read attachment borrows its live allocation and reads exactly its 2x2 RGBA contents.
             unsafe {
                 let texture = gl.get_parameter_texture(glow::TEXTURE_BINDING_2D).unwrap();
-                if names.len() < slots {
+                if names.len() < PINNED {
                     assert!(!names.contains(&texture));
                     names.push(texture);
                     retained_versions.push(version.clone());
                 } else {
-                    assert!(names.contains(&texture), "refresh must retain its native texture name");
+                    assert_eq!(names.last(), Some(&texture), "an idle head can refresh in place");
                 }
                 let framebuffer = gl.create_framebuffer().unwrap();
                 gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
@@ -698,13 +683,20 @@ async fn browser_texture_refresh(
                 gl.delete_framebuffer(framebuffer);
             }
             drop((owner, block));
-            drop(version);
-            renderer.maintain().unwrap();
-            // SAFETY: finish this context's uploads, then retire their in-flight owners before slot reuse.
-            unsafe { gl.finish() };
-            renderer.maintain().unwrap();
-            if retained_versions.len() == slots {
+            if retained_versions.len() == PINNED {
                 retained_versions.clear();
+            }
+            if names.len() == PINNED {
+                // WebGL only exposes signalled fences after returning to the event loop.
+                // Wait for actual retirement before testing in-place reuse of the head.
+                for _ in 0..200 {
+                    wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
+                    renderer.maintain().unwrap();
+                    if version.native.idle() {
+                        break;
+                    }
+                }
+                assert!(version.native.idle());
             }
         }
     }
@@ -754,7 +746,7 @@ async fn canonical_browser_derivatives() {
     });
     // Strict WebGL validates the complete native std140 block, unlike lenient native drivers.
     // Exercise the real compiler, COM buffer/pipeline/recording and actual renderer path.
-    for update in [GpuMemory::Device, GpuMemory::Upload] {
+    for update in [false, true] {
         for members in 1..=8 {
             for offset in [0, 256] {
                 let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, update);

@@ -155,13 +155,13 @@ pub(super) fn build<B: NativeResources>(
     primitive: GpuPrimitiveState,
     ranges: &[GpuDrawRange],
     vertices: Option<u32>,
-    data: Option<(u32, IndexData<'_>)>,
+    data: Option<(bool, IndexData<'_>)>,
 ) -> Result<IndexBuffer<B>, NcStatus> {
     let topology = primitive.topology;
-    let (input, source, capacity, format, sets_per_page, marker) = if let Some((sets_per_page, ref values)) = data {
+    let (input, source, capacity, format, editable, marker) = if let Some((editable, ref values)) = data {
         let marker = primitive.restart.then(|| values.maximum());
         let format = values.physical(cfg!(target_arch = "wasm32") && !primitive.restart, vertices);
-        (Input::Initial(values), Some(values.format()), values.capacity()?, format, sets_per_page, marker)
+        (Input::Initial(values), Some(values.format()), values.capacity()?, format, editable, marker)
     } else {
         // A lowered direct range must still meet the physical index limit.
         // Empty/incomplete input produces no index, even at the last vertex.
@@ -170,7 +170,7 @@ pub(super) fn build<B: NativeResources>(
                 return Err(NC_E_OUT_OF_RANGE);
             }
         }
-        (Input::Direct, None, 0, IndexFormat::U32, 0, None)
+        (Input::Direct, None, 0, IndexFormat::U32, false, None)
     };
     let total = ranges
         .iter()
@@ -190,14 +190,14 @@ pub(super) fn build<B: NativeResources>(
         ranges: Vec::new(),
     };
     expansion.ranges.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-    let (mut storage, stride) = IndexBuffer::allocate(core, key, sets_per_page, len)?;
+    let mut bytes = IndexBuffer::<B>::allocate(core, len)?;
     if let Input::Initial(values) = input {
         values.validate_with_marker(vertices, marker)?;
     }
     let mut first = 0;
     for &range in ranges {
         let offset = first as usize * format.width();
-        let count = compile(topology, rotate, marker, input, range, format, &mut storage.initial()[offset..]);
+        let count = compile(topology, rotate, marker, input, range, format, &mut bytes[offset..]);
         expansion.ranges.push(GpuDrawRange { first, count });
         first += maximum(topology, range.count) as u32;
     }
@@ -206,10 +206,8 @@ pub(super) fn build<B: NativeResources>(
         expanded: Some(expansion),
         format,
         capacity,
-        sets_per_page,
-        storage,
-        stride,
-        base: 0,
+        editable,
+        storage: Rc::new(BufferVersion::linear(core, key, LinearRole::Index, VersionBytes::Owned(bytes))),
     })
 }
 

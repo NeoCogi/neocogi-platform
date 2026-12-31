@@ -732,24 +732,17 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             GpuBufferDesc {
                 byte_len: vertices.len() as u64,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
             },
             vertices,
         )
         .unwrap();
-        let vertices = owner
-            .encoder()
-            .into_result()
-            .unwrap()
-            .current_buffer_page(vertices.as_com_ref())
-            .into_result()
-            .unwrap();
+        let vertices = vertices.upcast::<IGpuBufferAbi>();
         let geometry = create_geometry(
             &mut owner.encoder().into_result().unwrap(),
             GpuGeometryDesc {
                 primitive: Default::default(),
                 streams: &[Some(GpuVertexStream {
-                    page: vertices.as_com_ref(),
+                    buffer: vertices.as_com_ref(),
                     offset: 0,
                     stride: VERTEX_STRIDE,
                     element_count: primitive.vertices.len().try_into().unwrap(),
@@ -767,7 +760,6 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             GpuBufferDesc {
                 byte_len: skin.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Device,
             },
             skin,
         )
@@ -782,25 +774,12 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
             GpuBufferDesc {
                 byte_len: frame.len() as u64,
                 usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Device,
             },
             frame,
         )
         .unwrap();
-        let frame = owner
-            .encoder()
-            .into_result()
-            .unwrap()
-            .current_buffer_page(frame.as_com_ref())
-            .into_result()
-            .unwrap();
-        let skin = owner
-            .encoder()
-            .into_result()
-            .unwrap()
-            .current_buffer_page(skin.as_com_ref())
-            .into_result()
-            .unwrap();
+        let frame = frame.upcast::<IGpuBufferAbi>();
+        let skin = skin.upcast::<IGpuBufferAbi>();
         target
             .submit(&mut owner, size, (index + 1) as u64, |mut encoder, mut view| {
                 encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
@@ -1067,18 +1046,17 @@ fn hdr_interpolation_probe() {
                 encoder.as_com_mut(),
                 GpuBufferDesc {
                     usage: GpuBufferUsage::UNIFORM,
-                    memory: GpuMemory::Device,
                     byte_len,
                 },
                 Environment::uniforms(&data.regions, 1., 1.),
             )?;
-            let page = encoder.current_buffer_page(uniform.as_com_ref()).into_result()?;
+            let page = uniform.query_ref::<IGpuBufferAbi>()?;
             encoder
                 .bind_uniform_buffer(
                     view.as_com_mut(),
                     GpuShaderStage::Fragment,
                     1,
-                    page.as_com_ref(),
+                    page,
                     GpuBufferRange { offset: 0, byte_len },
                 )
                 .into_result()?;

@@ -46,7 +46,7 @@ fn texel(mip: u32, layer: u32) -> [u8; 4] {
 
 /// Read every layer of one mip using the normal imported texture path.
 fn check(device: &mut Device, image: &ComBox<IGpuTextureAbi>, mip: u32, expected: &[[u8; 4]]) {
-    let desc = device.texture_info(image.as_com_ref()).into_result().unwrap();
+    let desc = image.as_com_ref().desc().into_result().unwrap();
     let [width, height, depth] = desc.level_extent(mip).unwrap();
     assert_eq!(expected.len(), depth as usize);
     let region = GpuTextureRegion {

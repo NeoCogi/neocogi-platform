@@ -13,7 +13,7 @@ struct Calls {
     reads: Cell<usize>,
     fail: Cell<bool>,
     /// Release the preceding owner when its successor is already pending.
-    release: Cell<Option<ComBox<IGpuBufferAbi>>>,
+    release: Cell<Option<ComBox<IImmutableGpuBufferAbi>>>,
 }
 
 #[com_object(persist = false, interfaces(IGpuDataSource))]
@@ -35,18 +35,14 @@ impl IGpuDataSource for Source {
     }
 }
 
-fn immutable(fixture: &mut Fixture, source: &ComArc<IGpuDataSourceAbi>, len: u64) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+fn immutable(fixture: &mut Fixture, source: &ComArc<IGpuDataSourceAbi>, len: u64) -> Result<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
     fixture
         .window
         .device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_immutable_buffer(GpuBufferDesc {
                 byte_len: len,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            ComOption::Some(source.as_com_ref()),
-        )
+            }, source.as_com_ref())
         .into_result()
 }
 
@@ -107,15 +103,15 @@ fn pending_creation_cannot_hide_release_from_the_source_read() {
     }
 }
 
-fn geometry(fixture: &mut Fixture, topology: GpuPrimitiveTopology, sets: Option<u32>, count: u32) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
+fn geometry(fixture: &mut Fixture, topology: GpuPrimitiveTopology, sets: Option<bool>, count: u32) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
     create_geometry(
         &mut fixture.window.device.query_mut::<IRenderEncoderAbi>().unwrap(),
         GpuGeometryDesc {
             primitive: GpuPrimitiveState { topology, ..Default::default() },
             streams: &[],
-            indices: sets.map(|sets_per_page| GpuIndexDesc {
+            indices: sets.map(|editable| GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page,
+                editable,
             }),
             ranges: &[GpuDrawRange { first: 0, count }],
         },
@@ -129,10 +125,10 @@ fn geometry_registration_failure_preserves_following_allocations() {
     let _session = native_session();
     let mut fixture = window();
     local(&mut fixture).fail_creation_registration(true);
-    assert_eq!(geometry(&mut fixture, T::Points, Some(0), 3).err(), Some(NC_E_OUT_OF_MEMORY));
-    drop(geometry(&mut fixture, T::Points, Some(1), 3).unwrap());
+    assert_eq!(geometry(&mut fixture, T::Points, Some(false), 3).err(), Some(NC_E_OUT_OF_MEMORY));
+    drop(geometry(&mut fixture, T::Points, Some(true), 3).unwrap());
     drop(geometry(&mut fixture, T::Points, None, 3).unwrap());
-    drop(geometry(&mut fixture, T::Points, Some(0), 3).unwrap());
+    drop(geometry(&mut fixture, T::Points, Some(false), 3).unwrap());
     drop(geometry(&mut fixture, T::LineLoop, None, 3).unwrap());
     drop(geometry(&mut fixture, T::LineLoop, None, 0).unwrap());
     drop(geometry(&mut fixture, T::Triangles, None, 3).unwrap());

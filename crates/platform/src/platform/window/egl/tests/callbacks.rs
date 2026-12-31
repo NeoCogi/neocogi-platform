@@ -43,11 +43,8 @@ enum Operation {
     Geometry,
     Indices,
     Dynamic,
-    Streamed,
     Static,
     Upload,
-    Info,
-    Read,
     Import,
     Prepare,
 }
@@ -61,7 +58,7 @@ fn indexed_mesh(device: &mut ComBox<IRenderDeviceAbi>) -> Result<ComBox<IGpuGeom
             streams: &[],
             indices: Some(GpuIndexDesc {
                 data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 1,
+                editable: true,
             }),
             ranges: &[GpuDrawRange { first: 0, count: 3 }],
         },
@@ -80,9 +77,8 @@ fn creation_propagates_context_loss_during_buffer_deletion() {
         let desc = GpuBufferDesc {
             byte_len: 4,
             usage: GpuBufferUsage::VERTEX,
-            memory: GpuMemory::Upload,
         };
-        let old = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let old = device.create_writable_buffer(desc).into_result().unwrap();
         let selected = counts.clone();
         let mut surviving = Some(owner);
         let last_surface = if release { surviving.take() } else { None };
@@ -115,14 +111,13 @@ fn deletion_reclaims_another_buffer_released_by_the_provider() {
     let desc = GpuBufferDesc {
         byte_len: 4,
         usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory::Upload,
     };
-    let first = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
-    let second = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    let first = device.create_writable_buffer(desc).into_result().unwrap();
+    let second = device.create_writable_buffer(desc).into_result().unwrap();
     counts.select.arm(1, move || drop(second));
     drop(first);
     let _new = device
-        .create_buffer(GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
+        .create_writable_buffer(GpuBufferDesc { byte_len: 8, ..desc })
         .into_result()
         .unwrap();
     assert_eq!(counts.select.remaining.get(), 0);
@@ -138,12 +133,12 @@ fn creation_discards_frames_abandoned_by_a_previous_drop() {
     let owner = surface(&mut device);
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
     let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
-    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Upload };
-    let old = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
+    let old = device.create_writable_buffer(desc).into_result().unwrap();
 
     counts.select.arm(1, move || drop(frame));
     drop(old);
-    let _new = device.create_buffer(GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    let _new = device.create_writable_buffer(GpuBufferDesc { byte_len: 8, ..desc }).into_result().unwrap();
     assert_eq!(counts.select.remaining.get(), 0);
     assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
 }
@@ -179,14 +174,10 @@ fn texture_scratch_reclaims_unused_native_buffer_during_header() {
         let mut image = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
         let _pin = capture.then(|| probe.local(device.as_com_mut()).unwrap().pin_texture(image.as_com_ref()));
         let old = device
-            .create_buffer(
-                GpuBufferDesc {
+            .create_immutable_buffer(GpuBufferDesc {
                     byte_len: 4,
                     usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device,
-                },
-                neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 4]).as_com_ref()),
-            )
+                }, Bytes::source(vec![0; 4]).as_com_ref())
             .into_result()
             .unwrap();
         let input = crate::gpu::resource::release_on_header(old);
@@ -219,23 +210,16 @@ fn resource_operations_survive_surface_release_during_selection() {
     let desc = GpuBufferDesc {
         byte_len: 4,
         usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory::Device,
     };
     let sibling = device
-        .create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None)
+        .create_writable_buffer(desc)
         .into_result()
         .unwrap();
-    for op in [Geometry, Indices, Dynamic, Streamed, Static, Upload, Info, Read, Import, Prepare] {
+    for op in [Geometry, Indices, Dynamic, Static, Upload, Import, Prepare] {
         let owner = surface(&mut device);
-        let mut buffer = device
-            .create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None)
-            .into_result()
-            .unwrap();
-        let page = crate::gpu::testing::upload_page(&mut device, buffer.as_com_mut(), &[4, 3, 2, 1]).unwrap();
-        let mut next = device.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
+
         let texture = device.import_texture(image.as_com_ref()).unwrap();
         let mut mesh = indexed_mesh(&mut device).unwrap();
-        let mut output = NcOutputBuffer::new();
         let source = Bytes::source(vec![8; 4]);
         counts.select.arm(if matches!(op, Static) { 2 } else { 1 }, move || drop(owner));
         match op {
@@ -246,38 +230,25 @@ fn resource_operations_survive_surface_release_during_selection() {
                 .map(drop)
                 .unwrap(),
             Dynamic => device
-                .create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None)
-                .into_result()
-                .map(drop)
-                .unwrap(),
-            Streamed => device
-                .create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None)
+                .create_writable_buffer(desc)
                 .into_result()
                 .map(drop)
                 .unwrap(),
             Static => device
-                .create_buffer(desc, neocogi_com_sdk::ComOption::Some(source.as_com_ref()))
+                .create_immutable_buffer(desc, source.as_com_ref())
                 .into_result()
                 .map(drop)
                 .unwrap(),
             Upload => device
-                .append_buffer(next.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4]))
+                .append_buffer(GpuBufferUsage::VERTEX, NcCopyFromBufferOffset::new(0, &[9; 4]))
                 .into_result()
                 .map(drop)
                 .unwrap(),
-            Read => device
-                .read_page(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 }, output.output(0, 4))
-                .into_result()
-                .unwrap(),
-            Info => device.buffer_info(buffer.as_com_ref()).into_result().map(drop).unwrap(),
             Import => device.import_texture(image.as_com_ref()).map(drop).unwrap(),
             Prepare => device.prepare_texture(texture.as_com_ref()).map(drop).unwrap(),
         };
         assert_eq!(counts.select.remaining.get(), 0);
-        if matches!(op, Read) {
-            assert_eq!(output.as_slice(), &[4, 3, 2, 1]);
-        }
-        device.buffer_info(sibling.as_com_ref()).into_result().unwrap();
+        sibling.desc().into_result().unwrap();
     }
     assert_eq!(counts.swaps.get(), 0);
 }
@@ -292,7 +263,6 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
     let desc = GpuBufferDesc {
         byte_len: 4,
         usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory::Device,
     };
     for op in [Geometry, Indices, Dynamic, Static, Upload] {
         for (fail, release_surface, expected) in [
@@ -305,11 +275,7 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
             let (mut device, probe, counts) = fixture();
             let owner = surface(&mut device);
             let mut mesh = indexed_mesh(&mut device).unwrap();
-            let mut buffer = device
-                .create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None)
-                .into_result()
-                .unwrap();
-            let mut page = device.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
+
             let mut frame = device.begin_frame().into_result().unwrap();
             let mut view = device
                 .begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
@@ -332,15 +298,15 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
                     .append_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1, 1, 2]))
                     .into_result(),
                 Dynamic => device
-                    .create_buffer(GpuBufferDesc { memory: GpuMemory::Upload, ..desc }, neocogi_com_sdk::ComOption::None)
+                    .create_writable_buffer(desc)
                     .into_result()
                     .map(drop),
                 Static => device
-                    .create_buffer(desc, neocogi_com_sdk::ComOption::Some(Bytes::source(vec![0; 4]).as_com_ref()))
+                    .create_immutable_buffer(desc, Bytes::source(vec![0; 4]).as_com_ref())
                     .into_result()
                     .map(drop),
                 Upload => device
-                    .append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, &[9; 4]))
+                    .append_buffer(GpuBufferUsage::VERTEX, NcCopyFromBufferOffset::new(0, &[9; 4]))
                     .into_result()
                     .map(drop),
                 _ => unreachable!(),
@@ -356,7 +322,6 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
             let after = local.audit_indices(mesh.as_com_ref());
             if matches!(op, Indices) && status.is_ok() {
                 assert_ne!(after.1, before.1);
-                assert!(after.2);
             } else {
                 assert_eq!(after, before);
             }
@@ -367,7 +332,7 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
 /// A query or a buffer released during its selection can abandon the frame.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn buffer_info_discards_frames_abandoned_during_selection_or_reclamation() {
+fn buffer_creation_discards_frames_abandoned_during_selection_or_reclamation() {
     let _session = native_session();
     for (at, fail) in [(1, false), (1, true), (2, false), (2, true)] {
         let (mut device, probe, counts) = fixture();
@@ -376,10 +341,9 @@ fn buffer_info_discards_frames_abandoned_during_selection_or_reclamation() {
         let desc = GpuBufferDesc {
             byte_len: 4,
             usage: GpuBufferUsage::VERTEX,
-            memory: GpuMemory::Upload,
         };
-        let survivor = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
-        let temporary = (at == 2).then(|| device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap());
+        let survivor = device.create_writable_buffer(desc).into_result().unwrap();
+        let temporary = (at == 2).then(|| device.create_writable_buffer(desc).into_result().unwrap());
         let mut frame = device.begin_frame().into_result().unwrap();
         let root = RenderViewRoot { local: ROOT, target: ROOT };
         let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
@@ -396,7 +360,7 @@ fn buffer_info_discards_frames_abandoned_during_selection_or_reclamation() {
                 selected.fail_select.set(fail);
             }
         });
-        let status = device.buffer_info(survivor.as_com_ref()).into_result().map(drop);
+        let status = device.create_writable_buffer(survivor.desc().into_result().unwrap()).into_result().map(drop);
         // Another encoder call could discard the frame and hide a late release.
         let pending = probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref());
         assert_eq!(counts.select.remaining.get(), 0);
@@ -456,24 +420,14 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
     let _session = native_session();
     let (mut device, probe, counts) = fixture();
     let resources = surface(&mut device);
-    let mut vertices = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 36,
-                usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let vertices = crate::gpu::testing::upload_page(&mut device, vertices.as_com_mut(), &[0; 36]).unwrap();
+
+    let vertices = crate::gpu::testing::upload(&mut device, GpuBufferUsage::VERTEX, &[0; 36]).unwrap();
     let mesh = create_geometry(
         &mut device.query_mut().unwrap(),
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
-                page: vertices.as_com_ref(),
+                buffer: vertices.as_com_ref(),
                 offset: 0,
                 stride: 12,
                 element_count: 3,
@@ -537,7 +491,7 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
-    let expired = probe.local(device.as_com_mut()).unwrap().page_expired(vertices.as_com_ref());
+    let expired = probe.local(device.as_com_mut()).unwrap().input_expired(vertices.as_com_ref());
     counts.select.arm(1, move || {
         drop(vertices);
         assert!(expired());
@@ -563,9 +517,9 @@ fn selection_expires_a_bound_uniform_before_the_draw_resumes() {
     let root = RenderViewRoot { local: ROOT, target: ROOT };
     let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let page = crate::gpu::testing::bind_uniform(&mut device, &mut view, GpuShaderStage::Fragment, 0, &[0; 16]).unwrap();
+    let page = resident_uniform(&mut device, &mut view);
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    let expired = probe.local(device.as_com_mut()).unwrap().page_expired(page.as_com_ref());
+    let expired = probe.local(device.as_com_mut()).unwrap().input_expired(page.query_ref::<IGpuBufferAbi>().unwrap());
     assert!(!expired());
     counts.select.arm(1, move || {
         drop(page);
@@ -594,15 +548,15 @@ fn buffer_publication_observes_abandonment_during_late_deletion() {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
         let mesh = indexed_mesh(&mut device).unwrap();
-        let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Upload };
-        let old = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
+        let old = device.create_writable_buffer(desc).into_result().unwrap();
         let mut frame = device.begin_frame().into_result().unwrap();
         let root = RenderViewRoot { local: ROOT, target: ROOT };
         let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
         device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
         let selected = counts.clone();
-        // Storage selection followed by three physical upload slots.
-        counts.select.arm(4, move || {
+        // Storage selection followed by one native reservation.
+        counts.select.arm(2, move || {
             let nested = selected.clone();
             selected.select.arm(1, move || {
                 nested.fail_select.set(fail);
@@ -610,7 +564,7 @@ fn buffer_publication_observes_abandonment_during_late_deletion() {
             });
             drop(old);
         });
-        let result = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result();
+        let result = device.create_writable_buffer(desc).into_result();
         assert_eq!(counts.select.remaining.get(), 0);
         assert!(!probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()));
         assert_eq!(result.err(), fail.then_some(RENDER_E_BACKEND));
@@ -628,12 +582,12 @@ fn final_reservation_checks_loss_during_frame_discard() {
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
     let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
     let selected = counts.clone();
-    counts.select.arm(4, move || {
+    counts.select.arm(2, move || {
         drop(frame);
         next_selection(&selected, true);
     });
-    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Upload };
-    let result = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result();
+    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
+    let result = device.create_writable_buffer(desc).into_result();
     assert_eq!(result.err(), Some(RENDER_E_BACKEND));
     assert_eq!(counts.select.remaining.get(), 0);
     assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
@@ -648,15 +602,14 @@ fn frame_discard_propagates_loss_from_the_last_captured_uniform() {
     let (mut device, _, counts) = fixture();
     let owner = surface(&mut device);
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Device };
+    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
     let data = Bytes::source(vec![0; 4]);
-    let source = neocogi_com_sdk::ComOption::Some(data.as_com_ref());
-    let survivor = device.create_buffer(desc, source).into_result().unwrap();
+    let survivor = device.create_immutable_buffer(desc, data.as_com_ref()).into_result().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let root = RenderViewRoot { local: ROOT, target: ROOT };
     let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let page = crate::gpu::testing::bind_uniform(&mut device, &mut view, GpuShaderStage::Fragment, 0, &[0; 16]).unwrap();
+    let page = resident_uniform(&mut device, &mut view);
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(page);
     let selected = counts.clone();
@@ -665,7 +618,7 @@ fn frame_discard_propagates_loss_from_the_last_captured_uniform() {
         let nested = selected.clone();
         selected.select.arm(1, move || nested.fail_select.set(true));
     });
-    let result = device.buffer_info(survivor.as_com_ref()).into_result();
+    let result = device.create_writable_buffer(survivor.desc().into_result().unwrap()).into_result();
     assert_eq!(counts.select.remaining.get(), 0);
     assert_eq!(result.err(), Some(RENDER_E_BACKEND));
 }
@@ -860,9 +813,8 @@ fn failed_selection_preserves_the_first_draw_error() {
             let desc = GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload,
             };
-            device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap()
+            device.create_writable_buffer(desc).into_result().unwrap()
         });
 
         let selected = counts.clone();
@@ -893,9 +845,8 @@ fn deletion_failure_returns_rejected_target_submissions() {
         let desc = GpuBufferDesc {
             byte_len: 4,
             usage: GpuBufferUsage::VERTEX,
-            memory: GpuMemory::Upload,
         };
-        let released = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let released = device.create_writable_buffer(desc).into_result().unwrap();
         counts.fail_select.set(true);
         drop(released);
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
@@ -940,24 +891,18 @@ fn surface_release_during_fence_selection_preserves_transfers() {
             let owner = surface(&mut device);
             let desc = GpuBufferDesc {
                 byte_len: 4,
-                usage: GpuBufferUsage::COPY_SRC,
-                memory: GpuMemory::Device,
+                usage: GpuBufferUsage::NONE,
             };
             let data = Bytes::source(vec![1, 2, 3, 4]);
             let src = device
-                .create_buffer(desc, neocogi_com_sdk::ComOption::Some(data.as_com_ref()))
+                .create_immutable_buffer(desc, data.as_com_ref())
                 .into_result()
                 .unwrap();
-            let src = device.current_buffer_page(src.as_com_ref()).into_result().unwrap();
             let mut dst = device
-                .create_buffer(
-                    GpuBufferDesc {
-                        usage: GpuBufferUsage::COPY_DST,
-                        memory: GpuMemory::Device,
+                .create_writable_buffer(GpuBufferDesc {
+                        usage: GpuBufferUsage::NONE,
                         ..desc
-                    },
-                    neocogi_com_sdk::ComOption::None,
-                )
+                    })
                 .into_result()
                 .unwrap();
             let start = counts.selections.get();
@@ -967,7 +912,7 @@ fn surface_release_during_fence_selection_preserves_transfers() {
             let mut transfers = device.query_mut::<IRenderTransferAbi>().unwrap();
             let result = if copy {
                 transfers.copy_buffer_result(
-                    src.as_com_ref(),
+                    src.query_ref::<IGpuBufferAbi>().unwrap(),
                     dst.as_com_mut(),
                     GpuBufferCopy {
                         src_offset: 0,
@@ -976,7 +921,7 @@ fn surface_release_during_fence_selection_preserves_transfers() {
                     },
                 )
             } else {
-                transfers.read_buffer_result(src.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 })
+                transfers.read_immutable_buffer_result(src.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 })
             }
             .into_result()
             .unwrap();
@@ -1127,6 +1072,17 @@ fn window_extent_can_release_the_previous_query_receipt() {
     assert_eq!(counts.swaps.get(), 2);
 }
 
+/// This fixture needs an eagerly reserved allocation. A transient input
+/// would have no native destructor until the first preparation.
+fn resident_uniform(device: &mut IRenderDeviceWrapper, view: &mut ComBox<IRenderViewAbi>) -> ComBox<IImmutableGpuBufferAbi> {
+    let data = Bytes::source(vec![0; 16]);
+    let desc = GpuBufferDesc { byte_len: 16, usage: GpuBufferUsage::UNIFORM };
+    let input = device.create_immutable_buffer(desc, data.as_com_ref()).into_result().unwrap();
+    device.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, input.query_ref::<IGpuBufferAbi>().unwrap(),
+        GpuBufferRange { offset: 0, byte_len: 16 }).into_result().unwrap();
+    input
+}
+
 /// Record a view. With a pipeline, the draw becomes the only owner of a native uniform, so discarding the
 /// frame can itself invoke the provider.
 fn recorded_view(
@@ -1140,7 +1096,7 @@ fn recorded_view(
     device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
     if let Some(pipeline) = pipeline {
         device.bind_pipeline(view.as_com_mut(), pipeline).into_result().unwrap();
-        let page = crate::gpu::testing::bind_uniform(device, &mut view, GpuShaderStage::Fragment, 0, &[0; 16]).unwrap();
+        let page = resident_uniform(device, &mut view);
         device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         drop(page);
         device.maintain().unwrap();

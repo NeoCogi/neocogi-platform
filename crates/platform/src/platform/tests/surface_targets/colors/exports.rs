@@ -41,14 +41,10 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuText
         .into_result()
         .unwrap();
     let mut buffer = device
-        .create_buffer(
-            GpuBufferDesc {
+        .create_writable_buffer(GpuBufferDesc {
                 byte_len: 23,
-                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC,
-                memory: GpuMemory::Device,
-            },
-            ComOption::None,
-        )
+                usage: GpuBufferUsage::NONE,
+            })
         .into_result()
         .unwrap();
     let copy = device
@@ -58,11 +54,10 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuText
         .into_result()
         .unwrap();
     wait(device, &copy, NC_OK);
-    let page = device.current_buffer_page(buffer.as_com_ref()).into_result().unwrap();
     let packed = device
         .query_mut::<IRenderTransferAbi>()
         .unwrap()
-        .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 23 })
+        .read_writable_buffer_result(buffer.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 23 })
         .into_result()
         .unwrap();
     drop(buffer);
@@ -182,7 +177,7 @@ fn exported_images_preserve_usage_and_copy_exact_native_revisions() {
             mask
         );
         let mut source = device.import_texture(image.as_com_ref()).unwrap();
-        assert_eq!(device.texture_info(source.as_com_ref()).into_result().unwrap().usage, mask);
+        assert_eq!(source.as_com_ref().desc().into_result().unwrap().usage, mask);
         device.prepare_texture(source.as_com_ref()).unwrap();
         if mask == read {
             let sampler = device.create_sampler(Default::default()).into_result().unwrap();

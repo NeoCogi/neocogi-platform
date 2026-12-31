@@ -255,17 +255,7 @@ fn native_order_ownership_reentry_and_final_release() {
     let mut untaken = other.create_image_result(Size { width: 1, height: 1 }, ComOption::None).into_result().unwrap();
     check_outcome(&untaken, "image").unwrap();
     let target = other.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let mut buffer = other
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 16,
-                usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Upload,
-            },
-            ComOption::None,
-        )
-        .into_result()
-        .unwrap();
+
     let supported = foreign
         .targets()
         .into_result()
@@ -275,11 +265,7 @@ fn native_order_ownership_reentry_and_final_release() {
         .unwrap()
         .window_capture;
     let mut other = foreign.device().into_result().unwrap();
-    let mut map = other.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap();
-    other
-        .append_buffer(map.as_com_mut(), NcCopyFromBufferOffset::new(0, &[42; 4]))
-        .into_result()
-        .unwrap();
+    let append = other.append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &[42; 4])).into_result().unwrap();
     let capture = if supported == GpuSupport::Unsupported {
         ComOption::None
     } else {
@@ -298,10 +284,10 @@ fn native_order_ownership_reentry_and_final_release() {
         Err(RENDER_E_OWNER)
     );
     let mut device = window.device().into_result().unwrap();
-    assert_eq!(device.seal_upload_page(map.as_com_mut()).into_result(), Err(RENDER_E_OWNER));
+    assert_eq!(append.desc().into_result().unwrap().byte_len, 4);
     let stale = untaken.take_texture().into_result().unwrap();
     assert_eq!(stale.size().into_result().unwrap(), Size { width: 1, height: 1 });
-    drop((map, buffer, target, submission, stale));
+    drop((append, target, submission, stale));
     // A stale block cannot be replayed or disturb the surviving context.
     let failure = device.render_window(info(), foreign_stream.as_com_ref()).unwrap_err();
     assert_eq!(failure.status, RENDER_E_OWNER);

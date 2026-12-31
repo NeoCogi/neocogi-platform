@@ -37,12 +37,6 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
         ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Device)
     };
     let mut image = device.create_texture(desc, ComOption::None).into_result().unwrap();
-    let buffer = GpuBufferDesc {
-        usage: GpuBufferUsage::COPY_SRC,
-        byte_len: 8,
-        memory: GpuMemory::Upload,
-    };
-    let mut src = device.create_buffer(buffer, ComOption::None).into_result().unwrap();
     let region = GpuTextureRegion {
         mip: 0,
         x: 0,
@@ -59,7 +53,7 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
         let copy = first.map(|x| {
             let input = [71, x, 72, x + 1, 73, x + 2, 74, x + 3];
             expected = [0, x, 0, x + 1, 0, x + 2, 0, x + 3];
-            let src = super::upload_page(device, src.as_com_mut(), &input).unwrap();
+            let src = super::upload(device, GpuBufferUsage::NONE, &input).unwrap();
             let copy = device
                 .query_mut::<IRenderTransferAbi>()
                 .unwrap()

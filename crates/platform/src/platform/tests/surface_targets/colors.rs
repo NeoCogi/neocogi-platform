@@ -405,7 +405,7 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
         };
         assert_eq!(meta.format, format);
         let imported = device.import_texture(export.as_com_ref()).unwrap();
-        assert_eq!(device.texture_info(imported.as_com_ref()).into_result(), Ok(meta));
+        assert_eq!(imported.as_com_ref().desc().into_result(), Ok(meta));
         let dest = color_target(device, format);
         let can_blit = support.blit_src != GpuSupport::Unsupported && support.blit_dst != GpuSupport::Unsupported;
         let expected = if can_blit { NC_OK } else { RENDER_E_UNSUPPORTED };

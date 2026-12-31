@@ -31,9 +31,8 @@ Do not introduce a backend copy of the old registration tables.
 
 For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs)
 by cloning its version's `Rc` locally. It sends no message to the backend.
-Dropping the geometry [seals its private index page](../../crates/platform/src/gpu/resource/geometry.rs)
-and releases the mesh. An existing block can still replay that exact
-page. If the application drops the block after submission, the backend
+Dropping the geometry releases its streams and index storage. An existing
+block still owns its selected versions. If the application drops the block after submission, the backend
 keeps the allocation alive through the last native use. Final release of
 an idle allocation runs its destructor immediately on every backend.
 
@@ -104,9 +103,8 @@ channel, callback into the device or scan for unreferenced objects.
 The allocation owns the dependencies needed for its own destruction.
 
 A public handle and a physical allocation have different lifetimes.
-For example, dropping an unused mesh can delete three private index
-buffers at once. A recorded draw may keep one of those buffers alive
-after the other two have been freed. A replayable block can keep it
+A mesh owns its current index set. A draw retains the exact version
+it recorded, even after an edit or release of the mesh. A replayable block can keep it
 alive even after every submission using it has completed. Release the
 block as well when unloading the scene.
 
@@ -121,7 +119,7 @@ call and adds no GPU wait.
 - Vulkan retains the physical device, destroys handles before freeing
   bound memory and leaves queue ownership with the executor.
 - wgpu releases its owned API handles. The implementation can reclaim
-  physical memory later. No caller can infer free VRAM from a refund.
+  physical memory later. No caller can infer free VRAM from the release of an API handle.
 - GLES and WebGL check the original generation for each final allocation.
   Native GLES selection can synchronously call a host provider. A provider
   that releases another resource can trigger nested selection. Release
@@ -150,7 +148,7 @@ shutdown wait. Late public shells have already been revoked and do nothing.
 ## Acceptance checks
 
 1. [Exercise two recordings](../../crates/platform/src/gpu/record/tests/release.rs).
-   In each, draw with a required uniform and release the page and buffer.
+   In each, draw with a required uniform and release the transient owner.
    In the first, seal the view immediately and verify that the block replays
    the original bytes after owner release. In the second, draw again
    with the expired binding. Both that draw and `take_block` must return
@@ -167,7 +165,7 @@ shutdown wait. Late public shells have already been revoked and do nothing.
    through shutdown. Release it once with no further drain or submission.
 4. [Release idle meshes](../../crates/platform/src/platform/window/egl/tests/callbacks/geometry.rs)
    without presentation or maintenance. Check a selection per native
-   buffer and a full refund before the next device call. Exercise nested
+   buffer and immediate destruction before the next device call. Exercise nested
    release and context loss during selection. Preserve the first failure
    and reject further work on the lost device.
 5. Run the [recording benchmark](../benchmarks/renderer-handle-mpsc-2026-12-30.md#cost-of-checking-empty-channels).

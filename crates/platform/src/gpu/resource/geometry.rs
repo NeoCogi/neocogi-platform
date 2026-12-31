@@ -2,7 +2,6 @@
 //! A recording references immutable slot versions, so geometry never needs a pipeline.
 use super::*;
 use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
-use buffer::LinearStorage;
 
 mod assembly;
 pub(crate) use assembly::{list as primitive_list, Ramp};
@@ -17,7 +16,7 @@ pub(crate) fn validate_primitive(primitive: GpuPrimitiveState) -> Result<(), NcS
 }
 
 /// One entry per physical slot. Borrowed only during construction.
-pub(crate) type VertexBuffers<'a> = [Option<ComRef<'a, IGpuBufferPageAbi>>; MAX_VERTEX_STREAMS];
+pub(crate) type VertexBuffers<'a> = [Option<ComRef<'a, IGpuBufferAbi>>; MAX_VERTEX_STREAMS];
 
 /// Parallel arrays from the ABI, indexed by the same physical slot.
 pub(crate) struct VertexInputs<'a> {
@@ -31,6 +30,8 @@ pub(crate) struct VertexInputs<'a> {
 struct Stream<B: NativeResources> {
     /// Keeps the device's storage entry alive after public release.
     buffer: Rc<BufferVersion<B>>,
+    /// Physical start independent of the caller-facing stream offset.
+    base: u64,
     /// Complete, independently validated interval of records.
     span: GpuVertexStreamInfo,
 }
@@ -58,7 +59,7 @@ impl<B: NativeResources> Geometry<B> {
         primitive: GpuPrimitiveState,
         inputs: VertexInputs<'_>,
         ranges: &[GpuDrawRange],
-        data: Option<(u32, IndexData<'_>)>,
+        data: Option<(bool, IndexData<'_>)>,
     ) -> Result<Self, NcStatus> {
         if primitive.restart && data.is_none() {
             return Err(NC_E_INVALID_ARG);
@@ -77,11 +78,11 @@ impl<B: NativeResources> Geometry<B> {
                 }
                 continue;
             };
-            let page = resources.get(input)?;
-            crate::gpu::vertex::validate_span(span, page.read().initialized()?)?;
-            let buffer = &page.read().version;
+            let input = resources.input(input)?.read();
+            crate::gpu::vertex::validate_span(span, input.initialized()?)?;
+            let buffer = &input.current;
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
-            streams[slot] = Some(Stream { buffer: buffer.clone(), span });
+            streams[slot] = Some(Stream { buffer: buffer.clone(), base: input.base, span });
         }
 
         let limit = match &data {
@@ -117,37 +118,29 @@ impl<B: NativeResources> Geometry<B> {
     /// Private indices use the actual compiled width and length. Shared
     /// vertex streams already own storage and must never be allocated again.
     pub(crate) fn index_slots(&self) -> &[Rc<BufferVersion<B>>] {
-        self.indices.as_ref().map_or(&[], |indices| &indices.storage.slots)
-    }
-
-    /// Open the private prefix only after the driver has reserved complete
-    /// slots. Immutable and single-set indices need no initial writer.
-    pub(crate) fn open_indices(&mut self) {
-        if let Some(index) = self.indices.as_mut().filter(|i| i.sets_per_page > 1) {
-            index.storage.open(0, index.stride);
-        }
+        self.indices.as_ref().map_or(&[], |indices| std::slice::from_ref(&indices.storage))
     }
 
     /// Retargeting preserves every vertex bound proved at creation.
-    pub(crate) fn set_stream(&mut self, slot: u32, page: &Page<B>, span: GpuVertexStreamInfo) -> Result<Rc<BufferVersion<B>>, NcStatus> {
+    pub(crate) fn set_stream(&mut self, slot: u32, input: &BufferObject<B>, span: GpuVertexStreamInfo) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let old = self.stream(slot)?;
         if old.stride != span.stride || old.element_count != span.element_count {
             return Err(NC_E_INVALID_ARG);
         }
-        crate::gpu::vertex::validate_span(span, page.initialized()?)?;
+        crate::gpu::vertex::validate_span(span, input.initialized()?)?;
         let previous = self.streams[slot as usize]
-            .replace(Stream { buffer: page.version.clone(), span })
+            .replace(Stream { buffer: input.current.clone(), base: input.base, span })
             .expect("validated source slot");
         Ok(previous.buffer)
     }
 
-    /// Validate one complete set before touching the selected page or range table.
-    pub(crate) fn append_indices(&mut self, first: u64, data: IndexData<'_>) -> Result<(), NcStatus> {
+    /// Validate one complete set before touching the selected version or range table.
+    pub(crate) fn append_indices(&mut self, first: u64, data: IndexData<'_>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let indices = self.indices.as_mut().ok_or(RENDER_E_STATE)?;
         if data.format() != indices.source.ok_or(RENDER_E_STATE)? || first != 0 || data.len() != indices.capacity as usize {
             return Err(NC_E_INVALID_ARG);
         }
-        if indices.sets_per_page == 0 {
+        if !indices.editable {
             return Err(RENDER_E_PERMISSION);
         }
         data.validate_with_marker(self.capacity, indices.expanded.as_ref().and_then(|e| e.marker))?;
@@ -173,7 +166,7 @@ impl<B: NativeResources> Geometry<B> {
                 .and_then(|b| {
                     b.source.map(|format| GpuIndexInfo {
                         format,
-                        sets_per_page: b.sets_per_page,
+                        editable: b.editable,
                         element_count: b.capacity,
                     })
                 })
@@ -210,7 +203,7 @@ impl<B: NativeResources> Geometry<B> {
                     let GpuDrawRange { first, count } = expanded.ranges[ordinal as usize];
                     return Ok((
                         DrawRange::Indices {
-                            first: first + indices.base,
+                            first,
                             count,
                             instances,
                         },
@@ -219,7 +212,7 @@ impl<B: NativeResources> Geometry<B> {
                 }
                 (
                     DrawRange::Indices {
-                        first: first + indices.base,
+                        first,
                         count,
                         instances,
                     },
@@ -234,7 +227,7 @@ impl<B: NativeResources> Geometry<B> {
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_indices(&self) -> (usize, Vec<u8>, bool) {
         let indices = self.indices.as_ref().unwrap();
-        let buffer = indices.storage.capture();
+        let buffer = &indices.storage;
         (
             Rc::as_ptr(buffer) as usize,
             buffer.with_prefix(<[u8]>::to_vec),
@@ -259,7 +252,7 @@ impl<B: NativeResources> Geometry<B> {
         Ok(Some(VertexBinding {
             slot,
             buffer: stream.buffer.clone(),
-            offset: stream.span.offset,
+            offset: stream.base + stream.span.offset,
         }))
     }
 }
@@ -392,83 +385,55 @@ struct IndexBuffer<B: NativeResources> {
     format: IndexFormat,
     /// Fixed element count, without native padding.
     capacity: u32,
-    /// Zero denotes a single immutable set.
-    sets_per_page: u32,
-    /// Compiled byte capacity of one whole set, including alignment.
-    stride: usize,
-    /// Selected first physical index relative to the current page.
-    base: u32,
-    /// Draws pin their exact generation.
-    storage: LinearStorage<B>,
-}
-
-impl<B: NativeResources> Drop for Geometry<B> {
-    fn drop(&mut self) {
-        // Finish the private prefix before any field can release a native
-        // allocation. Captured commands may still use this exact version.
-        if let Some(index) = &self.indices {
-            index.storage.capture().seal();
-        }
-    }
+    /// Permit complete replacement with the original element type and count.
+    editable: bool,
+    /// Draws retain only the immutable set they selected.
+    storage: Rc<BufferVersion<B>>,
 }
 
 impl<B: NativeResources> IndexBuffer<B> {
-    /// Provision the worst case for every range, even when the initial set
-    /// contains restart markers that reduce its emitted count.
-    fn allocate(core: &Rc<B::Core>, key: ContentKey, sets: u32, len: usize) -> Result<(LinearStorage<B>, usize), NcStatus> {
-        let stride = len.checked_next_multiple_of(4).ok_or(NC_E_OUT_OF_RANGE)?;
-        let bytes = stride.checked_mul(sets.max(1) as usize).ok_or(NC_E_OUT_OF_RANGE)?;
-        Ok((LinearStorage::new(core, key, LinearRole::Index, bytes, sets != 0)?, stride))
+    /// Include trailing word padding in the worst-case compiled capacity.
+    fn allocate(core: &Rc<B::Core>, len: usize) -> Result<Vec<u8>, NcStatus> {
+        let len = len.checked_next_multiple_of(4).ok_or(NC_E_OUT_OF_RANGE)?;
+        if len == 0 || len as u64 > B::max_buffer_bytes(core) {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        zeroed(len)
     }
     /// A typed initial payload is mandatory.
-    fn new(core: &Rc<B::Core>, key: ContentKey, sets_per_page: u32, vertices: Option<u32>, data: IndexData<'_>) -> Result<Self, NcStatus> {
+    fn new(core: &Rc<B::Core>, key: ContentKey, editable: bool, vertices: Option<u32>, data: IndexData<'_>) -> Result<Self, NcStatus> {
         let capacity = data.capacity()?;
         let format = data.physical(cfg!(target_arch = "wasm32"), vertices);
         let len = (capacity as usize).checked_mul(format.width()).ok_or(NC_E_OUT_OF_RANGE)?;
-        let (mut storage, stride) = Self::allocate(core, key, sets_per_page, len)?;
+        let mut bytes = Self::allocate(core, len)?;
         data.validate(vertices)?;
-        data.copy_to(format, &mut storage.initial()[..len]);
+        data.copy_to(format, &mut bytes[..len]);
         Ok(Self {
             source: Some(data.format()),
             expanded: None,
             format,
             capacity,
-            sets_per_page,
-            stride,
-            base: 0,
-            storage,
+            editable,
+            storage: Rc::new(BufferVersion::linear(core, key, LinearRole::Index, VersionBytes::Owned(bytes))),
         })
     }
-    /// Once a writable interval exists, lowering cannot fail. Earlier draws
-    /// keep their own base and counts even when they share this page.
-    fn append(&mut self, data: IndexData<'_>, ranges: &[GpuDrawRange]) -> Result<(), NcStatus> {
-        // A full page was sealed by the append that filled it. Preserve the
-        // committed head if every other physical slot is still in use.
-        if !self.storage.capture().is_open() {
-            let slot = self.storage.fresh(true)?;
-            self.storage.open(slot, 0);
-        }
-        let version = self.storage.capture();
-        let mut bytes = version.active().expect("selected open page");
-        let start = bytes.len();
-        bytes.resize(start + self.stride, 0);
-        self.base = (start / self.format.width()) as u32;
+    /// Complete all fallible steps before replacing physical ranges and bytes.
+    fn append(&mut self, data: IndexData<'_>, ranges: &[GpuDrawRange]) -> Result<Rc<BufferVersion<B>>, NcStatus> {
+        let key = self.storage.key.next()?;
+        let mut bytes = zeroed(self.storage.bytes.len())?;
         if let Some(expansion) = &mut self.expanded {
-            expansion.compile_set(ranges, &data, self.format, &mut bytes[start..]);
+            expansion.compile_set(ranges, &data, self.format, &mut bytes);
         } else {
-            data.copy_to(self.format, &mut bytes[start..]);
+            data.copy_to(self.format, &mut bytes);
         }
-        if bytes.len() == self.storage.len {
-            drop(bytes);
-            version.seal();
-        }
-        Ok(())
+        let next = Rc::new(BufferVersion::linear(&self.storage.core, key, LinearRole::Index, VersionBytes::Owned(bytes)));
+        Ok(std::mem::replace(&mut self.storage, next))
     }
     /// Capture exactly the version visible at draw admission.
     fn capture(&self) -> IndexBinding<B> {
         IndexBinding {
             format: self.format,
-            buffer: self.storage.capture().clone(),
+            buffer: self.storage.clone(),
         }
     }
 }

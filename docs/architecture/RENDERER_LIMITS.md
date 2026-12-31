@@ -8,7 +8,7 @@ Three kinds of number answer different questions.
 
 1. **Shape** determines the size of a fixed table, for example four color selections in a target.
 2. **Capability** determines whether a particular operation works on this device, for example the sample counts for an RGBA8 target at a given size.
-3. **Occupancy** determines whether a particular physical slot is available, for example an upload page still used by a draw.
+3. **Occupancy** determines whether a particular physical slot is available, for example a Vulkan window command slot still in flight.
 
 A standard's minimum value for a maximum specifies what a conforming implementation must support in that dimension. Use the tightest applicable limit when several APIs constrain a field. A maximum alignment requirement works in the other direction. The standards do not set an application frame count, number of cached pipelines, GPU memory budget or submission queue length.
 
@@ -42,9 +42,9 @@ Use **one direct layout** across all four backends. [wgpu's default limits](http
 
 | Layout property | Required behavior |
 | --- | --- |
-| Slots | One stride and step mode per used slot. Holes are allowed. Slot 8 is out of range even when it is the only slot. Several slots may reference the same page |
+| Slots | One stride and step mode per used slot. Holes are allowed. Slot 8 is out of range even when it is the only slot. Several slots may reference the same buffer |
 | Record stride | 4–252 bytes inclusive in multiples of four. Match bound and declared strides at draw time |
-| Stream start | The effective byte offset into the page must be a multiple of four |
+| Stream start | The effective byte offset into the buffer must be a multiple of four |
 | Field | Align its record-relative offset to `min(4, field_bytes)`. Require `offset + field_bytes ≤ stride`. Two `Snorm8x2` fields fit at offsets 0 and 2 |
 | Vertex rate | `Vertex` uses the vertex index, equivalent to GL divisor 0 |
 | Instance rate | `Instance` advances once per instance, equivalent to GL divisor 1. A nonempty range drawing N instances needs at least N records in every required instance slot |
@@ -128,11 +128,11 @@ The following constraints come from the operation shape, storage lifetime or bac
 | Device | 1 active recording, 1 current view | Take or resolve each view before starting the next. End or abort the frame before batch execution |
 | View | One root | The stack grows fallibly. Reset restores the root and clip |
 | Geometry | 8 stream positions, 1 optional private index store | Geometry owns vertex references and private indices. Instance data comes from the view and shares the eight-slot limit. Final release drops mesh ownership immediately. Device shutdown revokes surviving meshes. Draws retain the versions they captured |
-| Read-only Device buffer | 1 fixed slot | Initial data at creation. No public writable page |
-| Upload buffer | 3 fixed slots | Independent appendable generations. Multiple appends can use one open page until full or sealed |
-| Device buffer with copy destination or feedback usage, or Readback buffer | 3 fixed slots | Initial logical zero contents. A write uses an eligible destination, with earlier contents pinned as required |
-| Private geometry indices | 1 immutable or 3 reusable storage slots | Preserve validated ranges and account for physical expansion. Repeated sets within one page consume its declared capacity |
-| Authored texture | Static 1, Dynamic up to 2, Streamed 3 | Reusable slots must be idle. Device writes publish fresh storage |
+| Immutable buffer | One version | Exact initialization at creation |
+| Transient buffer | One logical interval | Appends share an open backing. Growth starts a fresh allocation as often as needed |
+| Writable buffer | One current version | Initially zero. Successful writes publish a new version while consumers retain older versions |
+| Private geometry indices | One current set | Full replacements validate the original width and count, including any physical expansion |
+| Authored texture | One current version | Dynamic and streamed updates reuse only idle, uniquely held storage. Device writes publish fresh storage |
 | Attachment | One committed head per plane | Exports, reads and native work may retain earlier versions |
 | Explicit batch | Nonempty, at most one window pass, final if present | Each operation has a representable ordinal |
 | Query and capture processing | Backend dependent | A wgpu pass must fit one native query set. Vulkan checks the maximum byte size of each transform feedback range |
@@ -145,8 +145,8 @@ The following constraints come from the operation shape, storage lifetime or bac
 | Backend clear pipelines | 64 per Vulkan stencil cache or wgpu clear cache | Clear corresponding lookup on a miss at capacity |
 | Vulkan idle descriptor pools | 32 pools, 8192 sets, 8192 of each descriptor category | Counts idle retained capacity across pools. In-use pools follow native prepared owners |
 
-See [buffer slots](../../crates/platform/src/gpu/resource/buffer.rs),
-[texture storage](../../crates/platform/src/gpu/resource/storage.rs),
+See [buffer versions](../../crates/platform/src/gpu/resource/buffer.rs),
+[texture storage](../../crates/platform/src/gpu/resource/texture.rs),
 [attachments](../../crates/platform/src/gpu/resource/attachment.rs),
 [completion](../../crates/platform/src/gpu/endpoint/completion.rs) and the
 [common constants](../../crates/platform-contracts/src/render/abi/helpers.rs).

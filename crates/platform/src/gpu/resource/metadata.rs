@@ -116,7 +116,6 @@ impl StageMetadata {
                 core,
                 resources.content_key()?,
                 LinearRole::Buffer(GpuBufferUsage::UNIFORM),
-                false,
                 VersionBytes::Owned(owned),
             ));
             #[cfg(any(test, feature = "test-support"))]

@@ -115,7 +115,7 @@ fn grove() -> Vec<u8> {
 fn grove_geometry(encoder: &mut Encoder<'_>) -> Result<Geometry> {
     let data = grove();
     let count = (data.len() / STRIDE as usize) as u32;
-    let vertices = gpu::buffer(encoder, GpuBufferUsage::VERTEX, GpuMemory::Device, data.len(), Some(data))?;
+    let vertices = gpu::buffer(encoder, GpuBufferUsage::VERTEX, data)?;
     gpu::geometry(encoder, &vertices, STRIDE, None, Default::default(), GpuDrawRange { first: 0, count })
 }
 
@@ -211,7 +211,7 @@ impl Garden {
     pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let target = Target::new(d, SIZE, &[(GpuAttachmentPoint::Depth, GpuTextureFormat::Depth16Unorm)], 1)?;
         let geometry = grove_geometry(&mut d.encoder().into_result()?)?;
-        let light = Params::new(d, GpuShaderStage::Vertex)?;
+        let light = Params::new(GpuShaderStage::Vertex);
         let prepass = grove_pipeline(d, &target.surface, &light, false)?;
         let lit = grove_pipeline(d, surface, &light, true)?;
         let raw = Screen::new(

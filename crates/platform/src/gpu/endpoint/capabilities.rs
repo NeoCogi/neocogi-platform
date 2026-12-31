@@ -268,17 +268,6 @@ impl IGpuCapabilities for Capabilities {
         ComResult::Ok(self.limits)
     }
 
-    fn upload_path(&self) -> ComResult<GpuUploadPath, NcStatus> {
-        ComResult::Ok(if cfg!(feature = "vulkan") {
-            GpuUploadPath::VulkanMapped
-        } else if cfg!(feature = "wgpu") {
-            GpuUploadPath::WgpuStaging
-        } else if cfg!(feature = "webgl") {
-            GpuUploadPath::WebGlSubData
-        } else {
-            GpuUploadPath::GlesMapRange
-        })
-    }
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, NcStatus> {
         if feature == GpuFeature::RenderBatch {
             return ComResult::Ok(if cfg!(any(feature = "glow", feature = "webgl")) {
@@ -383,16 +372,8 @@ impl IGpuCapabilities for Capabilities {
     fn buffer_support(&self, desc: GpuBufferDesc) -> ComResult<GpuSupport, NcStatus> {
         ComResult::from_fn(|| {
             desc.checked_len()?;
-            if desc.byte_len > self.limits.max_buffer_bytes || (self.limits.feedback_buffers == 0 && desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK)) {
+            if desc.byte_len > self.limits.max_buffer_bytes {
                 return Ok(GpuSupport::Unsupported);
-            }
-            // The least direct requested use determines the result. Both copy directions use staging.
-
-            if (desc.memory == GpuMemory::Upload && cfg!(any(feature = "wgpu", feature = "webgl")))
-                || desc.usage.contains(GpuBufferUsage::COPY_DST)
-                || desc.usage.contains(GpuBufferUsage::COPY_SRC)
-            {
-                return Ok(GpuSupport::Emulated);
             }
             Ok(GpuSupport::Native)
         })

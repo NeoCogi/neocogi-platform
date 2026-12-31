@@ -32,15 +32,10 @@ pub(crate) fn pipeline(device: &mut Encoder<'_>, surface: ComRef<'_, IRenderSurf
         .create_pipeline(surface, desc.source()?.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()?)
 }
-/// Allocate an initialized static stream or bounded mutable storage.
-pub(crate) fn buffer(device: &mut Encoder<'_>, usage: GpuBufferUsage, memory: GpuMemory, len: usize, bytes: Option<Vec<u8>>) -> Result<Buffer> {
-    let source = bytes.map(Bytes::source);
-    Ok(device
-        .create_buffer(
-            GpuBufferDesc { usage, memory, byte_len: len as u64 },
-            source.as_ref().map(|s| s.as_com_ref()).into(),
-        )
-        .into_result()?)
+/// Static geometry and transfer input receive one exact initialization.
+pub(crate) fn buffer(device: &mut Encoder<'_>, usage: GpuBufferUsage, bytes: Vec<u8>) -> Result<Buffer> {
+    let desc = GpuBufferDesc { usage, byte_len: bytes.len() as u64 };
+    Ok(device.create_immutable_buffer(desc, Bytes::source(bytes).as_com_ref()).into_result()?)
 }
 /// Create a resident texture including any complete supplied mip pyramid.
 pub(crate) fn texture(device: &mut Encoder<'_>, desc: GpuTextureDesc, bytes: Option<Vec<u8>>) -> Result<Texture> {
@@ -61,18 +56,17 @@ pub(crate) fn geometry(
     primitive: GpuPrimitiveState,
     range: GpuDrawRange,
 ) -> Result<Geometry> {
-    let desc = device.buffer_info(vertices.as_com_ref()).into_result()?;
+    let desc = vertices.desc().into_result()?;
     let records = (desc.byte_len / u64::from(stride)) as u32;
-    let vertices = device.current_buffer_page(vertices.as_com_ref()).into_result()?;
     let streams = [Some(GpuVertexStream {
-        page: vertices.as_com_ref(),
+        buffer: vertices.query_ref::<IGpuBufferAbi>()?,
         offset: 0,
         stride,
         element_count: records,
     })];
     let indices = indices.map(|i| GpuIndexDesc {
         data: GpuIndexData::U16(i),
-        sets_per_page: 0,
+        editable: false,
     });
     Ok(create_geometry(
         device,
@@ -118,11 +112,9 @@ pub(crate) fn rect(size: Size) -> Rect {
     }
 }
 
-/// One whole table per frame, always starting at byte zero.
-pub(crate) fn upload(device: &mut Encoder<'_>, buffer: &mut Buffer, data: &[u8]) -> Result<Page> {
-    let mut page = device.acquire_upload_page(buffer.as_com_mut()).into_result()?;
-    device.append_buffer(page.as_com_mut(), NcCopyFromBufferOffset::new(0, data)).into_result()?;
-    Ok(page)
+/// A logical table always starts at byte zero.
+pub(crate) fn upload(device: &mut Encoder<'_>, usage: GpuBufferUsage, data: &[u8]) -> Result<Transient> {
+    Ok(device.append_buffer(usage, NcCopyFromBufferOffset::new(0, data)).into_result()?)
 }
 /// Convert canonical rows to their exact little-endian representation.
 pub(crate) fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u8> {

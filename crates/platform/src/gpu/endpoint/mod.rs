@@ -77,13 +77,14 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     }
     /// Copy a stored image rectangle into private native staging.
     fn read_pixels(&mut self, state: &mut IssueState, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
-    /// Read a reusable Readback page. Drivers with exact CPU mirrors may
+    /// Read an exact interval from a persistent buffer. Drivers with exact CPU mirrors may
     /// return None and let the host stage the canonical interval directly.
     fn read_linear(
         &mut self,
         _state: &mut IssueState,
         _source: &crate::gpu::resource::BufferVersion<B>,
         _offset: usize,
+        _len: usize,
     ) -> Result<Option<Self::Fence>, RenderError> {
         Ok(None)
     }
@@ -515,7 +516,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     fn feedback_info(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<GpuFeedbackInfo, NcStatus> {
         self.work.feedback(work, index, slot).map(|o| o.info).into()
     }
-    fn feedback_buffer(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn feedback_buffer(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let data = self.work.feedback(work, index, slot)?.data.clone();
@@ -524,8 +525,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
             }
             self.allocate_buffer(
                 GpuBufferDesc {
-                    usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC,
-                    memory: GpuMemory::Device,
+                    usage: GpuBufferUsage::VERTEX,
                     byte_len: data.bytes.len() as u64,
                 },
                 Some(crate::gpu::resource::BufferSource::Feedback(&data.bytes)),
@@ -537,7 +537,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
         work: ComRef<'_, IGpuSubmissionAbi>,
         index: GpuResultIndex,
         slot: u32,
-        dst: neocogi_com_sdk::ComMut<'_, IGpuBufferAbi>,
+        dst: neocogi_com_sdk::ComMut<'_, IWritableGpuBufferAbi>,
         dst_offset: u64,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.store_feedback(work, index, slot, dst.as_com_ref(), dst_offset)
@@ -660,14 +660,14 @@ impl NativeDevice {
 
     /// Inspect publication without a maintenance call masking delayed cleanup.
     pub(crate) fn buffer_registrations(&self) -> usize {
-        self.resources.occupied::<IGpuBufferAbi>()
+        self.resources.occupied::<IImmutableGpuBufferAbi>() + self.resources.occupied::<IWritableGpuBufferAbi>() + self.resources.occupied::<ITransientGpuBufferAbi>()
     }
     /// Inject registration failure before publishing a resource.
     pub(crate) fn fail_creation_registration(&mut self, geometry: bool) {
         if geometry {
             self.resources.fail_next_reservation::<IGpuGeometryAbi>();
         } else {
-            self.resources.fail_next_reservation::<IGpuBufferAbi>();
+            self.resources.fail_next_reservation::<IImmutableGpuBufferAbi>();
         }
     }
 }
@@ -684,7 +684,7 @@ impl NativeDevice {
     }
     /// Reject the first handle reservation after physical storage was created.
     pub(crate) fn fail_next_buffer_registration(&mut self) {
-        self.resources.fail_next_reservation::<IGpuBufferAbi>();
+        self.resources.fail_next_reservation::<IImmutableGpuBufferAbi>();
     }
     /// Fail transfer before publishing a committed block.
     pub(crate) fn fail_block_registration(&mut self) {
@@ -711,13 +711,13 @@ impl NativeDevice {
     #[cfg(any(feature = "glow", all(test, any(feature = "vulkan", feature = "wgpu"))))]
     pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
         let value = self.resources.block_snapshot(block)?;
-        value.seal_pages();
+        value.freeze_uploads();
         Ok(value)
     }
     /// A callback can observe final release without borrowing the device.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    pub(crate) fn page_expired(&self, page: ComRef<'_, IGpuBufferPageAbi>) -> impl Fn() -> bool + use<> {
-        let observer = self.resources.observe(page).unwrap();
+    pub(crate) fn input_expired(&self, input: ComRef<'_, IGpuBufferAbi>) -> impl Fn() -> bool + use<> {
+        let observer = Rc::downgrade(self.resources.input(input).unwrap());
         move || observer.strong_count() == 0
     }
     /// Observe pending commands without entering the device or triggering collection.
@@ -739,11 +739,11 @@ impl NativeDevice {
 
     /// Compare committed bytes across a failed operation.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> Vec<u8> {
+    pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IWritableGpuBufferAbi>) -> Vec<u8> {
         let storage = self.resources.get(buffer).unwrap();
         let storage = storage.read();
 
-        storage.linear().unwrap().bytes.as_slice().to_vec()
+        storage.current.bytes.as_slice().to_vec()
     }
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]

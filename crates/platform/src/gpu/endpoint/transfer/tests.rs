@@ -5,28 +5,17 @@ use crate::gpu::testing::{Backend, Core, TestDevice};
 use neocogi_com_sdk::{ComOption, NcOutputBuffer, NC_OK};
 
 type DeviceFixture = TestDevice<Backend>;
-type Buffer = ComBox<IGpuBufferAbi>;
+type Buffer = ComBox<IWritableGpuBufferAbi>;
 
 /// Configure transfer pressure independently of the live storage ceiling.
 fn setup() -> DeviceFixture {
     DeviceFixture::new(Core::new()).unwrap()
 }
 
-fn buffer(gpu: &mut DeviceFixture, memory: GpuMemory, usage: GpuBufferUsage) -> Buffer {
-    gpu.create_buffer(GpuBufferDesc { memory, usage, byte_len: 8 }, ComOption::None)
-        .into_result()
-        .unwrap()
-}
-
 fn destination(gpu: &mut DeviceFixture) -> Buffer {
-    buffer(
-        gpu,
-        GpuMemory::Device,
-        GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC | GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
-    )
+    gpu.create_writable_buffer(GpuBufferDesc { usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM, byte_len: 8 }).into_result().unwrap()
 }
 
-/// Check both error channels, including the absence of work after rejection.
 fn rejected(gpu: &mut DeviceFixture, work: ComBox<IGpuSubmissionAbi>, expected: NcStatus) {
     assert_eq!(work.accepted().into_result(), Ok(false));
     assert_eq!(work.status().into_result(), Ok(expected.code()));
@@ -57,27 +46,24 @@ fn wait(gpu: &mut DeviceFixture, work: &ComBox<IGpuSubmissionAbi>) {
 #[test]
 fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
     let mut gpu = setup();
-    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let mut dst = destination(&mut gpu);
     let region = GpuBufferCopy {
         src_offset: 0,
         dst_offset: 0,
         byte_len: 8,
     };
-    let copy = |gpu: &mut DeviceFixture, src: &ComBox<IGpuBufferPageAbi>, dst: &mut Buffer| {
+    let copy = |gpu: &mut DeviceFixture, src: &ComBox<IGpuBufferAbi>, dst: &mut Buffer| {
         gpu.transfer()
             .copy_buffer_result(src.as_com_ref(), dst.as_com_mut(), region)
             .into_result()
             .unwrap()
     };
-    let page = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[1; 8]).unwrap();
+    let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1; 8]).unwrap();
     let first = copy(&mut gpu, &page, &mut dst);
     wait(&mut gpu, &first);
-    assert!(gpu.page_info(page.as_com_ref()).into_result().unwrap().sealed);
     let before = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     let mut frame = gpu.begin_frame().into_result().unwrap();
-    let src = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[2; 8]).unwrap();
-    assert_eq!(gpu.acquire_upload_page(dst.as_com_mut()).into_result().err(), Some(RENDER_E_PERMISSION));
+    let src = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[2; 8]).unwrap();
     let refused = copy(&mut gpu, &src, &mut dst);
     rejected(&mut gpu, refused, RENDER_E_BUSY);
     let current = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
@@ -95,9 +81,8 @@ fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
 #[test]
 fn exact_copy_and_readback_retain_the_submitted_revisions() {
     let mut gpu = setup();
-    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let mut dst = destination(&mut gpu);
-    let src = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    let src = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
     let region = GpuBufferCopy {
         src_offset: 1,
         dst_offset: 2,
@@ -113,18 +98,16 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
     assert_eq!(old.key.revision, 1);
     assert_eq!(old.bytes.as_slice(), &[0, 0, 1, 2, 3, 0, 0, 0]);
     let early = {
-        let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
         gpu.transfer()
-            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
+            .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
             .into_result()
             .unwrap()
     };
     rejected(&mut gpu, early, RENDER_E_BUSY);
     wait(&mut gpu, &first);
     let prior = {
-        let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
         gpu.transfer()
-            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 1, byte_len: 6 })
+            .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 1, byte_len: 6 })
             .into_result()
             .unwrap()
     };
@@ -148,9 +131,8 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
         .unwrap();
     wait(&mut gpu, &second);
     let latest = {
-        let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
         gpu.transfer()
-            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
+            .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
             .into_result()
             .unwrap()
     };
@@ -210,64 +192,36 @@ fn invalid_ranges_and_failed_issue_preserve_the_old_destination() {
 }
 
 #[test]
-fn host_only_writes_and_transfer_authority_cannot_be_bypassed() {
+fn rejected_copy_leaves_the_open_input_and_destination_unchanged() {
     let mut gpu = setup();
+    let mut other = setup();
     let mut dst = destination(&mut gpu);
-    let mut bytes = NcOutputBuffer::new();
-    let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
-    assert_eq!(
-        gpu.read_page(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 }, bytes.output(0, 4))
-            .into_result(),
-        Err(RENDER_E_PERMISSION)
-    );
-    assert_eq!(gpu.acquire_upload_page(dst.as_com_mut()).into_result().err(), Some(RENDER_E_PERMISSION));
-    let mut other = DeviceFixture::new(gpu.core()).unwrap();
-    let mut no_access = buffer(&mut other, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
-    let no_access = crate::gpu::testing::upload_page(&mut other, no_access.as_com_mut(), &[9]).unwrap();
-    let mut no_usage = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::VERTEX);
-    let no_usage = crate::gpu::testing::upload_page(&mut gpu, no_usage.as_com_mut(), &[9]).unwrap();
-    for (handle, error) in [(&no_access, RENDER_E_OWNER), (&no_usage, RENDER_E_PERMISSION)] {
-        let work = gpu
-            .transfer()
-            .read_buffer_result(handle.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 1 })
-            .into_result()
-            .unwrap();
-        rejected(&mut gpu, work, error);
-    }
-    let mut foreign_dst = destination(&mut other);
-    let region = GpuBufferCopy {
-        src_offset: 0,
-        dst_offset: 0,
-        byte_len: 1,
-    };
-    let work = gpu
-        .transfer()
-        .copy_buffer_result(page.as_com_ref(), foreign_dst.as_com_mut(), region)
-        .into_result()
-        .unwrap();
+    let mut foreign = destination(&mut other);
+    let region = GpuBufferCopy { src_offset: 0, dst_offset: 0, byte_len: 2 };
+    let src = gpu.append_buffer(GpuBufferUsage::NONE, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[8])).into_result().unwrap();
+    let input = src.query_ref::<IGpuBufferAbi>().unwrap();
+    let adjacent = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[23; 8]).unwrap();
+    let mut image = gpu.create_texture(GpuTextureDesc {
+        usage: GpuTextureUsage::COPY_DST,
+        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
+    }, ComOption::None).into_result().unwrap();
+    let region2 = GpuTextureRegion { x: 0, y: 0, z: 0, width: 2, height: 1, depth: 1, mip: 0 };
+    let bad = GpuImageLayout { offset: 0, row_bytes: 4, slice_bytes: 8 };
+    let work = gpu.transfer().copy_buffer_to_texture_result(adjacent.as_com_ref(), bad, image.as_com_mut(), region2).into_result().unwrap();
+    rejected(&mut gpu, work, neocogi_com_sdk::NC_E_INVALID_ARG);
+    assert_eq!(gpu.texture_snapshot(image.as_com_ref()).unwrap().key.revision, 0);
+    let work = gpu.transfer().copy_buffer_result(input, foreign.as_com_mut(), region).into_result().unwrap();
     rejected(&mut gpu, work, RENDER_E_OWNER);
-    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
-    let src = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[8]).unwrap();
-    let work = gpu
-        .transfer()
-        .copy_buffer_result(page.as_com_ref(), dst.as_com_mut(), region)
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, work, NC_E_INVALID_ARG);
-    let frame = gpu.begin_frame().into_result().unwrap();
-    let work = gpu
-        .transfer()
-        .read_buffer_result(src.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 1 })
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, work, RENDER_E_BUSY);
-    drop(frame);
-    let work = gpu
-        .transfer()
-        .read_buffer_result(src.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 1 })
-        .into_result()
-        .unwrap();
+    let work = gpu.transfer().copy_buffer_result(input, dst.as_com_mut(), region).into_result().unwrap();
+    rejected(&mut gpu, work, NC_E_OUT_OF_RANGE);
+    let work = gpu.transfer().read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 7, byte_len: 2 }).into_result().unwrap();
+    rejected(&mut gpu, work, NC_E_OUT_OF_RANGE);
+    assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().key.revision, 0);
+    let next = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[9, 10]).unwrap();
+    assert!(Rc::ptr_eq(&gpu.input_snapshot(input).unwrap(), &gpu.input_snapshot(next.as_com_ref()).unwrap()));
+    let work = gpu.transfer().copy_buffer_result(next.as_com_ref(), dst.as_com_mut(), region).into_result().unwrap();
     wait(&mut gpu, &work);
+    assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().bytes.as_slice(), &[9, 10, 0, 0, 0, 0, 0, 0]);
 }
 
 #[test]
@@ -275,17 +229,15 @@ fn completed_reads_and_pinned_buffer_revisions_do_not_limit_writes() {
     let mut gpu = setup();
     let mut dst = destination(&mut gpu);
     let handle = {
-        let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
         gpu.transfer()
-            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
+            .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
             .into_result()
             .unwrap()
     };
     wait(&mut gpu, &handle);
     let work = {
-        let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
         gpu.transfer()
-            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 1 })
+            .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 1 })
             .into_result()
             .unwrap()
     };
@@ -323,9 +275,8 @@ fn pitched_array_pack_unpack_and_readback_preserve_distinct_padding() {
         ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Device)
     };
     let mut image = gpu.create_texture(desc, ComOption::None).into_result().unwrap();
-    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let mut dst = destination(&mut gpu);
-    let src = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[71, 1, 72, 2, 73, 3, 74, 4]).unwrap();
+    let src = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[71, 1, 72, 2, 73, 3, 74, 4]).unwrap();
     let full = GpuBufferCopy {
         src_offset: 0,
         dst_offset: 0,
@@ -538,8 +489,7 @@ fn texture_copies_and_generation_are_atomic_and_obey_usage() {
 #[test]
 fn invalid_depth_unpack_and_overlapping_copies_leave_revision_zero() {
     let mut gpu = setup();
-    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
-    let src = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[[0; 4], f32::NAN.to_le_bytes()].concat()).unwrap();
+    let src = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[[0; 4], f32::NAN.to_le_bytes()].concat()).unwrap();
     let desc = GpuTextureDesc {
         usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
         mip_count: 2,
@@ -679,7 +629,6 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
     let source = gpu.import_native(image.clone()).unwrap();
     let mut first = destination(&mut gpu);
     let mut second = destination(&mut gpu);
-    let mut readonly = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let request = |gpu: &mut DeviceFixture, source: &ComBox<IGpuTextureAbi>, x, dst: &mut Buffer, offset| {
         let region = GpuTextureRegion {
             mip: 0,
@@ -729,8 +678,6 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
     rejected(&mut gpu, pending, RENDER_E_BUSY);
     let replaced = request(&mut gpu, &source, 2, &mut first, 0);
     rejected(&mut gpu, replaced, RENDER_E_BUSY);
-    let denied = request(&mut gpu, &source, 2, &mut readonly, 0);
-    rejected(&mut gpu, denied, RENDER_E_PERMISSION);
     let accepted = request(&mut gpu, &source, 2, &mut second, 3);
     wait(&mut gpu, &accepted);
     assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 0);
@@ -747,9 +694,8 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
     assert_eq!(Rc::strong_count(&sealed_draw), owners + 1);
     drop(source);
     let read = {
-        let page = gpu.current_buffer_page(first.as_com_ref()).into_result().unwrap();
         gpu.transfer()
-            .read_buffer_result(page.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 })
+            .read_writable_buffer_result(first.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 })
             .into_result()
             .unwrap()
     };
@@ -848,8 +794,7 @@ fn window_copy_waits_for_the_final_draw_and_the_readback() {
 #[test]
 fn failed_write_denies_partial_preservation_and_all_reads_until_replaced() {
     let mut gpu = setup();
-    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
-    let page = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[42; 8]).unwrap();
+    let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[42; 8]).unwrap();
     let mut dst = destination(&mut gpu);
     let region = GpuBufferCopy {
         src_offset: 0,
@@ -862,7 +807,7 @@ fn failed_write_denies_partial_preservation_and_all_reads_until_replaced() {
         .copy_buffer_result(page.as_com_ref(), dst.as_com_mut(), region)
         .into_result()
         .unwrap();
-    let invalid = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
+    let invalid = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().ready(), Err(RENDER_E_BUSY));
     assert_eq!(gpu.completion().poll(work.as_com_ref()).into_result(), Ok(GpuCompletion::Failed));
     drop(work);
@@ -882,23 +827,20 @@ fn failed_write_denies_partial_preservation_and_all_reads_until_replaced() {
         .unwrap();
     wait(&mut gpu, &replacement);
     let range = GpuBufferRange { offset: 0, byte_len: 8 };
-    let stale = gpu.transfer().read_buffer_result(invalid.as_com_ref(), range).into_result().unwrap();
-    rejected(&mut gpu, stale, RENDER_E_BACKEND);
-    let current = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
-    let read = gpu.transfer().read_buffer_result(current.as_com_ref(), range).into_result().unwrap();
+    assert_eq!(invalid.ready(), Err(RENDER_E_BACKEND));
+    let read = gpu.transfer().read_writable_buffer_result(dst.as_com_ref(), range).into_result().unwrap();
     wait(&mut gpu, &read);
     let mut out = NcOutputBuffer::new();
     gpu.completion().readback(read.as_com_ref(), out.output(0, 8)).into_result().unwrap();
     assert_eq!(out.as_slice(), &[42; 8]);
 }
 
-/// The native copy-source bit on a dedicated readback primary is private.
+/// A transfer-only destination can be read after its owner is gone.
 #[test]
-fn readback_allows_only_ordered_host_results() {
+fn odd_read_survives_owner_release() {
     let mut gpu = setup();
-    let mut readback = buffer(&mut gpu, GpuMemory::Readback, GpuBufferUsage::COPY_DST);
-    let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
-    let input = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[8, 9, 10]).unwrap();
+    let mut readback = gpu.create_writable_buffer(GpuBufferDesc { usage: GpuBufferUsage::NONE, byte_len: 8 }).into_result().unwrap();
+    let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[8, 9, 10]).unwrap();
     let copy = GpuBufferCopy {
         src_offset: 0,
         dst_offset: 2,
@@ -910,22 +852,10 @@ fn readback_allows_only_ordered_host_results() {
         .into_result()
         .unwrap();
     wait(&mut gpu, &work);
-    let page = gpu.current_buffer_page(readback.as_com_ref()).into_result().unwrap();
     let range = GpuBufferRange { offset: 1, byte_len: 5 };
     let mut bytes = NcOutputBuffer::new();
-    assert_eq!(
-        gpu.read_page(page.as_com_ref(), range, bytes.output(0, 5)).into_result(),
-        Err(RENDER_E_PERMISSION)
-    );
-    let mut dst = destination(&mut gpu);
-    let denied = gpu
-        .transfer()
-        .copy_buffer_result(page.as_com_ref(), dst.as_com_mut(), copy)
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, denied, RENDER_E_PERMISSION);
-    let read = gpu.transfer().read_buffer_result(page.as_com_ref(), range).into_result().unwrap();
-    drop((page, readback, src, input));
+    let read = gpu.transfer().read_writable_buffer_result(readback.as_com_ref(), range).into_result().unwrap();
+    drop((readback, input));
     wait(&mut gpu, &read);
     gpu.completion().readback(read.as_com_ref(), bytes.output(0, 5)).into_result().unwrap();
     assert_eq!(bytes.as_slice(), [0, 8, 9, 10, 0]);

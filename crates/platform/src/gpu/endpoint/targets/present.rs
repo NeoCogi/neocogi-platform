@@ -172,18 +172,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         size: Size,
     ) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
         let d = blit.region.dst_rect;
-        let data = Bytes::source(blit.uniforms());
-        let uniform = self.allocate_buffer(
-            GpuBufferDesc {
-                byte_len: 48,
-                usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Device,
-            },
-            Some(crate::gpu::resource::BufferSource::Data(data.as_com_ref())),
-        )?;
-        let uniform = self
-            .resources
-            .register_page(self.identity.clone(), self.resources.get(uniform.as_com_ref())?, false)?;
+        let uniform = self.append_buffer(GpuBufferUsage::UNIFORM, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &blit.uniforms())).into_result()?;
         let imported = self.resources.import_texture(
             self.identity.clone(),
             self.driver.core_ref(),
@@ -209,7 +198,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             view.as_com_mut(),
             GpuShaderStage::Fragment,
             0,
-            uniform.as_com_ref(),
+            uniform.query_ref::<IGpuBufferAbi>()?,
             GpuBufferRange { offset: 0, byte_len: 48 },
         )
         .into_result()?;

@@ -7,6 +7,61 @@
 //! `IRenderStream::view` returns a sealed block borrowed from the stream.
 //! A renderer must finish inspecting the block before releasing the stream.
 //!
+//! A mutable borrow of `IImmutableGpuBufferAbi` cannot receive a device write.
+//! ```compile_fail,E0308
+//! use neocogi_com_sdk::ComMut;
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn invalid(mut queue: ComMut<'_, IRenderTransferAbi>, dst: ComMut<'_, IImmutableGpuBufferAbi>, region: GpuBufferCopy) {
+//!     queue.copy_within_buffer_result(dst, region);
+//! }
+//! ```
+//!
+//! A mutable borrow of `ITransientGpuBufferAbi` cannot receive a device write.
+//! ```compile_fail,E0308
+//! use neocogi_com_sdk::ComMut;
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn invalid(mut queue: ComMut<'_, IRenderTransferAbi>, dst: ComMut<'_, ITransientGpuBufferAbi>, region: GpuBufferCopy) {
+//!     queue.copy_within_buffer_result(dst, region);
+//! }
+//! ```
+//!
+//! A mutable borrow of `IGpuBufferAbi` cannot receive a device write.
+//! ```compile_fail,E0308
+//! use neocogi_com_sdk::ComMut;
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn invalid(mut queue: ComMut<'_, IRenderTransferAbi>, dst: ComMut<'_, IGpuBufferAbi>, region: GpuBufferCopy) {
+//!     queue.copy_within_buffer_result(dst, region);
+//! }
+//! ```
+//!
+//! A shared `ITransientGpuBufferAbi` has no host readback authority.
+//! ```compile_fail,E0308
+//! use neocogi_com_sdk::{ComRef, ComMut};
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn invalid(mut queue: ComMut<'_, IRenderTransferAbi>, src: ComRef<'_, ITransientGpuBufferAbi>, range: GpuBufferRange) {
+//!     queue.read_immutable_buffer_result(src, range);
+//! }
+//! ```
+//!
+//! A shared `IGpuBufferAbi` has no host readback authority.
+//! ```compile_fail,E0308
+//! use neocogi_com_sdk::{ComRef, ComMut};
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn invalid(mut queue: ComMut<'_, IRenderTransferAbi>, src: ComRef<'_, IGpuBufferAbi>, range: GpuBufferRange) {
+//!     queue.read_immutable_buffer_result(src, range);
+//! }
+//! ```
+//!
+//! Captured feedback can be stored only in writable storage.
+//! ```compile_fail,E0308
+//! use neocogi_com_sdk::{ComRef, ComMut};
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn invalid(mut c: ComMut<'_, IRenderCompletionAbi>, work: ComRef<'_, IGpuSubmissionAbi>, at: GpuResultIndex,
+//!            dst: ComMut<'_, IImmutableGpuBufferAbi>) {
+//!     c.store_feedback_result(work, at, 0, dst, 0);
+//! }
+//! ```
+//!
 //! ```compile_fail,E0505
 //! use neocogi_com_sdk::ComArc;
 //! use neocogi_platform_contracts::render::abi::IRenderStreamAbi;

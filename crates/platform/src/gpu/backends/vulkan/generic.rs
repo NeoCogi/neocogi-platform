@@ -1683,7 +1683,6 @@ impl Executor {
     fn buffer_usage(source: &BufferVersion) -> vk::BufferUsageFlags {
         match source.role() {
             LinearRole::Index => vk::BufferUsageFlags::INDEX_BUFFER,
-            LinearRole::Readback => vk::BufferUsageFlags::TRANSFER_DST,
             LinearRole::Buffer(mask) => {
                 let mut flags = vk::BufferUsageFlags::empty();
                 if mask.contains(GpuBufferUsage::VERTEX) {
@@ -1692,15 +1691,7 @@ impl Executor {
                 if mask.contains(GpuBufferUsage::UNIFORM) {
                     flags |= vk::BufferUsageFlags::UNIFORM_BUFFER;
                 }
-                if mask.contains(GpuBufferUsage::COPY_SRC) {
-                    flags |= vk::BufferUsageFlags::TRANSFER_SRC;
-                }
-                // Completed capture stores use a private transfer destination.
-                // Ordinary copies still require COPY_DST on the public descriptor.
-                if mask.contains(GpuBufferUsage::COPY_DST) || mask.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
-                    flags |= vk::BufferUsageFlags::TRANSFER_DST;
-                }
-                flags
+                flags | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
             }
         }
     }

@@ -397,12 +397,7 @@ impl<T> NativeSlot<T, Vec<UniformCopy<T>>> {
         Ok(())
     }
 
-    /// Prepared draws still retain their copies through native retirement.
-    pub(crate) fn clear_uniforms(&mut self) {
-        if let State::Ready(_, copies) = self.state.get_mut() {
-            copies.clear();
-        }
-    }
+
 }
 
 /// Same backend does not imply the same device/context. Check held owners before any slot read.
