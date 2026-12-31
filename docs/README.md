@@ -29,6 +29,7 @@ For the changes to ownership and submission, see the [implementation report](ben
 
 - [Rust repository tools and local-source overlays](../xtask/README.md)
 - [Renderer qualification](contracts/RENDERER_QUALIFICATION.md) · [Direct fetch and geometry measurements](benchmarks/renderer-direct-fetch-2026-12-30.md) · [Handle release baseline](benchmarks/renderer-handle-release-2026-12-30.md)
+- [Unified resource enum experiment](benchmarks/renderer-unified-enum-2026-12-30.md)
 - [Browser regression execution](../tests/browser/README.md)
 - [Release preparation and publication](project/RELEASING.md)
 - [Alpha upgrade reference, dependency compatibility and history](project/HISTORY.md)
