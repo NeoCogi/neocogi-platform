@@ -219,12 +219,14 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             if expected.len() < slots {
                 assert!(expected.iter().all(|&(buffer, image)| buffer != backing.raw && image != texture.raw));
                 expected.push(identity);
-                // Force every reserved streamed slot to be realized before releasing captures.
+                // Realize distinct revisions before releasing their captures.
                 retained_versions.push((source.clone(), pixels.clone()));
             } else {
-                // Rotation is independent. A texture can pair with any idle upload page.
+                // A pinned texture can be replaced independently of linear uploads.
                 assert!(expected.iter().any(|&(buffer, _)| buffer == backing.raw));
-                assert!(expected.iter().any(|&(_, image)| image == texture.raw));
+                if usage == GpuTextureUpdate::Dynamic {
+                    assert_eq!(expected[0].1, texture.raw);
+                }
             }
             // Inspect the real GL uniform allocation, including its creation usage hint.
             // SAFETY: This context owns the live buffer and all reads stay within its capacity.
@@ -241,10 +243,11 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             drop((source, pixels));
             if usage == GpuTextureUpdate::Dynamic {
                 assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
-                assert_eq!(
-                    crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
-                    Err(RENDER_E_BUSY)
-                );
+                if fill == 8 {
+                    // A retained native owner forces a new texture revision.
+                    crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
+                    assert!(gpu.texture_snapshot(image.as_com_ref()).unwrap().native.idle());
+                }
             }
             drop((backing, texture));
             executor.complete().unwrap();

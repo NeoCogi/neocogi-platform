@@ -6,7 +6,7 @@ pub(crate) mod mip;
 /// One independently registered texture. Imports are immutable device images.
 pub(crate) struct TextureObject<B: NativeResources> {
     /// All revisions share shape, format and access policy.
-    storage: VersionedStorage<TextureVersion<B>>,
+    current: Rc<TextureVersion<B>>,
     /// Non-owning lookup for simultaneously captured intervals of this head. Never pins a slot.
     views: Vec<LevelSelection<B>>,
 }
@@ -214,38 +214,34 @@ impl<B: NativeResources> TextureObject<B> {
         len: usize,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> Result<Self, NcStatus> {
-        let storage = VersionedStorage::new(desc.update, || {
-            let bytes = buffer::initial_bytes(len, desc.update, source)?;
-            depth::validate(desc.format, bytes.as_slice())?;
-            Ok(TextureVersion {
-                core: core.clone(),
-                key,
-                desc,
-                contents: TextureContents::Pixels(bytes),
-                native: NativeSlot::default(),
-
-                dirty: Cell::new(false),
-            })
-        })?;
-        Ok(Self { storage, views: Vec::new() })
+        let bytes = buffer::initial_bytes(len, desc.update, source)?;
+        depth::validate(desc.format, bytes.as_slice())?;
+        Ok(Self::imported(Rc::new(TextureVersion {
+            core: core.clone(),
+            key,
+            desc,
+            contents: TextureContents::Pixels(bytes),
+            native: NativeSlot::default(),
+            dirty: Cell::new(false),
+        })))
     }
 
-    /// No staging or writable CPU storage is created for an import.
-    pub(super) fn imported(value: Rc<TextureVersion<B>>) -> Self {
-        Self {
-            storage: VersionedStorage::immutable(value),
-            views: Vec::new(),
-        }
+    /// A single head owns exactly the selected version, including for imports.
+    pub(super) fn imported(current: Rc<TextureVersion<B>>) -> Self {
+        Self { current, views: Vec::new() }
     }
     /// Capture a sampled or transferred revision.
     pub(crate) fn texture(&self) -> Result<&Rc<TextureVersion<B>>, NcStatus> {
-        Ok(self.storage.capture())
+        Ok(&self.current)
     }
     /// A device write builds an isolated canonical version first. Only
     /// storage whose complete contents are known can use this path.
     pub(crate) fn copy_candidate(&self, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<Rc<TextureVersion<B>>, NcStatus> {
-        let key = self.storage.next_device_key()?;
-        let previous = self.texture()?;
+        let previous = &self.current;
+        if previous.desc.update != GpuTextureUpdate::Device || !previous.desc.usage.contains(GpuTextureUsage::COPY_DST) {
+            return Err(RENDER_E_PERMISSION);
+        }
+        let key = previous.key.next()?;
         let pixels = previous.pixels().ok_or(RENDER_E_UNSUPPORTED)?;
 
         let mut bytes = zeroed(pixels.len())?;
@@ -263,23 +259,49 @@ impl<B: NativeResources> TextureObject<B> {
 
     /// Publish only after queue acceptance. Existing captures keep the old version alive.
     pub(crate) fn install_copy(&mut self, value: Rc<TextureVersion<B>>) {
-        self.storage.install_device(value);
+        self.current = value;
         self.views.clear();
     }
 
     /// Retain staging until the candidate is ready.
     pub(crate) fn upload(&mut self, upload: TextureUpload) -> Result<(), NcStatus> {
-        self.storage.patch(|dest| {
-            let slices = upload.slices;
-            for z in 0..slices {
-                let (first, target) = upload.offsets(z);
-                for row in 0..upload.rows {
-                    let start = first + row * upload.pitch;
-                    let target = target + row * upload.target_pitch;
-                    dest[target..target + upload.width].copy_from_slice(&upload.bytes[start..start + upload.width]);
-                }
+        let key = self.current.key.next()?;
+        let clear = match self.current.desc.update {
+            GpuTextureUpdate::Dynamic => false,
+            GpuTextureUpdate::Streamed => true,
+            _ => return Err(RENDER_E_PERMISSION),
+        };
+        // A native use and a recorded draw can each independently pin the old
+        // contents. Never edit those bytes, even when no public handle remains.
+        if self.current.native.idle()
+            && let Some(head) = Rc::get_mut(&mut self.current)
+        {
+            let TextureContents::Pixels(bytes) = &mut head.contents else {
+                return Err(RENDER_E_PERMISSION);
+            };
+            let dest = bytes.writable()?;
+            if clear {
+                dest.fill(0);
             }
-        })?;
+            upload.apply(dest);
+            head.key = key;
+            head.dirty.set(true);
+        } else {
+            let old = self.current.pixels().ok_or(RENDER_E_PERMISSION)?;
+            let mut bytes = buffer::UploadBytes::new(old.len())?;
+            if !clear {
+                bytes.bytes_mut().copy_from_slice(old);
+            }
+            upload.apply(bytes.bytes_mut());
+            self.current = Rc::new(TextureVersion {
+                core: self.current.core.clone(),
+                key,
+                desc: self.current.desc,
+                contents: TextureContents::Pixels(VersionBytes::Upload(bytes)),
+                native: NativeSlot::default(),
+                dirty: Cell::new(false),
+            });
+        }
         // Only a successful mutation replaces the head. Recorded selections own their original version.
         self.views.clear();
         Ok(())
@@ -308,6 +330,18 @@ pub(crate) struct TextureUpload {
     slice_pitches: (usize, usize),
 }
 impl TextureUpload {
+    /// Footprint and source validation have proved every row before mutation.
+    fn apply(&self, dest: &mut [u8]) {
+        for z in 0..self.slices {
+            let (first, target) = self.offsets(z);
+            for row in 0..self.rows {
+                let start = first + row * self.pitch;
+                let target = target + row * self.target_pitch;
+                dest[target..target + self.width].copy_from_slice(&self.bytes[start..start + self.width]);
+            }
+        }
+    }
+
     /// Both spans fit checked allocations. A row or slice pitch can
     /// exceed usize only when there is no advance along that axis.
     fn offsets(&self, _z: usize) -> (usize, usize) {

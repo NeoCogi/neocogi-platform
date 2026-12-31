@@ -133,9 +133,9 @@ requesting `TRANSFORM_FEEDBACK`.
 | `GpuMemory` | Allowed usage | At creation | Reserved versions |
 |---|---|---|---|
 | Device | Any nonempty combination of VERTEX, UNIFORM, COPY_SRC | Exactly `byte_len` bytes | One immutable |
-| Device | COPY_DST or TRANSFORM_FEEDBACK plus any of the above | Zeroes | Three writable by ordered operations |
+| Device | COPY_DST or TRANSFORM_FEEDBACK plus any of the above | Zeroes | One head, new revision per write |
 | Upload | Any nonempty combination of VERTEX, UNIFORM, COPY_SRC | Empty | Three append pages |
-| Readback | COPY_DST alone | Zeroes | Three ordered destinations |
+| Readback | COPY_DST alone | Zeroes | One head, new revision per write |
 
 `GpuVertexStreamInfo` supplies the byte offset, byte stride and record
 count for a geometry or instance binding. Stride must be positive and at
@@ -212,7 +212,8 @@ the selected version and can keep its storage alive after public release.
 exact initial data. Dynamic and Streamed textures permit optional exact
 data and otherwise start at zero. Dynamic preserves untouched texels,
 Streamed replaces contents, and Device receives ordered writes. These
-policies apply only to textures.
+policies apply only to textures. A CPU texture edit can update idle storage
+in place. A captured revision or outstanding native use forces a new allocation.
 
 ### Texture sizes and transfer layout
 
@@ -470,7 +471,7 @@ extent is `offset + (H - 1) * row_bytes + 4 * W`. Extra bytes are allowed.
 Read the complete bounded source once, recheck its length and
 destination after callbacks, then copy only active pixels. A dynamic upload
 preserves other pixels. A streamed upload zeroes them. Invalid pitches,
-short data, failed selection and occupied slots leave the texture intact.
+short data, failed selection and allocation failure leave the texture intact.
 
 ### Selecting a mip interval
 
@@ -625,7 +626,7 @@ The host queries `IRenderTransfer` and `IRenderCompletion` on the same
 exclusive device. Check `GpuFeature::BufferCopy` first. The provider
 reports `Emulated` for linear transfers. Its exact
 staging data covers every supported writer, including earlier copies.
-Destination preparation writes a preallocated idle version before issuing
+Destination preparation writes an independent candidate before issuing
 an ordered fence. Byte ranges may be unaligned. A small patch can require
 a full destination upload.
 Transfers require an idle recorder and same-device operands. Copies take
@@ -653,9 +654,8 @@ let state = device.query_mut::<IRenderCompletionAbi>()?
     .poll(work.as_com_ref()).into_result()?;
 ```
 
-A Device buffer has three reusable slots. Captured pages and native owners
-prevent reuse. If every eligible slot is pinned, a write returns
-`RENDER_E_BUSY`. Release unused pages and service completions before retrying.
+A Device buffer owns its current revision. Each ordered write prepares a
+new revision. Existing readers retain older revisions as long as needed.
 Each copy preserves untouched data. A rejected issue leaves the old version
 unchanged. A successful issue selects the new revision. It can already be captured through `current_buffer_page`.
 Wait for completion before binding it, reading it as a transfer source,

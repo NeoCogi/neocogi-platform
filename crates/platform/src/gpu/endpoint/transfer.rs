@@ -386,7 +386,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     return Ok((SubmissionFence::standalone(proof), None));
                 }
 
-                let (slot, candidate) = target.copy_candidate(range.len(), |bytes| {
+                let candidate = target.copy_candidate(range.len(), |bytes| {
                     bytes[range].copy_from_slice(&data.bytes);
                     Ok(())
                 })?;
@@ -395,7 +395,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     d.fence(state).map_err(failure)
                 });
                 if fence.is_ok() {
-                    target.install_copy(slot, &previous, candidate.clone());
+                    target.install_copy(candidate.clone());
                 }
                 let inputs = Inputs::Feedback {
                     written: candidate,
@@ -486,16 +486,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         };
                         return finish(failed, proof, Inputs::Read { _source: source }, Some(result));
                     }
-                    (Some(Handle::Buffer(handle)), Some(Capture::Buffer(old))) => {
+                    (Some(Handle::Buffer(handle)), Some(Capture::Buffer(_))) => {
                         let target = self.resources.get(handle)?;
                         let mut target = target.edit();
-                        let (slot, candidate) = target.copy_candidate(edit.buffer_write_len()?, write)?;
+                        let candidate = target.copy_candidate(edit.buffer_write_len()?, write)?;
                         let proof = issue(failed, &mut self.driver, |d, state| {
                             d.prepare_buffer(state, &candidate)?;
                             fence(d, state)
                         });
                         if proof.is_ok() {
-                            target.install_copy(slot, old, candidate.clone());
+                            target.install_copy(candidate.clone());
                         }
                         (proof, Capture::Buffer(candidate))
                     }

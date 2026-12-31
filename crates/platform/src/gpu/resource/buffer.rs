@@ -6,8 +6,6 @@
 
 use super::*;
 
-use storage::Version;
-
 /// Fixed initialized CPU contents retained for native realization and refresh.
 /// Capacity never changes after construction; synchronous transfers need no alignment shim.
 pub struct UploadBytes {
@@ -31,7 +29,7 @@ impl UploadBytes {
 
 impl VersionBytes {
     /// Only CPU-updatable allocations carry authoring storage.
-    fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
+    pub(super) fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
         match self {
             Self::Upload(data) => Ok(data.bytes_mut()),
             Self::Owned(_) | Self::Page(_) => Err(RENDER_E_PERMISSION),
@@ -68,41 +66,6 @@ impl<B: NativeResources> BufferVersion<B> {
         }
     }
 }
-impl<B: NativeResources> Version for TextureVersion<B> {
-    fn key(&self) -> ContentKey {
-        self.key
-    }
-    fn native_idle(&self) -> bool {
-        self.native.idle()
-    }
-    fn contents(&self) -> Result<&[u8], NcStatus> {
-        self.pixels().ok_or(RENDER_E_PERMISSION)
-    }
-    fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
-        match &mut self.contents {
-            TextureContents::Pixels(bytes) => bytes.writable(),
-            TextureContents::Imported { .. } => Err(RENDER_E_PERMISSION),
-            TextureContents::Levels { .. } | TextureContents::Packed(_) => Err(RENDER_E_PERMISSION),
-        }
-    }
-    fn spare(&self) -> Result<Self, NcStatus> {
-        let bytes = UploadBytes::new(self.contents()?.len())?;
-        Ok(Self {
-            core: self.core.clone(),
-            key: self.key,
-            desc: self.desc,
-            dirty: Cell::new(false),
-            native: NativeSlot::default(),
-
-            contents: TextureContents::Pixels(VersionBytes::Upload(bytes)),
-        })
-    }
-    fn changed(&mut self, key: ContentKey) {
-        self.key = key;
-        *self.dirty.get_mut() = true;
-    }
-}
-
 /// Reserve the full slot before invoking any provider. Only the logical
 /// bytes are read, even for expanded native images. A mutable allocation
 /// may start from a complete payload or entirely initialized zeroes.
@@ -230,7 +193,7 @@ impl<B: NativeResources> BufferObject<B> {
         } else {
             LinearRole::Buffer(desc.usage)
         };
-        let mut storage = LinearStorage::new(core, key, role, len, reusable)?;
+        let mut storage = LinearStorage::new(core, key, role, len, desc.memory == GpuMemory::Upload)?;
         match source {
             Some(BufferSource::Data(source)) => {
                 if source.byte_count().into_result()? != desc.byte_len {
@@ -259,35 +222,27 @@ impl<B: NativeResources> BufferObject<B> {
     pub(crate) fn info(&self) -> GpuBufferDesc {
         self.info
     }
-    /// Materialize a complete candidate in idle backing without changing the head.
-    pub(crate) fn copy_candidate(
-        &mut self,
-        written: usize,
-        write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>,
-    ) -> Result<(usize, Rc<BufferVersion<B>>), NcStatus> {
-        if !self.info.usage.contains(GpuBufferUsage::COPY_DST) && !self.info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
-            return Err(RENDER_E_PERMISSION);
+    /// Build an independent version. A full overwrite never needs to read the
+    /// previous generation and can recover a failed or still pending buffer.
+    pub(crate) fn copy_candidate(&self, written: usize, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
+        let old = self.linear()?;
+        let key = old.key.next()?;
+        let len = self.info.byte_len as usize;
+        if written != len {
+            old.ready()?;
         }
-        if written != self.storage.len {
-            self.storage.capture().ready()?;
+        let mut data = zeroed(len)?;
+        if written != len {
+            data.copy_from_slice(old.bytes.as_slice());
         }
-        let slot = self.storage.fresh(true)?;
-        let current = self.storage.capture().clone();
-        let value = Rc::get_mut(&mut self.storage.slots[slot]).expect("idle destination");
-        let bytes = value.bytes.writable()?;
-        if written != bytes.len() {
-            bytes.copy_from_slice(current.bytes.as_slice())
-        }
-        write(bytes)?;
-        value.contents = Contents::Submitted(Default::default());
-        *value.upload.get_mut() = UploadState::Dirty(0, self.storage.len);
-        Ok((slot, self.storage.slots[slot].clone()))
+        write(&mut data)?;
+        let mut version = BufferVersion::linear(&old.core, key, old.role, false, VersionBytes::Owned(data));
+        version.contents = Contents::Submitted(Default::default());
+        Ok(Rc::new(version))
     }
-    /// Publish only after a successful ordered submission.
-    pub(crate) fn install_copy(&mut self, slot: usize, previous: &BufferVersion<B>, value: Rc<BufferVersion<B>>) {
-        debug_assert_eq!(previous.key, self.content_key());
-        debug_assert!(Rc::ptr_eq(&value, &self.storage.slots[slot]));
-        self.storage.current = slot;
+    /// Publish only after successful issue. Existing consumers own their revisions.
+    pub(crate) fn install_copy(&mut self, value: Rc<BufferVersion<B>>) {
+        self.storage.slots[0] = value;
     }
 }
 

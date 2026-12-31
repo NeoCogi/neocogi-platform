@@ -271,7 +271,7 @@ fn host_only_writes_and_transfer_authority_cannot_be_bypassed() {
 }
 
 #[test]
-fn completed_reads_can_coexist_while_pinned_buffer_slots_remain_busy() {
+fn completed_reads_and_pinned_buffer_revisions_do_not_limit_writes() {
     let mut gpu = setup();
     let mut dst = destination(&mut gpu);
     let handle = {
@@ -297,18 +297,17 @@ fn completed_reads_can_coexist_while_pinned_buffer_slots_remain_busy() {
         byte_len: 1,
     };
     let mut pinned = vec![];
-    for _ in 0..2 {
+    for _ in 0..16 {
         pinned.push(gpu.buffer_snapshot(dst.as_com_ref()).unwrap());
         let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
         wait(&mut gpu, &work);
     }
     let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
-    rejected(&mut gpu, work, RENDER_E_BUSY);
-    drop(pinned);
-    let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
     wait(&mut gpu, &work);
-    // Idle backing is reserved until the allocation is dropped.
-
+    for (index, version) in pinned.iter().enumerate() {
+        assert_eq!(version.key.revision, index as u64);
+        assert_eq!(Rc::strong_count(version), 1);
+    }
     drop(dst);
 }
 

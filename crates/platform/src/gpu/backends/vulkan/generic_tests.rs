@@ -1718,10 +1718,11 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         );
         drop((source, pixels));
         assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
-        assert_eq!(
-            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
-            Err(RENDER_E_BUSY)
-        );
+        if fill == 8 {
+            // A retained native owner forces a new texture revision.
+            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
+            assert!(gpu.texture_snapshot(image.as_com_ref()).unwrap().native.idle());
+        }
         drop((native, texture));
         crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
@@ -1785,11 +1786,9 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
                 })
                 .is_err()
         );
-        drop(changed);
-        assert_eq!(
-            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 2, height: 2 }, &[2; 16]),
-            Err(RENDER_E_BUSY)
-        );
+        // Keep the failed revision while publishing an independent replacement.
+        let failed = changed;
+        crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), rect, &[2; 16]).unwrap();
         // Failed-executor destruction waits for actual device idle before releasing
         // the exact published owner and its uncertain command/staging aggregate.
         drop(executor);
@@ -1801,8 +1800,8 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
                 pass: vk::RenderPass::null(),
             })
             .unwrap();
-        assert_eq!(native.native.raw, handle);
-        drop((pinned, native, changed, image));
+        assert_ne!(native.native.raw, handle);
+        drop((pinned, native, changed, failed, image));
         gpu.maintain().unwrap();
         compatible.collect().unwrap();
         assert_eq!(core.live_allocations(), 0);

@@ -13,7 +13,6 @@ pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
 pub(crate) use texture::{depth, mip, partial_blocks, physical_format};
 mod storage;
 pub(crate) use storage::ContentKey;
-use storage::VersionedStorage;
 mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;

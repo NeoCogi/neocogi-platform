@@ -981,10 +981,11 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         assert_eq!(*expected.get_or_insert(identity), identity);
         drop((source, pixels));
         assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BUSY));
-        assert_eq!(
-            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]),
-            Err(RENDER_E_BUSY)
-        );
+        if fill == 8 {
+            // A retained native owner forces a new texture revision.
+            crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
+            assert!(gpu.texture_snapshot(image.as_com_ref()).unwrap().native.idle());
+        }
         let mut encoder = native.create_command_encoder(&Default::default());
         backing.read_into(&mut encoder, &readback);
         drop((backing, texture));

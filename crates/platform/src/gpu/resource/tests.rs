@@ -1747,39 +1747,28 @@ fn depth_uploads_validate_only_active_texels_and_leave_failed_writes_unpublished
     }
 }
 
-/// A held reader forces each update onto the other allocation. Reuse it across revisions.
+/// Each old revision lives exactly as long as its readers. Neither update
+/// policy needs a spare slot while previous revisions are still in use.
 #[test]
-fn dynamic_texture_alternates_two_allocations_while_the_previous_version_is_live() {
+fn texture_updates_survive_many_live_captures() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
-    let size = Size { width: 1, height: 1 };
-    let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
-    let mut texture = device
-        .create_texture(
-            GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic),
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let mut reader = device.texture_snapshot(texture.as_com_ref()).unwrap();
-    let mut addresses = [reader.pixels().unwrap().as_ptr(); 2];
-
-    for revision in 1u32..=1_000 {
-        crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), rect, &revision.to_le_bytes()).unwrap();
-        let current = device.texture_snapshot(texture.as_com_ref()).unwrap();
-        assert_eq!(reader.pixels().unwrap(), &(revision - 1).to_le_bytes());
-        assert_eq!(current.pixels().unwrap(), &revision.to_le_bytes());
-        if revision == 1 {
-            addresses[1] = current.pixels().unwrap().as_ptr();
-            assert_ne!(addresses[0], addresses[1]);
-            assert_eq!(
-                crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), rect, &[0; 4]),
-                Err(RENDER_E_BUSY)
-            );
+    for policy in [GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed] {
+        let size = Size { width: 2, height: 1 };
+        let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, policy);
+        let mut texture = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let mut held = Vec::new();
+        for i in 1u8..=16 {
+            let rect = Rect { x: (i % 2).into(), y: 0, width: 1, height: 1 };
+            crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), rect, &[i; 4]).unwrap();
+            held.push(device.texture_snapshot(texture.as_com_ref()).unwrap());
         }
-        assert_eq!(current.pixels().unwrap().as_ptr(), addresses[revision as usize % 2]);
-
-        reader = current;
+        drop(texture);
+        for (i, version) in (1u8..).zip(held) {
+            let prev = if policy == GpuTextureUpdate::Dynamic { i - 1 } else { 0 };
+            let values = if i % 2 == 0 { [i, prev] } else { [prev, i] };
+            assert_eq!(version.pixels().unwrap(), values.map(|v| [v; 4]).as_flattened());
+            assert_eq!(version.key.revision, u64::from(i));
+            assert_eq!(Rc::strong_count(&version), 1);
+        }
     }
-    drop((reader, texture));
-    device.maintain().unwrap();
 }

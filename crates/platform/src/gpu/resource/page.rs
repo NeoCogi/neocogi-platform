@@ -118,7 +118,7 @@ impl<B: NativeResources> Page<B> {
     }
     /// Synchronous reads are limited to CPU-authored pages. GPU results use receipts.
     pub(crate) fn read(&self, range: GpuBufferRange, mut output: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        if self.desc.memory != GpuMemory::Upload && self.version.reusable() {
+        if self.desc.usage.contains(GpuBufferUsage::COPY_DST) || self.desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
             return Err(RENDER_E_PERMISSION);
         }
         if range.byte_len == 0 || output.offset() != 0 || output.capacity() as u64 != range.byte_len {
