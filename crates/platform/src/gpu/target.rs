@@ -99,7 +99,7 @@ pub(crate) struct SurfaceTarget<B: NativeResources> {
     /// Presentation and convenience images expose a normalized RGBA target.
     single_color: GpuTextureFormat,
     /// Selected storage only. The device retains mutable contents separately.
-    pub(crate) selection: Option<crate::gpu::resource::attachment::Target>,
+    pub(crate) selection: Option<crate::gpu::resource::attachment::Target<B>>,
 }
 
 /// Target requirement for already authenticated blocks on a single device.
@@ -148,7 +148,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
     }
 
     /// Only a verified attachment set can introduce a Target surface.
-    pub(crate) fn explicit(core: Rc<B::Core>, selection: crate::gpu::resource::attachment::Target) -> Rc<Self> {
+    pub(crate) fn explicit(core: Rc<B::Core>, selection: crate::gpu::resource::attachment::Target<B>) -> Rc<Self> {
         Rc::new(Self {
             core,
             kind: RenderSurfaceKind::Target,

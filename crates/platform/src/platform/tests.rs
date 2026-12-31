@@ -192,7 +192,7 @@ fn native_order_ownership_reentry_and_final_release() {
         )
         .map_err(|error| error.status)
         .unwrap();
-    let spare_key = identity(&spare);
+    let released = spare.downgrade();
     let input = Rc::new(Input {
         extent: extent.clone(),
         editing: resources.clone(),
@@ -203,7 +203,7 @@ fn native_order_ownership_reentry_and_final_release() {
     device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     assert_eq!(input.reentries.get(), 1);
     {
-        assert!(!probe.contains_image(device.as_com_mut(), spare_key));
+        assert!(released.upgrade().unwrap().is_none());
         assert!(probe.local(device.as_com_mut()).unwrap().prepared_is_empty());
         #[cfg(feature = "glow")]
         {

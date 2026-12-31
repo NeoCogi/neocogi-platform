@@ -354,8 +354,9 @@ fn depth_selection_and_pass_require_an_exact_match() {
     }
     let source = TargetDesc { attachments: vec![(depth, a)] }.source().unwrap();
     let surface = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
-    let resources = device.tables();
-    let target = &resources.surfaces.get(surface.as_com_ref()).unwrap().target;
+    let resources = device.resources();
+    let owner = resources.get(surface.as_com_ref()).unwrap();
+    let target = &owner.read().target;
     let layout = target.pipeline_target().unwrap();
     assert!(layout.has_depth());
     assert_eq!(layout.color_mask(), 0);
@@ -421,8 +422,9 @@ fn stencil_requires_the_right_aspect_and_supports_explicit_clear() {
         .source()
         .unwrap();
         let surface = device.targets().create_target(source.as_com_ref()).into_result().unwrap();
-        let resources = device.tables();
-        let target = &resources.surfaces.get(surface.as_com_ref()).unwrap().target;
+        let resources = device.resources();
+        let owner = resources.get(surface.as_com_ref()).unwrap();
+    let target = &owner.read().target;
         assert!(target.pipeline_target().unwrap().has_stencil());
         assert_eq!(target.pipeline_target().unwrap().has_depth(), point == Point::DepthStencil);
         let mut pass = GpuPassInfo::window(SIZE, 7, 0, [0.; 4]);

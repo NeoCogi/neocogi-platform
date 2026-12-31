@@ -1,5 +1,5 @@
-//! Device-local registrations and immutable native resource versions.
-//! Ordinary handles queue a stable slot. Geometry owns its mesh directly.
+//! Direct public ownership and immutable native resource versions.
+//! Each public object owns its state until final release or device shutdown.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
 mod link;
@@ -30,8 +30,10 @@ use crate::gpu::{
     budget::{Account, ByteCharge, ResourceCharge},
 };
 use crate::render::shader::Shader;
+#[cfg(test)]
+use neocogi_com_sdk::com_object;
 use neocogi_com_sdk::{
-    ComResult, com_object, ComBox, ComInterface, ComArc, ComRef, NcOutputBuffer, NcStatus, NC_E_DROPPED, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY,
+    ComResult, ComBox, ComInterface, ComArc, ComRef, NcOutputBuffer, NcStatus, NC_E_DROPPED, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY,
     NC_E_OUT_OF_RANGE,
 };
 use crate::gpu::native::{NativeResources, NativeSlot, check_core};
@@ -49,35 +51,8 @@ pub const SOURCE_CHUNK: usize = 64 * 1024;
 use crate::gpu::{target::SurfaceTarget, record::Block};
 use crate::render::source::DriverIdentity;
 
-/// Inert handles contain neither device access nor the mutable resource.
-/// The device supplies its own identity at registration.
-macro_rules! handle {
-    ($name:ident,$interface:ident,$abi:ident,$ownership:ident) => {
-        #[com_object(persist=false,interfaces($interface),ownership=$ownership)]
-        /// Only this public object keeps its registration live.
-        struct $name {
-            /// Opaque compatibility metadata.
-            identity: DriverIdentity,
-            /// Distinguishes successive objects placed at the same address.
-            _handle: Rc<Handle<$abi>>,
-        }
-        impl $interface for $name {}
-        impl IRenderDriverBound for $name {
-            fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-                ComResult::Ok(self.identity.clone())
-            }
-        }
-    };
-}
-handle!(BufferHandle, IGpuBuffer, IGpuBufferAbi, exclusive);
-handle!(GpuTextureHandle, IGpuTexture, IGpuTextureAbi, exclusive);
-handle!(PageHandle, IGpuBufferPage, IGpuBufferPageAbi, exclusive);
-handle!(ShaderHandle, IGpuShader, IGpuShaderAbi, exclusive);
-handle!(SamplerHandle, IGpuSampler, IGpuSamplerAbi, exclusive);
-handle!(PipelineHandle, IGpuPipeline, IGpuPipelineAbi, exclusive);
-
-mod table;
-pub(crate) use table::{Handle, Pending, Table};
+pub(crate) mod handle;
+pub(crate) use handle::{Payload, Pending};
 
 /// Mutable storage for one target. Existing returned images outlive this entry.
 pub(crate) struct SurfaceRecord<B: NativeResources> {
@@ -89,53 +64,23 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
     pub(crate) completed: Option<ComArc<ITextureAbi>>,
 }
 
-/// Capture a fresh identity without borrowing any table. A selected mip
-/// can keep its texture row borrowed through cache insertion.
+/// Mint a storage identity independently of any handle or payload borrow.
 fn next_content_key(last: &mut u64) -> Result<ContentKey, NcStatus> {
     *last = last.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
     Ok(ContentKey { storage: *last, revision: 0 })
 }
 
-/// No device reference or execution facilities. Each table is local to its owner.
+/// Private storage identities, shutdown notifications and reusable blits.
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
     pub(crate) blits: Vec<Rc<BlitResources<B>>>,
-    /// Public registrations may expire while captures still hold a page.
-    pub(crate) buffers: Table<IGpuBufferAbi, BufferObject<B>>,
-    /// Registered generation snapshots, including independent upload writers.
-    pub(crate) pages: Table<IGpuBufferPageAbi, Page<B>>,
-    /// Builders retain sealed blocks independently of their original owners.
-    pub(crate) batches: Table<IRenderBatchAbi, batch::Builder<B>>,
-    /// Local authentication and shutdown revocation, with no device-owned meshes.
-    pub(crate) geometries: geometry::Registry<B>,
-    /// Formatted image storage is never a linear buffer registration.
-    pub(crate) gpu_textures: Table<IGpuTextureAbi, TextureObject<B>>,
-    /// Public registrations name completed images owned by this device.
-    pub(crate) textures: Table<ITextureAbi, Rc<TextureRecord<B>>>,
-    /// Simulate a recoverable failure of the next export's COM allocation.
-    #[cfg(test)]
-    pub(crate) fail_export_handle: bool,
-    /// Immutable sampler registrations.
-    pub(crate) samplers: Table<IGpuSamplerAbi, SamplerObject<B>>,
-    /// Validated artifacts used to construct pipelines.
-    pub(crate) shaders: Table<IGpuShaderAbi, ShaderObject<B>>,
-    /// Pipelines with strong references to both shader versions.
-    pub(crate) pipelines: Table<IGpuPipelineAbi, PipelineObject<B>>,
-    /// Public attachment registrations are distinct from target-held storage.
-    pub(crate) attachments: Table<IRenderAttachmentAbi, attachment::Attachment>,
+    /// Revokes any surviving public owners during device teardown.
+    lifetime: handle::Lifetime,
     /// The last accepted contents, shared by every use of the same storage.
-    pub(crate) images: Table<attachment::ImageStorage, attachment::Contents<B>>,
-    /// Target metadata and last completed images.
-    pub(crate) surfaces: Table<IRenderSurfaceAbi, SurfaceRecord<B>>,
-    /// Only this table and admitted work own immutable command payloads.
-    pub(crate) blocks: Table<IRenderViewBlockAbi, Rc<Block<B>>>,
-    /// Weak evidence distinguishes expired local handles from foreign ones.
-    pub(crate) frames: Table<IRenderRecordingFrameAbi, ()>,
-    /// A handle can survive its recording or even the frame.
-    pub(crate) views: Table<IRenderViewAbi, ()>,
+    pub(crate) images: attachment::Images,
 }
 
 /// Public texture registration has a lifetime independent of native image captures.
@@ -153,6 +98,19 @@ pub(crate) enum TextureRecord<B: NativeResources> {
 }
 
 impl<B: NativeResources> TextureRecord<B> {
+    /// Imported snapshots reserve their encoded and expanded byte extent.
+    pub(crate) fn reservation(&self) -> Result<usize, NcStatus> {
+        let desc = self.desc();
+        if !desc.usage.valid() {
+            return Err(RENDER_E_PERMISSION);
+        }
+        let len = desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize;
+        match self {
+            Self::Native { .. } => Ok(len),
+            Self::Packed(_) => texture::slot_bytes(desc, len),
+        }
+    }
+
     /// Exports are immutable and never include a writer usage.
     pub(crate) fn desc(&self) -> GpuTextureDesc {
         match self {
@@ -184,11 +142,11 @@ impl<B: NativeResources> TextureRecord<B> {
 /// Immutable objects have independently charged public ownership and data.
 macro_rules! resource_object {
     ($name:ident,$version:ident) => {
-        /// A table entry never owns a public handle.
+        /// The handle owns this payload directly.
         pub(crate) struct $name<B: NativeResources> {
             /// Draws retain this version independently of the handle.
             pub(crate) current: Rc<$version<B>>,
-            /// Refunded when the expired registration is collected.
+            /// Refunded on final release or shutdown.
             pub(crate) _owner: ResourceCharge,
         }
     };
@@ -199,116 +157,41 @@ resource_object!(PipelineObject, PipelineVersion);
 
 /// Allocate an exclusive inert handle and install its private value atomically.
 macro_rules! register {
-    ($method:ident,$name:ident,$abi:ident,$field:ident,$value:ident) => {
-        /// Moves the value and all of its existing reservations into this table.
+    ($method:ident,$abi:ident,$value:ident) => {
+        /// Move the value and its charges into the returned handle.
         pub(crate) fn $method(&mut self, identity: DriverIdentity, value: $value<B>) -> Result<ComBox<$abi>, NcStatus> {
-            self.$field.insert(value, |_handle| ComBox::try_new($name { identity, _handle }))
+            Ok(self.prepare::<$abi>(identity)?.commit(value))
         }
     };
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// A block destructor can select a native context and release another
-    /// builder through the provider. Drain both tables before charging the
-    /// next command. Each repeat removes at least one dead registration.
-    #[inline]
-    pub(crate) fn collect_recording_inputs(&mut self) {
-        while self.batches.has_releases() || self.blocks.has_releases() {
-            self.batches.drain();
-            self.blocks.drain();
-        }
-    }
-
-    /// Empty CPU tables require no renderer or driver identity.
+    /// Create a new ownership domain without retaining a device.
     pub(crate) fn new() -> Self {
         Self {
             last_storage: 0,
             blits: Vec::new(),
-            buffers: Table::default(),
-            gpu_textures: Table::default(),
-            pages: Table::default(),
-            batches: Table::default(),
-            geometries: geometry::Registry::default(),
-            textures: Table::default(),
-            #[cfg(test)]
-            fail_export_handle: false,
-            samplers: Table::default(),
-            shaders: Table::default(),
-            pipelines: Table::default(),
-            attachments: Table::default(),
-            images: Table::default(),
-            surfaces: Table::default(),
-            blocks: Table::default(),
-            frames: Table::default(),
-            views: Table::default(),
+            lifetime: Default::default(),
+            images: Default::default(),
         }
     }
     /// Consume an identity before constructing storage. A failed admission leaves a gap.
     pub(crate) fn content_key(&mut self) -> Result<ContentKey, NcStatus> {
         next_content_key(&mut self.last_storage)
     }
-    /// A draw may need to reclaim released storage before selecting mip images.
-    pub(crate) fn has_resource_releases(&mut self) -> bool {
-        self.blocks.has_releases()
-            || self.textures.has_releases()
-            || self.buffers.has_releases()
-            || self.gpu_textures.has_releases()
-            || self.pages.has_releases()
-            || self.batches.has_releases()
-            || self.samplers.has_releases()
-            || self.pipelines.has_releases()
-            || self.shaders.has_releases()
-            || self.attachments.has_releases()
-            || self.images.has_releases()
-            || self.surfaces.has_releases()
-    }
-
-    /// Reclaim dead entries before quota-sensitive operations and during maintenance.
-    /// Submitted versions carry their own receipts through native completion.
-    pub(crate) fn drain_releases(&mut self) {
-        self.batches.drain();
-        // Sealed work may be the final owner of a target or version.
-        self.blocks.drain();
-        self.collect_buffers();
-        self.gpu_textures.drain();
-        self.samplers.drain();
-        self.shaders.drain();
-        self.pipelines.drain();
-        self.surfaces.drain();
-        {
-            self.attachments.drain();
-            self.images.drain();
-        }
-
-        // A surface can release the last completed-image handle.
-        self.textures.drain();
-        self.frames.drain();
-        self.views.drain();
-    }
-    /// Dropping a public page seals any prefix still owned by a draw.
-    fn collect_buffers(&mut self) {
-        self.pages.drain();
-        self.buffers.drain();
-    }
-
     /// Authenticate the shader registration and the selected physical device.
     pub(crate) fn shader(&self, core: &Rc<B::Core>, shader: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
-        let value = self.shaders.get(shader)?;
-        if !Rc::ptr_eq(core, &value.current.core) {
+        let value = self.get(shader)?;
+        if !Rc::ptr_eq(core, &value.read().current.core) {
             return Err(RENDER_E_OWNER);
         }
-        Ok(value.current.clone())
+        Ok(value.read().current.clone())
     }
 
-    register!(register_gpu_texture, GpuTextureHandle, IGpuTextureAbi, gpu_textures, TextureObject);
-    /// Reserve the public handle and both table directions before source access.
-    pub(crate) fn reserve_buffer_handle(&mut self, identity: DriverIdentity) -> Result<Pending<IGpuBufferAbi>, NcStatus> {
-        self.collect_buffers();
-        self.buffers.prepare(|_handle| ComBox::try_new(BufferHandle { identity, _handle }))
-    }
-    register!(register_sampler, SamplerHandle, IGpuSamplerAbi, samplers, SamplerObject);
-    register!(register_shader, ShaderHandle, IGpuShaderAbi, shaders, ShaderObject);
-    register!(register_pipeline, PipelineHandle, IGpuPipelineAbi, pipelines, PipelineObject);
+    register!(register_gpu_texture, IGpuTextureAbi, TextureObject);
+    register!(register_sampler, IGpuSamplerAbi, SamplerObject);
+    register!(register_shader, IGpuShaderAbi, ShaderObject);
+    register!(register_pipeline, IGpuPipelineAbi, PipelineObject);
     /// Allocate a single receipt for the imported native image. Check physical ownership on Device.
     pub(crate) fn import_texture(
         &mut self,
@@ -318,17 +201,7 @@ impl<B: NativeResources> ResourceManager<B> {
         record: &TextureRecord<B>,
     ) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         let desc = record.desc();
-        let (desc, len) = {
-            if !desc.usage.valid() {
-                return Err(RENDER_E_PERMISSION);
-            }
-            let len = desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize;
-            let bytes = match record {
-                TextureRecord::Native { .. } => len,
-                TextureRecord::Packed(_) => texture::slot_bytes(desc, len)?,
-            };
-            (desc, bytes)
-        };
+        let len = record.reservation()?;
         let contents = match record {
             TextureRecord::Native { image, .. } => TextureContents::Imported { image: image.clone() },
             TextureRecord::Packed(snapshot) => TextureContents::Packed(snapshot.clone()),
@@ -356,7 +229,7 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, NcStatus> {
 }
 
 /// Copy exact bounded input into charged storage and recheck the source length.
-/// No resource table borrow survives a callback.
+/// No payload borrow survives a callback.
 pub(crate) fn read_bytes(source: ComRef<'_, IGpuDataSourceAbi>, dest: &mut [u8]) -> Result<(), NcStatus> {
     let mut output = NcOutputBuffer::new();
     for (i, chunk) in dest.chunks_mut(SOURCE_CHUNK).enumerate() {

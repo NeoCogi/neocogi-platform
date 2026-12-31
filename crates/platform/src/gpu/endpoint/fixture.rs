@@ -14,7 +14,7 @@ impl NativeDevice {
     }
     /// Fail publication after the receiving copy but before any shader handle escapes.
     pub(crate) fn fail_shader_registration(&mut self) {
-        self.resources.shaders.fail_next_reservation();
+        self.resources.fail_next_reservation::<IGpuShaderAbi>();
     }
 }
 
@@ -381,32 +381,22 @@ impl<B: NativeResources> TestDevice<B> {
     /// failure path after all data and quota checks have succeeded.
     #[cfg(test)]
     pub(crate) fn fail_next_buffer_registration(&mut self) {
-        self.local().unwrap().resources.buffers.fail_next_reservation();
+        self.local().unwrap().resources.fail_next_reservation::<IGpuBufferAbi>();
     }
     /// Force rollback after validating all initial index values and range metadata.
     #[cfg(test)]
     pub(crate) fn fail_next_geometry_registration(&mut self) {
-        self.local().unwrap().resources.geometries.fail_next_reservation();
-    }
-    /// Transfer a real buffer registration into a recycled slot for a recorder test.
-    /// The replacement owner may only be dropped after this point.
-    #[cfg(test)]
-    pub(crate) fn reuse_page_address(&mut self, expired: usize, replacement: ComRef<'_, IGpuBufferPageAbi>) {
-        let device = self.local().unwrap();
-        device.collect();
-        device.resources.pages.reuse_address(expired, replacement);
+        self.local().unwrap().resources.fail_next_reservation::<IGpuGeometryAbi>();
     }
     /// Read attempted work after cancellation, before aborting a CPU test frame.
     #[cfg(test)]
     pub(crate) fn render_state(&mut self) -> &RenderState<B> {
         &self.local().unwrap().render
     }
-    /// Observe registrations only after releasing all unreachable owners.
+    /// Inspect direct handles without running maintenance or collection.
     #[cfg(test)]
-    pub(crate) fn tables(&mut self) -> &mut ResourceManager<B> {
-        let device = self.local().unwrap();
-        device.collect();
-        &mut device.resources
+    pub(crate) fn resources(&mut self) -> &mut ResourceManager<B> {
+        &mut self.local().unwrap().resources
     }
     /// Weak observation of the exclusive owner, independent of retained native storage.
     #[cfg(test)]
@@ -483,41 +473,42 @@ impl<B: NativeResources> TestDevice<B> {
     /// Capture the same immutable version used in command validation.
     pub fn page_snapshot(&mut self, handle: ComRef<'_, IGpuBufferPageAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let resources = &mut self.local()?.resources;
-        let value = resources.pages.get(handle)?.version.clone();
+        let value = resources.get(handle)?.read().version.clone();
         value.seal();
         Ok(value)
     }
     /// Inspect a fixed device destination.
     pub fn buffer_snapshot(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
-        let value = self.local()?.resources.buffer_mut(handle)?;
+        let value = self.local()?.resources.get(handle)?;
+        let value = value.read();
         value.linear().cloned()
     }
     /// Capture the same immutable version used in command validation.
     pub fn texture_snapshot(&mut self, handle: ComRef<'_, IGpuTextureAbi>) -> Result<Rc<TextureVersion<B>>, NcStatus> {
-        let value = self.local()?.resources.gpu_textures.get(handle)?;
-        value.texture().cloned()
+        let value = self.local()?.resources.get(handle)?;
+        value.read().texture().cloned()
     }
     /// Exercise the same selected-range admission used by a recorded draw.
     #[cfg(all(test, feature = "wgpu"))]
     pub(crate) fn selected_texture_snapshot(&mut self, texture: ComRef<'_, IGpuTextureAbi>, view: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
-        let handle = self.tables().gpu_textures.observe(texture)?;
+        let handle = self.resources().observe(texture)?;
         self.local()?.resources.select_mips(&handle, view)
     }
 
     /// Capture the same immutable version used in command validation.
     pub fn sampler_snapshot(&mut self, handle: ComRef<'_, IGpuSamplerAbi>) -> Result<Rc<SamplerVersion<B>>, NcStatus> {
-        let value = self.local()?.resources.samplers.get(handle)?;
-        Ok(value.current.clone())
+        let value = self.local()?.resources.get(handle)?;
+        Ok(value.read().current.clone())
     }
     /// Capture the same immutable version used in command validation.
     pub fn shader_snapshot(&mut self, handle: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
-        let value = self.local()?.resources.shaders.get(handle)?;
-        Ok(value.current.clone())
+        let value = self.local()?.resources.get(handle)?;
+        Ok(value.read().current.clone())
     }
     /// Capture the same immutable version used in command validation.
     pub fn pipeline_snapshot(&mut self, handle: ComRef<'_, IGpuPipelineAbi>) -> Result<Rc<PipelineVersion<B>>, NcStatus> {
-        let value = self.local()?.resources.pipelines.get(handle)?;
-        Ok(value.current.clone())
+        let value = self.local()?.resources.get(handle)?;
+        Ok(value.read().current.clone())
     }
 }
 
@@ -1001,7 +992,7 @@ fn mip_captures_share_live_views_and_survive_replacement() {
     };
     let source = crate::gpu::source::Bytes::source((0..72).collect());
     let mut texture = device.create_texture(desc, ComOption::Some(source.as_com_ref())).into_result().unwrap();
-    let handle = device.tables().gpu_textures.observe(texture.as_com_ref()).unwrap();
+    let handle = device.resources().observe(texture.as_com_ref()).unwrap();
     let view = GpuTextureView {
         base_mip: 1,
         mip_count: 2,
@@ -1062,7 +1053,7 @@ fn mip_view_admission_is_bounded_by_live_bytes() {
         ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic)
     };
     let mut texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
-    let handle = device.tables().gpu_textures.observe(texture.as_com_ref()).unwrap();
+    let handle = device.resources().observe(texture.as_com_ref()).unwrap();
     let a = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
     let first = a.key;
     assert!(matches!(
@@ -1291,7 +1282,7 @@ fn render_target_dimensions_are_distinct_from_texture_limits() {
 fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
     use crate::gpu::{
         testing::{Backend, Core, Image},
-        resource::attachment::{Heads, Selection},
+        resource::attachment::Heads,
     };
     let mut gpu = TestDevice::<Backend>::new(Core::new()).unwrap();
     let mut desc = GpuAttachmentDesc::color(Size { width: 2, height: 1 });
@@ -1299,13 +1290,13 @@ fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
     let handle = gpu.targets().create_attachment(desc).into_result().unwrap();
     let write = |gpu: &mut TestDevice<Backend>, handle: &ComArc<IRenderAttachmentAbi>, plane: usize| {
         let d = gpu.local().unwrap();
-        let storage = d.resources.attachments.get(handle.as_com_ref()).unwrap().clone();
+        let storage = d.resources.get(handle.as_com_ref()).unwrap().read().clone();
         let size = d.resources.images.contents(&storage).unwrap().planes[plane].size;
         let image = Image::ordinary(d.driver.core.clone(), size, plane);
         let images = [Some(image.clone()), None, None, None];
         d.resources
             .images
-            .blit_write(&Selection { storage, plane })
+            .contents_mut(&storage).unwrap().write([Some(plane), None, None, None])
             .unwrap()
             .accept(&images, [GpuStore::Store; 4]);
         Rc::downgrade(&image)
@@ -1327,8 +1318,8 @@ fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
     assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
     let old = export(&mut gpu).unwrap();
     let repeated = export(&mut gpu).unwrap();
-    let old_record = gpu.tables().texture_record(old.as_com_ref()).unwrap();
-    let repeated_record = gpu.tables().texture_record(repeated.as_com_ref()).unwrap();
+    let old_record = gpu.resources().texture_record(old.as_com_ref()).unwrap();
+    let repeated_record = gpu.resources().texture_record(repeated.as_com_ref()).unwrap();
     let (TextureRecord::Packed(a), TextureRecord::Packed(b)) = (&*old_record, &*repeated_record) else {
         panic!("missing complete mip snapshot")
     };
@@ -1421,7 +1412,7 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     let image = Image::ordinary(device.core(), Size { width: 1, height: 1 }, 0);
     let alive = Rc::downgrade(&image);
     let local = device.local().unwrap();
-    local.resources.textures.fail_next_reservation();
+    local.resources.fail_next_reservation::<ITextureAbi>();
     assert_eq!(local.finish_export(Ok(TextureRecord::output(image))).err().unwrap().status, NC_E_OUT_OF_MEMORY);
     assert!(alive.upgrade().is_none());
     let r = device.framebuffer().unwrap();
@@ -1432,7 +1423,7 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
         .into_result()
         .unwrap();
     device.end_view(view.as_com_mut()).into_result().unwrap();
-    device.local().unwrap().resources.blocks.fail_next_reservation();
+    device.local().unwrap().resources.fail_next_reservation::<IRenderViewBlockAbi>();
     assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
     assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
@@ -1477,7 +1468,9 @@ fn bad_blit_retains_no_list_allocation() {
             .into_result(),
         Err(RENDER_E_UNSUPPORTED)
     );
-    let list = gpu.local().unwrap().resources.batches.get(builder.as_com_ref()).unwrap().list.as_ref().unwrap();
+    let batch = gpu.local().unwrap().resources.get(builder.as_com_ref()).unwrap();
+    let batch = batch.read();
+    let list = batch.list.as_ref().unwrap();
     assert_eq!(list.items.capacity(), 0);
     assert_eq!(gpu.recording_usage().unwrap().0, 0);
 }

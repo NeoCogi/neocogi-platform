@@ -1,24 +1,37 @@
 # Direct resource ownership and backend retirement
 
-**Target architecture.** At `f114fb4`, geometry already owns its mesh
-directly. Other objects still use the [current registration tables](COMPONENTS.md#table-handle-release).
-This document defines the contract for removing those tables. The
-[backend study](RENDERER_RESOURCE_LIFETIME_STUDY.md) traces an indexed draw
-and measures which owners prevent reuse.
+The [backend study](RENDERER_RESOURCE_LIFETIME_STUDY.md) traces an indexed
+draw before the migration. This is the implemented ownership contract for
+the built-in backends.
 
-## What disappears
+## Trusted COM handles
 
-Each public resource owns its typed state. Its final release invalidates
-weak bindings immediately. Each operation retains the native allocations
-it uses. The common renderer can then remove the registration
-slots, free lists, release channels and per-draw polling in
-[`ResourceManager`](../../crates/platform/src/gpu/resource.rs).
-Do not move these tables into the backends, combine them into an arena
-or queue public COM objects for destruction.
+Applications and providers are trusted in-process code. They must pass the
+original, live SDK object and vtable pair for the entire borrow. This applies
+even to interfaces without methods. Raw ABI code must never transplant a
+platform vtable onto other storage, counterfeit a borrow or use a released
+object. Such a call can violate Rust memory safety. The interface is
+unsuitable as an isolation boundary for untrusted clients.
 
-For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs#L488)
+Each [handle](../../crates/platform/src/gpu/resource/handle.rs) contains
+its metadata, an issuing-device token and a reference to its own typed
+payload. Each concrete backend and interface has a distinct, permanent
+dispatch table. The SDK catalog preserves that projection across interface
+queries and weak upgrades. A private named static supplies disjoint storage
+even when the compiler merges identical method bodies. Only its address
+is taken and the table is never written. The Rust `NativeResources` family
+is sealed so each new implementation must define the corresponding
+projections. The public COM interface definitions are unchanged.
+
+A borrowed handle with a different projection or device returns
+`RENDER_E_OWNER`. Access uses no virtual identity getter, object address
+map, slot, free list or channel. A weak binding upgrades locally for
+capture or fails with `NC_E_DROPPED`. A new allocation cannot revive it.
+Do not introduce a backend copy of the old registration tables.
+
+For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs)
 by cloning its version's `Rc` locally. It sends no message to the backend.
-Dropping the geometry [seals its private index page](../../crates/platform/src/gpu/resource/geometry.rs#L418)
+Dropping the geometry [seals its private index page](../../crates/platform/src/gpu/resource/geometry.rs)
 and releases the mesh. An existing block can still replay that exact
 page. If the application drops the block after submission, the backend
 keeps the allocation alive through the last native use. Final release of
@@ -26,10 +39,13 @@ an idle native allocation queues its deletion for frame-end maintenance.
 
 ## Common renderer responsibilities
 
-- Authenticate the issuing device, resource type and live object before
-  accessing typed state. Reject a foreign object even if it reports a
-  matching driver identity. Reusing a COM address must never revive a
-  previous binding. Keep authentication local and free of foreign calls.
+- Prepare the SDK object and its empty payload before any irreversible
+  issue. Commit fills it once. Cancelling construction releases the
+  unpublished owner. Keep payload borrows local to the exclusive operation
+  and never lend them to a provider. End a borrow before any callback
+  that can access the same state. An exclusive device call can hold an
+  edit during native issue if the caller lends the destination throughout
+  and the provider cannot reach it.
 - Bind weakly. A successful draw captures the exact versions, ranges and
   dependencies it needs. Release the public owner's charges on final drop.
   Charge storage for as long as a recording, alias or native operation owns it.
@@ -38,18 +54,20 @@ an idle native allocation queues its deletion for frame-end maintenance.
   batches, surfaces and attachment histories retain their own dependencies.
   A backend never needs to resolve a public frame, mesh or binding.
 - Revoke every surviving resource at [device destruction](COMPONENTS.md#device-destruction).
-  The current [geometry registry](../../crates/platform/src/gpu/resource/geometry/registry.rs)
-  uses weak references for authentication and revocation. Removing payload
-  tables still requires a way to find and revoke live owners. A weak index
-  must never keep their payloads alive.
+  A single vector of weak observers provides shutdown notification. It
+  is never searched for a handle. Publication prunes dead observers when
+  capacity fills. The remaining entries can retain the empty allocation
+  of a dead reference count until pruning, never its contents. A surviving
+  handle needs interior mutability so the device can take its payload
+  even when application code still owns the COM object.
 
 ## Contract for every backend
 
 **No backend resource table.** Keep typed references in the existing
 prepared work, submission or transfer that uses them. The submission
-records in [Glow](../../crates/platform/src/gpu/backends/glow/generic.rs#L515),
-[Vulkan](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1375) and
-[wgpu](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L627)
+records in [Glow](../../crates/platform/src/gpu/backends/glow/generic.rs#L521),
+[Vulkan](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1383) and
+[wgpu](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L635)
 already retain those dependencies alongside completion evidence.
 
 If two submissions use the same buffer, each retains it directly or through
@@ -88,18 +106,28 @@ safe to delete**. The backend decides **when to pay the driver cost**.
    the allocation. Do no driver work, lookup, polling or allocation on this
    path. A draw only captures its inputs.
 2. At native frame finish, collect completed work without waiting, then drain
-   ready deletions together. [Recording `end_frame`](../../crates/platform/src/gpu/record.rs#L355)
+   ready deletions together. [Recording `end_frame`](../../crates/platform/src/gpu/record.rs)
    only closes recording. Neither boundary proves GPU completion. Work still
    in flight stays with its submission until a later completion check.
-3. Also service the batch during explicit maintenance, including offscreen
-   and abandoned work, and before refusing a new allocation for lack of
-   capacity. Never depend on another presentation for progress.
-4. Detach the batch before provider callbacks. Nested drops append to the
+3. Also drain during explicit maintenance and when resource creation
+   or texture upload needs headroom. Applications should maintain before
+   recording under tight budgets. Draw-time allocations such as a selected
+   mip or shader metadata can exhaust the remaining budget. Draws never
+   poll the deletion batches or invoke a cleanup callback to get space.
+4. Snapshot each ready prefix before provider callbacks. Nested drops append to the
    next batch. Check device health and recording abandonment after callbacks
    and preserve the first error. Under allocation pressure, drain nested
    releases before refusing admission. At shutdown, finish the remaining
    batches, including nested releases, then close the batch. Keep the
    batch free of ownership cycles with the device.
+
+[Retirements](../../crates/platform/src/gpu/backends/retirement.rs) holds
+four typed queues for buffers, images, samplers and pipelines. Each native
+allocation reserves one position when created and refers weakly to the
+queue. A queue owns only values waiting for destruction. It has no keys,
+lookup operation or live resource records. Releasing a native value also
+releases its accounting receipts. Work accepted before a late context
+loss keeps its issued status. The loss remains visible to later calls.
 
 A [private native owner](COMPONENTS.md#device-destruction) can outlive the
 renderer. Once the batch is closed, its final drop releases the object
@@ -114,10 +142,10 @@ would still select the context for each object.
 
 ## Acceptance checks
 
-1. [Exercise two recordings](../../crates/platform/src/gpu/record/tests/release.rs#L167).
+1. [Exercise two recordings](../../crates/platform/src/gpu/record/tests/release.rs).
    In each, draw with a required uniform and release the page and buffer.
    In the first, seal the view immediately and verify that the block replays
-   the original bytes even after address reuse. In the second, draw again
+   the original bytes after owner release. In the second, draw again
    with the expired binding. Both that draw and `take_block` must return
    `NC_E_DROPPED` because the error rejects the whole view.
 2. Submit two uses of one buffer. Drop the public owners, blocks and receipts.
@@ -127,7 +155,7 @@ would still select the context for each object.
 3. Destroy a device with live handles, recorded work and pending transfers.
    Verify revocation and exactly one release of each device-owned allocation.
    Drop surviving public handles afterward without contacting the driver.
-   Separately retain a [private prepared block](../../crates/platform/src/gpu/backends/glow/tests.rs#L1000)
+   Separately retain a [private prepared block](../../crates/platform/src/gpu/backends/glow/tests.rs#L1003)
    or [native image](../../crates/platform/src/gpu/backends/wgpu/tests.rs#L159)
    through shutdown. Release it once with no further drain or submission.
 4. Release idle meshes and a bound pipeline while recording. Check immediate

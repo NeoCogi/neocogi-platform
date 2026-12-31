@@ -145,11 +145,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if region.dst != GpuAttachmentPoint::Color(0) {
             return Err(NC_E_INVALID_ARG.into());
         }
-        let surface = self.resources.surfaces.get(src)?;
-        if surface.target.samples() != 1 {
+        let surface = self.resources.get(src)?;
+        if surface.read().target.samples() != 1 {
             return Err(RENDER_E_UNSUPPORTED.into());
         }
-        let source = stored(&self.resources, surface, region.src)?.ok_or(NC_E_NOT_FOUND)?;
+        let source = stored(&self.resources, &surface.read(), region.src)?.ok_or(NC_E_NOT_FOUND)?;
         let from = B::image_format(&source);
         if from.info()?.class != GpuTextureClass::Float {
             return Err(RENDER_E_UNSUPPORTED.into());
@@ -191,7 +191,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             },
             Some(crate::gpu::resource::BufferSource::Data(data.as_com_ref())),
         )?;
-        let uniform = self.resources.register_page(self.identity.clone(), &account, uniform.as_com_ref(), false)?;
+        let uniform = self.resources.register_page(self.identity.clone(), &account, self.resources.get(uniform.as_com_ref())?, false)?;
         let imported = self.resources.import_texture(
             self.identity.clone(),
             self.driver.core_ref(),

@@ -46,13 +46,13 @@ pub struct IndexBinding<B: crate::gpu::native::NativeResources> {
 
 /// Fixed dependency on the exact earlier output. Replaying a block resolves
 /// this identity against that invocation, never against a cached image.
-pub struct PassInput {
+pub struct PassInput<B: crate::gpu::native::NativeResources> {
     /// Operation position including blits.
     pub(crate) producer: u32,
     /// Physical shader location or depth.
     pub(crate) point: GpuAttachmentPoint,
     /// Private registration shared with the target selection.
-    pub(crate) storage: attachment::Attachment,
+    pub(crate) storage: attachment::Attachment<B>,
     /// Sampling interpretation validated at bind time.
     pub(crate) desc: GpuTextureDesc,
     /// Descriptor capacity retained during native lowering.
@@ -63,7 +63,7 @@ pub enum SampleSource<B: crate::gpu::native::NativeResources> {
     /// A persistent captured version.
     Texture(Rc<TextureVersion<B>>),
     /// Only valid inside a compatible ordered batch.
-    Pass(Rc<PassInput>),
+    Pass(Rc<PassInput<B>>),
 }
 impl<B: crate::gpu::native::NativeResources> SampleSource<B> {
     /// Reflection and sampler compatibility are fixed at recording.

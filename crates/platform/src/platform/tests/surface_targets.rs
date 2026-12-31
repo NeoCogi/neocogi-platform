@@ -183,6 +183,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     let before = SWAPS.get();
     let mut native = window();
     let window = native.window.device.extent().into_result().unwrap();
+    #[cfg(feature = "glow")]
     let probe = native.probe;
     let device = &mut native.window.device;
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
@@ -229,10 +230,10 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
             "view clears preserve the rest of the enreleasing framebuffer"
         );
     }
-    let key = identity(&framebuffer);
+    let released = framebuffer.downgrade();
     drop((framebuffer, second));
     assert!(
-        !probe.contains_surface(device.as_com_mut(), key),
+        released.upgrade().unwrap().is_none(),
         "sealed commands must not keep public surface registrations alive"
     );
 
@@ -571,8 +572,8 @@ fn glow_image_publication_requires_successful_finish_retirement() {
         &[255; 4],
     );
     let draws = stream(vec![draw]);
-    for table in [false, true] {
-        probe.local(device.as_com_mut()).unwrap().fail_image_registration(table);
+    {
+        probe.local(device.as_com_mut()).unwrap().fail_image_registration();
         let waits = WaitOverride::first(glow::TIMEOUT_EXPIRED);
         let error = device
             .render_image(image.as_com_ref(), RenderInfo { block_count: 1, ..after }, draws.as_com_ref())

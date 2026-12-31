@@ -22,7 +22,7 @@ enum ReadMode {
     /// Destroy a resource owner while an update is copying outside its local gate.
     DropBuffer(Rc<RefCell<Option<ComBox<IGpuBufferAbi>>>>),
     /// Release a resource or a surface while providing a header.
-    DropOnHeader(Cell<Option<ComBox<IGpuBufferAbi>>>),
+    DropOnHeader(Cell<Option<ComBox<neocogi_com_sdk::IUnknown>>>),
     ReleaseOnHeader(Cell<Option<ComArc<IRenderSurfaceAbi>>>),
     /// Check that a shared surface cannot obtain a second encoder.
     Reenter(ComArc<IRenderSurfaceAbi>, Rc<Cell<Option<NcStatus>>>),
@@ -195,7 +195,7 @@ fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
         .into_result()
         .unwrap();
     let first = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[1, 2, 3, 4]).unwrap();
-    let weak = device.tables().buffers.observe(owner.as_com_ref()).unwrap();
+    let weak = device.resources().observe(owner.as_com_ref()).unwrap();
     let before = device.page_snapshot(first.as_com_ref()).unwrap();
     let second = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[9; 4]).unwrap();
     let after = device.page_snapshot(second.as_com_ref()).unwrap();
@@ -228,7 +228,7 @@ fn page_registration_failure_does_not_consume_a_slot() {
         )
         .into_result()
         .unwrap();
-    device.tables().pages.fail_next_reservation();
+    device.resources().fail_next_reservation::<IGpuBufferPageAbi>();
     assert_eq!(device.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     let mut pages = (0..3)
         .map(|_| device.acquire_upload_page(buffer.as_com_mut()).into_result().unwrap())
@@ -268,9 +268,9 @@ fn failed_vertex_registration_leaves_neither_entry() {
         ));
         assert_eq!(account.live_bytes(), 0);
         drop(account.resource().unwrap());
-        let tables = device.tables();
-        assert_eq!(tables.buffers.occupied(), 0);
-        assert_eq!(tables.pages.occupied(), 0);
+        let tables = device.resources();
+        assert_eq!(tables.occupied::<IGpuBufferAbi>(), 0);
+        assert_eq!(tables.occupied::<IGpuBufferPageAbi>(), 0);
     }
 }
 
@@ -471,7 +471,7 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
     ));
 
     let owner = buffer(&mut device, &[1; 4]);
-    let weak = device.tables().buffers.observe(owner.as_com_ref()).unwrap();
+    let weak = device.resources().observe(owner.as_com_ref()).unwrap();
     let captured = device.buffer_snapshot(owner.as_com_ref()).unwrap();
     let owner = Rc::new(RefCell::new(Some(owner)));
     let (input, _, _) = source(vec![2; 4], ReadMode::DropBuffer(owner.clone()));
@@ -705,7 +705,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     let surface = device.framebuffer().unwrap();
     let vertex = shader(&mut device, GpuShaderStage::Vertex, b"vs");
     let fragment = shader(&mut device, GpuShaderStage::Fragment, b"fs");
-    let weak_vertex = device.tables().shaders.observe(vertex.as_com_ref()).unwrap();
+    let weak_vertex = device.resources().observe(vertex.as_com_ref()).unwrap();
     let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
         info: GpuPipelineInfo {
             vertex_buffer_count: 1,
@@ -783,7 +783,6 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     }
     let weak_source = Rc::downgrade(&captured);
     drop((captured, pipeline));
-    device.tables();
     assert!(weak_source.upgrade().is_none(), "native siblings never own their source");
     assert!(
         reports.iter().all(|r| r.upgrade().unwrap().is_none()),
@@ -1352,7 +1351,7 @@ fn shader_admission_reclaims_an_owner_dropped_during_header() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
 
     let old = buffer(&mut device, &[1, 2, 3, 4]);
-    let (code, reads, _) = source(GRAPHICS.as_bytes().to_vec(), ReadMode::DropOnHeader(Cell::new(Some(old))));
+    let (code, reads, _) = source(GRAPHICS.as_bytes().to_vec(), ReadMode::DropOnHeader(Cell::new(Some(old.query().ok().unwrap()))));
     let shader = device
         .create_shader(GpuShaderStage::Vertex, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
@@ -1363,8 +1362,8 @@ fn shader_admission_reclaims_an_owner_dropped_during_header() {
 
 /// Use the same generated source for the EGL quota regression.
 #[cfg(all(feature = "glow", target_os = "linux"))]
-pub(crate) fn release_on_header(old: ComBox<IGpuBufferAbi>) -> ComArc<IGpuDataSourceAbi> {
-    source(vec![5, 6, 7, 8], ReadMode::DropOnHeader(Cell::new(Some(old)))).0
+pub(crate) fn release_on_header<I: ComInterface>(old: ComBox<I>) -> ComArc<IGpuDataSourceAbi> {
+    source(vec![5, 6, 7, 8], ReadMode::DropOnHeader(Cell::new(Some(old.query().ok().unwrap())))).0
 }
 
 /// The scratch allocation needs the last four bytes released by byte_count.
@@ -1375,7 +1374,7 @@ fn texture_upload_reclaims_an_owner_dropped_during_header() {
     let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
     let mut image = gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     let old = buffer(&mut gpu, &[1, 2, 3, 4]);
-    let (input, reads, _) = source(vec![5, 6, 7, 8], ReadMode::DropOnHeader(Cell::new(Some(old))));
+    let (input, reads, _) = source(vec![5, 6, 7, 8], ReadMode::DropOnHeader(Cell::new(Some(old.query().ok().unwrap()))));
     assert_eq!(gpu.live_bytes().unwrap(), 8);
     let region = GpuTextureRegion {
         mip: 0,
@@ -1401,7 +1400,7 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
     for header in [false, true] {
         let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
         let owner = device.framebuffer().unwrap();
-        let weak = Rc::downgrade(&device.tables().surfaces.get(owner.as_com_ref()).unwrap().target);
+        let weak = Rc::downgrade(&device.resources().get(owner.as_com_ref()).unwrap().read().target);
         let account = device.account().unwrap();
         let mode = if header {
             ReadMode::ReleaseOnHeader(Cell::new(Some(owner)))
@@ -1518,7 +1517,7 @@ fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
     assert_eq!(device.buffer_snapshot(newest.as_com_ref()).unwrap().bytes().as_slice(), &[4; 4]);
     drop((middle, next));
     assert_eq!(device.live_bytes().unwrap(), 4);
-    assert_eq!(device.tables().buffers.occupied(), 1);
+    assert_eq!(device.resources().occupied::<IGpuBufferAbi>(), 1);
     drop(newest);
     assert_eq!(device.live_bytes().unwrap(), 0);
 }
@@ -1660,7 +1659,7 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         let layout = GpuImageLayout { offset: 1, row_bytes: 7, slice_bytes: 15 };
         let input = (0..27u8).collect::<Vec<_>>();
         let (data, reads, _) = source(input.clone(), ReadMode::Exact);
-        let patch = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
+        let patch = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), |_| Ok(())).unwrap();
         texture.upload(patch).unwrap();
         assert_eq!(reads.get(), 1);
         let mut expected = vec![if update == GpuTextureUpdate::Dynamic { 55 } else { 0 }; len];
@@ -1826,7 +1825,7 @@ fn expanded_spare_counts_native_bytes_before_replacement() {
             depth: 1,
         };
         let layout = GpuImageLayout::tightly_packed(3, 1).unwrap();
-        let upload = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
+        let upload = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), |_| Ok(())).unwrap();
         let result = texture.upload(upload);
         let head = texture.texture().unwrap();
         if live_bytes == 16 {

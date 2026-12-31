@@ -124,10 +124,10 @@ reservation is an outer error. The page keeps its element in both cases.
 ## Select a surface
 
 Call `create_pipeline(surface, desc, vertex, fragment)` to validate the
-outputs against a registered surface on this device. The pipeline copies
+outputs against a surface issued by this device. The pipeline copies
 the logical window kind or an offscreen layout including every occupied
 color slot, holes, formats, sample count and depth/stencil aspects. It
-holds no surface registration, selected mip, layer, dimensions or storage.
+retains no surface handle, selected mip, layer, dimensions or storage.
 Compatible targets can reuse it after the original surface is gone.
 A bind with the wrong layout returns `NC_E_INVALID_ARG`.
 
@@ -136,7 +136,8 @@ target. The block keeps that identity through execution and replay. Multiple
 views of one window share the same logical target. Two offscreen targets
 remain distinct even if both select the same pixels. The rule applies to
 empty and clear-only blocks too. A driver token alone cannot prove membership.
-The device authenticates every handle through the appropriate typed table.
+The device checks the [trusted COM projection](../architecture/RENDERER_RESOURCE_LIFETIME.md#trusted-com-handles)
+and the issuing device of each handle.
 
 The generated COM boundary rejects unknown enum tags with `NC_E_INVALID_TAG`.
 On both image creation and resize, invalid dimensions or a size exceeding
@@ -170,7 +171,7 @@ and image blocks cannot be exchanged.
 A stream lends a block for the receiver borrow. The caller chooses a
 nonzero invocation and the device forwards it unchanged. Streams reject
 out-of-bounds indices and may restrict invocation values themselves.
-Device-local registration, target matching and retained snapshots establish
+The issuing device, target matching and retained snapshots establish
 ownership. Reusing a caller value does not revoke earlier work or prove
 identity. The same rules apply to each add in an [ordered batch](GPU_RENDERING.md#submit-several-render-passes-together).
 
@@ -246,8 +247,8 @@ Do not replay commands that may already have changed resources. Zero
 drawable dimensions defer reconstruction until the window can present again.
 An accepted suboptimal present can complete successfully. Device or surface
 loss and uncertain acquired-frame ownership produce terminal backend errors.
-Surface identity is authenticated through the creating device's local registration;
-an external implementation cannot substitute matching public metadata.
+The surface carries its creating device's identity. Matching public
+metadata alone cannot establish ownership.
 
 ## Set one budget for a device
 
@@ -291,16 +292,18 @@ Reduce both optional byte ceilings when lowering live capacity. Zero
 disables the corresponding operation. Driver capabilities still apply.
 Charges for attempts span the frame, across surfaces and views. Replay
 counts each occurrence. Clipping, zero instances, cancellation and reset
-do not return attempted work. Dropping the last user handle lets the device
-collect a registration. Geometry, sealed blocks, in-flight work and readable
-results can keep versions charged longer. Call `maintain` to retire completed
-work and release abandoned receipts. Ordinary allocation alone does not
-poll that queue.
+do not return attempted work. Dropping the last handle releases its logical
+ownership immediately. Geometry, sealed blocks, in-flight work and readable
+results can keep individual versions charged longer. Backends batch final
+native deletions at [frame completion](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
+Call `maintain` to poll pending work and drain ready deletions when no
+frames are submitted. Resource creation can reclaim ready allocations under
+pressure. It does not guarantee completion of queued wgpu uploads.
 
 ## Record explicit operations
 
-An encoder borrower can create resources, use its device's registered
-handles and consume the common budget. This is a trusted application API.
+An encoder borrower can create resources, use handles issued by
+its device and consume the common budget. This is a trusted application API.
 The host retains surface creation, import and submission. Use a narrower
 application interface for untrusted contributors. Resource usage, update
 mode, format support, attachment presence and export usage remain enforced.

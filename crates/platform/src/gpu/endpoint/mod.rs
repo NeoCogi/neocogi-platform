@@ -119,10 +119,30 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
     /// An immutable creation can issue a copy before returning its handle.
     const IMMEDIATE_CREATION: bool = false;
+    /// Drain one prefix without waiting or touching in-flight submissions.
+    /// True means a batch was consumed, so another may have become ready.
+    fn drain_deletions(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Only allocation paths may select the context under pressure. Each
+    /// pass consumes at least one ready allocation. A callback can release
+    /// further owners but cannot issue new work through this exclusive device.
+    fn make_room(&mut self, render: &mut RenderState<B>, account: &Account, logical: usize, physical: usize) -> Result<(), NcStatus> {
+        while logical as u64 > account.remaining_bytes() || physical as u64 > account.remaining_linear() {
+            let drained = self.drain_deletions();
+            // Selection may release the frame holding the last capture.
+            // Discard it before computing the next batch or available bytes.
+            render.discard_dropped_frame();
+            if !drained.map_err(|_| RENDER_E_BACKEND)? {
+                break;
+            }
+        }
+        Ok(())
+    }
     /// Make room before external source reads. Only the native wgpu driver
     /// owns a separate queue of immutable creation submissions.
-    fn admit_creation(&mut self, _account: &Rc<Account>, _logical: usize, _physical: usize, _issue: bool) -> Result<(), NcStatus> {
-        Ok(())
+    fn admit_creation(&mut self, render: &mut RenderState<B>, account: &Rc<Account>, logical: usize, physical: usize, _issue: bool) -> Result<(), NcStatus> {
+        self.make_room(render, account, logical, physical)
     }
     /// All registration and storage reservations precede this call.
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
@@ -147,6 +167,9 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Snapshot the private destinations. Only the caller accepting the
     /// entire pass after execution can make their contents visible.
     fn prepared_images(prepared: &Self::Prepared) -> PassImages<B::Image>;
+    /// Poll completed native work after publishing the entire batch.
+    /// Any late loss remains latched and cannot undo an accepted issue.
+    fn finish_batch(&mut self) {}
     /// Execute all prepared operations under one completion proof.
     fn issue_batch(
         &mut self,
@@ -170,7 +193,7 @@ enum ReservationTest {
 
 #[com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive)]
 /// Own one renderer directly. Field order keeps the driver and extent alive
-/// until command payloads and resource tables have released their references.
+/// until command payloads and surviving handles have released their references.
 pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// Immutable public ceilings negotiated before the device is exposed.
     limits: GpuLimits,
@@ -178,7 +201,7 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     sampled_formats: capabilities::SampledFormats,
     /// Exclusive CPU recorder and frame scratch space.
     render: RenderState<B>,
-    /// All mutable resource storage and handle registrations.
+    /// Device identity, shutdown observers and private resource state.
     resources: ResourceManager<B>,
     /// Submitted operations outlive their public handles and retire before the driver.
     work: completion::Queue<transfer::SubmissionFence<B, D::Fence>>,
@@ -221,53 +244,28 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         self.extent_source.take();
         // Retain all resources and standalone proofs through final synchronization.
         self.driver.shutdown();
-        // No old shell may keep this generation's drawable pinned. A
-        // finalizer can destroy another mesh while the index is detached.
-        self.resources.geometries.revoke();
-        // Field order now releases recording, tables, proofs and private
-        // transfers before the renderer's presentation and physical owners.
+        // Field order now revokes every public payload and drops private
+        // work before the executor closes its native deletion queues.
     }
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// A prepared block slice or transfer queue can borrow the rest of
-    /// the device. Reclaim storage before charging that operation's quota.
-    /// A destructor may drop a registration in an earlier table. Sweep
-    /// again only while such a registration exists. No physical queue is
-    /// involved and the exclusive device prevents additions here.
-    fn reclaim(resources: &mut ResourceManager<B>, driver: &mut D) -> Result<(), RenderError> {
-        loop {
-            resources.drain_releases();
-            if !resources.has_resource_releases() {
-                return crate::gpu::native::physical::Device::health(&**driver.core_ref()).map_err(failure);
-            }
-        }
+    /// Reserve byte headroom before reading or publishing a candidate.
+    /// Discard a frame abandoned by any nested provider, even on loss.
+    fn admit_bytes(&mut self, account: &Account, logical: usize) -> Result<(), NcStatus> {
+        // A header callback may already have abandoned the only frame
+        // retaining enough storage. Make those backings visible to the drain.
+        self.render.discard_dropped_frame();
+        let result = self.driver.make_room(&mut self.render, account, logical, 0);
+        self.finish_local(result)
     }
 
-    /// Discard expired auxiliary snapshots before storage admission. Draws
-    /// must preserve the first error when a callback also drops the frame.
-    fn reclaim_recording(&mut self) -> Result<(), RenderError> {
+    /// Dispose of abandoned CPU state. Final native references only enqueue.
+    fn collect_result(&mut self) -> Result<(), RenderError> {
         self.render.discard_dropped_frame();
         transfer::Staging::collect(&mut self.staging);
         targets::Export::collect(&mut self.export, &self.resources);
-        Self::reclaim(&mut self.resources, &mut self.driver)
-    }
-
-    /// A provider may abandon a frame during destruction, even on failure.
-    fn collect_result(&mut self) -> Result<(), RenderError> {
-        let result = self.reclaim_recording();
-        self.finish_reclamation(result)
-    }
-
-    /// Discarding the last draw can itself release native storage. No new
-    /// recording can begin here, so one more drain and health check suffice.
-    /// Preserve the first failure even if this last cleanup also fails.
-    fn finish_reclamation(&mut self, result: Result<(), RenderError>) -> Result<(), RenderError> {
-        if self.render.discard_dropped_frame() {
-            result.and(Self::reclaim(&mut self.resources, &mut self.driver))
-        } else {
-            result
-        }
+        self.check_health()
     }
 
     /// Encoder operations expose only the status of a failed selection.
@@ -282,7 +280,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let _ = self.collect_storage();
     }
 
-    /// The selected driver owns every table. Preserve physical failures across callbacks.
+    /// Preserve physical failures across callbacks.
     fn check_storage(&self) -> Result<(), RenderError> {
         crate::gpu::native::physical::Device::storage_available(&**self.driver.core_ref()).map_err(failure)
     }
@@ -292,22 +290,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// handle selection separately so rejection can retain the first error.
     fn select_resource_storage(&mut self) -> Result<(), RenderError> {
         let result = self.check_storage();
-        self.render.discard_dropped_frame();
-        // A stream may release the last reader of a fixed-capacity slot,
-        // including during selection. Reclaim it before a write chooses a slot.
-        self.resources.blocks.drain();
-        // A last native owner may have run another provider callback
-        // during collection. Observe loss and reclaim earlier registrations.
-        let result = result.and_then(|()| {
-            if self.resources.has_resource_releases() {
-                Self::reclaim(&mut self.resources, &mut self.driver)
-            } else {
-                self.check_health()
-            }
-        });
-        // Deletion can reselect the context after the first check. Even a
-        // failed selection must refund an abandoned recording before return.
-        self.finish_reclamation(result)
+        self.finish_resource(result)
     }
 
     /// A callback can abandon a recording. Discarding its last command can
@@ -395,11 +378,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             submission.read(info, stream, &mut self.resources)?;
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
-            Self::reclaim(&mut self.resources, &mut self.driver)?;
+            self.check_health()?;
             let export = if window {
                 None
             } else {
-                Some(self.resources.reserve_export(self.identity.clone(), info.size)?)
+                Some(self.resources.prepare::<ITextureAbi>((self.identity.clone(), info.size))?)
             };
             let batch = submission.validate(self.driver.core_ref(), target, &account)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
@@ -422,10 +405,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let mut passes = batch::ChargedList::new(&account, if window { 2 } else { 1 })?;
             let source = D::prepared_images(&prepared).colors[0].clone();
             passes.items.push(prepared);
-            let handle = if let Some(install) = export {
-                Some(install(Rc::new(TextureRecord::output(source.ok_or(RENDER_E_BACKEND)?))))
+            let handle = if let Some(pending) = export {
+                Some(pending.commit(Rc::new(TextureRecord::output(source.ok_or(RENDER_E_BACKEND)?))))
             } else {
-                drop(export);
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
                 if let Some(image) = source {
                     passes.items.push(self.prepare_presentation(info.size, &image)?);
@@ -456,11 +438,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         })();
         // Cleanup itself can reject a successful finish. Its discarded handle
         // must no longer retain the provisional image after this call.
-        let result = self.cleanup(result);
-        if !window && result.is_err() {
-            self.resources.textures.drain();
-        }
-        result
+        self.cleanup(result)
     }
 }
 /// Classify validation errors independently from driver failures.
@@ -543,7 +521,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
             let len = rgba_bytes(size)?;
             self.check_texture_size(size)?;
             // Release dead exports before allocating another physical image.
-            self.resources.textures.drain();
+
             // Use the same bounded reader as device allocations.
             let bytes = match pixels {
                 InitialGpuData::None => None,
@@ -637,7 +615,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         })
     }
     fn surface_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
-        let result = self.resources.surfaces.get(surface).and_then(|record| match record.image_size {
+        let result = self.resources.get(surface).and_then(|record| match record.read().image_size {
             Some(size) => Ok(size),
             None => self.extent.size().into_result(),
         });
@@ -647,7 +625,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.require_idle()?;
             self.check_health().map_err(|error| error.status)?;
-            let record = self.resources.surfaces.get_mut(surface)?;
+            let record = self.resources.get(surface)?;
+            let mut record = record.edit();
             if record.target.kind() != RenderSurfaceKind::Image {
                 return Err(NC_E_INVALID_ARG);
             }
@@ -659,10 +638,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     }
     fn completed_image(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
         let result = self
-            .resources
-            .surfaces
-            .get(surface)
-            .and_then(|record| record.completed.clone().ok_or(NC_E_NOT_FOUND));
+            .resources.get(surface)
+            .and_then(|record| record.read().completed.clone().ok_or(NC_E_NOT_FOUND));
         self.finish_local(result).into()
     }
     fn render_image_result(
@@ -673,15 +650,19 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<(), RenderError> {
             self.render.require_idle()?;
-            let record = self.resources.surfaces.get(surface)?;
+            let owner = self.resources.get(surface)?;
+            let record = owner.read();
             if record.target.kind() != RenderSurfaceKind::Image || record.image_size != Some(info.size) || info.clear.to_le_bytes()[3] != 255 {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let target = record.target.clone();
+            drop(record);
             let image = self
                 .submit(SubmissionTarget::Exact(&target), self.account.clone(), info, stream)?
                 .ok_or(RENDER_E_BACKEND)?;
-            self.resources.surfaces.get_mut(surface)?.completed = Some(image);
+            owner.edit().completed = Some(image);
+            // The previous output could only retire after replacement.
+            let _ = self.driver.drain_deletions();
             Ok(())
         })();
         ComResult::Ok(self.complete(result, "render image"))
@@ -698,6 +679,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             self.select_resource_storage()?;
             self.collect_storage()?;
+            self.admit_bytes(&self.account.clone(), record.reservation()?)?;
             Ok(self
                 .resources
                 .import_texture(self.identity.clone(), self.driver.core_ref(), &self.account, &record)?)
@@ -707,8 +689,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn prepare_texture_result(&mut self, texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             self.render.discard_dropped_frame();
-            let buffer = self.resources.gpu_textures.get(texture)?;
-            let version = buffer.texture()?.clone();
+            let buffer = self.resources.get(texture)?;
+            let version = buffer.read().texture()?.clone();
             self.select_resource_storage()?;
             let result = self.driver.prepare_image(&mut IssueState::default(), version);
             self.cleanup(result)?;
@@ -738,8 +720,8 @@ impl NativeDevice {
         self.account.clone()
     }
     /// Inspect publication without a maintenance call masking delayed cleanup.
-    pub(crate) fn buffer_registrations(&mut self) -> (usize, bool) {
-        (self.resources.buffers.occupied(), self.resources.buffers.has_releases())
+    pub(crate) fn buffer_registrations(&self) -> usize {
+        self.resources.occupied::<IGpuBufferAbi>()
     }
     /// Adapter-dependent lowering of direct triangle ranges.
     pub(crate) fn first_provoking(&self) -> bool {
@@ -748,9 +730,9 @@ impl NativeDevice {
     /// Registration rejection must precede a queue call.
     pub(crate) fn fail_creation_registration(&mut self, geometry: bool) {
         if geometry {
-            self.resources.geometries.fail_next_reservation();
+            self.resources.fail_next_reservation::<IGpuGeometryAbi>();
         } else {
-            self.resources.buffers.fail_next_reservation();
+            self.resources.fail_next_reservation::<IGpuBufferAbi>();
         }
     }
 }
@@ -761,21 +743,25 @@ impl NativeDevice {
     pub(crate) fn fail_next_reservation(&mut self) {
         self.next_reservation = Some(ReservationTest::Fail);
     }
-    /// Reject the first table reservation after physical storage was created.
+    /// Pin the revision a draw would capture without allocating a pipeline.
+    pub(crate) fn pin_texture(&self, image: ComRef<'_, IGpuTextureAbi>) -> Rc<TextureVersion<execute::Backend>> {
+        self.resources.get(image).unwrap().read().texture().unwrap().clone()
+    }
+    /// Reject the first handle reservation after physical storage was created.
     pub(crate) fn fail_next_buffer_registration(&mut self) {
-        self.resources.buffers.fail_next_reservation();
+        self.resources.fail_next_reservation::<IGpuBufferAbi>();
     }
     /// Fail transfer before publishing a committed block.
     pub(crate) fn fail_block_registration(&mut self) {
-        self.resources.blocks.fail_next_reservation();
+        self.resources.fail_next_reservation::<IRenderViewBlockAbi>();
     }
-    /// Inspect pending bytes and occupied image and block rows before any
+    /// Inspect pending bytes and live image and block handles before any
     /// collecting call can mask a missing refund or provisional owner.
     pub(crate) fn audit_publications(&self) -> (u64, usize, usize) {
         (
             self.account.pending_bytes(),
-            self.resources.textures.occupied(),
-            self.resources.blocks.occupied(),
+            self.resources.occupied::<ITextureAbi>(),
+            self.resources.occupied::<IRenderViewBlockAbi>(),
         )
     }
     /// Observe the account without retaining a public resource or running collection that
@@ -823,24 +809,24 @@ impl NativeDevice {
     /// A callback can observe final release without borrowing the device.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn page_expired(&self, page: ComRef<'_, IGpuBufferPageAbi>) -> impl Fn() -> bool + use<> {
-        let observer = self.resources.pages.observe(page).unwrap();
+        let observer = self.resources.observe(page).unwrap();
         move || observer.strong_count() == 0
     }
     /// Observe pending commands without entering the device or triggering collection.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_pending(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> u64 {
-        self.resources.geometries.get(mesh).unwrap();
+        self.resources.get(mesh).unwrap();
         self.account.pending_bytes()
     }
     /// Read the installed stream after loss without reselecting the context.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_stream(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> GpuVertexStreamInfo {
-        self.resources.geometries.get(mesh).unwrap().with(|mesh| mesh.stream(0)).unwrap()
+        self.resources.get(mesh).unwrap().with(|mesh| mesh.stream(0)).unwrap()
     }
     /// Copy the committed index identity, contents and dirty bit.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_indices(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> (usize, Vec<u8>, bool) {
-        self.resources.geometries.get(mesh).unwrap().with(|mesh| Ok(mesh.audit_indices())).unwrap()
+        self.resources.get(mesh).unwrap().with(|mesh| Ok(mesh.audit_indices())).unwrap()
     }
     /// Check draw accounting before abort discards the rejected frame.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
@@ -850,7 +836,8 @@ impl NativeDevice {
     /// Compare bytes and charges across a failed operation.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> (u64, Vec<u8>) {
-        let storage = self.resources.buffer(buffer).unwrap();
+        let storage = self.resources.get(buffer).unwrap();
+        let storage = storage.read();
         let account = &self.account;
         (account.live_bytes(), storage.linear().unwrap().bytes.as_slice().to_vec())
     }
@@ -858,14 +845,6 @@ impl NativeDevice {
     #[cfg(all(test, feature = "glow"))]
     pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {
         self.resources.texture_record(handle)?.native()
-    }
-    /// Check whether this image registration is still live.
-    pub(crate) fn contains_image(&self, key: usize) -> bool {
-        self.resources.textures.contains(key)
-    }
-    /// A surface owner may drop while its target and previous image remain valid.
-    pub(crate) fn contains_surface(&self, key: usize) -> bool {
-        self.resources.surfaces.contains(key)
     }
     /// Inspect CPU ownership after submission returns.
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -894,12 +873,8 @@ impl NativeDevice {
 
 #[cfg(all(test, feature = "glow"))]
 impl NativeDevice {
-    /// Fail one of the two recoverable image-registration boundaries.
-    pub(crate) fn fail_image_registration(&mut self, table: bool) {
-        if table {
-            self.resources.textures.fail_next_reservation();
-        } else {
-            self.resources.fail_export_handle = true;
-        }
+    /// Fail image handle allocation before issuing work.
+    pub(crate) fn fail_image_registration(&mut self) {
+        self.resources.fail_next_reservation::<ITextureAbi>();
     }
 }

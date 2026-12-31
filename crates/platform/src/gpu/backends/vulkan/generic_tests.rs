@@ -1102,7 +1102,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         )
     }
     .unwrap();
-    let image = executor.own_image(native.clone(), size, None);
+    let image = executor.own_image(native.clone(), size, None).unwrap();
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
         depth_regions: Vec::new(),
         target: crate::gpu::direct::identity::<crate::gpu::backends::vulkan::Backend>(&core, &image),
@@ -1280,7 +1280,6 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         assert!(!Rc::ptr_eq(&native(&first), &native(&second)));
         assert!(other.admit(&first, target.signature).is_err());
         drop((snapshot, owner));
-        gpu.tables();
         assert!(source.upgrade().is_none());
         drop((first, second, repeated));
         executor.collect().unwrap();
@@ -1629,6 +1628,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
                 assert_eq!(pixels.native.upload_index.get(), 1);
             }
             drop(executor.end_uploads());
+            executor.drain_deletions().unwrap();
             assert_eq!(core.live_allocations(), allocations);
             // A caught panic after indexing a live version must not let
             // the next preparation reuse its position in a discarded list.
@@ -1685,6 +1685,7 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             let (existing, dirty) = pixels.plan_native().unwrap();
             assert_eq!((existing.is_none(), dirty), (first, image_dirty));
             drop(existing);
+            executor.drain_deletions().unwrap();
             assert_eq!(core.live_allocations(), allocations);
         }
         executor.upload_state = Default::default();
@@ -1751,7 +1752,6 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
     drop((pinned, buffer, image));
-    gpu.tables();
     executor.collect().unwrap();
     assert_eq!(core.live_allocations(), 0);
     assert_eq!(gpu.live_bytes().unwrap(), 0);

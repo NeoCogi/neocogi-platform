@@ -257,7 +257,7 @@ fn feedback_buffer_reserves_before_return_and_retries() {
     assert_eq!((positions.byte_len, positions.stride, positions.element_count), (48, 16, 3));
 
     // Drain earlier captures once. All subsequent charge checks are passive.
-    native.probe.live_bytes(device.as_com_mut()).unwrap();
+    device.maintain().unwrap();
     let charges = native.probe.local(device.as_com_mut()).unwrap().observe_charges();
     let baseline = charges();
     calls::take();
@@ -272,6 +272,10 @@ fn feedback_buffer_reserves_before_return_and_retries() {
         inject(native.probe.local(device.as_com_mut()).unwrap());
         assert_eq!(register(device, 1).err(), Some(status));
         assert_eq!(calls::take().vertex_stores_48(), stores);
+        // Publication failure revokes the owner immediately. A successfully
+        // allocated native store remains charged until maintenance.
+        assert_eq!(charges(), (baseline.0, baseline.1 + 48 * stores as u64));
+        device.maintain().unwrap();
         assert_eq!(charges(), baseline);
         assert_eq!(info(device), Ok(positions));
     }

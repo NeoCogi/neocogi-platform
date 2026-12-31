@@ -5,7 +5,7 @@ use crate::gpu::blit::check_rect;
 
 /// Select precisely the aspects exposed by the surface. A packed transfer
 /// must copy both components and requires both of them to be valid.
-pub(in crate::gpu::endpoint) fn plane(target: &attachment::Target, point: GpuAttachmentPoint) -> Result<(&attachment::Selection, Aspects), NcStatus> {
+pub(in crate::gpu::endpoint) fn plane<B: NativeResources>(target: &attachment::Target<B>, point: GpuAttachmentPoint) -> Result<(&attachment::Selection<B>, Aspects), NcStatus> {
     let aspects = Aspects {
         depth: matches!(target.info.depth, ComOption::Some(_)),
         stencil: matches!(target.info.stencil, ComOption::Some(_)),
@@ -27,8 +27,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     pub(in crate::gpu::endpoint) fn depth_init(
         &self,
         heads: &impl attachment::Heads<B>,
-        from: &attachment::Target,
-        to: &attachment::Target,
+        from: &attachment::Target<B>,
+        to: &attachment::Target<B>,
         blit: GpuBlit,
     ) -> Result<(DepthInit<B::Image>, Aspects), RenderError> {
         if blit.filter != GpuFilter::Nearest || blit.src != blit.dst {

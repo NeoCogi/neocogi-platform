@@ -1,5 +1,7 @@
 # Renderer handle release on 30 December 2026
 
+> Historical measurement. The renderer now uses [direct resource ownership](../architecture/RENDERER_RESOURCE_LIFETIME.md).
+
 The stable-slot implementation reduces the work of finding an old release.
 It has a measurable cost for a single newest release and for dropping
 a whole table. The results below compare `fccdfa1` with `64621d4`
@@ -80,7 +82,7 @@ recording rows in a run and separately by the four sampler rows.
 The allocation observer counted zero allocation requests in the last
 release of 512 real COM samplers and zero in the subsequent CPU cleanup.
 The test releases 128 first and the rest in reverse order, then repeats
-the cycle. A separate [table test](../../crates/platform/src/gpu/resource/table/tests.rs)
+the cycle. A separate [table test](https://github.com/NeoCogi/neocogi-platform/blob/64621d46e8b6ddd8afbe915f3ce335891e91b736/crates/platform/src/gpu/resource/table/tests.rs)
 grows the table with 400 pending releases, fills the reserved queue to
 1,025 messages and verifies the exact order and reuse of every slot.
 

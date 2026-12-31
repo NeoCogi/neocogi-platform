@@ -1720,10 +1720,10 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 3).into_result().unwrap();
-    let expired = v.as_com_ref().as_raw().object as usize;
+    let expired = device.resources().observe(v.as_com_ref()).unwrap();
     drop(v);
     let replacement = positions(&mut device, floats(&[1.0; 12]));
-    device.reuse_page_address(expired, replacement.as_com_ref());
+    assert!(expired.upgrade().is_none());
     // A vertex-stepped slot must ignore a stale instance at the same slot.
     device.bind_pipeline(view.as_com_mut(), vertices.as_com_ref()).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), b.as_com_ref(), 0, 1).into_result().unwrap();
@@ -2693,7 +2693,7 @@ fn pipeline_reuses_layout_without_retaining_the_original_target() {
             .unwrap()
     };
     let original = image(&mut device, 32);
-    let target = Rc::downgrade(&device.tables().surfaces.get(original.as_com_ref()).unwrap().target);
+    let target = Rc::downgrade(&device.resources().get(original.as_com_ref()).unwrap().read().target);
     let pipeline = make_pipeline(&mut device, &original, PROCEDURAL, vec![], vec![], vec![]);
     drop(original);
     device.maintain().unwrap();
@@ -2970,11 +2970,11 @@ fn registration_and_seal_faults_preserve_other_writers() {
         .into_result()
         .unwrap();
     let mut writer = gpu.acquire_upload_page(upload.as_com_mut()).into_result().unwrap();
-    gpu.tables().frames.fail_next_reservation();
+    gpu.resources().fail_next_reservation::<IRenderRecordingFrameAbi>();
     assert_eq!(gpu.begin_frame().into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     for fail_seal in [true, false] {
         let mut frame = gpu.begin_frame().into_result().unwrap();
-        gpu.tables().views.fail_next_reservation();
+        gpu.resources().fail_next_reservation::<IRenderViewAbi>();
         assert_eq!(
             gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().err(),
             Some(NC_E_OUT_OF_MEMORY)
@@ -2995,7 +2995,7 @@ fn registration_and_seal_faults_preserve_other_writers() {
         } else {
             gpu.end_view(view.as_com_mut()).into_result().unwrap();
             let retained = gpu.recording_usage().unwrap();
-            gpu.tables().blocks.fail_next_reservation();
+            gpu.resources().fail_next_reservation::<IRenderViewBlockAbi>();
             assert_eq!(gpu.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
             assert_eq!(gpu.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Committed));
             assert_eq!(gpu.recording_usage().unwrap(), retained);

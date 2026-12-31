@@ -4,6 +4,14 @@ use crate::gpu::vertex::Input;
 use neocogi_com_sdk::{ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
+/// Exact logical cost used both for pressure relief and admission.
+pub(crate) fn byte_len(info: &GpuPipelineInfo) -> usize {
+    std::mem::size_of::<GpuPipelineInfo>()
+        + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
+        + info.attribute_count as usize * std::mem::size_of::<GpuVertexAttribute>()
+        + info.binding_count as usize * std::mem::size_of::<GpuShaderBinding>()
+}
+
 /// Reads bounded descriptor arrays then captures shader snapshots.
 /// Validate pipeline operations against the logical target before allocating storage.
 #[allow(clippy::too_many_arguments)]
@@ -48,10 +56,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         crate::gpu::feedback::Layout::count(feedback, limits)?;
     }
     let owner = account.resource()?;
-    let byte_len = std::mem::size_of::<GpuPipelineInfo>()
-        + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
-        + info.attribute_count as usize * std::mem::size_of::<GpuVertexAttribute>()
-        + info.binding_count as usize * std::mem::size_of::<GpuShaderBinding>();
+    let byte_len = byte_len(&info);
     let charge = account.bytes(byte_len)?;
     let mut layouts = NcOutputBuffer::new();
     let mut attributes = NcOutputBuffer::new();

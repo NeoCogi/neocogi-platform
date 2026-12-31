@@ -127,7 +127,7 @@ fn submit(device: &mut Fixture, stream: &ComArc<IRenderStreamAbi>, count: u32) -
 fn link_failure_rolls_back_both_stages_and_success_reuses_them() {
     let (mut device, resources, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::Retry), 8 * 1024 * 1024);
     let owner = block(&mut device, &resources);
-    let snapshot = device.tables().block_snapshot(owner.as_com_ref()).unwrap();
+    let snapshot = device.resources().block_snapshot(owner.as_com_ref()).unwrap();
     let draw = snapshot
         .commands
         .iter()
@@ -158,7 +158,6 @@ fn link_failure_rolls_back_both_stages_and_success_reuses_them() {
     assert_eq!(probe.links.get(), 4);
     let [definition, vs, fs] = pipeline.receipts();
     drop((definition, stream, snapshot));
-    device.tables();
     assert_eq!(account.live_bytes(), (vertex + fragment) as u64);
     drop(vs);
     assert_eq!(account.live_bytes(), fragment as u64);
@@ -186,7 +185,6 @@ fn invalid_linked_exports_never_reach_native_preparation() {
         assert_eq!(probe.links.get(), calls);
         assert_eq!(account.live_bytes(), initial);
         drop(stream);
-        device.tables();
         assert_eq!(account.live_bytes(), 0);
     }
 }
@@ -222,7 +220,7 @@ fn last_writer_cannot_invalidate_a_sealed_block() {
 fn linked_copy_needs_exact_temporary_headroom() {
     let (mut device, resources, _probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::CheckLimit), 8 * 1024 * 1024);
     let owner = block(&mut device, &resources);
-    let snapshot = device.tables().block_snapshot(owner.as_com_ref()).unwrap();
+    let snapshot = device.resources().block_snapshot(owner.as_com_ref()).unwrap();
     let pipeline = snapshot
         .commands
         .iter()

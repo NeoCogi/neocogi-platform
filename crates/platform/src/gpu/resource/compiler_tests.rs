@@ -35,7 +35,7 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
             .unwrap_err();
         assert_eq!(error.status, NC_E_INVALID_ARG);
         assert_eq!(gpu.live_bytes().unwrap(), 0);
-        assert_eq!(gpu.tables().shaders.occupied(), 0);
+        assert_eq!(gpu.resources().occupied::<IGpuShaderAbi>(), 0);
     }
     // Rejection restores the operation gate and all input/provider reservations.
     let bytes = crate::render::source::Bytes::source(vec![0; 4]);
@@ -553,7 +553,7 @@ fn transfer_failures_and_reentry_are_atomic() {
         assert_eq!(probe.account.borrow().upgrade().unwrap().live_bytes(), 0);
         assert!(probe.calls.get() >= 3);
         assert!(probe.release_bytes.get() > 0);
-        assert_eq!(device.tables().shaders.occupied(), 0);
+        assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
     }
 }
 /// Valid shader exports stay valid across a callback that drops the final surface reference.
@@ -588,7 +588,7 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
             .unwrap();
         let account = device.account().unwrap();
         let core = device.core();
-        let current = device.tables().shader(&core, shader.as_com_ref()).unwrap();
+        let current = device.resources().shader(&core, shader.as_com_ref()).unwrap();
         let p = current.artifact.byte_len() as u64;
         if target == ShaderTarget::Wgsl {
             assert!(p > 1024 * 1024);
@@ -615,7 +615,7 @@ fn receiving_copy_headroom_and_final_retention_are_exact() {
         );
         assert_eq!(probe.release_bytes.get(), p + rows);
         assert_eq!(device.live_bytes().unwrap(), 0);
-        assert_eq!(device.tables().shaders.occupied(), 0);
+        assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
     }
 }
 /// A release in the report getter must refund the last bytes needed by the receiver.
@@ -892,12 +892,12 @@ fn compilation_report_lives_until_the_last_shader_version_owner() {
     let shader = device
         .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
-    let version = device.tables().shader(&core, shader.as_com_ref()).unwrap();
+    let version = device.resources().shader(&core, shader.as_com_ref()).unwrap();
     let retained = account.live_bytes();
     let code = version.artifact.byte_len() as u64;
     let receipt = version.receipt();
     drop(shader);
-    assert_eq!(device.tables().shaders.occupied(), 0);
+    assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
     assert_eq!(probe.release_bytes.get(), 0);
     assert_eq!(account.live_bytes(), retained);
     assert!(probe.released_surface.borrow().is_some());

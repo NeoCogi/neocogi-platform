@@ -26,6 +26,8 @@ pub(super) struct Initialization {
 #[derive(Default)]
 /// Inject errors and hold completion independently of physical device speed.
 pub(crate) struct CreationProbe {
+    /// Keep real graphics work pending across a frame-end poll in lifetime tests.
+    pub(crate) hold_graphics: bool,
     /// Actual queue calls, including uncertain submissions.
     pub(crate) submissions: usize,
     /// Selected creation waits, including injected failures.
@@ -74,6 +76,7 @@ impl Executor {
                 );
                 let target = self.wait_target(account, need).ok_or(NC_E_OUT_OF_RANGE)?;
                 self.wait_initialization(target)?;
+                self.drain_deletions().map_err(|_| RENDER_E_BACKEND)?;
             }
         }
         if issue {

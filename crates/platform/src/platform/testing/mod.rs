@@ -107,14 +107,6 @@ impl NativeProbe {
     pub fn live_bytes(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) -> Result<u64, NcStatus> {
         self.local(device)?.live_bytes()
     }
-    /// Observe a particular image registration.
-    pub fn contains_image(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, key: usize) -> bool {
-        self.local(device).is_ok_and(|d| d.contains_image(key))
-    }
-    /// Observe a particular surface registration.
-    pub fn contains_surface(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, key: usize) -> bool {
-        self.local(device).is_ok_and(|d| d.contains_surface(key))
-    }
     /// Copy test-only readback from this device.
     #[cfg(feature = "glow")]
     pub fn pixels(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) -> Result<Vec<u8>, NcStatus> {

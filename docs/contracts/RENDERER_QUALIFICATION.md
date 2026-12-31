@@ -76,38 +76,32 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 
 ## GPU handle release
 
-Run `gpu::resource::table::` and `gpu::record::tests::release::` on each
-native feature set. The table tests exercise address and slot reuse,
-reservation failure, cancelled construction, repeated pending checks,
-reentrant destruction and ordered bursts on the release channel.
-The generated interface tests perform two cycles across all 15 families.
-Geometry drops directly. Of the 14 typed tables, the 12 storage tables
-trigger draw-time reclamation. Frames and views use their own recording
-checks. A successful draw keeps its 64 uniform bytes after release before
-sealing. A later draw that requires the expired page must fail.
+Run `gpu::record::tests::release::` and `gpu::backends::retirement::tests::`
+on each native feature set. Check the generated interfaces for all 14
+handle families, including exclusive and shared interface round trips.
+Final release must expire observers without any device call. An indexed
+draw retains one reference to each captured backing. Dropping the last
+block releases both draws. A uniform page released before sealing leaves
+its recorded bytes intact and causes a later dependent draw to fail.
 
-The Glow `gpu_shader_budget` test
-`sampler_release_burst_allocates_only_for_channel_messages` drops 512 public
-samplers in two groups, collects, and repeats on the same device. The
-allocation count and requested bytes during release must match 512 plain
-`mpsc::Sender<u32>` sends on the same toolchain. Collection must make zero
-allocation requests and return the sampler charge to zero.
+The Glow `gpu_shader_budget` test `sampler_release_burst_needs_no_allocation`
+drops 512 public samplers in two groups and repeats on the same device.
+Release and observation must allocate nothing. The final charge is zero.
 
 `device_drop_reclaims_resources_before_surviving_handles_are_released`
-destroys a device with an unfinished view, a queued sampler and live
-geometry, page and surface handles. The physical core must expire and
-resource, byte, linear and recording charges must reach zero. The surviving
-view must return its separate count on final drop. See
-[device destruction](../architecture/COMPONENTS.md#device-destruction).
+destroys a device with an unfinished view and live geometry, page and
+surface handles. The physical core must expire and resource, byte, linear
+and recording charges must reach zero. The surviving view returns its
+separate count on final drop. See [device destruction](../architecture/COMPONENTS.md#device-destruction).
 
 On Linux, run `platform::window::egl::tests::callbacks::` with Glow and
 `--include-ignored --test-threads=1`. Check weak expiry inside selection,
-discard during deletion, and device loss during final capture destruction.
-Read command charges before a later call can trigger collection. On wgpu,
-`pending_creation_cannot_hide_release_from_the_source_read` distinguishes
-successful publication, rejection before submission and a failed source
-read. The separate uncertain-submission test must retain its physical
-charge until teardown.
+abandonment, exact-budget admission and terminal context loss. Dropping
+12 idle indexed meshes must cause zero context selections. A single
+maintenance batch costs one extra selection. Nested drops belong to
+the next batch. Test shutdown separately with live public shells.
+On wgpu, check immutable uploads, rejected and uncertain submissions
+and the distinction between public release and actual queue completion.
 
 The [direct fetch measurements](../benchmarks/renderer-direct-fetch-2026-12-30.md)
 compare the earlier preallocated release queue with the [original handle migration](../benchmarks/renderer-handle-release-2026-12-30.md).
@@ -152,11 +146,19 @@ Read passive resource and byte counters immediately
 after release, before any call that collects resources or seals pages. Verify
 that recorded draws retain their bytes, two views can share a private index
 page until submission preparation, and an old geometry handle cannot delay
-EGL reacquisition. Inject context loss while reclaiming a previous block and
-verify that the next block cannot be handed out. Exercise nested mesh
-destruction during EGL selection and retarget an occupied stream with
-frame abandonment, context loss and both. In the optimized table tests
-verify a second outstanding reservation fails before allocating an owner.
+EGL reacquisition. Drop twelve idle indexed meshes and require a single
+extra context selection for the deletion batch. Release another mesh during
+that selection and check that its native storage stays charged until the
+next batch. Retarget an occupied stream with frame abandonment, context
+loss and both.
+
+Drop an old block and inject an allocation failure into the next block
+transfer. Require `NC_E_OUT_OF_MEMORY` with the committed view intact.
+Inject context loss during `maintain` and verify that retrying the transfer
+returns `RENDER_E_BACKEND`. A healthy maintenance pass permits the retry.
+In optimized builds run `interface_round_trips_recover_the_same_payload`
+and `every_family_expires_immediately_without_collection` to exercise
+the private COM projections and direct release.
 
 For EGL image deletion fixtures, the upload can hold an independent
 reference. Wait for the clear submitted after the old upload before

@@ -33,7 +33,7 @@ For the changes to ownership and submission, see the [implementation report](ben
 - [Browser regression execution](../tests/browser/README.md)
 - [Release preparation and publication](project/RELEASING.md)
 - [Alpha upgrade reference, dependency compatibility and history](project/HISTORY.md)
-- [Direct resource ownership and backend retirement (target architecture)](architecture/RENDERER_RESOURCE_LIFETIME.md)
+- [Direct resource ownership and backend retirement](architecture/RENDERER_RESOURCE_LIFETIME.md)
 
 The [COM SDK and IDL specification](https://github.com/NeoCogi/neocogi-com)
 define the shared object, ownership and declaration mechanisms. UI-specific

@@ -825,7 +825,6 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
                 .is_err()
         );
         drop((snapshot, owner));
-        gpu.tables();
         assert!(source.upgrade().is_none(), "native siblings must not retain their parent version");
         drop((first, second, repeated));
         executor.collect().unwrap();
@@ -912,7 +911,6 @@ fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
         let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
         executor.initialize_immutable(&version).unwrap();
         drop((buffer, version));
-        gpu.tables();
         assert_eq!(account.linear_bytes(), 12_288);
     }
     assert_eq!(executor.creation_probe.submissions, 20);
@@ -940,7 +938,6 @@ fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
     executor.creation_probe.fail_after_submit = true;
     assert!(executor.initialize_immutable(&version).is_err());
     drop((buffer, version));
-    gpu.tables();
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     assert!(executor.collect().is_err());
     assert_eq!(account.linear_bytes(), 12_288);
@@ -991,7 +988,6 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[1, 2, 3, 4, 5, 0, 0, 0]);
     readback.unmap();
     drop((buffer, version, backing));
-    gpu.tables();
     assert_eq!(account.linear_bytes(), 21);
     executor.collect().unwrap();
     assert_eq!(account.linear_bytes(), 0);
@@ -1095,7 +1091,6 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
     drop((pinned, buffer, image));
-    gpu.tables();
     executor.collect().unwrap();
     assert_eq!(gpu.live_bytes().unwrap(), 0);
     assert!(pollster::block_on(scope.pop()).is_none());

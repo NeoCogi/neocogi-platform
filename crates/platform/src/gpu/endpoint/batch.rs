@@ -26,12 +26,12 @@ pub(crate) enum Issue<F> {
 }
 /// Select the immutable layout. Implicit image surfaces can resize and
 /// continue to use their own standalone render and blit calls.
-fn target<B: NativeResources>(surface: &SurfaceTarget<B>) -> Result<&attachment::Target, NcStatus> {
+fn target<B: NativeResources>(surface: &SurfaceTarget<B>) -> Result<&attachment::Target<B>, NcStatus> {
     surface.selection.as_ref().ok_or(RENDER_E_UNSUPPORTED)
 }
 /// A pass can consume only a stored result at its declared ordinal and
 /// attachment. Aliased later writes cannot silently redirect an earlier read.
-fn check_input<B: NativeResources>(prior: &[Entry<B>], input: &PassInput) -> Result<(), NcStatus> {
+fn check_input<B: NativeResources>(prior: &[Entry<B>], input: &PassInput<B>) -> Result<(), NcStatus> {
     let producer = prior.get(input.producer as usize).ok_or(RENDER_E_STATE)?;
     let (surface, stored) = match &producer.op {
         Op::Pass(Destination::Target(surface), pass, _) => {
@@ -132,8 +132,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         Ok(blocks)
     }
     /// Return completed native owners before the first charged list. Retiring
-    /// a proof may run a provider callback that releases another builder, so
-    /// the registration sweep must follow retirement.
+    /// a proof may run a provider callback that abandons a recording.
     pub(super) fn prepare_submission(&mut self) -> Result<(), RenderError> {
         self.render.require_idle()?;
         self.driver.retire().map_err(failure)?;
@@ -171,7 +170,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.single(false, |device| {
-            let target = device.resources.surfaces.get(surface)?.target.clone();
+            let target = device.resources.get(surface)?.read().target.clone();
             target.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
             let dest = Destination::Target(target);
             let info = device.pass_info(&dest, pass, true)?;
@@ -215,9 +214,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> Result<u32, RenderError> {
         let info = self.pass_info(&dest, pass, false)?;
         self.collect_result()?;
-        let candidate = self.resources.batches.get(batch.as_com_ref())?.candidate(&self.account)?;
+        let candidate = self.resources.get(batch.as_com_ref())?.read().candidate(&self.account)?;
         let blocks = self.snapshot_pass(false, &dest, info, stream)?;
-        let builder = self.resources.batches.get_mut(batch.as_com_ref())?;
+        let builder = self.resources.get(batch.as_com_ref())?;
+        let mut builder = builder.edit();
         let entries = &builder.list.as_ref().ok_or(RENDER_E_STATE)?.items;
         let target = match &dest {
             Destination::Window(_) => SubmissionTarget::Framebuffer,
@@ -240,8 +240,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.batches.get(batch.as_com_ref())?.check(pass.block_count)?;
-        let surface = self.resources.surfaces.get(surface)?.target.clone();
+        self.resources.get(batch.as_com_ref())?.read().check(pass.block_count)?;
+        let surface = self.resources.get(surface)?.read().target.clone();
         if pass.size != target(&surface)?.info.size {
             return Err(NC_E_INVALID_ARG);
         }
@@ -256,16 +256,17 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         blit: GpuBlit,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.batches.get(batch.as_com_ref())?.check(0)?;
-        let src = self.resources.surfaces.get(src)?.target.clone();
-        let dst = self.resources.surfaces.get(dst)?.target.clone();
+        self.resources.get(batch.as_com_ref())?.read().check(0)?;
+        let src = self.resources.get(src)?.read().target.clone();
+        let dst = self.resources.get(dst)?.read().target.clone();
         crate::gpu::blit::check_rect(blit.src_rect, target(&src)?.info.size)?;
         crate::gpu::blit::check_rect(blit.dst_rect, target(&dst)?.info.size)?;
         if dst.samples() != 1 {
             return Err(RENDER_E_UNSUPPORTED);
         }
         self.collect_storage()?;
-        let builder = self.resources.batches.get_mut(batch.as_com_ref())?;
+        let builder = self.resources.get(batch.as_com_ref())?;
+        let mut builder = builder.edit();
         let candidate = builder.candidate(&self.account)?;
         builder.push(Op::Blit(src, dst, blit), candidate, &self.account)
     }
@@ -278,7 +279,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         capture: ComOption<Rect>,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.batches.get(batch.as_com_ref())?.check(pass.block_count)?;
+        self.resources.get(batch.as_com_ref())?.read().check(pass.block_count)?;
         let capture = match capture {
             ComOption::None => None,
             ComOption::Some(rect) => {
@@ -295,10 +296,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Consume a registered builder, including on preflight rejection.
     pub(super) fn submit_batch(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let entries = match self
-            .resources
-            .batches
-            .get_mut(batch.as_com_ref())
-            .and_then(|b| b.list.take().ok_or(RENDER_E_STATE))
+            .resources.get(batch.as_com_ref())
+            .and_then(|b| b.edit().list.take().ok_or(RENDER_E_STATE))
         {
             Ok(entries) => entries,
             Err(e) => return completion::rejected(e.into()),
@@ -483,7 +482,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 let selection = target(surface)?;
                 // Only actual inputs and outputs consume staging budget.
                 // Every output remains occupied until one proof retires.
-                let mut stage_output = |plane: &attachment::Selection| -> Result<(), RenderError> {
+                let mut stage_output = |plane: &attachment::Selection<B>| -> Result<(), RenderError> {
                     let head = heads.stage(&self.resources.images, plane, &self.account)?;
                     let p = &mut head.planes[plane.plane];
                     p.planned += 1;
@@ -553,18 +552,26 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
             &mut self.last_pixels,
         );
-        match issued {
-            Issue::Rejected(e) => completion::rejected(self.cleanup::<()>(Err(e)).unwrap_err()),
+        let outcome = match issued {
+            Issue::Rejected(e) => {
+                drop((entries, outputs, heads));
+                return completion::rejected(self.cleanup::<()>(Err(e)).unwrap_err());
+            }
             Issue::Submitted(fence) => {
-                heads.publish(&mut self.resources.images);
+                heads.publish();
                 let proof = transfer::SubmissionFence::batch(Some(fence), outputs, entries);
                 self.work.register(reservation, Ok((proof, result)))
             }
             Issue::Failed(error, fence) => {
-                heads.retain_slots(&mut self.resources.images);
+                heads.retain_slots();
                 let proof = transfer::SubmissionFence::batch(fence, outputs, entries);
                 Ok(self.work.failed(reservation, error, (proof, result)))
             }
-        }
+        };
+        // Publish heads and install completion ownership before dropping
+        // displaced images. A later loss cannot turn issued work into a retry.
+        drop(heads);
+        self.driver.finish_batch();
+        outcome
     }
 }

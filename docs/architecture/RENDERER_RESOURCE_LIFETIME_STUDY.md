@@ -1,6 +1,6 @@
 # What a draw keeps alive
 
-30 December 2026 · [Ownership contract](RENDERER_RESOURCE_LIFETIME.md) · Baseline `6b2c079`
+30 December 2026 · [Ownership contract](RENDERER_RESOURCE_LIFETIME.md) · Historical baseline `6b2c079`
 
 **Keep the existing backend ownership model.** Recording a draw already
 increments local strong counts. Preparing it gives the backend its own
@@ -201,7 +201,7 @@ must never force unrelated GPU work to finish.
 ## Implementation sequence
 
 1. Start with samplers, shaders and pipelines. Move typed state into revocable
-   public owners. Use [geometry](../../crates/platform/src/gpu/resource/geometry/registry.rs)
+   public owners. Use [geometry](https://github.com/NeoCogi/neocogi-platform/blob/6b2c079/crates/platform/src/gpu/resource/geometry/registry.rs)
    as the reference for local device authentication and shutdown. It still
    has a weak address index. A count cannot authenticate a borrowed COM
    pointer or locate every surviving object during device destruction.

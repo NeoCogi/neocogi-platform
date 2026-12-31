@@ -547,20 +547,22 @@ fn late_atlas_upload_failure_refunds_every_completed_owner() {
         upload_materials(window.encoder().into_result().unwrap(), prepare_materials(&scene).unwrap()).err(),
         Some(NC_E_OUT_OF_RANGE)
     );
+    window.device().into_result().unwrap().maintain().unwrap();
     assert_eq!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap(), 0);
     let mut first = prepare_materials(&scene).unwrap();
     first.truncate(1);
     let retry = upload_materials(window.encoder().into_result().unwrap(), first).unwrap();
     assert!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap() > 0);
     drop(retry);
+    window.device().into_result().unwrap().maintain().unwrap();
     assert_eq!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap(), 0);
 }
 
-/// wgpu submits immutable vertex and index uploads during setup. Even failed
-/// setup can leave those bytes charged until the queue finishes and the
-/// device retires the completed uploads. No draw follows in these fixtures.
-#[cfg(all(feature = "test-support", feature = "wgpu"))]
+/// No frame follows setup. Drain idle native buffers explicitly. On wgpu
+/// the immutable upload itself can still be in flight, so wait for it first.
+#[cfg(feature = "test-support")]
 fn finish_geometry_uploads(window: &mut IPlatformWindowWrapper) {
+    #[cfg(feature = "wgpu")]
     {
         let mut completion = window.completion().into_result().unwrap();
         let fence = completion.fence_result().into_result().unwrap();
@@ -599,7 +601,6 @@ fn failed_environment_upload_releases_scene_owners() {
         } else {
             drop(result.unwrap());
         }
-        #[cfg(feature = "wgpu")]
         finish_geometry_uploads(&mut owner);
         assert_eq!(native.probe.live_bytes(owner.device().into_result().unwrap()).unwrap(), 0);
     }
@@ -633,7 +634,6 @@ fn visible_geometry_still_obeys_the_normal_resource_limit() {
         &target.surface,
     );
     assert_eq!(result.err().unwrap().status, NC_E_OUT_OF_RANGE);
-    #[cfg(feature = "wgpu")]
     finish_geometry_uploads(&mut owner);
     assert_eq!(native.probe.live_bytes(owner.device().into_result().unwrap()).unwrap(), 0);
 }

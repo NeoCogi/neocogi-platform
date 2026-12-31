@@ -206,6 +206,12 @@ pub(crate) fn sampled_type(desc: GpuTextureDesc, view: GpuTextureView, state: Gp
 }
 
 impl<B: NativeResources> TextureObject<B> {
+    /// Streamed storage reserves all generations up front.
+    pub(crate) fn initial_cost(desc: GpuTextureDesc, len: usize) -> Result<usize, NcStatus> {
+        let copies = if desc.update == GpuTextureUpdate::Streamed { storage::STREAM_SLOTS } else { 1 };
+        slot_bytes(desc, len)?.checked_mul(copies).ok_or(NC_E_OUT_OF_RANGE)
+    }
+
     /// A complete provider is read only for the initial version.
     pub(crate) fn create(
         core: &Rc<B::Core>,
@@ -286,6 +292,11 @@ impl<B: NativeResources> TextureObject<B> {
         self.views.clear();
     }
 
+    /// Extra headroom needed while the staged upload is still charged.
+    pub(crate) fn spare_bytes(&self) -> Result<usize, NcStatus> {
+        self.storage.spare_bytes()
+    }
+
     /// The staging owner remains charged during spare admission.
     pub(crate) fn upload(&mut self, upload: TextureUpload) -> Result<(), NcStatus> {
         self.storage.patch(self.owner.account(), |dest| {
@@ -344,7 +355,7 @@ impl TextureUpload {
         region: GpuTextureRegion,
         layout: GpuImageLayout,
         source: ComRef<'_, IGpuDataSourceAbi>,
-        collect: impl FnOnce() -> Result<(), NcStatus>,
+        admit: impl FnOnce(usize) -> Result<(), NcStatus>,
     ) -> Result<Self, NcStatus> {
         if !matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed) {
             return Err(RENDER_E_PERMISSION);
@@ -362,10 +373,10 @@ impl TextureUpload {
         }
         let size = source.byte_count().into_result()?;
         // Reclaim allocations released by the header callback before reserving scratch.
-        collect()?;
         if size < end || size > MAX_BUFFER_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);
         }
+        admit(size as usize)?;
         let charge = account.bytes(size as usize)?;
         let mut bytes = zeroed(size as usize)?;
         read_bytes(source, &mut bytes)?;
@@ -410,8 +421,9 @@ impl<B: NativeResources> ResourceManager<B> {
     /// base. Native drivers reupload only this interval from the shared
     /// canonical payload. Complete views and cache hits require no new
     /// identity. No GL object parameters on the root are changed.
-    pub(crate) fn select_mips(&mut self, handle: &Weak<Handle<IGpuTextureAbi>>, selection: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
-        let texture = self.gpu_textures.resolve_mut(handle)?;
+    pub(crate) fn select_mips(&mut self, handle: &Weak<Payload<crate::gpu::resource::TextureObject<B>>>, selection: GpuTextureView) -> Result<Rc<TextureVersion<B>>, NcStatus> {
+        let texture = handle.upgrade().ok_or(NC_E_DROPPED)?;
+        let mut texture = texture.edit();
         let source = texture.texture()?;
         let desc = source.desc();
         selection.validate(desc)?;

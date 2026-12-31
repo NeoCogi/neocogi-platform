@@ -98,8 +98,7 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
                     .into_result()
                     .unwrap();
                 let v = gpu
-                    .tables()
-                    .geometries
+                    .resources()
                     .get(mesh.as_com_ref())
                     .unwrap()
                     .with(|mesh| mesh.capture(0, 1))
@@ -259,7 +258,6 @@ fn uploaded_resource_slots_keep_native_names_across_uploads() {
             crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
         }
         drop((pinned, buffer, image));
-        gpu.tables();
         executor.collect().unwrap();
         assert_eq!(gpu.live_bytes().unwrap(), 0);
     }

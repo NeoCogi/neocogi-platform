@@ -138,6 +138,16 @@ impl<T: Version> VersionedStorage<T> {
         })
     }
 
+    /// Admission may have to retire native storage before this allocation.
+    /// Recheck availability in select after the last provider callback.
+    pub(super) fn spare_bytes(&self) -> Result<usize, NcStatus> {
+        if self.update == GpuTextureUpdate::Dynamic && self.slots.len() == 1 && self.idle_slot().is_none() {
+            self.capture().slot_bytes()
+        } else {
+            Ok(0)
+        }
+    }
+
     /// Keep the fallible slot selection independent of the operation that writes the bytes.
     fn select(&mut self, account: &Rc<Account>) -> Result<(usize, ContentKey), NcStatus> {
         let streamed = match self.update {

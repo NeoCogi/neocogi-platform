@@ -8,7 +8,7 @@ use super::{
     command::Command,
     native::NativeResources,
     record::Block,
-    resource::Handle,
+    resource::Payload,
     feedback,
 };
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_TAG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
@@ -40,21 +40,20 @@ enum Kind {
     Feedback(feedback::Plan),
 }
 /// The registration is weak and must be resolved anew on resume or draw.
-struct Active {
+struct Active<B: NativeResources> {
     /// Local operation number.
     operation: u32,
     /// Original pipeline, protected against address reuse.
-    pipeline: Weak<Handle<IGpuPipelineAbi>>,
+    pipeline: Weak<Payload<crate::gpu::resource::PipelineObject<B>>>,
     /// Paused scopes allow arbitrary intervening draws.
     paused: bool,
 }
 /// Both classes may overlap but nesting within one class is invalid.
-#[derive(Default)]
-pub(crate) struct Scopes {
+pub(crate) struct Scopes<B: NativeResources> {
     /// The ordinal of the active visibility test.
     visibility: Option<u32>,
     /// Independent of both query classes.
-    capture: Option<Active>,
+    capture: Option<Active<B>>,
     /// Only query operations count against the device query quota.
     queries: u32,
     /// A single replay must fit even before admission of the full stream.
@@ -64,9 +63,14 @@ pub(crate) struct Scopes {
     /// Logical ranges move into the sealed block in begin order.
     pub(crate) operations: Vec<Operation>,
 }
-impl Scopes {
+impl<B: NativeResources> Default for Scopes<B> {
+    fn default() -> Self {
+        Self { visibility: None, capture: None, queries: 0, capacity: 0, primitives: None, operations: Vec::new() }
+    }
+}
+impl<B: NativeResources> Scopes<B> {
     /// Admission has no native side effects, including for an empty scope.
-    pub(crate) fn begin<B: NativeResources>(&mut self, core: &Rc<B::Core>, account: &Rc<Account>, kind: GpuQuery, start: usize) -> Result<u32, NcStatus> {
+    pub(crate) fn begin(&mut self, core: &Rc<B::Core>, account: &Rc<Account>, kind: GpuQuery, start: usize) -> Result<u32, NcStatus> {
         let slot = match kind {
             GpuQuery::AnySamplesPassed if !B::exact_occlusion(core) => return Err(RENDER_E_UNSUPPORTED),
             GpuQuery::AnySamplesPassed | GpuQuery::AnySamplesPassedConservative => &mut self.visibility,
@@ -110,7 +114,7 @@ impl Scopes {
     pub(crate) fn begin_capture(
         &mut self,
         account: &Rc<Account>,
-        pipeline: Weak<Handle<IGpuPipelineAbi>>,
+        pipeline: Weak<Payload<crate::gpu::resource::PipelineObject<B>>>,
         plan: feedback::Plan,
         start: usize,
     ) -> Result<u32, NcStatus> {
@@ -150,7 +154,7 @@ impl Scopes {
         Ok(())
     }
     /// Resume only the original, still-live registration.
-    pub(crate) fn resume(&mut self, pipeline: &Weak<Handle<IGpuPipelineAbi>>) -> Result<(), NcStatus> {
+    pub(crate) fn resume(&mut self, pipeline: &Weak<Payload<crate::gpu::resource::PipelineObject<B>>>) -> Result<(), NcStatus> {
         let c = self.capture.as_mut().ok_or(RENDER_E_STATE)?;
         if !c.paused || !c.pipeline.ptr_eq(pipeline) || pipeline.strong_count() == 0 {
             return Err(RENDER_E_STATE);
@@ -159,7 +163,7 @@ impl Scopes {
         Ok(())
     }
     /// Reject internal clear programs and pipeline changes during active capture.
-    pub(crate) fn check_binding(&self, pipeline: Option<&Weak<Handle<IGpuPipelineAbi>>>) -> Result<(), NcStatus> {
+    pub(crate) fn check_binding(&self, pipeline: Option<&Weak<Payload<crate::gpu::resource::PipelineObject<B>>>>) -> Result<(), NcStatus> {
         if let Some(c) = &self.capture
             && !c.paused
             && pipeline.is_none_or(|p| !c.pipeline.ptr_eq(p))

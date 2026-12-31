@@ -138,12 +138,12 @@ fn retained_block_is_inert_after_device_teardown() {
     let core = Rc::downgrade(&device.core());
     let resources = device.framebuffer().unwrap();
     let owner = block(&mut device, &resources, ROOT);
-    let snapshot = Rc::downgrade(&device.tables().block_snapshot(owner.as_com_ref()).unwrap());
+    let snapshot = Rc::downgrade(&device.resources().block_snapshot(owner.as_com_ref()).unwrap());
     assert!(snapshot.upgrade().is_some());
     drop(device);
     assert!(snapshot.upgrade().is_none());
     assert!(core.upgrade().is_none());
-    assert_eq!(fixture().tables().block_snapshot(owner.as_com_ref()).err(), Some(RENDER_E_OWNER));
+    assert_eq!(fixture().resources().block_snapshot(owner.as_com_ref()).err(), Some(RENDER_E_OWNER));
 }
 
 /// A recording-only client must be able to reuse exactly one contribution's bytes.
@@ -221,7 +221,7 @@ fn envelope_limits_precede_stream_callbacks() {
     assert_eq!(calls.get(), 0);
     let account = device.account().unwrap();
     let mut batch = Submission::new(&account, None, 0).unwrap();
-    batch.read(info(0), stream.as_com_ref(), device.tables()).unwrap();
+    batch.read(info(0), stream.as_com_ref(), device.resources()).unwrap();
     assert!(
         batch
             .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
@@ -294,7 +294,7 @@ fn ordered_snapshots_clear_after_a_driver_unwind() {
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let account = device.account().unwrap();
         let mut submission = Submission::new(&account, Some(&storage), 2).unwrap();
-        submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
+        submission.read(info(2), stream.as_com_ref(), device.resources()).unwrap();
         let batch = submission
             .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
             .unwrap();
@@ -334,7 +334,7 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
         assert_eq!(
             Submission::new(&device.account().unwrap(), None, 2)
                 .unwrap()
-                .read(info(2), stream.as_com_ref(), device.tables())
+                .read(info(2), stream.as_com_ref(), device.resources())
                 .unwrap_err()
                 .status,
             expected
@@ -364,7 +364,7 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
             let (stream, calls) = source(blocks, if release { Some(owner) } else { None });
             {
                 let mut submission = Submission::new(&account, None, 2).unwrap();
-                submission.read(info(2), stream.as_com_ref(), device.tables()).unwrap();
+                submission.read(info(2), stream.as_com_ref(), device.resources()).unwrap();
                 let error = submission
                     .validate(&device.core(), SubmissionTarget::Framebuffer, &device.account().unwrap())
                     .err()
@@ -372,9 +372,7 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
                 assert_eq!(error.status, RENDER_E_OWNER);
             }
             drop(stream);
-            // Dropping a public marker cannot invoke backend destruction.
-            // The next maintenance boundary releases the table's charge.
-            device.maintain().unwrap();
+            // Final release returns the rejected stream's CPU charges immediately.
             assert_eq!(calls.get(), 2);
             assert_eq!(account.pending_bytes(), 0);
         }
@@ -425,8 +423,8 @@ fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
     let mut other = Fixture::new(device.core()).unwrap();
     let image = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
     let second = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
-    let selected = device.tables().surfaces.get(image.as_com_ref()).unwrap().target.clone();
-    let wrong = device.tables().surfaces.get(second.as_com_ref()).unwrap().target.clone();
+    let selected = device.resources().get(image.as_com_ref()).unwrap().read().target.clone();
+    let wrong = device.resources().get(second.as_com_ref()).unwrap().read().target.clone();
     assert!(selected.pipeline_target().unwrap() == wrong.pipeline_target().unwrap());
     let owner = image.clone();
     let resources = owner.clone();
@@ -807,7 +805,7 @@ fn duplicate_occurrence_charges_retire_with_each_submission() {
             gpu.add_pass(builder.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
             Ok(0)
         );
-        let entries = gpu.tables().batches.get_mut(builder.as_com_ref()).unwrap().list.take().unwrap();
+        let entries = gpu.resources().get(builder.as_com_ref()).unwrap().edit().list.take().unwrap();
         let receipt = queue
             .issue(&success, || {
                 let fence = Delayed(done[index].clone());
@@ -848,7 +846,7 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
     assert_eq!(account.pending_bytes(), baseline);
     assert_eq!(calls.get(), 0);
 
-    gpu.tables().batches.fail_next_reservation();
+    gpu.resources().fail_next_reservation::<IRenderBatchAbi>();
     assert_eq!(gpu.create_batch().into_result().err(), Some(NC_E_OUT_OF_MEMORY));
     for stage in 0..2 {
         let mut batch = gpu.create_batch().into_result().unwrap();

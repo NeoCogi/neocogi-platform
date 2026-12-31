@@ -1,8 +1,10 @@
 # Fixed slots and standard release channels
 
+> Historical measurement. The renderer now uses [direct resource ownership](../architecture/RENDERER_RESOURCE_LIFETIME.md).
+
 30 December 2026 · Linux x86-64 · `239a3c8` to `df40167`
 
-The [handle](../../crates/platform/src/gpu/resource/table.rs#L22) now stores
+The [handle](https://github.com/NeoCogi/neocogi-platform/blob/df4016736d3ba5162b9fb2444eb5c01f5b641d6a/crates/platform/src/gpu/resource/table.rs#L22) now stores
 a fixed `u32` slot and a standard `mpsc::Sender<u32>`. This removed the custom
 release queue and late slot assignment. The tradeoff was more CPU time in
 each measured workload and allocator traffic during release.
@@ -39,7 +41,7 @@ An isolated allocator check recorded zero requests for 512 sender clones.
 The block layout is a toolchain detail, so the test compares against a bare
 channel instead of hard-coding its allocation count.
 
-The [teardown regression](../../crates/platform/src/gpu/record/tests/release.rs#L138)
+The [teardown regression](https://github.com/NeoCogi/neocogi-platform/blob/df4016736d3ba5162b9fb2444eb5c01f5b641d6a/crates/platform/src/gpu/record/tests/release.rs#L138)
 also passed. With a queued release and live application handles, destroying
 the device released the physical core and returned resource, storage and
 recording charges to zero. The view's separate count reached zero on its
@@ -77,14 +79,14 @@ Creation uses warm storage.
 
 ### Cost of checking empty channels
 
-The [uniform fixture](../../crates/platform/src/gpu/testing.rs#L188) keeps
+The [uniform fixture](https://github.com/NeoCogi/neocogi-platform/blob/df4016736d3ba5162b9fb2444eb5c01f5b641d6a/crates/platform/src/gpu/testing.rs#L188) keeps
 the page alive and drops its temporary buffer before recording. To exclude
 that first cleanup from timing, a separate experiment called
-[`device.live_bytes()`](../../crates/platform/src/gpu/endpoint/fixture.rs#L421)
+[`device.live_bytes()`](https://github.com/NeoCogi/neocogi-platform/blob/df4016736d3ba5162b9fb2444eb5c01f5b641d6a/crates/platform/src/gpu/endpoint/fixture.rs#L421)
 after binding and before starting the clock in both builds. Each
-[draw check](../../crates/platform/src/gpu/endpoint/encoder.rs#L231) then
-[polls 12 tables](../../crates/platform/src/gpu/resource.rs#L251) using
-[`try_recv`](../../crates/platform/src/gpu/resource/table.rs#L243).
+[draw check](https://github.com/NeoCogi/neocogi-platform/blob/df4016736d3ba5162b9fb2444eb5c01f5b641d6a/crates/platform/src/gpu/endpoint/encoder.rs#L231) then
+[polls 12 tables](https://github.com/NeoCogi/neocogi-platform/blob/df4016736d3ba5162b9fb2444eb5c01f5b641d6a/crates/platform/src/gpu/resource.rs#L251) using
+[`try_recv`](https://github.com/NeoCogi/neocogi-platform/blob/df4016736d3ba5162b9fb2444eb5c01f5b641d6a/crates/platform/src/gpu/resource/table.rs#L243).
 The two mpsc builds ran in alternating order for eight rounds on CPU 2
 with the default allocator. Only the temporary build bypassed this check
 in `record_draw`.

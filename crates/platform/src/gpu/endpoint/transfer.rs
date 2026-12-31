@@ -248,7 +248,7 @@ impl Operation<'_> {
     /// Distinct-root entry points must never stand in for self-copy.
     fn aliases<B: NativeResources>(&self, resources: &ResourceManager<B>) -> Result<bool, NcStatus> {
         Ok(match self {
-            Self::Copy(Some(src), dst, _) => resources.pages.get(*src)?.version.key.storage == resources.buffer(dst.as_com_ref())?.content_key().storage,
+            Self::Copy(Some(src), dst, _) => resources.get(*src)?.read().version.key.storage == resources.get(dst.as_com_ref())?.read().content_key().storage,
             Self::Texture(Some(src), dst, _) => src.as_raw().object == dst.as_com_ref().as_raw().object,
             _ => false,
         })
@@ -271,9 +271,9 @@ impl Handle<'_> {
     /// reads a sampled level internally and cannot export bytes.
     fn check<B: NativeResources>(self, resources: &ResourceManager<B>, access: Access) -> Result<(), NcStatus> {
         let allowed = match self {
-            Self::Page(handle) => resources.pages.get(handle)?.desc.usage.contains(GpuBufferUsage::COPY_SRC),
+            Self::Page(handle) => resources.get(handle)?.read().desc.usage.contains(GpuBufferUsage::COPY_SRC),
             Self::Buffer(handle) => {
-                let desc = resources.buffer(handle)?.info();
+                let desc = resources.get(handle)?.read().info();
                 match access {
                     Access::Read => desc.usage.contains(GpuBufferUsage::COPY_SRC),
                     Access::Generate => false,
@@ -281,7 +281,7 @@ impl Handle<'_> {
                 }
             }
             Self::Texture(handle) => {
-                let desc = resources.gpu_textures.get(handle)?.texture()?.desc;
+                let desc = resources.get(handle)?.read().texture()?.desc;
                 match access {
                     Access::Read => desc.usage.contains(GpuTextureUsage::COPY_SRC),
                     Access::Generate => desc.usage.contains(GpuTextureUsage::SAMPLED),
@@ -295,12 +295,12 @@ impl Handle<'_> {
     fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
         Ok(match self {
             Self::Page(handle) => {
-                let version = resources.pages.get(handle)?.version.clone();
+                let version = resources.get(handle)?.read().version.clone();
                 version.seal();
                 Capture::Buffer(version)
             }
-            Self::Buffer(b) => Capture::Buffer(resources.buffer_mut(b)?.linear()?.clone()),
-            Self::Texture(t) => Capture::Texture(resources.gpu_textures.get(t)?.texture()?.clone()),
+            Self::Buffer(b) => Capture::Buffer(resources.get(b)?.edit().linear()?.clone()),
+            Self::Texture(t) => Capture::Texture(resources.get(t)?.read().texture()?.clone()),
         })
     }
 }
@@ -388,8 +388,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let authorization = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
             let data = self.work.feedback(work, index, slot)?.data.clone();
-            let target = self.resources.buffer(dst)?;
-            let info = target.info();
+            let target = self.resources.get(dst)?;
+            let info = target.read().info();
             if info.memory != GpuMemory::Device || !info.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK) {
                 return Err(RENDER_E_PERMISSION.into());
             }
@@ -410,10 +410,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.work
             .issue_result(&self.success, |_, failed| {
                 let (data, range) = authorization?;
-                self.resources.drain_releases();
+
                 self.driver.retire().map_err(failure)?;
-                Self::reclaim(&mut self.resources, &mut self.driver)?;
-                let target = self.resources.buffer_mut(dst)?;
+                crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
+                let target = self.resources.get(dst)?;
+                let mut target = target.edit();
                 let previous = target.linear()?.clone();
                 if range.is_empty() {
                     let proof = issue(failed, &mut self.driver, |d, state| d.fence(state).map_err(failure))?;
@@ -452,7 +453,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             } else {
                 Access::Read
             };
-            if !matches!(&op, Operation::Read(page,..) if self.resources.pages.get(*page)?.desc.memory==GpuMemory::Readback) {
+            if !matches!(&op, Operation::Read(page,..) if self.resources.get(*page)?.read().desc.memory==GpuMemory::Readback) {
                 from.check(&self.resources, access)?;
             }
             if let Some(dest) = to {
@@ -471,9 +472,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 authorization?;
                 // An older proof may have released the last pinned version.
                 // Drain native retirement before reserving a new allocation.
-                self.resources.drain_releases();
+
                 self.driver.retire().map_err(failure)?;
-                Self::reclaim(&mut self.resources, &mut self.driver)?;
+                crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
                 Staging::collect(&mut self.staging);
                 let source = from.capture(&mut self.resources)?;
                 if let Capture::Buffer(version) = &source {
@@ -503,7 +504,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     let Handle::Texture(handle) = from else {
                         return Err(RENDER_E_PERMISSION.into());
                     };
-                    let binding = self.resources.gpu_textures.observe(handle)?;
+                    let binding = self.resources.observe(handle)?;
                     staged = Staging::copy(&mut self.staging, &mut self.driver, &self.account, version, binding, read)?;
                     (staged.bytes.as_slice(), staged.transfer)
                 } else {
@@ -537,7 +538,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         return finish(failed, proof, Inputs::Read { _source: source, _staging: None }, Some(result));
                     }
                     (Some(Handle::Buffer(handle)), Some(Capture::Buffer(old))) => {
-                        let target = self.resources.buffer_mut(handle)?;
+                        let target = self.resources.get(handle)?;
+                        let mut target = target.edit();
                         let (slot, candidate) = target.copy_candidate(count, write)?;
                         let proof = issue(failed, &mut self.driver, |d, state| {
                             d.prepare_buffer(state, &candidate)?;
@@ -549,7 +551,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         (proof, Capture::Buffer(candidate))
                     }
                     (Some(Handle::Texture(handle)), Some(Capture::Texture(old))) => {
-                        let target = self.resources.gpu_textures.get_mut(handle)?;
+                        let target = self.resources.get(handle)?;
+                        let mut target = target.edit();
                         let (slot, candidate) = target.copy_candidate(write)?;
                         let proof = issue(failed, &mut self.driver, |d, state| {
                             d.prepare_image(state, candidate.clone())?;

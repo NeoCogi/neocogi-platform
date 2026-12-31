@@ -4,8 +4,7 @@ use super::*;
 use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
 use buffer::LinearStorage;
 
-mod registry;
-pub(crate) use registry::Registry;
+use super::handle::mesh_bytes as metadata;
 mod assembly;
 pub(crate) use assembly::{list as primitive_list, Ramp};
 
@@ -87,14 +86,14 @@ impl<B: NativeResources> Geometry<B> {
                 }
                 continue;
             };
-            let page = resources.pages.get(input)?;
-            crate::gpu::vertex::validate_span(span, page.initialized()?)?;
-            let buffer = &page.version;
+            let page = resources.get(input)?;
+            crate::gpu::vertex::validate_span(span, page.read().initialized()?)?;
+            let buffer = &page.read().version;
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
             streams[slot] = Some(Stream { buffer: buffer.clone(), span });
         }
         let owner = creation.account.resource()?;
-        let metadata = creation.metadata(range_bytes + registry::metadata::<B>(), 0)?;
+        let metadata = creation.metadata(range_bytes + metadata::<B>(), 0)?;
         let limit = match &data {
             Some((_, input)) => input.capacity()?,
             None => capacity.unwrap_or(i32::MAX as u32),

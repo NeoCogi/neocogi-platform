@@ -80,7 +80,7 @@ fn failed_batch_add_seals_only_the_accepted_prefix() {
             let handle = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
             gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
             // Driver-facing test snapshots would already seal this page.
-            let raw = gpu.tables().block_snapshot(handle.as_com_ref()).unwrap();
+            let raw = gpu.resources().block_snapshot(handle.as_com_ref()).unwrap();
             (handle, raw)
         };
         let (a, first) = capture(&mut gpu, &mesh);
@@ -150,7 +150,7 @@ fn mesh_release_seals_indices_of_an_unfinished_view() {
     gpu.end_view(view.as_com_mut()).into_result().unwrap();
     let handle = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = gpu.tables().block_snapshot(handle.as_com_ref()).unwrap();
+    let block = gpu.resources().block_snapshot(handle.as_com_ref()).unwrap();
     assert!(block.sealed.get().is_none());
     assert_eq!(index(&block, 0).bytes().as_slice(), &SETS[..8]);
 }

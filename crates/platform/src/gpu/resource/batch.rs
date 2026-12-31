@@ -6,21 +6,6 @@ use crate::gpu::budget::{PendingCharge, ResourceCharge};
 /// Limit aggregate work before any stream allocation or callback.
 pub(crate) const MAX_OPS: usize = 256;
 
-#[com_object(persist=false,interfaces(IRenderBatch),ownership=exclusive)]
-/// Sole public owner. Releasing an unsubmitted list cancels it.
-struct BatchHandle {
-    /// Same graphics device as every captured block.
-    identity: DriverIdentity,
-    /// Unique registration protects against address reuse.
-    _handle: Rc<Handle<IRenderBatchAbi>>,
-}
-impl IRenderDriverBound for BatchHandle {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.identity.clone())
-    }
-}
-impl IRenderBatch for BatchHandle {}
-
 /// The capacity charge follows this allocation through planning and native use.
 pub(crate) struct ChargedList<T> {
     /// Only append within the preflight capacity.
@@ -188,6 +173,6 @@ impl<B: NativeResources> ResourceManager<B> {
             count: 0,
             _owner: account.resource()?,
         };
-        self.batches.insert(batch, |_handle| ComBox::try_new(BatchHandle { identity, _handle }))
+        Ok(self.prepare::<IRenderBatchAbi>(identity)?.commit(batch))
     }
 }

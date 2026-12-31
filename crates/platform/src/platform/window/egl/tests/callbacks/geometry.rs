@@ -1,28 +1,47 @@
-//! Immediate mesh destruction can select GL inside any provider callback.
+//! Mesh destruction releases its indices without entering the GL provider.
 use super::*;
 
-/// The inner owner must see an unborrowed index. A failed inner selection
-/// stays latched even after a successful outer provider call.
+/// A batch of idle private index buffers requires just one extra selection.
+/// An indexed mesh dropped by that selection belongs to the next batch.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn nested_geometry_release_is_immediate_and_loss_is_sticky() {
+fn idle_index_buffers_share_one_selection_and_nested_release_waits() {
     let _session = native_session();
     for fail in [false, true] {
         let (mut device, probe, counts) = fixture();
         let charges = probe.local(device.as_com_mut()).unwrap().observe_charges();
         let before = charges();
-        let a = indexed_mesh(&mut device).unwrap();
-        let b = Rc::new(Cell::new(Some(indexed_mesh(&mut device).unwrap())));
-        let weak = Rc::downgrade(&b);
+        let start = counts.selections.get();
+        device.maintain().unwrap();
+        let idle = counts.selections.get() - start;
+        let nested = indexed_mesh(&mut device).unwrap();
+        let one = charges();
+        assert_eq!(one.0, before.0 + 1);
+        assert!(one.1 > before.1);
+        let meshes: Vec<_> = (0..12).map(|_| indexed_mesh(&mut device).unwrap()).collect();
+        let all = charges();
         let selected = Rc::downgrade(&counts);
-        counts.select.arm(1, move || {
-            next_selection(&selected.upgrade().unwrap(), fail);
-            drop(weak.upgrade().unwrap().take());
+        counts.select.arm(idle + 1, move || {
+            drop(nested);
+            selected.upgrade().unwrap().fail_select.set(fail);
         });
-        drop(a);
-        assert!(b.take().is_none());
-        assert_eq!(charges(), before);
+        let start = counts.selections.get();
+        drop(meshes);
+        assert_eq!(counts.selections.get(), start);
+        let queued = charges();
+        assert_eq!(queued.0, one.0);
+        assert!(one.1 < queued.1 && queued.1 < all.1);
+        assert_eq!(device.maintain().err().map(|e| e.status), fail.then_some(RENDER_E_BACKEND));
+        assert_eq!(counts.selections.get() - start, idle + 1);
+        let (owners, bytes) = charges();
+        assert_eq!(owners, before.0);
+        assert_eq!(queued.1 - one.1, 12 * (bytes - before.1));
         check_retirement(&mut device, &counts, fail);
+        if !fail {
+            assert_eq!(charges(), before);
+        }
+        drop(device);
+        assert_eq!(charges(), before);
     }
 }
 
@@ -94,11 +113,12 @@ fn retarget_settles_the_displaced_stream_after_installation() {
         });
         let span = GpuVertexStreamInfo { offset: 4, stride: 12, element_count: 3 };
         let result = device.set_geometry_stream(mesh.as_com_mut(), 0, new.as_com_ref(), span);
-        assert_eq!(result.into_result().err(), fail.then_some(RENDER_E_BACKEND));
+        result.into_result().unwrap();
+        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, pending);
+        check_deferred(&mut device, &counts, fail);
         let local = probe.local(device.as_com_mut()).unwrap();
         assert_eq!(local.audit_publications().0, if abandon { 0 } else { pending });
         assert_eq!(local.audit_stream(mesh.as_com_ref()), span);
         drop(survivor);
-        check_retirement(&mut device, &counts, fail);
     }
 }

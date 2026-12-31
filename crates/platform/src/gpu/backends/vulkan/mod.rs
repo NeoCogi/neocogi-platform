@@ -466,7 +466,7 @@ impl VulkanRenderer {
             } else {
                 generic::Image::allocate(core, size, storage, usage, aspect)?
             };
-            Ok(self.generic.own_color(native, size, None, format))
+            self.generic.own_color(native, size, None, format)
         })?;
         let depth_regions = set
             .depth
@@ -881,6 +881,11 @@ impl VulkanRenderer {
         self.generic.shutdown();
         self.offscreen.take();
     }
+    /// Service only already idle allocations. Never re-poll submitted work
+    /// when publication has committed the caller's outcome.
+    pub(crate) fn drain_deletions(&mut self) -> std::result::Result<bool, String> {
+        self.generic.drain_deletions()
+    }
 }
 impl Drop for VulkanRenderer {
     fn drop(&mut self) {
@@ -980,7 +985,8 @@ impl RendererBackend for VulkanRenderer {
             vk::ImageAspectFlags::COLOR,
         )
         .map_err(TextureError::backend)?;
-        let attachments = [native.view];
+        let image = self.generic.own_image(native, size, None).map_err(TextureError::backend)?;
+        let attachments = [image.native.view];
         let info = vk::FramebufferCreateInfo::default()
             .render_pass(self.offscreen.as_ref().expect("initialized above").render_pass)
             .attachments(&attachments)
@@ -995,7 +1001,6 @@ impl RendererBackend for VulkanRenderer {
             raw,
             pass: None,
         };
-        let image = self.generic.own_image(native, size, None);
         Ok(Output {
             state: Rc::new(OutputState {
                 target: direct::identity::<Backend>(&self.context.core, &image),

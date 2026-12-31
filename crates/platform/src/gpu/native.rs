@@ -83,6 +83,11 @@ pub(crate) mod physical {
 
 /// Statically selected native resource family. Only the driver executes work.
 ///
+/// Sealed to the built-in implementations. Each family supplies unique
+/// COM vtables for the handle types that borrow its native state directly.
+/// Adding a backend requires defining these projections and following the
+/// completion and deletion rules in RENDERER_RESOURCE_LIFETIME.md.
+///
 /// A retained image must not reopen execution through a generic bound.
 ///
 /// ```compile_fail,E0599
@@ -91,7 +96,7 @@ pub(crate) mod physical {
 ///     B::storage_available(B::image_core(image))
 /// }
 /// ```
-pub trait NativeResources: Sized + 'static {
+pub trait NativeResources: crate::gpu::resource::handle::LocalBackend + Sized + 'static {
     /// True when the first vertex supplies flat list attributes. The public
     /// contract uses the last vertex of each ES primitive.
     fn first_provoking(_core: &Self::Core) -> bool {

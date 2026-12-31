@@ -1006,9 +1006,11 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
                     .texture_frame(FrameInfo::try_new(Dimensioni::new(2, 2), color(0, 0, 0, 255)).unwrap(), output)
                     .is_err()
             );
-            // Consuming a rejected output drops its one image directly.
-            // No maintenance call should be needed for the refund.
+            // The image expires even on rejection. The native charge follows
+            // the deferred deletion, independent of swapchain health.
             assert!(pixels.upgrade().is_none());
+            assert_eq!(renderer.context.core.live_allocations(), before);
+            renderer.drain_deletions().unwrap();
             assert_eq!(renderer.context.core.live_allocations(), before - 1);
             let core = renderer.context.core.clone();
             // Normal Drop waits idle and releases the real partial generation.

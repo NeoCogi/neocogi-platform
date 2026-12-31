@@ -147,32 +147,21 @@ impl<B: NativeResources> Page<B> {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Authenticate a live allocation without consulting the caller.
-    pub(crate) fn buffer(&self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<&BufferObject<B>, NcStatus> {
-        self.buffers.get(handle)
-    }
-    /// Ordered transfers can replace the selected destination.
-    pub(crate) fn buffer_mut(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<&mut BufferObject<B>, NcStatus> {
-        self.buffers.get_mut(handle)
-    }
     /// Reserve every fallible registration before rotating the selected epoch.
     pub(crate) fn register_page(
         &mut self,
         identity: DriverIdentity,
         account: &Rc<Account>,
-        handle: ComRef<'_, IGpuBufferAbi>,
+        buffer: &Payload<BufferObject<B>>,
         upload: bool,
     ) -> Result<ComBox<IGpuBufferPageAbi>, NcStatus> {
-        if self.has_resource_releases() {
-            self.drain_releases()
-        }
-        let buffer = self.buffers.get_mut(handle)?;
+        let mut buffer = buffer.edit();
         let desc = buffer.info();
         if upload != (desc.memory == GpuMemory::Upload) {
             return Err(RENDER_E_PERMISSION);
         }
         let owner = account.resource()?;
-        let pending = self.pages.prepare(|_handle| ComBox::try_new(PageHandle { identity, _handle }))?;
+        let pending = self.prepare::<IGpuBufferPageAbi>(identity)?;
         if upload {
             let storage = &mut buffer.storage;
             let slot = storage.fresh(false)?;
@@ -183,6 +172,6 @@ impl<B: NativeResources> ResourceManager<B> {
             desc,
             _owner: owner,
         };
-        Ok(self.pages.commit(pending, value))
+        Ok(pending.commit(value))
     }
 }

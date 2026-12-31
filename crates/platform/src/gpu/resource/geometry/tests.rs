@@ -14,9 +14,7 @@ fn setup() -> Fixture {
 
 /// Take the exact byte snapshot a draw would retain, including the physical busy rule.
 fn snapshot(gpu: &mut Fixture, handle: &ComBox<IGpuGeometryAbi>) -> Rc<BufferVersion<Backend>> {
-    gpu.tables()
-        .geometries
-        .get(handle.as_com_ref())
+    gpu.resources().get(handle.as_com_ref())
         .unwrap()
         .with(|mesh| mesh.capture(0, 1))
         .unwrap()
@@ -264,7 +262,7 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     };
     assert_eq!(append(&mut gpu, &mut mesh, &[4]), Err(NC_E_INVALID_ARG));
     append(&mut gpu, &mut mesh, &[2, 1, 0]).unwrap();
-    let (range, binding) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
+    let (range, binding) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
     assert!(matches!(range, DrawRange::Indices { first: 4, count: 3, .. }));
     assert!(Rc::ptr_eq(&binding.unwrap().buffer, &a));
     assert_eq!(physical(&mut gpu, &mesh, 0), [2, 1, 0]);
@@ -506,7 +504,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
 /// from the target architecture instead of hard-coding a pointer size.
 #[test]
 fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget() {
-    let metadata = (registry::metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)) as u64;
+    let metadata = (metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)) as u64;
     for limit in [metadata - 1, metadata + 5, metadata + 11, metadata + 23, metadata + 24] {
         let mut device = Fixture::with_budget(
             Core::new(),
@@ -544,7 +542,7 @@ fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget(
             }
             // Neither observer performs maintenance, even on rollback.
             assert_eq!((account.live_resources(), account.live_bytes()), (0, 0));
-            assert_eq!(device.tables().geometries.occupied(), 0);
+            assert_eq!(device.resources().occupied::<IGpuGeometryAbi>(), 0);
             // Probe the resource count independently of the byte limit.
             let probe = device
                 .create_buffer(
@@ -604,7 +602,7 @@ fn geometry_requires_registration_even_with_the_matching_driver_identity() {
 fn dynamic_slots_are_charged_before_first_use() {
     for indices in [false, true] {
         let metadata = if indices {
-            registry::metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)
+            metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)
         } else {
             0
         };
@@ -732,9 +730,7 @@ fn maximum_disabled_restart_index_survives_physical_conversion() {
 /// Decode just the submitted slice. Prefix and tail capacity stay private.
 fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> Vec<u32> {
     let (range, binding) = gpu
-        .tables()
-        .geometries
-        .get(mesh.as_com_ref())
+        .resources().get(mesh.as_com_ref())
         .unwrap()
         .with(|mesh| mesh.capture(ordinal, 1))
         .unwrap();
@@ -781,7 +777,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
             },
         )
         .unwrap();
-        let (range, index) = gpu.tables().geometries.get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
+        let (range, index) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
         let DrawRange::Indices { first, count, .. } = range else {
             panic!("indexed points")
         };
@@ -813,9 +809,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
     .unwrap();
     for (ordinal, expected) in [(0, 0), (1, 4)] {
         let (range, _) = gpu
-            .tables()
-            .geometries
-            .get(mesh.as_com_ref())
+            .resources().get(mesh.as_com_ref())
             .unwrap()
             .with(|mesh| mesh.capture(ordinal, 1))
             .unwrap();

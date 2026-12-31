@@ -33,10 +33,9 @@ The [device](../../crates/platform/src/gpu/endpoint/mod.rs) owns the selected
 native driver, the sole public identity, the extent observer and the
 [submission queue](../../crates/platform/src/gpu/endpoint/completion.rs). [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
-[ResourceManager](../../crates/platform/src/gpu/resource.rs) holds typed tables
-for buffers, pages, shaders,
-samplers, pipelines, surfaces and recording handles. Device methods have
-exclusive access to the renderer and its resources.
+[ResourceManager](../../crates/platform/src/gpu/resource.rs) owns the local
+identity, shutdown observers, storage keys and private blit resources.
+Device methods have exclusive access to execution and mutation.
 
 Borrow the host or encoder from the window, or use `query_mut` on a graphics-only device. The host
 creates targets, maintains completed work and begins a frame.
@@ -48,56 +47,39 @@ the call. Read a saved extent during a callback. Borrow the window again
 only after returning the projection. After close, extent reads fail with
 `NC_E_DROPPED`.
 
-An exclusive geometry handle owns its [mesh](#geometry-ranges-and-instances).
-Its device keeps a weak index keyed by canonical COM address. Only that
-device may resolve the handle, even when another device shares its driver.
-The device borrows the mesh for local work and rechecks ownership after
-provider calls. A driver never looks up a mesh. A draw captures the actual
-vertex and index versions, range and primitive.
+This is a **trusted in-process API**. Pass the live, unmodified COM
+projection returned by the platform or its SDK. Even an empty marker
+must preserve the original object and vtable pair. Fabricating a pair
+or using an expired pointer violates the ABI and can break memory safety.
+See [trusted COM handles](../architecture/RENDERER_RESOURCE_LIFETIME.md#trusted-com-handles).
 
-Dropping the geometry unlinks the address, seals its private index page
-and releases its resource count and metadata immediately. Shared buffers
-and in-flight versions keep their own charges. The final release may select
-a native context. During an operation, the device settles any resulting
-abandonment and checks for context loss. An idle release has no return
-status and leaves loss latched for subsequent device work. On shutdown,
-the device synchronizes first, detaches the index and takes each surviving
-payload once. An old shell cannot retain the drawable or contact the provider.
+Each handle owns its typed payload. Shared clones keep that same object
+alive. The device checks its concrete projection and local issuer directly,
+without an identity callback. A handle issued by a different device fails
+with `RENDER_E_OWNER`. A weak binding identifies one specific payload.
+No strong binding survives a provider callback. Final release immediately
+invalidates weak bindings and refunds public ownership charges. A previously
+recorded operation keeps its own references.
 
-For other registered resources the device authenticates the canonical COM
-address in the table for that interface. Each concrete COM object owns
-one private handle. Shared clones keep that same object alive. A recorded binding
-stores a weak reference to that generation. Its lookup briefly reads the
-slot and checks the exact owner in the issuing table. A provider callback
-can drop the owner. No lookup holds it alive across a callback.
+Dropping an exclusive [mesh](#geometry-ranges-and-instances) seals its
+private index page and releases the mesh metadata and stream references.
+A recorded indexed draw still owns the exact vertex and index versions.
+Final native release queues idle storage for [batched deletion](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
+Native frame finish and explicit maintenance poll completed work and
+drain ready allocations without waiting. Closing a CPU recording does
+neither. Storage stays charged until its users retire and deletion runs.
+Resource creation and texture uploads can drain ready batches on pressure.
+When recording close to a limit, call `maintain` first. Allocations for
+derived mip views, metadata or procedural indices during a draw can fail
+if outstanding native charges leave insufficient space. The draw itself
+does no deletion work.
 
-Final release of a table handle invalidates the binding and sends its fixed
-slot number to the device through that table's unbounded channel. Sending
-can allocate message storage. The device unlinks a queued row before running
-its cleanup. A reused COM address can already identify a new object in another
-row. A vacant slot can be reused only after the previous release was consumed.
-Neither form of reuse can revive an old binding.
-
-Reclamation follows operations, with no fixed delay in frames. A release
-can free quota within the same call, before a later admission or during
-maintenance. An idle device can retain queued storage until its next such
-operation or shutdown. A release message carries no payload and provides
-no evidence that the GPU has finished using an allocation.
-
-This rule covers completed images and sealed blocks. The device stores
-the payload under a weak registration. Releasing a stream permits reclamation
-of its blocks before another view is charged. Admitted work has independent
-snapshot references through completion. Closing the device retires its
-storage even when an application retains a block or image.
-
-[Device destruction](../architecture/COMPONENTS.md#device-destruction)
-destroys all device-owned resources. The device shuts down the driver,
-revokes surviving geometry and drops all table payloads, including those
-awaiting collection. Every table disconnects its receiver before dropping
-its rows. Late handle destruction can safely ignore a disconnected sender.
-A surviving image can report its original size and driver identity. No
-surviving handle can recover execution authority. Backend completion and
-independently retained physical allocations follow their own lifetimes.
+[Destroying the device](../architecture/COMPONENTS.md#device-destruction)
+ends execution and destroys all resources it owns. The driver settles
+pending work and the device revokes the payload of every surviving
+public handle before closing its deletion queues. A surviving image
+can report its size and driver identity. Only independent private owners
+can prolong the life of a native allocation. They cannot reopen execution.
 
 Pipeline, instance, uniform, texture and sampler bindings weakly observe
 public resources. Each draw checks current liveness and
@@ -120,8 +102,7 @@ The device, its extent and driver-bound child handles expose the
 same opaque `IRenderDriverIdentity` for one compatible native driver instance.
 Independent devices/contexts return distinct retained tokens. Tokens own no native
 core or renderer authority and are process-local metadata, not persistent IDs.
-Matching public metadata never substitutes for construction-proven registration
-and same-device registration. Portable byte sources and compiler artifacts
+Only the issuing device may access a handle’s payload. Portable byte sources and compiler artifacts
 remain independent of a driver.
 
 Call `IRenderHost::maintain` before allocating frame geometry.
@@ -164,7 +145,7 @@ most `limits.max_stride`. Count must be positive. Check
 including padding of the final record. Pipelines define attribute layout
 and must agree with stream stride. Unbound slots use `GpuVertexStreamInfo::EMPTY`.
 
-Resource handles select typed registrations on one device. Physical ownership,
+Resource handles own typed state for one device. Physical ownership,
 usage and update mode determine which operations are available. Lending the
 encoder entrusts the caller with the shared budget. Application-owned scene
 objects can release their handles independently. Geometry retains its
@@ -172,9 +153,9 @@ vertex storage and sealed draws preserve the versions they captured.
 An expired binding cannot be reused to record another draw.
 If a storage or data provider drops the recording frame, the device discards
 its pending commands before returning, including on provider failure.
-Deleting native storage can select a context and invoke that provider
+Draining idle native storage can select a context and invoke that provider
 again. The device checks for abandonment after cleanup and observes
-any loss caused by releasing the last captured allocation. Draws
+any loss caused during selection. Draws
 recheck the frame and bindings after selection and preserve the first error.
 An earlier rejection or selection error takes precedence. Otherwise context
 loss returns `RENDER_E_BACKEND`, even if the same callback dropped the frame.
@@ -182,7 +163,7 @@ Expiry alone returns `NC_E_DROPPED` for work that requires that frame.
 An independent resource operation can still succeed after refunding it.
 
 Block transfer, shader, pipeline and image creation finish callback-capable
-cleanup before publishing an owner. A failed block registration leaves the
+cleanup before publishing an owner. A failed block allocation leaves the
 committed view available for retry. Begin-view and command recording also
 check health after reclaiming released command and batch storage. Cancellation,
 expiration and frame abort take effect even if their cleanup reports loss.
@@ -191,29 +172,24 @@ frame. Framebuffer size and target queries settle callbacks before returning.
 
 Completion waits and polls preserve the queue result, including pending and
 failed proofs. They release abandoned recording after the observation and
-before returning. Loss while releasing a capture stays latched for subsequent
+before returning. Loss while draining native storage stays latched for later
 device work. It never changes an accepted receipt or causes another wait.
 
 Static creation reserves count and byte quotas before any bulk read.
-Preparing a handle claims a slot before constructing its public object.
-Only commit makes the registration visible. The device reads the exact
-source length into the candidate's storage and rechecks the length and
-storage availability before registration. If a successful source read
-releases an older handle, reselection can reclaim its slot without changing
-the candidate's slot. A failed read skips reselection. If the read released
-the old handle and a candidate was already prepared, two notifications
-remain queued. One releases the old payload and the other returns the
-cancelled reservation without publishing any resource.
-A failed read, changed length,
-driver error or registration failure releases the candidate and its charges.
-Before registration, the native driver reserves the complete physical storage
-for every linear slot, including geometry-owned index slots. A native failure
-returns `RENDER_E_BACKEND`. No partial handle escapes. Creation drains released
-allocations to refund their charges without waiting for outstanding draws.
+If issue is required, allocate the COM handle and prepare its shutdown
+observer before issuing. The device reads the exact source length into
+candidate storage and rechecks the length and storage availability before
+publication. A read can release an older owner without affecting the
+candidate. A failed read skips reselection and drops the unpublished
+candidate. No partial handle escapes. The driver reserves complete
+physical storage for every linear backing, including private index
+buffers. A native failure returns `RENDER_E_BACKEND`. Native allocations
+already made follow the same completion and deletion rules as other
+backings.
 
 ### Linear pages and storage costs
 
-An `IGpuBuffer` describes the allocation. Its registered `IGpuBufferPage`
+An `IGpuBuffer` describes the allocation. Its `IGpuBufferPage`
 selects one particular generation. Keep the page alive for repeated binds.
 A page can outlive its buffer. Geometry and recorded draws keep their
 own references. A driver may reuse a slot only after the last capture,
@@ -236,8 +212,8 @@ Vulkan reserves a 16-byte rounded native allocation. GL rounds uniform
 buffers to 16 bytes. wgpu rounds to four and budgets an additional
 padded staging allocation even for immutable creation mappings.
 Vertex fetch reads these versions directly. Geometry metadata covers its
-mesh allocation, reference counters, shell fields, one index entry and
-the authored range table. Unused hash capacity and allocator overhead
+mesh allocation, reference counters, shell fields, one shutdown observer and
+the authored range table. Unused vector capacity and allocator overhead
 are outside this logical byte charge.
 
 `GpuTextureUpdate` still controls image updates. Static textures require
@@ -620,7 +596,7 @@ aliases of a ready backing need no such copy. A temporary internal
 draw input belongs to rendering. For a logical length L, the primary
 and one-use mapped staging each occupy N bytes rounded up to four.
 Zero the padding. Reserve L logical bytes and L + 2N physical bytes
-before reading the source, along with registration and a private
+before reading the source, along with the handle and a private
 completion record. The buffer can be used in order on the same queue
 immediately. The staging allocation retires on confirmed completion.
 
@@ -656,7 +632,7 @@ The provider rejects an impossible layout or budget before acquisition.
 
 On wgpu's GL adapter compressed subimages need an exact byte count.
 The provider also reserves tight CPU bytes for these regions. Only after
-validation and owner registration does it enqueue the tight writes,
+validation and owner preparation does it enqueue the tight writes,
 immediately followed by the dependent queue submission. This path
 counts as issued from the first write.
 
@@ -752,7 +728,7 @@ include `COPY_SRC` alongside `SAMPLED` or use `COPY_SRC` alone.
 
 | Method on `IRenderTransfer` | Operation |
 |---|---|
-| `copy_texture_result(src, dst, region)` | Copy equally sized boxes in the same format between distinct registrations |
+| `copy_texture_result(src, dst, region)` | Copy equally sized boxes in the same format between distinct textures |
 | `copy_within_texture_result(texture, region)` | Use the old revision for both boxes. Require disjoint boxes on the same level or different mip levels |
 | `copy_texture_to_buffer_result(src, region, dst, layout)` | Pack active rows, preserving all other bytes of the destination |
 | `copy_buffer_to_texture_result(src, layout, dst, region)` | Unpack active rows after validating both strides, the last byte and any depth encodings |
@@ -804,8 +780,8 @@ wait up to five seconds for the source. Browser calls only poll.
 
 If the source is still pending the operation returns `RENDER_E_BUSY`
 without changing the destination. Retry the call on a later event loop
-turn. There is one pending rectangle per device. A matching source
-registration and rectangle reuse that read. Another request for a
+turn. There is one pending rectangle per device. The same source and
+rectangle reuse that read. Another request for a
 different imported rectangle can replace it once the read completes.
 No destination handle survives the call. Dropping the import releases
 an abandoned read's charges once the device observes completion.
@@ -1316,7 +1292,7 @@ let work = device.submit_batch_result(batch.as_com_mut()).into_result()?;
 ```
 
 During camera recording, bind the stored output of the shadow pass by
-its ordinal and exact registered attachment. The camera stream can be
+its ordinal and exact attachment. The camera stream can be
 recorded ahead of time when the application knows the order.
 
 ```rust
@@ -1338,7 +1314,7 @@ Each add reads the supplied stream once, passing the caller's nonzero
 invocation unchanged. The device authenticates and retains the immutable
 blocks during the receiver borrow. A failure preserves all earlier indices.
 Dropping the builder cancels unsubmitted work. Submission consumes the
-registered builder on success or rejection. Recreate it before retrying.
+builder on success or rejection. Recreate it before retrying.
 
 Draw and element limits cover the whole batch, including duplicate blocks,
 clipped commands and feedback work. The existing stream block ceiling
@@ -1346,7 +1322,7 @@ also applies to their sum. The batch has at most 65,536 result operations.
 One submission allows at most 4,096 visibility segments and 4,096 capture
 writes, subject to the remaining device budgets. Batch records, replayed
 commands, private attachment metadata and preparation arrays consume
-`pending_bytes`. A builder also consumes a resource registration.
+`pending_bytes`. A builder also counts against the device resource limit.
 For each storage touched by a batch, the device pins one private handle
 and charges one scratch row, its slot mapping and plane metadata. A blit
 stages only its selected source and destination storage. Different color
@@ -1357,11 +1333,11 @@ When a list grows, both the original and replacement arrays must fit.
 The device charges their actual capacities and the block references
 before invoking the stream. Each occurrence reserves the replay cost
 of its used commands and bindings. A failed add discards its candidate
-and preserves earlier ordinals, storage and charges. Expired builders
-free capacity before the next add or recording, including a builder
-released inside a stream callback before replay admission. If releasing a
-block selects a GL context and that callback releases another builder,
-reclaim the builder before charging the next command or view.
+and preserves earlier ordinals, storage and charges. Dropping a builder
+immediately releases its list and charges, including during a stream
+callback before replay admission. Releasing a block can enqueue native
+deletions. It does not select a GL context. A later deletion batch can
+invoke the context provider, which may in turn release another builder.
 
 An ordered pass moves its block list and the corresponding reservation
 from the builder into preparation. Once the renderer has lowered the
@@ -1373,8 +1349,8 @@ retain the data needed to read them independently of the recording.
 
 After validating a standalone pass, the device retires completed native
 work before charging the stream reference array. An explicit submission
-does so before reserving its output and prepared pass arrays. This also
-reclaims registrations released by retirement callbacks. The stream may
+does so before reserving its output and prepared pass arrays. Callbacks can release
+public owners during retirement. The stream may
 itself release a receipt, so refresh report ownership again before
 admitting query results. None of these steps repeats a stream callback.
 
@@ -1623,8 +1599,8 @@ centers lose precision.
 
 The renderer reports `GpuFeature::PixelReadback` for single-sample
 color targets. A host can read a stored color attachment even when the
-attachment has no export rights. No texture registration
-is involved. The same call accepts a convenience image surface. The
+attachment has no export rights. No texture handle
+is required. The same call accepts a convenience image surface. The
 window framebuffer cannot be read through this operation.
 
 ```rust
@@ -1828,17 +1804,17 @@ if info.element_count != 0 {
 }
 ```
 
-The new registration contains just the written prefix. It uses Device
+The new buffer contains just the written prefix. It uses Device
 updates with VERTEX and COPY_SRC usage. A transfer still needs capacity.
 Zero records still have a stride and return `NC_E_NOT_FOUND` for a buffer.
 Before returning a buffer, the device reserves its full native capacity.
 Three captured `vec4` positions reserve a 48-byte vertex store. The first
 draw may upload those bytes into that store. Native reservation failure
-returns `RENDER_E_BACKEND` without a handle. A failed registration refunds
+returns `RENDER_E_BACKEND` without a handle. Failed buffer creation refunds
 its provisional charges. The completed stream remains available for retry
 through its receipt.
 
-Registration and store currently copy the completed bytes through charged
+Buffer creation and store currently copy the completed bytes through charged
 host memory. `store_feedback_result(work, index, slot, dst, dst_offset)`
 requires positive transfer capacity and a same-device Device destination
 with TRANSFORM_FEEDBACK usage. The offset must
@@ -2125,7 +2101,7 @@ One logical vertex buffer, each public page and each geometry count once toward 
 Private indices require no extra resource. The eight stream entries, range
 table and every private index slot count toward `live_bytes`. Captured
 versions retain their charges through completion. The range table can be
-released as soon as the device collects the geometry.
+released as soon as the mesh owner drops.
 
 ### Updating indices
 
@@ -2220,15 +2196,14 @@ framebuffer follow every actual native use, including a zero-block host clear
 and uncertain submission. A retained completed image never changes on later
 frames, resize, or surface release.
 
-A public COM image identifies an entry in the device's typed table.
-Closing the device invalidates that registration. Retaining the public
-metadata cannot keep the closed device or its pixels alive. An import
-authenticates the borrowed interface address without a foreign call and
-captures the native pixels. An internal import or a directly owned Rust
-image can retain physical storage independently of the public name.
+A public COM image owns a revocable texture record. Closing the device
+releases the record even if the application retains its public metadata.
+Import borrows that record directly and captures the native pixels.
+Internal imports and directly owned Rust images can retain physical
+storage independently.
 Each import's reservation follows that import through its last native use.
 
-Synchronous image rendering reserves the COM wrapper and table space
+Synchronous image rendering reserves the COM wrapper and shutdown observer
 before native preparation. The new record stays private until execution
 and mandatory cleanup succeed. A failed attempt preserves the previously
 completed image, including its identity and contents.
@@ -2675,8 +2650,7 @@ vocabulary as callers. Shared triangle-aligned vertex buffers span UI operations
 drawing contributions seal the preceding UI block and retain their original painter
 positions. A UI overlay that skips depth clears, tests and writes preserves
 the depth from earlier draws. Image surfaces accept only blocks bound to
-that exact target. The device authenticates each block through its typed
-table and checks ownership, bounds and cumulative cost. It resolves
+that exact target. The device borrows each block directly and checks ownership, bounds and cumulative cost. It resolves
 [linked shaders](SHADER_COMPILATION.md#linked-raster-stages) using immutable
 snapshots. A callback may release original scene handles without revoking
 captured commands. The last drawable check still applies. Vulkan checks
@@ -2848,8 +2822,9 @@ handles. Each immutable version owns its native slot, and each pipeline version 
 variants. Prepared objects retain native allocations and opaque accounting receipts,
 never the parent version or an application handle. Uniform payloads use the same mechanism.
 The device assigns storage IDs and revisions to distinguish content across
-in-place writes. Only its resource manager resolves logical registrations. Small host-only regional-clear variants are
-driver state, with no application resource identities.
+in-place writes. The device borrows each handle's typed payload directly.
+Small host-only regional-clear variants are driver state, with no application
+resource identities.
 
 Every source, imported image, prepared block and consumed output checks its actual
 retained core against the selected driver. The device creates its own driver and
@@ -2857,16 +2832,21 @@ issues its own token once. A matching backend type or metadata token alone
 cannot establish compatibility. Terminal
 native loss invalidates previously Ready slots and rejects future native realization.
 
-On wgpu the executor alone owns the queue. A resource retains its native
-handles, backing charges and physical device lifetime. The final owner
-drops those handles directly. Shutdown stops submission and services
-outstanding work before releasing device state. A later resource drop
-cannot submit commands or present.
+For every backend the last native owner transfers ready storage and its
+charges to the executor's [deletion batch](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
+Frame-end processing polls for completion without blocking and drains
+ready deletions. In-flight owners keep their allocations until completion.
+Explicit maintenance, allocation pressure and shutdown also drain batches.
 
-GLES and WebGL allocations also release directly. A last release may
-call the context provider. Select the owning context after any callback
-or release before issuing more native commands. Observe and delete all
-signalled syncs before releasing their resources. A selection failure
+On wgpu the executor alone owns the submission queue. Shutdown stops
+submission and services outstanding work before releasing device state.
+A late private owner can release its own physical dependencies after the
+executor closes. It cannot submit commands or present.
+
+GLES and WebGL select the owning context once per uninterrupted deletion
+batch. Reestablish the owning context after provider callbacks before
+issuing more native commands. Observe and delete all signalled syncs
+before releasing their resources. A selection failure
 latches loss for that generation. Stop dispatch and never delete those
 objects on another context, including a restored canvas. At shutdown
 native GLES finishes outstanding work while its owners remain alive.
@@ -2874,17 +2854,17 @@ WebGL leaves completion to the browser and never calls finish on close.
 
 A batch installs all replacement images and its proof before dropping
 any displaced owner. Failed work can reserve physical slots without
-publishing new contents. Loss during final release affects subsequent
+publishing new contents. Loss during deletion affects subsequent
 operations. It cannot revoke a committed result or request replay.
 
 Vulkan resources own their handles, memory and charges directly. Only
 the execution owner holds the queues. Queue work retains every allocation
-it uses. The last owner destroys each handle before releasing memory and
-refunding its reservation. The device drains logical releases in FIFO
-order within each table, including further releases during destruction.
-It revisits earlier tables when needed before quota admission. Clients
-cannot rely on a particular destructor order. Native destruction remains
-with the actual owners of each allocation.
+it uses.
+Each deletion destroys the handle before releasing memory and refunding
+the reservation. Clients cannot rely on a particular destructor order.
+The executor processes releases nested during a drain in a subsequent
+batch. A detached private allocation retains its physical dependencies
+until final release.
 
 A failed attempt to issue a Vulkan marker or standalone read keeps its
 native dependencies. A proven later marker covering all commands on the

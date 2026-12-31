@@ -1,7 +1,7 @@
 //! A sampled export stays a native image. Only an authorized copy needs
 //! canonical bytes for the existing unaligned, versioned transfer path.
 use super::*;
-use crate::gpu::{readback::PixelRead, resource::Handle};
+use crate::gpu::{readback::PixelRead, resource::Payload};
 use std::rc::Weak;
 
 impl Operation<'_> {
@@ -51,7 +51,7 @@ pub(in crate::gpu::endpoint) struct Staging<B: NativeResources, F> {
     /// Recording a draw can pin the same version independently. Only the
     /// actual public import can authorize a retry or keep the result wanted.
     /// A failed wait clears this binding. Only retirement is then legal.
-    source: Option<Weak<Handle<IGpuTextureAbi>>>,
+    source: Option<Weak<Payload<crate::gpu::resource::TextureObject<B>>>>,
     /// Physical staging and conversion scratch remain charged through
     /// successful retirement, even after an inconclusive wait error.
     _staging: ByteCharge,
@@ -89,7 +89,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         driver: &mut D,
         account: &Rc<Account>,
         version: &Rc<TextureVersion<B>>,
-        source: Weak<Handle<IGpuTextureAbi>>,
+        source: Weak<Payload<crate::gpu::resource::TextureObject<B>>>,
         read: PixelRead,
     ) -> Result<Source, RenderError> {
         if let Some(old) = slot

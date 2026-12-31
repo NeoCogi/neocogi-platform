@@ -116,7 +116,7 @@ fn creation_byte_pressure_observes_both_limits_and_never_repeats_a_read() {
     }
 }
 
-/// A pending owner cannot cancel or conceal a release in the same table.
+/// Unpublished buffers cannot conceal a final release during a source read.
 #[test]
 #[ignore = "requires a native wgpu window"]
 fn pending_creation_cannot_hide_release_from_the_source_read() {
@@ -132,20 +132,20 @@ fn pending_creation_cannot_hide_release_from_the_source_read() {
         let next = immutable(&mut fixture, &source, 5);
         let registered = local(&mut fixture).buffer_registrations();
         if fail_read {
-            // Read failure queues both slots. Only the old owner had a published payload.
+            // The old shell and unpublished candidate have both expired.
             assert_eq!(next.err(), Some(NC_E_OUT_OF_RANGE));
-            assert_eq!(registered, (1, true));
+            assert_eq!(registered, 0);
         } else if reject {
             assert_eq!(next.err(), Some(RENDER_E_BACKEND));
-            assert_eq!(registered, (0, false));
+            assert_eq!(registered, 0);
         } else {
-            assert_eq!(registered, (1, false));
+            assert_eq!(registered, 1);
             drop(next.unwrap());
-            assert_eq!(local(&mut fixture).buffer_registrations(), (1, true));
+            assert_eq!(local(&mut fixture).buffer_registrations(), 0);
         }
         assert_eq!(calls.reads.get(), 2);
         fixture.window.device.maintain().unwrap();
-        assert_eq!(local(&mut fixture).buffer_registrations(), (0, false));
+        assert_eq!(local(&mut fixture).buffer_registrations(), 0);
     }
 }
 
@@ -163,6 +163,8 @@ fn creation_rejection_and_uncertain_submission_have_distinct_lifetimes() {
     local(&mut fixture).creation_probe().fail_before_submit = true;
     assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(RENDER_E_BACKEND));
     assert_eq!(local(&mut fixture).creation_probe().submissions, 0);
+    assert_eq!(account.linear_bytes(), 21);
+    fixture.window.device.maintain().unwrap();
     assert_eq!(account.linear_bytes(), 0);
     local(&mut fixture).creation_probe().fail_before_submit = false;
     local(&mut fixture).creation_probe().fail_after_submit = true;

@@ -384,7 +384,9 @@ impl NativeResources for Backend {
 }
 
 /// One vertex, index or uniform store. The charge follows every issued use.
-pub struct Buffer {
+pub type Buffer = crate::gpu::backends::retirement::Deferred<BufferData>;
+/// Native state and receipts moved together into the deletion batch.
+pub struct BufferData {
     /// Owns the exact physical generation needed by the destructor.
     core: Rc<Core>,
     /// Buffer name in that generation.
@@ -392,16 +394,18 @@ pub struct Buffer {
     /// Refund only after deleting or abandoning the storage.
     _charge: BackingCharge,
 }
-impl Drop for Buffer {
-    fn drop(&mut self) {
-        if self.core.for_drop() {
+impl crate::gpu::backends::retirement::Release for BufferData {
+    fn release(self, selected: bool) {
+        if selected || self.core.for_drop() {
             // SAFETY: the last owner selected the original generation.
             unsafe { self.core.dispatch().delete_buffer(self.raw) };
         }
     }
 }
 /// Sampling state shared by prepared draws and their submitted work.
-pub struct Sampler {
+pub type Sampler = crate::gpu::backends::retirement::Deferred<SamplerData>;
+/// Native state and receipts moved together into the deletion batch.
+pub struct SamplerData {
     /// Owns the exact physical generation needed by the destructor.
     core: Rc<Core>,
     /// Immutable sampler name in that generation.
@@ -409,16 +413,18 @@ pub struct Sampler {
     /// Refund only after deleting or abandoning the sampler.
     _charge: BackingCharge,
 }
-impl Drop for Sampler {
-    fn drop(&mut self) {
-        if self.core.for_drop() {
+impl crate::gpu::backends::retirement::Release for SamplerData {
+    fn release(self, selected: bool) {
+        if selected || self.core.for_drop() {
             // SAFETY: the last owner selected the original generation.
             unsafe { self.core.dispatch().delete_sampler(self.raw) };
         }
     }
 }
 /// Linked program with its native layout and immutable execution metadata.
-pub struct Pipeline {
+pub type Pipeline = crate::gpu::backends::retirement::Deferred<PipelineData>;
+/// Native state and receipts moved together into the deletion batch.
+pub struct PipelineData {
     /// Program's physical context lifetime.
     core: Rc<Core>,
     /// Exactly one successfully linked native program.
@@ -437,9 +443,9 @@ pub struct Pipeline {
     /// remove entire rows of unused slots, including all level guards.
     metadata: Vec<(GpuShaderStage, [Option<glow::UniformLocation>; 8])>,
 }
-impl Drop for Pipeline {
-    fn drop(&mut self) {
-        if self.core.for_drop() {
+impl crate::gpu::backends::retirement::Release for PipelineData {
+    fn release(self, selected: bool) {
+        if selected || self.core.for_drop() {
             // SAFETY: the last owner selected the original generation.
             unsafe { self.core.dispatch().delete_program(self.raw) };
         }
@@ -660,6 +666,8 @@ enum PreparedCommand {
 }
 /// Driver owns pending and submitted uses independently of logical resources.
 pub(in crate::gpu::backends::glow) struct Executor {
+    /// Final native drops enqueue here until the next safe maintenance boundary.
+    retired: crate::gpu::backends::retirement::Retirements<BufferData, super::ImageData, SamplerData, PipelineData>,
     /// Set at an actual upload or queue call. The exclusive transfer entry
     /// resets this before each operation and consumes it even on failure.
     pub(super) upload_state: crate::gpu::native::IssueState,
@@ -694,12 +702,18 @@ pub(in crate::gpu::backends::glow) struct Executor {
     upload_capacity: Vec<PendingCharge>,
 }
 impl Executor {
+    /// Select at most once for a complete batch, after completion owners drop.
+    pub(super) fn drain_deletions(&mut self) -> Result<bool, String> {
+        self.retired.drain(|| self.core.current())
+    }
+
     /// Resources remain lazy and object-owned.
     pub(in crate::gpu::backends::glow) fn new(core: Rc<Core>) -> Self {
         let gl = core.dispatch().clone();
         Self {
             gl,
             core,
+            retired: Default::default(),
             closed: false,
             active_array: None,
             arrays: Vec::new(),
@@ -760,7 +774,7 @@ impl Executor {
             self.poll()
         };
         // Deletion can itself fail context selection after a successful poll.
-        closed.and(completion).and_then(|()| self.core.ensure_live())
+        closed.and(completion).and(self.drain_deletions()).and_then(|_| self.core.ensure_live())
     }
     /// Reclaims previous work before subsequent preparation, even when the next frame is empty.
     pub(in crate::gpu::backends::glow) fn collect(&mut self) -> Result<(), String> {
@@ -1017,11 +1031,11 @@ impl Executor {
         }
         // SAFETY: The checked owning preparation core is current.
         unsafe {
-            let value = Rc::new(Buffer {
+            let value = self.retired.buffers.own(BufferData {
                 core: self.core.clone(),
                 raw: self.gl.create_buffer()?,
                 _charge: charge,
-            });
+            })?;
             if bytes.is_some() {
                 self.uploads.push(Upload::Buffer { _resource: value.clone() });
             }
@@ -1067,11 +1081,11 @@ impl Executor {
     fn create_sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
         // SAFETY: Portable descriptor enums were admitted and this preparation core is current.
         unsafe {
-            let value = Rc::new(Sampler {
+            let value = self.retired.samplers.own(SamplerData {
                 core: self.core.clone(),
                 raw: self.gl.create_sampler()?,
                 _charge: source.receipt(),
-            });
+            })?;
             let desc = source.desc();
             #[cfg(target_arch = "wasm32")]
             let desc = {
@@ -1175,14 +1189,14 @@ impl Executor {
         }
         // SAFETY: Extent/data admitted, real context selected; ownership installed before initialization.
         unsafe {
-            let image = Rc::new(Image {
+            let image = self.retired.images.own(super::ImageData {
                 core: self.core.clone(),
                 target,
                 raw: self.gl.create_texture()?,
                 format: desc.format,
                 size,
                 _charge: charge,
-            });
+            })?;
             if initialize {
                 self.uploads.push(Upload::Image { _image: image.clone(), _receipt: None });
             }
@@ -1284,7 +1298,7 @@ impl Executor {
         let raw = super::create_program(&self.core, &vertex, &fragment, capture.as_ref()).map_err(|error| error.to_string())?;
         // SAFETY: The linked program belongs to this checked current context and exact reflected stages.
         let target_height = height_name.and_then(|name| unsafe { self.gl.get_uniform_location(raw, &name) });
-        let value = Rc::new(Pipeline {
+        let value = self.retired.pipelines.own(PipelineData {
             core: self.core.clone(),
             raw,
             _charges: source.receipts(),
@@ -1303,7 +1317,7 @@ impl Executor {
                     (stage, rows)
                 })
                 .collect(),
-        });
+        })?;
         let restore = super::bindings::save_program(&self.core)?;
         // SAFETY: reflection and every name refer to this linked program
         // on the current context. Restore even on an incomplete artifact.
@@ -1639,6 +1653,8 @@ impl Drop for Executor {
     /// Also handle partially constructed and directly owned renderers.
     fn drop(&mut self) {
         self.shutdown();
+        // Shutdown has no next frame for releases nested in selection.
+        while matches!(self.drain_deletions(), Ok(true)) {}
     }
 }
 

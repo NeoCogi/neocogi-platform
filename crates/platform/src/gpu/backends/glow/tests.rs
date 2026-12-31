@@ -783,7 +783,10 @@ fn owned_outputs_retire_attachments_without_rewriting_shared_images() {
     let raw = image.raw;
     drop(image);
     // SAFETY: the remaining renderer still owns the selected context.
-    // No maintenance call is needed to release this idle image.
+    // The final release queued the idle texture without selecting GL.
+    unsafe { assert!(gl.is_texture(raw)) };
+    renderer.maintain().unwrap();
+    // SAFETY: maintenance selected this generation and drained the texture.
     unsafe {
         assert!(!gl.is_texture(raw));
         assert_eq!(gl.get_error(), glow::NO_ERROR);
@@ -1099,7 +1102,6 @@ fn unsubmitted_target_variants_release_the_source_and_all_charges() {
             "target adaptation needs separate native programs"
         );
         drop((snapshot, owner, offscreen, image_owner, image, output));
-        gpu.tables();
         assert!(image_source.upgrade().is_none());
         assert!(source.upgrade().is_none(), "native programs must not retain their source version");
         assert!(gpu.live_bytes().unwrap() > 0);

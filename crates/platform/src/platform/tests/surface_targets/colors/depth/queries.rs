@@ -318,19 +318,35 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
         .add_window_pass(batch.as_com_mut(), pass, source.as_com_ref(), ComOption::None)
         .into_result()
         .unwrap();
-    // GLES can already observe the new fence while ending this batch.
+    // Every backend can observe completion during frame finish.
+    // Withhold that observation while testing the independent block lifetime.
+    #[cfg(feature = "vulkan")]
+    let pending = {
+        use crate::gpu::backends::vulkan::surface_tests::{WindowScope, WINDOW_PROBE};
+        let scope = WindowScope::start();
+        WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = true);
+        scope
+    };
+    #[cfg(feature = "wgpu")]
+    {
+        native.probe.local(device.as_com_mut()).unwrap().creation_probe().hold_graphics = true;
+    }
     #[cfg(feature = "glow")]
     let pending = crate::gpu::backends::glow::WaitOverride::pending();
     let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
     let before = account.pending_bytes();
     drop((source, receipt, batch, surface));
-    // This probe only sweeps dropped registrations. No GPU poll or wait
-    // can release the private submission in the meantime.
-    native.probe.local(device.as_com_mut()).unwrap().live_bytes().unwrap();
+    // No maintenance call between final public release and inspection.
     assert!(weak.upgrade().is_none());
     assert_eq!(account.pending_bytes(), before - ranges);
     assert!(account.pending_bytes() >= capacity + replay);
+    #[cfg(feature = "vulkan")]
+    drop(pending);
+    #[cfg(feature = "wgpu")]
+    {
+        native.probe.local(device.as_com_mut()).unwrap().creation_probe().hold_graphics = false;
+    }
     #[cfg(feature = "glow")]
     {
         assert!(pending.calls() > 0);

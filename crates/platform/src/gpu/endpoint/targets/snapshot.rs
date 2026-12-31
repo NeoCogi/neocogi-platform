@@ -6,7 +6,7 @@ use crate::gpu::{
     native::Fence,
     readback::PixelRead,
     resource::{
-        Handle, zeroed,
+        Payload, zeroed,
         attachment::{Contents, Snapshot},
     },
 };
@@ -34,7 +34,7 @@ struct Strip<B: NativeResources, F> {
 /// need several event-loop turns for a large array or volume.
 pub(in crate::gpu::endpoint) struct Export<B: NativeResources, F> {
     /// None after a wait failure or abandonment. Only retirement remains.
-    owner: Option<Weak<Handle<IRenderAttachmentAbi>>>,
+    owner: Option<Weak<Payload<crate::gpu::resource::attachment::Attachment<B>>>>,
     /// First unissued plane and row.
     plane: usize,
     /// Row within `plane`, reset on each plane boundary.
@@ -52,9 +52,9 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
         let current = old
             .owner
             .as_ref()
-            .and_then(|handle| resources.attachments.resolve(handle).ok())
-            .and_then(|id| resources.images.contents(id).ok());
-        if current.is_some_and(|head| head.key == old.snapshot.key) {
+            .and_then(|handle| handle.upgrade())
+            .and_then(|id| resources.images.contents(&id.read()).ok().map(|head| head.key));
+        if current == Some(old.snapshot.key) {
             return;
         }
         // Dropping the public handle or writing any plane supersedes the
@@ -156,7 +156,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
         slot: &mut Option<Self>,
         driver: &mut D,
         contents: &mut Contents<B>,
-        owner: Weak<Handle<IRenderAttachmentAbi>>,
+        owner: Weak<Payload<crate::gpu::resource::attachment::Attachment<B>>>,
         desc: GpuTextureDesc,
     ) -> Result<Rc<Snapshot>, NcStatus> {
         if contents.planes.iter().any(|p| p.image.is_none()) {

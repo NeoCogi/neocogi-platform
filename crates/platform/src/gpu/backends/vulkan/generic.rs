@@ -919,7 +919,9 @@ impl Drop for Allocation {
 }
 
 /// Immutable storage and its charge follow the same final native owner.
-pub struct Buffer {
+pub type Buffer = crate::gpu::backends::retirement::Deferred<BufferData>;
+/// Native state and receipts moved together into the deletion batch.
+pub struct BufferData {
     /// Persistent initialized storage is destroyed after its final native owner retires.
     allocation: Allocation,
     /// Shared original reservation, with no source-version or domain reference.
@@ -1082,7 +1084,9 @@ impl Drop for Image {
 }
 
 /// Shared storage is independent of source versions and public handles.
-pub struct Texture {
+pub type Texture = crate::gpu::backends::retirement::Deferred<TextureData>;
+/// Native state and receipts moved together into the deletion batch.
+pub struct TextureData {
     /// Canonical host encoding for snapshots and immutable imports.
     format: GpuTextureFormat,
     /// Raw image and memory stay live until the last attachment and sampling use.
@@ -1095,7 +1099,9 @@ pub struct Texture {
     _charge: Option<BackingCharge>,
 }
 /// Sampling state owns its physical counter and logical reservation.
-pub struct Sampler {
+pub type Sampler = crate::gpu::backends::retirement::Deferred<SamplerData>;
+/// Native state and receipts moved together into the deletion batch.
+pub struct SamplerData {
     /// The native owner also accounts for the physical device sampler limit.
     native: NativeSampler,
     /// Shared original reservation, with no source-version or domain reference.
@@ -1153,7 +1159,9 @@ impl Signature {
     }
 }
 /// Pipeline layouts/descriptors are owned independently of the presentation render pass.
-pub struct Pipeline {
+pub type Pipeline = crate::gpu::backends::retirement::Deferred<PipelineData>;
+/// Native state and receipts moved together into the deletion batch.
+pub struct PipelineData {
     /// Opaque definition/shader reservations contain no authority or version back-reference.
     _charges: [BackingCharge; 3],
     /// Native core, without renderer/cache/domain authority.
@@ -1167,7 +1175,7 @@ pub struct Pipeline {
     /// Graphics pipeline layout has no push constants and grants callers no direct native access.
     layout: vk::PipelineLayout,
 }
-impl Drop for Pipeline {
+impl Drop for PipelineData {
     /// All command buffers referencing this pipeline have completed before final release.
     fn drop(&mut self) {
         unsafe {
@@ -1425,6 +1433,8 @@ impl Drop for Transfer {
 
 /// One direct Vulkan executor realizes exactly the same CPU command vocabulary as other backends.
 pub(in crate::gpu::backends::vulkan) struct Executor {
+    /// Final native drops enqueue here until the next safe maintenance boundary.
+    retired: crate::gpu::backends::retirement::Retirements<BufferData, TextureData, SamplerData, PipelineData>,
     /// Set at an actual upload or queue call. The exclusive transfer entry
     /// resets this before each operation and consumes it even on failure.
     pub(super) upload_state: crate::gpu::native::IssueState,
@@ -1456,6 +1466,11 @@ pub(in crate::gpu::backends::vulkan) struct Executor {
 }
 
 impl Executor {
+    /// Select at most once for a complete batch, after completion owners drop.
+    pub(super) fn drain_deletions(&mut self) -> Result<bool, String> {
+        self.retired.drain(|| Ok(()))
+    }
+
     /// Creates only a private transient command pool; resource realization is lazy and fallible.
     pub(in crate::gpu::backends::vulkan) fn new(core: Rc<Core>) -> Result<Self, String> {
         let uploads = unsafe {
@@ -1474,6 +1489,7 @@ impl Executor {
             uploads,
             upload_state: Default::default(),
             queue,
+            retired: Default::default(),
             closed: false,
             proofs: Default::default(),
             slots: [const { None }; super::SLOTS],
@@ -1516,6 +1532,7 @@ impl Executor {
         if self.unusable() {
             self.pools.clear();
         }
+        self.drain_deletions()?;
         match failure {
             Some(message) => Err(message),
             None => self.core.check(),
@@ -1738,9 +1755,12 @@ impl Executor {
     }
     /// Host-visible initialization has no queued transfer, while its opaque receipt follows storage.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
+        if self.core.memory_count.get() >= self.core.limits.max_memory_allocation_count {
+            self.drain_deletions()?;
+        }
         let usage = Self::buffer_usage(source);
         let allocation = Allocation::new(&self.core, source.bytes().len(), Some(source.bytes().as_slice()), usage)?;
-        Ok(Rc::new(Buffer { allocation, _charge: source.receipt() }))
+        self.retired.buffers.own(BufferData { allocation, _charge: source.receipt() })
     }
     /// Create the sampler for the requested filtering and mip range.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
@@ -1764,8 +1784,11 @@ impl Executor {
         } else {
             info
         };
+        if self.core.sampler_count.get() >= self.core.limits.max_sampler_allocation_count {
+            self.drain_deletions()?;
+        }
         let native = self.core.sampler(&info)?;
-        Ok(Rc::new(Sampler { native, _charge: source.receipt() }))
+        self.retired.samplers.own(SamplerData { native, _charge: source.receipt() })
     }
     /// A fresh copy destination follows the normal native upload path.
     pub(in crate::gpu::backends::vulkan) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
@@ -1788,12 +1811,12 @@ impl Executor {
             .map(|_| ())
     }
     /// Wrap actual same-core native pixels without retaining any public COM image or source version.
-    pub(in crate::gpu::backends::vulkan) fn own_image(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>) -> Rc<Texture> {
+    pub(in crate::gpu::backends::vulkan) fn own_image(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>) -> Result<Rc<Texture>, String> {
         self.own_color(native, size, charge, GpuTextureFormat::Rgba8Unorm)
     }
     /// Host snapshots retain their logical encoding across native ownership changes.
-    pub(super) fn own_color(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>, _format: GpuTextureFormat) -> Rc<Texture> {
-        Rc::new(Texture {
+    pub(super) fn own_color(&self, native: Rc<Image>, size: Size, charge: Option<BackingCharge>, _format: GpuTextureFormat) -> Result<Rc<Texture>, String> {
+        self.retired.images.own(TextureData {
             format: _format,
             native,
             size,
@@ -1810,7 +1833,7 @@ impl Executor {
         charge: Option<BackingCharge>,
     ) -> Result<Rc<Texture>, String> {
         let native = self.upload_image(size, format, pixels, charge.clone())?;
-        Ok(self.own_image(native, size, charge))
+        self.own_image(native, size, charge)
     }
     /// Fixed texture-buffer storage retains a reusable native upload allocation
     /// only for writable resources; immutable uploads release it after completion.
@@ -1829,7 +1852,7 @@ impl Executor {
         )?;
         let staging = Rc::new(Allocation::new(&self.core, pixels.len(), Some(pixels), vk::BufferUsageFlags::TRANSFER_SRC)?);
         self.upload_image_storage(native.clone(), staging.clone(), desc, false, charge.clone(), None)?;
-        Ok(Rc::new(Texture {
+        self.retired.images.own(TextureData {
             format: desc.format,
             native,
             size,
@@ -1837,7 +1860,7 @@ impl Executor {
             // The pending upload owns staging until the fence. Only
             // CPU-patched slots reuse it after the initial transfer.
             upload: matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed).then_some(staging),
-        }))
+        })
     }
 
     /// Reuses both the sampled image and its mapped upload capacity after every
@@ -2200,7 +2223,7 @@ impl Executor {
         let groups: Vec<_> = groups.into_iter().map(ResourceGuard::into_inner).collect();
         // Exactly four layouts were created above, without foreign callbacks or count inputs.
         let groups: [vk::DescriptorSetLayout; 4] = groups.try_into().map_err(|_| "internal graphics layout count")?;
-        let owner = Pipeline {
+        let owner = PipelineData {
             range: [state.depth.near, state.depth.far],
             _charges: source.receipts(),
             core: core.clone(),
@@ -2208,7 +2231,7 @@ impl Executor {
             groups,
             layout: layout.into_inner(),
         };
-        Ok(Rc::new(owner))
+        self.retired.pipelines.own(owner)
     }
 
     /// The actual acquired target must remain compatible, even after an asynchronous WSI rebuild.
@@ -2367,6 +2390,7 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         self.shutdown();
+        let _ = self.drain_deletions();
         // SAFETY: No live transfer or command from this pool remains.
         unsafe { self.core.device.destroy_command_pool(self.uploads, None) };
     }
@@ -2502,3 +2526,11 @@ impl PreparedBlock {
         self.0.queries.as_ref().map(|queries| queries.pool.as_ref())
     }
 }
+
+impl crate::gpu::backends::retirement::Release for BufferData {}
+
+impl crate::gpu::backends::retirement::Release for SamplerData {}
+
+impl crate::gpu::backends::retirement::Release for PipelineData {}
+
+impl crate::gpu::backends::retirement::Release for TextureData {}

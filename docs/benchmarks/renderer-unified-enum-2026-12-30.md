@@ -1,5 +1,7 @@
 # One resource enum compared with typed tables
 
+> Historical measurement. The renderer now uses [direct resource ownership](../architecture/RENDERER_RESOURCE_LIFETIME.md).
+
 30 December 2026 · Linux x86-64 · typed baseline `d0dc9ae`
 
 **Keep the typed tables.** The prototype saved 4,336 bytes per Vulkan provider.
@@ -10,12 +12,12 @@ conclusion.
 
 ## What changed in the experiment
 
-The [typed table](../../crates/platform/src/gpu/resource/table.rs) stores each
+The [typed table](https://github.com/NeoCogi/neocogi-platform/blob/d0dc9ae7af84e8b658452571788d300fdcd2e277/crates/platform/src/gpu/resource/table.rs) stores each
 family's payload and weak identity together. The prototype put the 14 families
 in one `Vec<Resource<B>>`, with one free list and one canonical COM address
 index. Geometry kept its direct owner. Both versions authenticate locally,
 retain typed weak keys and observe the same
-[handle release contract](../architecture/COMPONENTS.md#table-handle-release).
+[handle release contract](https://github.com/NeoCogi/neocogi-platform/blob/d0dc9ae7af84e8b658452571788d300fdcd2e277/docs/architecture/COMPONENTS.md#table-handle-release).
 
 * One family list generated the enum, tag, drain order and typed projections.
   Each occupied variant still needed an `Entry<I, T>` pairing identity with

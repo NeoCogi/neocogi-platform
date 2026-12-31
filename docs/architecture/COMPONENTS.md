@@ -51,7 +51,7 @@ reflection. The [backends](../../crates/platform/src/gpu/backends)
 own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and
 WGPU owns WGSL. The [device](../../crates/platform/src/gpu/endpoint) owns one
 native driver and its identity. It keeps CPU recording in `RenderState` and
-typed resource tables in `ResourceManager`. The following ownership rules apply to every backend.
+device-local storage identities and shutdown observers in `ResourceManager`. The following ownership rules apply to every backend.
 
 ### Window and rendering lifetime
 
@@ -94,10 +94,11 @@ Only trusted [window adapters](../../crates/platform/src/platform/window)
 transport native handle pairs or GLES entry points. See
 [drawing targets and embedding](../contracts/RENDER_SURFACES.md).
 
-Public texture and sealed block handles keep a registration alive. The device
-owns the corresponding native images and command payloads. Submitted work can
-retain snapshots through retirement. A handle alone can never extend native
-execution beyond device teardown. Texture size and identity remain readable.
+Public texture and sealed block handles own their typed payloads directly.
+Submitted work can retain captured versions through retirement.
+[Device destruction](#device-destruction) revokes all surviving payloads.
+A handle alone can never extend native execution beyond device teardown.
+Texture size and identity remain readable.
 This also applies to graphics-only attachments.
 
 ### Standalone application lifetime
@@ -137,16 +138,14 @@ checks it before registering input, acquiring a drawable or creating a
 context. Private presentation and color blits use a separate bounded account.
 Application handles cannot select that account.
 
-Typed tables use device-local stable slots. A binding keeps a weak reference
-to one generation and must resolve it again after a callback. See
-[table handle release](#table-handle-release) for publication and cleanup.
+Each [resource handle](#direct-resource-ownership) owns its payload.
+A binding observes that payload weakly until the draw captures a version.
 Each upload version owns its writable prefix and moves it into immutable
 storage on first use.
 
 An [exclusive geometry handle](../contracts/GPU_RENDERING.md#geometry-ranges-and-instances)
-owns its streams and private indices. The device keeps a weak address
-index for authentication and shutdown. Dropping the mesh returns its
-metadata quota immediately. Recorded commands retain the versions they use.
+owns its streams and private indices. Dropping it releases its metadata
+immediately. Recorded commands retain the versions they use.
 Pipelines store the output layout by value. Views and sealed blocks keep the
 actual target and captured versions. Two passes may share geometry, textures
 and compatible pipelines. They cannot submit each other's image blocks, even
@@ -174,9 +173,8 @@ current context and use a final completion marker.
 
 Four lifetimes matter when changing the renderer.
 
-1. A public table handle keeps a device registration live. Final release
-   allows the device to reclaim the registration on its next sweep.
-   Geometry releases its own metadata immediately.
+1. A public handle owns its state until final release or device destruction.
+   Bindings expire as soon as the last public owner releases that state.
 2. A sealed block owns immutable revisions and compact draw ranges. Those
    ranges address arrays in that same block. Device scratch is empty between
    recordings and cannot keep a handle or a revision live.
@@ -209,91 +207,57 @@ defines the exact rules for explicit clears, reuse, ownership and failure.
 Local tests and writes require matching attachments. A sampled depth image
 is a separate input and works on a color-only output.
 
-#### Table handle release
+#### Direct resource ownership
 
-The [target architecture](RENDERER_RESOURCE_LIFETIME.md) extends geometry's
-direct ownership to the remaining resource families. The following describes
-the current implementation.
+The renderer serves **trusted, in-process applications**. A client passes
+the live COM projections the platform issued. The SDK's object and vtable
+must stay paired, including for marker interfaces. Reconstructing a raw
+pair, substituting an object under a platform vtable or using a released
+pointer violates this contract. The device does not try to isolate
+arbitrary native code.
 
-In [`Table<I, T>`](../../crates/platform/src/gpu/resource/table.rs), `I`
-identifies the resource family and `T` is the device-owned payload.
-The zero-sized marker in `Handle<I>` keeps keys distinct even when the
-payloads match. For example, both the frame and view tables store `()`,
-but Rust rejects a [`FrameKey`](../../crates/platform/src/gpu/record.rs)
-passed to `views.resolve`. Within one family, the receiving table still
-checks that the slot belongs to the exact generation named by the key.
-Two devices can both have a live view in slot zero.
+[Handle](../../crates/platform/src/gpu/resource/handle.rs) borrows the
+typed payload directly from the SDK object. It checks the concrete
+projection and issuing device locally. A buffer from another window is
+still a programming error. There is no address lookup, resource ID,
+free list or per-handle message. Bindings are weak and cannot prolong
+ownership across callbacks. The device holds weak shutdown observers
+solely to take the contents of handles that survive it.
 
-A table owns both ends of one `std::sync::mpsc::channel::<u32>()`. Every
-`Handle<I>` stores its slot number, a clone of the sender and a zero-sized
-`PhantomData<I>` marker. The COM object or private image pin owns the handle
-through `Rc`. Reference counting and table access remain local to the device
-thread. A release can happen inside a provider callback while that same
-thread has already borrowed the device.
-
-**Reservation and publication.** Preparation reserves room for the public
-address, if any, and claims a vacant slot or appends a row. The row is
-`Reserved` before shell construction. It has no payload or address mapping.
-One candidate per table can hold publication capacity at a time. The table
-checks its weak identity at commit. For example, a candidate in slot 1 stays
-there even if collection frees slot 0 during a source read. Commit installs
-the payload, weak identity and optional address in slot 1 without allocating.
-
-**Release and cancellation.** The last owner sends the slot once. This also
-applies to a failed constructor or a cancelled preparation after slot
-assignment. Failure before assignment sends nothing. A callback can release
-an older owner, and the new object can even reuse its COM address. Until
-collection, each generation still has its own row.
-
-| Row when the device receives the slot | Action |
-| --- | --- |
-| `Reserved` | Return the cancelled reservation to the free list. There is no cleanup hook to run. |
-| `Occupied` with an expired owner | Detach the payload. Remove the address only if it still points to this row. Return the row to the free list before running cleanup. |
-| `Vacant` or occupied with a live owner | Reject the invalid release as an internal invariant violation. |
-
-**Collection.** A pending check uses `try_recv` and saves the first slot
-until the next drain. Repeated checks leave it in place. The drain takes
-that slot first, then receives until empty, including messages sent by
-payload destructors. The device revisits earlier tables when necessary.
-Collection happens at explicit operation boundaries and during maintenance.
-Inserting a resource cannot run unrelated destructors after the last health
-check. An idle device has no fixed frame deadline for reclamation.
-
-The unbounded channel allows a destructor to send without waiting for
-the same thread to receive. The standard library can allocate message
-storage during a send. The [allocation regression](../contracts/RENDERER_QUALIFICATION.md#gpu-handle-release)
-measures this cost against the same number of sends on a bare channel.
-The device can reclaim a cancelled slot without allocating a payload.
+The [backend contract](RENDERER_RESOURCE_LIFETIME.md) separates immediate
+CPU release from native destruction. An idle native allocation joins a
+preallocated deletion batch on the executor that created it. Work in
+flight keeps the backing alive. At native frame finish and during
+maintenance the executor polls completion and destroys ready allocations
+together. In particular a GL batch shares a context selection. This
+keeps destruction and release polling out of the draw path.
 
 #### Device destruction
 
 **Destroying the device destroys all resources it owns, even when application
 handles still exist.** Closing the owning window or dropping a graphics-only
 device ends execution. No final release, maintenance call or extra frame is
-needed to reclaim the device's registrations.
+needed to reclaim the device's resources.
 
 1. [Device teardown](../../crates/platform/src/gpu/endpoint/mod.rs) revokes
    the extent and shuts down submission while resources are still alive.
-   Native backends service outstanding work according to their
+   Native backends settle outstanding work according to their
    [completion rules](../contracts/GPU_RENDERING.md#one-device-owns-execution-and-resources).
    WebGL leaves completion to the browser.
-2. The device detaches the [geometry index](../../crates/platform/src/gpu/resource/geometry/registry.rs)
-   and takes the remaining meshes from their handles. It then drops recording
-   state and the resource tables. Each table disconnects its receiver before
-   dropping its rows. This releases every stored payload, including those
-   with pending notifications. Unpublished reservations hold no payload.
-3. The device drops its remaining submission and transfer state before the
-   driver. Physical allocations follow their last independent owner. A
-   surviving reference to an allocation cannot submit or present.
+2. The device drops recording state and takes the typed payload from
+   each surviving handle once. Expired observers own no payload.
+   Remaining submission and transfer state drops before the driver.
+3. The executor drains ready native deletions before its queues close.
+   Any independent private owner releases its final backing through the
+   retained physical dependencies when it drops. It cannot submit or present.
 
 The normal application runner drops the application before the window.
 A host can still retain a texture returned through `Update::Continue(texture)`
 and `Step::Running(texture)`. Its size and identity remain readable after
 shutdown. A retained view keeps its separate view count in a detached
 account, which can retain cleared CPU capacity. These shells cannot recover
-the device or keep its registrations alive. A late `send` returns a
-disconnection error that the destructor can safely ignore. The last sender
-releases the remaining channel storage.
+the device or keep its resources alive. Dropping one after shutdown
+requires no call into the driver.
 
 ### SDL input ownership
 

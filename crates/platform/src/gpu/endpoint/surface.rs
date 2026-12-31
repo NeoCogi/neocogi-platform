@@ -1,26 +1,6 @@
 //! A shareable surface identifies a device-owned target and has no submission path.
 use super::*;
 
-#[com_object(persist = false, interfaces(IRenderSurface))]
-/// Public metadata stays independent of the device and the last completed image.
-struct Surface {
-    /// Compatible device metadata.
-    identity: DriverIdentity,
-    /// Immutable target class.
-    kind: RenderSurfaceKind,
-    /// Sole strong reference to the registration.
-    _handle: Rc<crate::gpu::resource::Handle<IRenderSurfaceAbi>>,
-}
-impl IRenderDriverBound for Surface {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.identity.clone())
-    }
-}
-impl IRenderSurface for Surface {
-    fn kind(&self) -> ComResult<RenderSurfaceKind, NcStatus> {
-        ComResult::Ok(self.kind)
-    }
-}
 /// Zero suspends rendering. The other dimension must still be representable.
 pub(super) fn validate_size(limits: &GpuLimits, size: Size) -> Result<(), NcStatus> {
     if size.width < 0 || size.height < 0 {
@@ -63,7 +43,7 @@ impl<B: NativeResources> ResourceManager<B> {
         image_size: Option<Size>,
     ) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         let kind = target.kind();
-        let pending = self.surfaces.prepare_shared(|_handle| ComArc::try_new(Surface { identity, kind, _handle }))?;
-        Ok(self.surfaces.commit(pending, SurfaceRecord { target, image_size, completed: None }))
+        let pending = self.prepare::<IRenderSurfaceAbi>((identity, kind))?;
+        Ok(pending.commit(SurfaceRecord { target, image_size, completed: None }))
     }
 }
