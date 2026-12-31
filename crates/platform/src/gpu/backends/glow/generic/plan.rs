@@ -115,7 +115,7 @@ impl Plan {
                 (executor.allocate_buffer(None, target, hint, size)?, 0..bytes.len())
             }
         };
-        let padding = if span.end == bytes.len() { size as usize - bytes.len() } else { 0 };
+        let padding = if span.end == bytes.len() { buffer_padding(target, bytes.len()) } else { 0 };
         self.push(
             key,
             Step::Buffer {

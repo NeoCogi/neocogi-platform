@@ -764,7 +764,7 @@ struct Allocation {
     raw: vk::Buffer,
     /// Complete host-visible mapping; no pointer escapes this allocation.
     memory: MappedMemory,
-    /// Current initialized binding range, including required 16-byte padding.
+    /// Binding extent including required 16-byte padding. Appends may use a shorter prefix.
     size: u64,
     /// Native buffer capacity may exceed the next immutable version's logical range.
     capacity: u64,
@@ -1712,7 +1712,9 @@ impl Executor {
     /// Host-visible initialization does not queue a transfer.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let usage = Self::buffer_usage(source);
-        let allocation = Allocation::new(&self.core, source.bytes().len(), Some(source.bytes().as_slice()), usage)?;
+        let allocation = Allocation::reserve(&self.core, source.capacity(), usage)?;
+        let bytes = source.bytes().as_slice();
+        allocation.patch(0, bytes, bytes.len())?;
         Ok(Rc::new(Buffer { allocation }))
     }
     /// Create the sampler for the requested filtering and mip range.

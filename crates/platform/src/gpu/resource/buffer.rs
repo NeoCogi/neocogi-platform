@@ -1,9 +1,9 @@
-//! Immutable storage versions and a weak device-local append cursor.
+//! Immutable storage versions and reusable device-local append storage.
 
 use super::*;
 
-/// Fixed initialized CPU contents retained for native realization and refresh.
-/// Capacity never changes after construction; synchronous transfers need no alignment shim.
+/// CPU storage for authoring and refresh. Appends clear and refill the same
+/// vector when exclusive. Growth starts a different backing for later slices.
 pub struct UploadBytes {
     /// Logical bytes, initialized prefix within a fixed allocation.
     pub(super) bytes: Vec<u8>,
@@ -189,28 +189,87 @@ impl<B: NativeResources> BufferVersion<B> {
 }
 
 
+impl<B: NativeResources> BufferVersion<B> {
+    /// Reserve the whole append capacity on first native use. Bindings and copies
+    /// are always checked against the initialized slice, never this spare capacity.
+    pub(crate) fn capacity(&self) -> usize {
+        match &self.bytes {
+            VersionBytes::Transient(sealed) => {
+                let capacity = match sealed.get() {
+                    Some(upload) => upload.bytes.capacity(),
+                    None => match &*self.upload.borrow() {
+                        UploadState::Open(upload) => upload.bytes.capacity(),
+                        _ => unreachable!("unsealed append storage"),
+                    },
+                };
+                capacity.min(append_limit::<B>(&self.core))
+            }
+            bytes => bytes.len(),
+        }
+    }
+
+    /// No logical reader remains. Move the published vector back into the cursor
+    /// and assign a fresh identity before reusing any cached native storage.
+    fn restart(&mut self, key: ContentKey, data: &[u8], in_flight: &mut Vec<Rc<B::Buffer>>) {
+        let VersionBytes::Transient(sealed) = &mut self.bytes else { unreachable!("append storage") };
+        let state = self.upload.get_mut();
+        if let Some(upload) = sealed.take() {
+            *state = UploadState::Open(upload);
+        }
+        let UploadState::Open(upload) = state else { unreachable!("open append storage") };
+        upload.bytes.clear();
+        upload.bytes.extend_from_slice(data);
+        self.key = key;
+        self.native.reset_append(in_flight);
+    }
+}
+
+/// All append starts and native copy footprints must fit the device's word-aligned extent.
+fn append_limit<B: NativeResources>(core: &B::Core) -> usize {
+    B::max_buffer_bytes(core).min(MAX_BUFFER_BYTES as u64) as usize & !3
+}
+
 impl<B: NativeResources> ResourceManager<B> {
+    /// Maintenance can retire several overlapping submissions without another
+    /// append. Keep at most one idle store, preferring the current one.
+    pub(crate) fn retire_appends(&mut self) {
+        if self.in_flight.is_empty() {
+            return;
+        }
+        let mut keep = self.append.as_ref().is_some_and(|current| !current.native.has_idle_store());
+        self.in_flight.retain(|buffer| {
+            Rc::strong_count(buffer) > 1 || (Rc::weak_count(buffer) == 0 && std::mem::take(&mut keep))
+        });
+    }
+
     /// Append after shell reservation. A failed allocation cannot move the cursor.
     /// Growth leaves every preceding interval on its original backing.
     pub(crate) fn append(&mut self, core: &Rc<B::Core>, desc: GpuBufferDesc, data: &[u8]) -> Result<BufferObject<B>, NcStatus> {
-        let limit = B::max_buffer_bytes(core).min(MAX_BUFFER_BYTES as u64) as usize & !3;
+        let limit = append_limit::<B>(core);
         let minimum = data.len().checked_next_multiple_of(4).filter(|n| *n <= limit).ok_or(NC_E_OUT_OF_RANGE)?;
-        // A small initial reserve amortizes common uniform and instance streams.
         let mut hint = 4096;
-        if let Some(current) = self.open.upgrade() {
+        if let Some(current) = &mut self.append {
+            let capacity = current.capacity();
+            if minimum <= capacity && let Some(version) = Rc::get_mut(current) {
+                version.restart(next_content_key(&mut self.last_storage)?, data, &mut self.in_flight);
+                return Ok(BufferObject { desc, base: 0, current: current.clone() });
+            }
+            // A retained slice can share a longer initialized prefix until first use.
+            // After sealing, even a tiny new append needs independent storage.
             let mut state = current.upload.borrow_mut();
             if let UploadState::Open(upload) = &mut *state {
                 let bytes = &mut upload.bytes;
                 let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
                 let base = bytes.len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
                 let end = base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)?;
-                if end <= bytes.capacity().min(limit) {
+                if end <= capacity {
                     bytes.resize(base, 0);
                     bytes.extend_from_slice(data);
-                    drop(state);
-                    return Ok(BufferObject { desc, base: base as u64, current });
+                    return Ok(BufferObject { desc, base: base as u64, current: current.clone() });
                 }
-                hint = bytes.capacity().saturating_mul(2);
+                hint = capacity.saturating_mul(2);
+            } else {
+                hint = capacity;
             }
         }
         let mut bytes = Vec::new();
@@ -220,8 +279,14 @@ impl<B: NativeResources> ResourceManager<B> {
         let role = LinearRole::Buffer(GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM);
         let mut version = BufferVersion::linear(core, self.content_key()?, role, VersionBytes::Transient(Default::default()));
         *version.upload.get_mut() = UploadState::Open(UploadBytes { bytes });
+        if self.append.as_ref().is_some_and(|old| old.capacity() == version.capacity()) {
+            version.native.reset_append(&mut self.in_flight);
+        } else {
+            // Intermediate sizes have no place in the next stream, even if still in use.
+            self.in_flight.clear();
+        }
         let current = Rc::new(version);
-        self.open = Rc::downgrade(&current);
+        self.append = Some(current.clone());
         Ok(BufferObject { desc, base: 0, current })
     }
 }

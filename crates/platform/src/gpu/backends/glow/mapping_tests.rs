@@ -47,7 +47,7 @@ fn mapped_range_preserves_neighbors_and_propagates_both_failure_modes() {
 /// Mapped writes and TexSubImage retain fixed native names through repeated completed writes.
 #[test]
 #[ignore = "requires native GL ES3; run with SDL_VIDEODRIVER=offscreen"]
-fn independent_uploads_preserve_bindings_and_reuse_only_idle_textures() {
+fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
     let _session = super::super::tests::NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
@@ -61,6 +61,33 @@ fn independent_uploads_preserve_bindings_and_reuse_only_idle_textures() {
     let core = unsafe { Core::from_sdl(gl.clone(), window, context) }.unwrap();
     let mut executor = Executor::new(core.clone());
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(core).unwrap();
+
+    // Make the second write shorter than the first, then extend it within
+    // the same store. Old nonzero bytes must not leak into the final word.
+    let mut name = None;
+    for len in [32, 17, 4000] {
+        let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![7; len]).unwrap();
+        let version = gpu.input_snapshot(input.as_com_ref()).unwrap();
+        let backing = version.native(&mut Preparation { executor: &mut executor }).unwrap();
+        assert_eq!(*name.get_or_insert(backing.raw), backing.raw);
+        executor.complete().unwrap();
+        // SAFETY: The context is current and the private allocation remains
+        // live through synchronous readback and unmapping on this thread.
+        unsafe {
+            gl.finish();
+            gl.bind_buffer(glow::COPY_READ_BUFFER, Some(backing.raw));
+            assert_eq!(gl.get_buffer_parameter_i32(glow::COPY_READ_BUFFER, glow::BUFFER_SIZE) as usize, version.capacity());
+            let size = len.next_multiple_of(16);
+            let ptr = gl.map_buffer_range(glow::COPY_READ_BUFFER, 0, size as i32, glow::MAP_READ_BIT);
+            assert!(!ptr.is_null());
+            let bytes = std::slice::from_raw_parts(ptr, size);
+            assert!(bytes[..len].iter().all(|&v| v == 7));
+            assert!(bytes[len..].iter().all(|&v| v == 0));
+            assert_ne!((executor.core.unmap_buffer)(glow::COPY_READ_BUFFER), 0);
+            gl.bind_buffer(glow::COPY_READ_BUFFER, None);
+        }
+        executor.collect().unwrap();
+    }
 
     let foreign = super::super::tests::ForeignState::new(gl.clone());
     // Both upload paths must detach the target from neutral state. Exercise
@@ -266,7 +293,7 @@ fn logical_uniform_spans_use_private_native_extents() {
                 // SAFETY: inspect initialized storage only after checking the actual allocation size.
                 unsafe {
                     gl.bind_buffer(glow::UNIFORM_BUFFER, Some(backing.raw));
-                    assert_eq!(gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_SIZE), native_len as i32);
+                    assert_eq!(gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_SIZE), source.capacity().next_multiple_of(16) as i32);
                     let pointer = gl.map_buffer_range(glow::UNIFORM_BUFFER, 0, native_len as i32, glow::MAP_READ_BIT);
                     assert!(!pointer.is_null());
                     let bytes = std::slice::from_raw_parts(pointer, native_len);
@@ -395,6 +422,7 @@ fn verify_shared_uniform(
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             let draw = block.draw_at(block.commands().len() - 1).unwrap();
             assert!(Rc::ptr_eq(&draw.vertex_buffers[0].buffer, &draw.uniforms[0].data.buffer));
+            let capacity = draw.vertex_buffers[0].buffer.capacity().next_multiple_of(16);
             // Retire the invalidated copy from the previous rotation.
             renderer.maintain().unwrap();
 
@@ -416,9 +444,9 @@ fn verify_shared_uniform(
                 // SAFETY: both buffers are live in the current GL context.
                 // Check the native capacity before mapping and unmap before drawing.
                 unsafe {
-                    for (name, wanted) in [(copy.raw, 32usize), (shared.raw, 48)] {
+                    for (name, allocated, wanted) in [(copy.raw, 32, 32usize), (shared.raw, capacity, 48)] {
                         gl.bind_buffer(glow::UNIFORM_BUFFER, Some(name));
-                        assert_eq!(gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_SIZE), wanted as i32);
+                        assert_eq!(gl.get_buffer_parameter_i32(glow::UNIFORM_BUFFER, glow::BUFFER_SIZE), allocated as i32);
                         let ptr = gl.map_buffer_range(glow::UNIFORM_BUFFER, 0, wanted as i32, glow::MAP_READ_BIT);
                         assert!(!ptr.is_null());
                         let bytes = std::slice::from_raw_parts(ptr, wanted);

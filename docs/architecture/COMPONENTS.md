@@ -153,8 +153,10 @@ share its logical target.
 The encoder creates immutable buffers with exact source data and writable
 buffers with initialized zeroes. Both reserve native storage and support
 ordered host reads. Each append returns a transient owner of one logical
-slice in a shared stream. The first native use freezes the backing and a
-later append can start a fresh one. Each concrete owner exposes an
+slice in a shared stream. The first native use freezes the backing. A
+later append can clear and reuse the final vector once no logical owners
+remain. [Native reuse](../contracts/GPU_RENDERING.md#shared-upload-storage)
+also requires retirement of every prepared and submitted use. Each concrete owner exposes an
 `IGpuBuffer` borrow for binding and copying. Only writable buffers receive
 device writes. Geometry captures vertex versions and owns separate index
 sets. Recorded draws retain their inputs across later replacements.

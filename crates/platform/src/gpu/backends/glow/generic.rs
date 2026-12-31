@@ -187,6 +187,12 @@ fn uniform_extent(logical_bytes: u64) -> Result<i32, String> {
         .ok_or_else(|| "native uniform extent exceeds GL limits".into())
 }
 
+/// Only the final partial std140 word is shader-visible beyond the initialized
+/// prefix. The rest of a growing store is outside every authorized binding.
+fn buffer_padding(target: u32, len: usize) -> usize {
+    if target == glow::UNIFORM_BUFFER { len.wrapping_neg() & 15 } else { 0 }
+}
+
 /// Select a legal target, usage and native allocation size before any
 /// binding changes. Refresh and initial upload use the same admission.
 fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
@@ -197,7 +203,7 @@ fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
         LinearRole::Buffer(_) => glow::ARRAY_BUFFER,
     };
     let hint = if source.transient() { glow::STREAM_DRAW } else { glow::STATIC_DRAW };
-    let len = source.bytes().as_slice().len();
+    let len = source.capacity();
     let native_len = if target == glow::UNIFORM_BUFFER {
         uniform_extent(len as u64)?
     } else {
@@ -345,10 +351,10 @@ impl NativeResources for Backend {
         let executor = &mut preparation.executor;
         executor.core.current()?;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
-        let (_, _, capacity) = buffer_layout(source)?;
+        let (target, _, _) = buffer_layout(source)?;
         let span = source.dirty_range();
         let bytes = source.bytes().as_slice();
-        let tail = if span.end == bytes.len() { capacity as usize - bytes.len() } else { 0 };
+        let tail = if span.end == bytes.len() { buffer_padding(target, bytes.len()) } else { 0 };
         // GL_FALSE from unmap can invalidate even bytes outside this range.
         executor
             .write_buffer(native, span.start as i32, &bytes[span], tail)
@@ -963,12 +969,14 @@ impl Executor {
                         self.gl.buffer_data_u8_slice(target, bytes, hint);
                     }
                     Some(bytes) => {
-                        let padding = native_len as usize - bytes.len();
+                        let padding = buffer_padding(target, bytes.len());
                         self.gl.buffer_data_size(target, native_len, hint);
                         self.core.check_error("allocate uniform backing")?;
                         self.upload_state.begin();
                         self.gl.buffer_sub_data_u8_slice(target, 0, bytes);
-                        self.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
+                        if padding != 0 {
+                            self.gl.buffer_sub_data_u8_slice(target, bytes.len() as i32, &[0; 15][..padding]);
+                        }
                     }
                 }
                 self.core.check_error("allocate graphics buffer")

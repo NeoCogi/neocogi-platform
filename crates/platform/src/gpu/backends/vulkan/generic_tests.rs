@@ -1308,6 +1308,8 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
     drop((source, native));
     gpu.maintain().unwrap();
     assert!(executor.collect().is_err());
+    // The final append store belongs to the recording device, even after loss.
+    drop(gpu);
     assert_eq!(core.live_allocations(), 0, "final release must destroy native backing even after terminal loss");
 }
 
@@ -1499,11 +1501,11 @@ fn native_buffer_padding_rejects_unrepresentable_host_lengths() {
     assert!(Allocation::padded_size(usize::MAX).is_err());
 }
 
-/// A writable public object keeps its VkBuffer, VkImage and upload allocation across writes.
-/// Native clones block CPU admission even after the recorded source snapshot is released.
+/// Reuse a mapped VkBuffer and texture after positive completion. Two pinned
+/// inputs remain independent even while upload plans are cancelled and retried.
 #[test]
 #[ignore = "requires a native Vulkan device"]
-fn uploads_keep_independent_linear_versions_and_reuse_idle_textures() {
+fn uploads_reuse_idle_buffers_and_textures_without_overwriting_captures() {
     let core = core();
     let mut executor = Executor::new(core.clone()).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
@@ -1540,7 +1542,8 @@ fn uploads_keep_independent_linear_versions_and_reuse_idle_textures() {
     }
     let mut handles = None;
     for fill in 1..=8u8 {
-        let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 16]).unwrap();
+        let len = if fill % 2 == 0 { 17 } else { 32 };
+        let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![fill; len]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
         let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
         drop(page);
@@ -1613,7 +1616,7 @@ fn uploads_keep_independent_linear_versions_and_reuse_idle_textures() {
                 // recorded or pending operation can access these mappings yet.
                 unsafe {
                     assert_eq!(*texture.upload.as_ref().unwrap().memory.pointer.as_ptr().add(64), 1);
-                    // The new linear allocation is uninitialized until the plan is committed.
+                    assert_eq!(*linear.allocation.memory.pointer.as_ptr(), 1, "planning cannot overwrite the previous upload");
                     let cmd = core
                         .device
                         .allocate_command_buffers(
@@ -1673,14 +1676,15 @@ fn uploads_keep_independent_linear_versions_and_reuse_idle_textures() {
         drop(accepted);
         assert!(!source.plan_native().unwrap().1 && !pixels.plan_native().unwrap().1);
         let upload = texture.upload.as_ref().unwrap();
-        let current = (texture.native.raw, upload.raw);
+        let current = (native.allocation.raw, texture.native.raw, upload.raw);
         assert_eq!(*handles.get_or_insert(current), current);
         assert_eq!(core.live_allocations(), 5);
         // SAFETY: Synchronous upload completion has ended all device accesses, and
         // these initialized persistent mappings retain their native owners here.
         let bytes = unsafe { std::slice::from_raw_parts(native.allocation.memory.pointer.as_ptr(), 32) };
-        assert_eq!(&bytes[..16], &[fill; 16]);
-        assert_eq!(&bytes[16..], &[0; 16]);
+        assert_eq!(native.allocation.capacity, source.capacity() as u64);
+        assert!(bytes[..len].iter().all(|&v| v == fill));
+        assert!(bytes[len..].iter().all(|&v| v == 0));
         let offset = if mip == 0 { 0 } else { 4 * 4 * 4 };
         assert!(upload.size >= offset + 16);
         // SAFETY: The synchronous transfer completed. This initialized 2x2
@@ -1704,6 +1708,8 @@ fn uploads_keep_independent_linear_versions_and_reuse_idle_textures() {
     drop(image);
 
     drop(pinned);
+    assert_eq!(core.live_allocations(), 1, "only the final append backing survives");
+    drop(gpu);
     assert_eq!(core.live_allocations(), 0);
 }
 

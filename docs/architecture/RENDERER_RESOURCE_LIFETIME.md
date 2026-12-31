@@ -79,6 +79,13 @@ and its native backing must be available. Completion evidence tells the
 backend when it can drop its references. A strong count alone cannot tell
 the backend when the GPU has finished.
 
+The last [append backing](../contracts/GPU_RENDERING.md#shared-upload-storage)
+is device scratch. The cursor retains no public handle or recording.
+An exclusive CPU vector can restart while a previous submission still
+owns the native store. The device keeps only stores of the current capacity
+eligible for reuse. The backend's ordinary completion owners protect every
+earlier allocation through its last GPU use.
+
 | Boundary | Required behavior |
 | --- | --- |
 | Prepare | Acquire the exact native allocations and staging storage before issue. Release tentative ownership on cancellation or rejection before issue. |

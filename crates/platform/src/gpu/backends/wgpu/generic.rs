@@ -433,12 +433,17 @@ pub struct Sampler {
 
 #[cfg(test)]
 impl Buffer {
+    /// Compare physical destination identities without retaining the version or slot.
+    pub(super) fn destination(&self) -> &wgpu::Buffer {
+        &self.raw
+    }
+
     /// Let native tests read the actual destination after its staging copy
     /// in the same queue submission, without granting mutable map access.
     pub(super) fn read_into(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Buffer) {
         assert!(self.raw.usage().contains(wgpu::BufferUsages::COPY_DST));
         assert!(!self.raw.usage().contains(wgpu::BufferUsages::MAP_WRITE));
-        encoder.copy_buffer_to_buffer(&self.raw, 0, target, 0, self.raw.size());
+        encoder.copy_buffer_to_buffer(&self.raw, 0, target, 0, target.size());
     }
 }
 /// Target-specific native variant owned by its immutable logical version.
@@ -948,7 +953,7 @@ impl Executor {
                 flags | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
             }
         };
-        let size = source.bytes().len().checked_next_multiple_of(4).ok_or("linear size overflow")? as u64;
+        let size = source.capacity().checked_next_multiple_of(4).ok_or("linear size overflow")? as u64;
         if size > self.core.device.limits().max_buffer_size {
             return Err("allocation exceeds the maximum buffer size".into());
         }

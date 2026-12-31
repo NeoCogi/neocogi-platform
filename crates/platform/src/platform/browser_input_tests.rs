@@ -588,6 +588,32 @@ fn buffer_publication_requires_live_storage() {
     assert!(failure.message.contains("WebGL context was lost"));
 }
 
+#[wasm_bindgen(inline_js = r#"
+export function watch_append(gl) {
+    const create = gl.createBuffer;
+    let buffer;
+    let count = 0;
+    gl.createBuffer = function() {
+        ++count;
+        return buffer = create.call(this);
+    };
+    return (len, done) => {
+        if (done) delete gl.createBuffer;
+        if (count !== 1) throw new Error("append store count " + count);
+        const previous = gl.getParameter(gl.COPY_READ_BUFFER_BINDING);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, buffer);
+        const bytes = new Uint8Array(Math.ceil(len / 16) * 16);
+        gl.getBufferSubData(gl.COPY_READ_BUFFER, 0, bytes);
+        gl.bindBuffer(gl.COPY_READ_BUFFER, previous);
+        if (bytes.some((v, i) => v !== (i < len ? 7 : 0))) throw new Error("stale append data");
+    };
+}
+"#)]
+extern "C" {
+    /// Count real WebGL allocations and inspect each initialized prefix and std140 tail.
+    fn watch_append(gl: &web_sys::WebGl2RenderingContext) -> js_sys::Function;
+}
+
 /// Mutable native slots must ignore application unpack addressing on every reuse.
 async fn browser_texture_refresh(
     gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::webgl::Backend>,
@@ -739,6 +765,23 @@ async fn canonical_browser_derivatives() {
     renderer.create_texture(size, Some(&[0; 4])).unwrap();
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer.core()).unwrap();
     let resources = gpu.framebuffer().unwrap();
+    // Observe actual completion before asking the next append to reuse the same name.
+    let check = watch_append(&native);
+    for len in [32, 17, 4000] {
+        let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![7; len]).unwrap();
+        let version = gpu.input_snapshot(input.as_com_ref()).unwrap();
+        renderer.prepare_transfer_buffer(&version).unwrap();
+        renderer.maintain().unwrap();
+        for _ in 0..200 {
+            if version.native.idle() {
+                break;
+            }
+            wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
+            renderer.maintain().unwrap();
+        }
+        assert!(version.native.idle());
+        check.call2(&JsValue::NULL, &JsValue::from(len as u32), &JsValue::from(len == 4000)).unwrap();
+    }
     browser_texture_refresh(&mut gpu, &resources, &mut renderer, &gl, &native).await;
     use crate::gpu::testing::uniforms;
     uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {

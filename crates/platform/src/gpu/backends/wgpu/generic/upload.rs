@@ -276,7 +276,7 @@ impl Executor {
     /// One initialization per physical version. No CPU remap is needed.
     pub(super) fn fill_buffer(&mut self, buffer: &Rc<Buffer>, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
         self.reserve_uploads(1)?;
-        let staging = self.staging(buffer.raw.size())?;
+        let staging = self.staging(bytes.len().next_multiple_of(4) as u64)?;
         let span = Self::write_mapped(&staging, bytes, dirty)?;
         self.uploads.push(Upload::Copy(LinearCopy {
             buffer: buffer.clone(),

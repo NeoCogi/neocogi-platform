@@ -299,6 +299,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let collected = self.collect_result();
         self.work.maintain();
         let retired = self.driver.retire().map_err(failure);
+        self.resources.retire_appends();
         // Retirement can abandon the frame. Its final capture can then
         // fail native deletion, even if retirement itself succeeded.
         let cleanup = self.finish_resource(collected.and(retired));

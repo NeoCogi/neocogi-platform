@@ -189,7 +189,7 @@ Later index replacements and transient uploads can fail at native preparation.
 
 ### Shared upload storage
 
-Each device has one weak append cursor across encoder borrows.
+Each device keeps one growable append cursor across encoder borrows.
 A successful append takes a nonempty input at offset zero. The physical
 base is aligned to 256 bytes for uniforms or four bytes otherwise. Gaps
 are zeroed. The logical length excludes all gaps and native padding.
@@ -200,14 +200,25 @@ When an append cannot fit, the device tries a geometrically larger backing
 and can retry at the minimum required capacity. Earlier data stays in
 its original backing. This can happen repeatedly within one frame.
 Failed validation and allocation leave the previous cursor unchanged.
-The first native consumption freezes the initialized prefix. Subsequent
-appends can immediately start another allocation. Cancelling preparation
-keeps the frozen data available for replay.
+The first native consumption freezes the initialized prefix. Cancelling
+preparation keeps the frozen data available for replay.
 
-A transient owner, a retained geometry or a replayable block can keep
-the entire backing alive. Use immutable buffers for long-lived assets.
-An idle backing dies on last release. Submitted commands retain native
-storage until completion is proven independently of frame boundaries.
+Once no caller or recording retains a slice, the next append clears the
+final vector, keeps its capacity and assigns a fresh content identity.
+An earlier slice can still be in use at that point on the GPU. Vulkan,
+GLES, WebGL and wgpu reuse the native store only after all prepared and
+submitted owners have released it. Each backend reserves the full capacity
+and writes only the initialized prefix and required alignment padding.
+An overlapping submission can use another store without waiting for the
+previous one. As submissions retire, maintenance and subsequent appends
+discard surplus idle stores. Growth releases the device's references to
+every earlier size, including those still held by pending work.
+
+Neither presenting nor starting a frame invalidates a slice. A retained
+handle, geometry, pending transfer or replayable block can keep its entire
+backing alive. A new stream can start independently with the previous
+capacity. Use immutable buffers for long-lived assets. The device releases
+its final scratch storage at shutdown.
 
 ### Texture sizes and transfer layout
 

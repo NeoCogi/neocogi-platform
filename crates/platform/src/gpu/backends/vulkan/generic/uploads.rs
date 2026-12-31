@@ -75,7 +75,7 @@ impl Preparation<'_> {
             Some(native) if !dirty => return Ok(native),
             Some(native) => (native, source.dirty_range()),
             None => {
-                let allocation = Allocation::reserve(core, len, Executor::buffer_usage(source))?;
+                let allocation = Allocation::reserve(core, source.capacity(), Executor::buffer_usage(source))?;
                 (Rc::new(Buffer { allocation }), 0..len)
             }
         };

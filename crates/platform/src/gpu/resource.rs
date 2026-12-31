@@ -67,8 +67,11 @@ fn next_content_key(last: &mut u64) -> Result<ContentKey, NcStatus> {
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
-    /// One append cursor across encoder borrows. Only consumers retain its bytes.
-    open: Weak<BufferVersion<B>>,
+    /// Only the last append backing survives idle periods. Handles own their slices separately.
+    append: Option<Rc<BufferVersion<B>>>,
+    /// Final native stores of the same capacity still in use when their CPU vector was cleared.
+    /// Growth forgets them all. Each new stream takes at most one and drops surplus idle stores.
+    in_flight: Vec<Rc<B::Buffer>>,
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
     pub(crate) blits: Vec<Rc<BlitResources<B>>>,
@@ -150,7 +153,8 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn new() -> Self {
         Self {
             last_storage: 0,
-            open: Weak::new(),
+            append: None,
+            in_flight: Vec::new(),
             blits: Vec::new(),
             lifetime: Default::default(),
             images: Default::default(),

@@ -192,3 +192,104 @@ fn dynamic_and_streamed_textures_can_be_created_without_initial_data() {
         neocogi_com_sdk::ComResult::Ok(_)
     ));
 }
+
+/// A burst may grow several times. Once consumers release their slices, the next
+/// burst starts at zero with the final vector and the same native allocation.
+#[test]
+fn only_the_last_growth_survives_and_restarts_with_a_fresh_identity() {
+    let mut gpu = setup();
+    let core = gpu.core();
+    let mut prep = Preparation::new(&core);
+    let mut inputs = Vec::new();
+    for len in [4096, 4096, 8192, 16384] {
+        inputs.push(testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &vec![9; len]).unwrap());
+    }
+    let mut snapshots = inputs.iter().map(|input| gpu.input_snapshot(input.as_com_ref()).unwrap()).collect::<Vec<_>>();
+    for source in &snapshots {
+        drop(source.native(&mut prep).unwrap());
+    }
+    let last = snapshots.pop().unwrap();
+    let capacity = last.capacity();
+    let pointer = last.bytes.as_slice().as_ptr();
+    let key = last.key;
+    assert!(capacity >= 32768);
+    drop((inputs, snapshots, last));
+    assert_eq!((core.created(), core.destroyed()), (4, 3));
+
+    let small = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[7; 3]).unwrap();
+    let large = testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![5; capacity - 256]).unwrap();
+    let version = gpu.input_snapshot(small.as_com_ref()).unwrap();
+    assert!(Rc::ptr_eq(&version, &gpu.input_snapshot(large.as_com_ref()).unwrap()));
+    assert_ne!(version.key, key);
+    assert_eq!(version.bytes.as_slice().as_ptr(), pointer);
+    assert_eq!(version.dirty_range(), 0..capacity);
+    assert!(version.bytes.as_slice()[3..256].iter().all(|&x| x == 0));
+    assert!(version.bytes.as_slice()[256..].iter().all(|&x| x == 5));
+    drop(version.native(&mut prep).unwrap());
+    assert_eq!(core.created(), 4);
+    drop((version, small, large, gpu));
+    assert_eq!(core.destroyed(), 4);
+}
+
+/// A held native buffer simulates submission ownership after CPU recording has
+/// ended. Alternate stores without waiting, then release every surplus store.
+#[test]
+fn native_rotation_keeps_only_busy_stores_of_the_current_capacity() {
+    let mut gpu = setup();
+    let core = gpu.core();
+    let mut prep = Preparation::new(&core);
+    let mut write = |gpu: &mut testing::TestDevice<Backend>, len: usize| {
+        let owner = testing::upload(gpu, GpuBufferUsage::UNIFORM, &vec![8; len]).unwrap();
+        let source = gpu.input_snapshot(owner.as_com_ref()).unwrap();
+        source.native(&mut prep).unwrap()
+    };
+    let first = write(&mut gpu, 4);
+    let first_id = Rc::as_ptr(&first);
+    // An unprepared successor can be cancelled while its predecessor retires.
+    // Maintenance must preserve that one completed allocation for the next reset.
+    let cancelled = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[1]).unwrap();
+    drop(first);
+    gpu.maintain().unwrap();
+    drop(cancelled);
+    let first = write(&mut gpu, 17);
+    assert_eq!(Rc::as_ptr(&first), first_id);
+    assert_eq!(core.created(), 1);
+    let second = write(&mut gpu, 32);
+    assert!(!Rc::ptr_eq(&first, &second));
+    drop(first);
+    let third = write(&mut gpu, 4096);
+    assert_eq!(Rc::as_ptr(&third), first_id);
+    assert_eq!(core.created(), 2);
+    drop((second, third));
+    gpu.maintain().unwrap();
+    assert_eq!(core.destroyed(), 1, "maintenance drops the extra idle store");
+    let fourth = write(&mut gpu, 3);
+    assert_eq!((core.created(), core.destroyed()), (2, 1));
+    let fifth = write(&mut gpu, 7);
+    let grown = write(&mut gpu, 8192);
+    assert!(gpu.resources().in_flight.is_empty());
+    drop((fourth, fifth));
+    assert_eq!((core.created(), core.destroyed()), (4, 3));
+    drop((grown, gpu));
+    assert_eq!(core.destroyed(), 4);
+}
+
+/// A sealed replay owner pins its own bytes and native identity. Releasing an
+/// unconsumed append must also permit a reset, even without a frame boundary.
+#[test]
+fn captured_prefix_survives_restart_and_unused_uploads_clear() {
+    let mut gpu = setup();
+    let core = gpu.core();
+    let first = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[1; 8192]).unwrap();
+    let capture = gpu.input_snapshot(first.as_com_ref()).unwrap();
+    drop(first);
+    let unused = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[3; 7]).unwrap();
+    drop(unused);
+    let next = testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[2; 19]).unwrap();
+    let version = gpu.input_snapshot(next.as_com_ref()).unwrap();
+    assert_eq!(version.capacity(), capture.capacity());
+    assert_eq!(version.bytes.as_slice(), &[2; 19]);
+    assert_eq!(capture.bytes.as_slice(), &[1; 8192]);
+    let mut prep = Preparation::new(&core);
+    assert!(!Rc::ptr_eq(&capture.native(&mut prep).unwrap(), &version.native(&mut prep).unwrap()));
+}

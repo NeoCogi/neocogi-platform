@@ -262,6 +262,36 @@ impl<T, C> Default for NativeSlot<T, C> {
     }
 }
 impl<T, C: Default> NativeSlot<T, C> {
+    /// Rotate only final append stores of one capacity. Prepared and submitted work
+    /// owns native references independently of the CPU bytes. A still-busy store
+    /// may be useful after retirement, but never delay an append to wait for it.
+    pub(crate) fn reset_append(&mut self, in_flight: &mut Vec<Rc<T>>) {
+        if !self.idle() {
+            let State::Ready(previous, _) = std::mem::replace(self.state.get_mut(), State::Unprepared) else {
+                unreachable!("exclusive unprepared slot is idle")
+            };
+            // Retention is optional. On allocation failure the actual users still own it.
+            if in_flight.try_reserve(1).is_ok() {
+                in_flight.push(previous);
+            }
+        }
+        let state = self.state.get_mut();
+        in_flight.retain(|buffer| {
+            if Rc::strong_count(buffer) > 1 {
+                return true;
+            }
+            if matches!(state, State::Unprepared) && Rc::weak_count(buffer) == 0 {
+                *state = State::Ready(buffer.clone(), C::default());
+            }
+            false
+        });
+    }
+
+    /// An unprepared slot permits a write but has no store to retain at maintenance.
+    pub(crate) fn has_idle_store(&self) -> bool {
+        matches!(&*self.state.borrow(), State::Ready(value, _) if Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0)
+    }
+
     /// Last-owner physical proof is separate from the logical slot's Rc ownership.
     pub(crate) fn idle(&self) -> bool {
         match self.state.try_borrow() {

@@ -933,7 +933,8 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
     });
     let mut expected = None;
     for fill in 1..=8u8 {
-        let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 17]).unwrap();
+        let len = if fill % 2 == 0 { 17 } else { 20 };
+        let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![fill; len]).unwrap();
         crate::gpu::testing::write_mip(&mut gpu, image.as_com_mut(), mip, Rect { x: 0, y: 0, width: 2, height: 2 }, &[fill; 16]).unwrap();
         let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
         drop(page);
@@ -945,8 +946,9 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         }
         let backing = source.native(&mut executor.test_preparation()).unwrap();
         let texture = pixels.native(&mut executor.test_preparation()).unwrap();
-        let identity = Rc::as_ptr(&texture);
-        assert_eq!(*expected.get_or_insert(identity), identity);
+        let identity = (backing.destination().clone(), Rc::as_ptr(&texture));
+        assert_eq!(backing.destination().size(), source.capacity() as u64);
+        assert_eq!(expected.get_or_insert_with(|| identity.clone()), &identity);
         drop((source, pixels));
         if fill == 8 {
             // A retained native owner forces a new texture revision.
@@ -962,8 +964,8 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         executor.collect().unwrap();
         {
             let bytes = readback.get_mapped_range(..).unwrap();
-            assert_eq!(&bytes[..17], &[fill; 17]);
-            assert_eq!(&bytes[17..], &[0; 3]);
+            assert!(bytes[..len].iter().all(|&v| v == fill));
+            assert!(bytes[len..].iter().all(|&v| v == 0));
         }
         readback.unmap();
         crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 4]).unwrap();
