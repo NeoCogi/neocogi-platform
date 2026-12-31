@@ -415,6 +415,15 @@ impl Driver<Backend> for Renderer {
     ) -> Result<Option<Self::Fence>, RenderError> {
         self.track_upload(state, |renderer| renderer.read_linear(source, offset, len)).map(Some)
     }
+    #[cfg(feature = "wgpu")]
+    fn direct_copy(&mut self, state: &mut IssueState, copy: DirectCopy<'_, Backend>) -> Result<Option<Self::Fence>, RenderError> {
+        let proof = self.track_upload(state, |renderer| renderer.direct_copy(copy))?;
+        #[cfg(test)]
+        if proof.is_some() {
+            DIRECT_COPIES.update(|n| n + 1);
+        }
+        Ok(proof)
+    }
     fn prepare_buffer(&mut self, state: &mut IssueState, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), RenderError> {
         self.track_upload(state, |renderer| renderer.prepare_transfer_buffer(source))
     }

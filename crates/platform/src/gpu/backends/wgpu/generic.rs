@@ -1759,3 +1759,63 @@ fn aligned_updates_preserve_neighbors_and_only_pad_the_last_word() {
         }
     }
 }
+
+
+impl super::WgpuRenderer {
+    /// Encode the complete replacement after any lazy source uploads on the same
+    /// queue. The request holds both native slots through its submission index.
+    pub(crate) fn direct_copy(&mut self, copy: crate::gpu::endpoint::DirectCopy<'_, Backend>) -> Result<Option<super::CompletionFence>, String> {
+        use crate::gpu::endpoint::CopyStorage::{Buffer, Image};
+        let offset = copy.offset as u64;
+        let layout = |offset, width| wgpu::TexelCopyBufferLayout {
+            offset,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: None,
+        };
+        if let (Image(texture), Buffer(_)) | (Buffer(_), Image(texture)) = (&copy.src, &copy.dst)
+            && !(texture.desc.width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+        {
+            return Ok(None);
+        }
+        self.generic.preflight(|executor| {
+            let core = executor.core.clone();
+            let command = core.scoped(|| {
+                let mut encoder = core.device.create_command_encoder(&Default::default());
+                match (copy.src, copy.dst) {
+                    (Buffer(input), Buffer(output)) => {
+                        let src = input.native(&mut Preparation { executor })?;
+                        let dst = output.native.realize(|| executor.allocate_buffer(output, None))?;
+                        encoder.copy_buffer_to_buffer(&src.raw, offset, &dst.raw, 0, copy.len as u64);
+                    }
+                    (Buffer(input), Image(output)) => {
+                        let src = input.native(&mut Preparation { executor })?;
+                        let dst = executor.copy_destination(output)?;
+                        let info = wgpu::TexelCopyBufferInfo { buffer: &src.raw, layout: layout(offset, output.desc.width) };
+                        encoder.copy_buffer_to_texture(info, dst._texture.as_image_copy(), dst._texture.size());
+                    }
+                    (Image(input), Buffer(output)) => {
+                        let src = input.native(&mut Preparation { executor })?;
+                        let dst = output.native.realize(|| executor.allocate_buffer(output, None))?;
+                        let info = wgpu::TexelCopyBufferInfo { buffer: &dst.raw, layout: layout(0, input.desc.width) };
+                        encoder.copy_texture_to_buffer(src._texture.as_image_copy(), info, src._texture.size());
+                    }
+                    (Image(input), Image(output)) => {
+                        let src = input.native(&mut Preparation { executor })?;
+                        let dst = executor.copy_destination(output)?;
+                        encoder.copy_texture_to_texture(src._texture.as_image_copy(), dst._texture.as_image_copy(), src._texture.size());
+                    }
+                }
+                Ok(encoder.finish())
+            })?;
+            let index = executor.submit(Some(command), Vec::new(), Vec::new())?;
+            Ok(Some(super::CompletionFence::submitted(core, index)))
+        })
+    }
+}
+
+impl Executor {
+    /// Allocate without a redundant upload. Only a successful issue publishes the version.
+    fn copy_destination(&mut self, output: &TextureVersion) -> Result<Rc<Image>, String> {
+        output.native.realize(|| self.create_image(output.desc, 0, wgpu::TextureFormat::Rgba8Unorm, None, None))
+    }
+}

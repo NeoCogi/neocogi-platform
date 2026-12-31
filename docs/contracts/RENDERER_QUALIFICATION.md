@@ -175,6 +175,21 @@ testing direct attachment export. When deletion must occur inside image
 creation, the test may retry a timed-out poll with a bounded wait on the
 same fence. Require a real completion and verify the callback ran.
 
+## Ordered device copies
+
+The linked-window test sends two unequal rows through buffer → texture →
+texture → buffer → buffer. Drop source handles before waiting. On wgpu,
+a 64-pixel RGBA8 row allows all four native encoder commands. A 63-pixel
+row uses the canonical path for pack and unpack. The test counts direct
+submissions and verifies a mapped read of the final native allocation.
+The source begins after a separate append in the same backing.
+
+Only tightly packed, whole replacements with a canonical mirror are
+eligible. Uploads precede dependent copies on the same queue. No CPU
+readback or synchronous GPU wait is required between the three image
+operations. Retain the CPU edit for ordered reads and future partial
+writes. Report mixed support as `Emulated`.
+
 ## Same-frame buffer updates
 
 `same_frame_uniform_draws_capture_only_the_requested_revisions` checks

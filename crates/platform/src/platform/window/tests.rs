@@ -160,6 +160,58 @@ fn wait_transfer(window: &mut ComBox<IPlatformWindowAbi>, work: &ComBox<crate::r
     );
 }
 
+/// Round-trip an aligned, nonzero append offset through all four copy directions.
+/// The odd width control forces a pitched fallback on wgpu. Native wgpu reads
+/// observe the actual buffer allocation, independent of the retained CPU mirror.
+fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
+    use crate::render::abi::*;
+    use neocogi_com_sdk::{ComOption, NcCopyFromBufferOffset, NcOutputBuffer};
+    for width in [64u32, 63] {
+        let len = width as usize * 8;
+        let data: Vec<_> = (0..len).map(|n| (n * 13 + n / 256) as u8).collect();
+        let mut encoder = window.encoder().into_result().unwrap();
+        let _prefix = encoder.append_buffer(GpuBufferUsage::VERTEX, NcCopyFromBufferOffset::new(0, &[99; 12])).into_result().unwrap();
+        let input = encoder.append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &data)).into_result().unwrap();
+        let buffer = GpuBufferDesc { usage: GpuBufferUsage::VERTEX, byte_len: len as u64 };
+        let desc = GpuTextureDesc {
+            usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST | GpuTextureUsage::SAMPLED,
+            ..GpuTextureDesc::sampled_2d(Size { width: width as i32, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
+        };
+        let region = GpuTextureRegion { x: 0, y: 0, z: 0, mip: 0, width, height: 2, depth: 1 };
+        let layout = GpuImageLayout::tightly_packed(width as u64 * 4, 2).unwrap();
+        let mut device = window.device().into_result().unwrap();
+        let mut a = device.create_texture(desc, ComOption::None).into_result().unwrap();
+        let mut b = device.create_texture(desc, ComOption::None).into_result().unwrap();
+        let mut packed = device.create_writable_buffer(buffer).into_result().unwrap();
+        let mut out = device.create_writable_buffer(buffer).into_result().unwrap();
+        let mut queue = window.transfer().into_result().unwrap();
+        let before = crate::gpu::endpoint::DIRECT_COPIES.get();
+        let unpack = queue.copy_buffer_to_texture_result(input.query_ref::<IGpuBufferAbi>().unwrap(), layout, a.as_com_mut(), region).into_result().unwrap();
+        let copy = queue.copy_texture_result(a.as_com_ref(), b.as_com_mut(), GpuTextureCopy { src: region, dst: region }).into_result().unwrap();
+        let pack = queue.copy_texture_to_buffer_result(b.as_com_ref(), region, packed.as_com_mut(), layout).into_result().unwrap();
+        drop((input, a, b));
+        for proof in [unpack, copy, pack] {
+            wait_transfer(window, &proof, "direct image transfer");
+        }
+        let linear = window.transfer().into_result().unwrap().copy_buffer_result(
+            packed.query_ref::<IGpuBufferAbi>().unwrap(), out.as_com_mut(),
+            GpuBufferCopy { src_offset: 0, dst_offset: 0, byte_len: len as u64 },
+        ).into_result().unwrap();
+        drop(packed);
+        wait_transfer(window, &linear, "direct buffer transfer");
+        let count = crate::gpu::endpoint::DIRECT_COPIES.get() - before;
+        assert_eq!(count, if cfg!(feature = "wgpu") { if width == 64 { 4 } else { 2 } } else { 0 });
+        let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
+            out.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len as u64 },
+        ).into_result().unwrap();
+        drop(out);
+        wait_transfer(window, &read, "direct buffer read");
+        let mut bytes = NcOutputBuffer::new();
+        window.completion().into_result().unwrap().readback(read.as_com_ref(), bytes.output(0, len)).into_result().unwrap();
+        assert_eq!(bytes.as_slice(), data);
+    }
+}
+
 /// Exercise ordered image work on a real driver. Release the source,
 /// texture and buffer owners before waiting for any completion.
 fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
@@ -374,6 +426,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         }
         let buffer = inputs.pop().unwrap().upcast::<IGpuBufferAbi>();
         texture_transfers(&mut window);
+        direct_transfers(&mut window);
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::GpuBufferCopy;

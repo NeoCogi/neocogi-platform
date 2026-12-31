@@ -25,6 +25,9 @@ pub(crate) mod execute;
 pub(crate) mod fixture;
 mod prepared;
 mod transfer;
+pub(crate) use transfer::{CopyStorage, DirectCopy};
+#[cfg(test)]
+pub(crate) use transfer::DIRECT_COPIES;
 use prepared::{ValidatedBlocks, Submission};
 use crate::gpu::{
     blit::{ColorInit, Colors, Images, PassInit, PassImages, DepthInit},
@@ -68,6 +71,10 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     type Fence: crate::gpu::native::Fence;
     /// Record completion of all preceding work on this device.
     fn fence(&mut self, state: &mut IssueState) -> Result<Self::Fence, String>;
+    /// Decline only before issue. A driver error must never trigger a second write.
+    fn direct_copy(&mut self, _state: &mut IssueState, _copy: DirectCopy<'_, B>) -> Result<Option<Self::Fence>, RenderError> {
+        Ok(None)
+    }
     /// A staged native copy may briefly wait for the source pixels.
     /// Browser calls must yield to the event loop before polling again.
     const COPY_WAIT_NS: u64 = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };

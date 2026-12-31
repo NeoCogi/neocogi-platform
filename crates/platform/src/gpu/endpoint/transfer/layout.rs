@@ -89,6 +89,36 @@ pub(super) enum Edit {
 }
 
 impl Edit {
+    /// Both addresses and the logical source span have already been checked.
+    /// Keep the exact CPU edit for later partial writes and ordered reads.
+    /// Imports, other encodings, subresources and gaps use ordinary preparation.
+    pub(super) fn direct<'a, B: NativeResources>(&self, source: &'a Capture<B>, dst: CopyStorage<'a, B>) -> Option<DirectCopy<'a, B>> {
+        let Self::Copy(rows) = self else { return None };
+        let len = rows.width * rows.height;
+        if rows.depth != 1 || rows.dst.first != 0 || !len.is_multiple_of(4)
+            || (rows.height > 1 && (rows.src.pitch != rows.width || rows.dst.pitch != rows.width))
+        {
+            return None;
+        }
+        let full = |texture: &TextureVersion<B>| {
+            let desc = texture.desc;
+            desc.dimension == GpuTextureDimension::D2 && desc.format == GpuTextureFormat::Rgba8Unorm
+                && desc.mip_count == 1 && desc.depth_or_layers == 1
+                && texture.pixels().is_some_and(|pixels| pixels.len() == len)
+        };
+        match &dst {
+            CopyStorage::Buffer(buffer) if buffer.bytes().len() == len => {}
+            CopyStorage::Image(texture) if full(texture) => {}
+            _ => return None,
+        }
+        let (src, offset) = match source {
+            Capture::Buffer(buffer, range) => (CopyStorage::Buffer(buffer), range.start + rows.src.first),
+            Capture::Texture(texture) if rows.src.first == 0 && full(texture) => (CopyStorage::Image(texture), 0),
+            _ => return None,
+        };
+        offset.is_multiple_of(4).then_some(DirectCopy { src, dst, offset, len })
+    }
+
     /// The full visible footprint of a read includes any leading and intermediate padding.
     pub(super) fn read_len(&self) -> Result<usize, NcStatus> {
         match self {

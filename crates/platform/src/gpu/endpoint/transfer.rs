@@ -172,6 +172,34 @@ enum Handle<'a> {
     Texture(ComRef<'a, IGpuTextureAbi>),
 }
 
+/// A direct operation always writes a fresh, complete version. The same
+/// submission retains both versions through completion or uncertain failure.
+pub(crate) enum CopyStorage<'a, B: NativeResources> {
+    /// A public buffer, excluding private index storage.
+    Buffer(&'a BufferVersion<B>),
+    /// A complete single-level 2D RGBA8 image with an exact CPU mirror.
+    Image(&'a TextureVersion<B>),
+}
+
+/// Validated, tightly packed operation. Native alignment and usage restrictions
+/// are checked by the selected backend before it prepares either endpoint.
+pub(crate) struct DirectCopy<'a, B: NativeResources> {
+    /// Frozen input, possibly a slice of an append backing.
+    pub(crate) src: CopyStorage<'a, B>,
+    /// Unpublished replacement, with no existing native allocation.
+    pub(crate) dst: CopyStorage<'a, B>,
+    /// Physical source byte offset including the logical slice origin.
+    pub(crate) offset: usize,
+    /// Complete destination size in bytes, excluding native padding.
+    pub(crate) len: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Successful direct submissions on this device test thread.
+    pub(crate) static DIRECT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Pin exactly the submitted version until the queue proof retires.
 enum Capture<B: NativeResources> {
     /// Linear bytes in the submitted allocation.
@@ -500,6 +528,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                             input.seal();
                         }
                         let proof = issue(failed, &mut self.driver, |d, state| {
+                            if let Some(copy) = edit.direct(&source, CopyStorage::Buffer(&candidate))
+                                && let Some(proof) = d.direct_copy(state, copy)?
+                            {
+                                return Ok(proof);
+                            }
                             d.prepare_buffer(state, &candidate)?;
                             fence(d, state)
                         });
@@ -516,6 +549,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                             input.seal();
                         }
                         let proof = issue(failed, &mut self.driver, |d, state| {
+                            if let Some(copy) = edit.direct(&source, CopyStorage::Image(&candidate))
+                                && let Some(proof) = d.direct_copy(state, copy)?
+                            {
+                                return Ok(proof);
+                            }
                             d.prepare_image(state, candidate.clone())?;
                             fence(d, state)
                         });
