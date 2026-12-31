@@ -52,7 +52,6 @@ impl<B: NativeResources> Submission<B> {
             if !crate::gpu::scope::contains(bounds, block.root().target) {
                 return Err(preparation_error(NC_E_INVALID_ARG));
             }
-            block.freeze_uploads();
             destination.push(block);
         }
         Ok(())
@@ -89,12 +88,7 @@ impl<B: NativeResources> ValidatedBlocks<B> {
     /// Copy borrowed snapshots for trusted internal passes.
     pub(super) fn new(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>) -> Result<Self, RenderError> {
         let mut pending = crate::gpu::resource::batch::reserve(blocks.len())?;
-        // Internal blits bypass stream inspection but consume the same
-        // transient uniforms. Publish their bytes before native validation.
-        for block in blocks {
-            block.freeze_uploads();
-            pending.push(block.clone());
-        }
+        pending.extend_from_slice(blocks);
         Self::ordered(pending, core, target, &[])
     }
     /// A pass binding must have an earlier producer. The builder already
@@ -107,6 +101,9 @@ impl<B: NativeResources> ValidatedBlocks<B> {
         outputs: &[PassImages<B::Image>],
     ) -> Result<Self, RenderError> {
         for block in &blocks {
+            // Capturing a pass pins only its slices. Later passes can append
+            // disjoint data until validation consumes the shared prefix.
+            block.freeze_uploads();
             block.admit_on(core)?;
             if block.inputs().any(|input| input.producer as usize >= outputs.len()) {
                 return Err(RENDER_E_STATE.into());

@@ -981,11 +981,9 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
-    // The last upload has completed. The two unused native slots stay
-    // alive through their captures, then expire without polling the executor.
-    drop(image);
-
-    drop(pinned);
+    // Release both captures before collecting surplus append storage.
+    drop((image, pinned));
+    gpu.maintain().unwrap();
 
     assert!(pollster::block_on(scope.pop()).is_none());
 }

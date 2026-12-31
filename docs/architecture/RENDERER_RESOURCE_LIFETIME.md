@@ -81,10 +81,12 @@ the backend when the GPU has finished.
 
 The last [append backing](../contracts/GPU_RENDERING.md#shared-upload-storage)
 is device scratch. The cursor retains no public handle or recording.
-An exclusive CPU vector can restart while a previous submission still
-owns the native store. The device keeps only stores of the current capacity
-eligible for reuse. The backend's ordinary completion owners protect every
-earlier allocation through its last GPU use.
+Only versions of the current capacity are eligible for reuse. Overlapping
+recordings and submissions can temporarily keep several CPU vectors and
+their native stores alive. A restart requires exclusive access to both.
+Maintenance retains at most one idle version and prefers an existing native
+store if a later append was cancelled before preparation. The backend's
+ordinary completion owners protect earlier allocations through last use.
 
 | Boundary | Required behavior |
 | --- | --- |

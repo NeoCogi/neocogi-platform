@@ -69,9 +69,9 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     last_storage: u64,
     /// Only the last append backing survives idle periods. Handles own their slices separately.
     append: Option<Rc<BufferVersion<B>>>,
-    /// Final native stores of the same capacity still in use when their CPU vector was cleared.
-    /// Growth forgets them all. Each new stream takes at most one and drops surplus idle stores.
-    in_flight: Vec<Rc<B::Buffer>>,
+    /// Overlapping streams of the current capacity. A slice can outlive the
+    /// next append, and its native store can be realized after that append.
+    in_flight: Vec<Rc<BufferVersion<B>>>,
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
     pub(crate) blits: Vec<Rc<BlitResources<B>>>,

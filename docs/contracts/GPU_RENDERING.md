@@ -200,19 +200,23 @@ When an append cannot fit, the device tries a geometrically larger backing
 and can retry at the minimum required capacity. Earlier data stays in
 its original backing. This can happen repeatedly within one frame.
 Failed validation and allocation leave the previous cursor unchanged.
-The first native consumption freezes the initialized prefix. Cancelling
-preparation keeps the frozen data available for replay.
+Capturing a pass pins its slices. Later passes can append disjoint ranges
+to the same prefix until submission validation freezes it. An explicit
+copy can freeze it earlier. Cancelling preparation keeps the frozen data
+available for replay.
 
-Once no caller or recording retains a slice, the next append clears the
-final vector, keeps its capacity and assigns a fresh content identity.
-An earlier slice can still be in use at that point on the GPU. Vulkan,
-GLES, WebGL and wgpu reuse the native store only after all prepared and
-submitted owners have released it. Each backend reserves the full capacity
-and writes only the initialized prefix and required alignment padding.
-An overlapping submission can use another store without waiting for the
-previous one. As submissions retire, maintenance and subsequent appends
-discard surplus idle stores. Growth releases the device's references to
-every earlier size, including those still held by pending work.
+When the last slice, recording and native use have ended, the next append
+can clear the final vector, keep its capacity and assign a fresh content
+identity. Vulkan, GLES, WebGL and wgpu each reserve the full capacity
+and write only the initialized prefix and required alignment padding.
+
+Replacing a handle can temporarily keep two versions alive. For example,
+`current = append(...)` keeps the old handle until the new one is ready.
+Overlapping versions of the same capacity can take turns without waiting.
+Each retains its CPU vector alongside its native storage until it can be
+reused or discarded. Maintenance and subsequent restarts discard surplus
+idle versions. Growth releases the device's references to every earlier
+size, including those still held by pending work.
 
 Neither presenting nor starting a frame invalidates a slice. A retained
 handle, geometry, pending transfer or replayable block can keep its entire

@@ -165,6 +165,38 @@ fn envelope_limits_precede_stream_callbacks() {
     assert!(batch.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap().blocks.is_empty());
 }
 
+/// Pass capture pins each logical interval. Native validation is the first
+/// point where all the captured passes need an immutable physical prefix.
+#[test]
+fn pass_capture_shares_an_open_upload_until_validation() {
+    use crate::gpu::testing;
+    let mut device = testing::device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let surface = device.framebuffer().unwrap();
+    let mut capture = || {
+        let owner = testing::sampled::uniform_update_block(&mut device, &surface);
+        let (stream, _) = source(vec![owner], None);
+        let mut pass = Submission::new(1).unwrap();
+        pass.read(info(1), stream.as_com_ref(), device.resources()).unwrap();
+        pass
+    };
+    let first = capture();
+    let second = capture();
+    let first = first.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap();
+    let later = testing::upload(&mut device, GpuBufferUsage::UNIFORM, &[9; 16]).unwrap();
+    let second = second.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap();
+    let a = &first.blocks[0].draws().next().unwrap().uniforms[0].data;
+    let b = &second.blocks[0].draws().next().unwrap().uniforms[0].data;
+    assert!(Rc::ptr_eq(&a.buffer, &b.buffer));
+    assert_eq!((a.offset(), b.offset()), (0, 6 * 256));
+    assert!(!Rc::ptr_eq(&a.buffer, &device.input_snapshot(later.as_com_ref()).unwrap()));
+    for data in [a, b] {
+        let start = data.offset() as usize;
+        assert_eq!(&data.buffer.bytes.as_slice()[start..start + 4], &1.0f32.to_ne_bytes());
+    }
+}
+
 /// A caller can observe the same old size again after a transient resize.
 /// Both entry points must classify the rejection at submission and retire once.
 #[test]

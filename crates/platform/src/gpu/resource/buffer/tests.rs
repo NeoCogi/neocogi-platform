@@ -274,6 +274,37 @@ fn native_rotation_keeps_only_busy_stores_of_the_current_capacity() {
     assert_eq!(core.destroyed(), 4);
 }
 
+/// Assigning a new uniform to a field keeps the previous handle alive through
+/// the append. Those two versions should alternate without further allocation.
+#[test]
+fn replacing_a_live_handle_reuses_both_overlapping_streams() {
+    let mut gpu = setup();
+    let core = gpu.core();
+    let mut prep = Preparation::new(&core);
+    let mut previous = None;
+    let mut addresses = [None; 2];
+    for fill in 0..12u8 {
+        let next = testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 16]).unwrap();
+        if let Some(old) = previous.replace(next) {
+            let snapshot = gpu.input_snapshot(old.as_com_ref()).unwrap();
+            assert_eq!(snapshot.bytes.as_slice(), &[fill - 1; 16]);
+        }
+        let source = gpu.input_snapshot(previous.as_ref().unwrap().as_com_ref()).unwrap();
+        let native = source.native(&mut prep).unwrap();
+        let identity = (source.bytes.as_slice().as_ptr(), Rc::as_ptr(&native));
+        assert_eq!(*addresses[fill as usize % 2].get_or_insert(identity), identity);
+        drop((source, native));
+        gpu.maintain().unwrap();
+    }
+    assert_ne!(addresses[0], addresses[1]);
+    assert_eq!((core.created(), core.destroyed()), (2, 0));
+    drop(previous);
+    gpu.maintain().unwrap();
+    assert_eq!(core.destroyed(), 1);
+    drop(gpu);
+    assert_eq!(core.destroyed(), 2);
+}
+
 /// A sealed replay owner pins its own bytes and native identity. Releasing an
 /// unconsumed append must also permit a reset, even without a frame boundary.
 #[test]

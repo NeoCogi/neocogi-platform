@@ -208,9 +208,9 @@ impl<B: NativeResources> BufferVersion<B> {
         }
     }
 
-    /// No logical reader remains. Move the published vector back into the cursor
+    /// No logical or native reader remains. Move the published vector back into the cursor
     /// and assign a fresh identity before reusing any cached native storage.
-    fn restart(&mut self, key: ContentKey, data: &[u8], in_flight: &mut Vec<Rc<B::Buffer>>) {
+    fn restart(&mut self, key: ContentKey, data: &[u8]) {
         let VersionBytes::Transient(sealed) = &mut self.bytes else { unreachable!("append storage") };
         let state = self.upload.get_mut();
         if let Some(upload) = sealed.take() {
@@ -220,7 +220,6 @@ impl<B: NativeResources> BufferVersion<B> {
         upload.bytes.clear();
         upload.bytes.extend_from_slice(data);
         self.key = key;
-        self.native.reset_append(in_flight);
     }
 }
 
@@ -230,16 +229,34 @@ fn append_limit<B: NativeResources>(core: &B::Core) -> usize {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Maintenance can retire several overlapping submissions without another
-    /// append. Keep at most one idle store, preferring the current one.
+    /// Collect overlapping streams after submission retirement or before a
+    /// restart. Prefer a realized store over a cancelled, CPU-only successor.
     pub(crate) fn retire_appends(&mut self) {
         if self.in_flight.is_empty() {
             return;
         }
-        let mut keep = self.append.as_ref().is_some_and(|current| !current.native.has_idle_store());
-        self.in_flight.retain(|buffer| {
-            Rc::strong_count(buffer) > 1 || (Rc::weak_count(buffer) == 0 && std::mem::take(&mut keep))
+        let mut spare = None;
+        self.in_flight.retain_mut(|slot| {
+            if !Rc::get_mut(slot).is_some_and(|v| v.native.idle()) {
+                return true;
+            }
+            if spare.is_none() || slot.native.has_idle_store() {
+                spare = Some(slot.clone());
+            }
+            false
         });
+        let Some(spare) = spare else { return };
+        let current = self.append.as_mut().expect("overlapping streams require a cursor");
+        if Rc::get_mut(current).is_some_and(|v| v.native.idle()) {
+            if !current.native.has_idle_store() && spare.native.has_idle_store() {
+                *current = spare;
+            }
+        } else if matches!(*current.upload.borrow(), UploadState::Open(_)) {
+            // Preserve the open prefix. Removing the spare above guaranteed room.
+            self.in_flight.push(spare);
+        } else {
+            self.in_flight.push(std::mem::replace(current, spare));
+        }
     }
 
     /// Append after shell reservation. A failed allocation cannot move the cursor.
@@ -250,14 +267,9 @@ impl<B: NativeResources> ResourceManager<B> {
         let mut hint = 4096;
         if let Some(current) = &mut self.append {
             let capacity = current.capacity();
-            if minimum <= capacity && let Some(version) = Rc::get_mut(current) {
-                version.restart(next_content_key(&mut self.last_storage)?, data, &mut self.in_flight);
-                return Ok(BufferObject { desc, base: 0, current: current.clone() });
-            }
-            // A retained slice can share a longer initialized prefix until first use.
-            // After sealing, even a tiny new append needs independent storage.
-            let mut state = current.upload.borrow_mut();
-            if let UploadState::Open(upload) = &mut *state {
+            hint = capacity.saturating_mul(2);
+            // Extending a live prefix never needs to inspect earlier streams.
+            if Rc::get_mut(current).is_none() && let UploadState::Open(upload) = &mut *current.upload.borrow_mut() {
                 let bytes = &mut upload.bytes;
                 let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
                 let base = bytes.len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
@@ -267,8 +279,13 @@ impl<B: NativeResources> ResourceManager<B> {
                     bytes.extend_from_slice(data);
                     return Ok(BufferObject { desc, base: base as u64, current: current.clone() });
                 }
-                hint = capacity.saturating_mul(2);
-            } else {
+            } else if minimum <= capacity {
+                self.retire_appends();
+                let current = self.append.as_mut().unwrap();
+                if let Some(version) = Rc::get_mut(current).filter(|v| v.native.idle()) {
+                    version.restart(next_content_key(&mut self.last_storage)?, data);
+                    return Ok(BufferObject { desc, base: 0, current: current.clone() });
+                }
                 hint = capacity;
             }
         }
@@ -279,8 +296,12 @@ impl<B: NativeResources> ResourceManager<B> {
         let role = LinearRole::Buffer(GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM);
         let mut version = BufferVersion::linear(core, self.content_key()?, role, VersionBytes::Transient(Default::default()));
         *version.upload.get_mut() = UploadState::Open(UploadBytes { bytes });
-        if self.append.as_ref().is_some_and(|old| old.capacity() == version.capacity()) {
-            version.native.reset_append(&mut self.in_flight);
+        if let Some(old) = &self.append && old.capacity() == version.capacity() {
+            // Retaining a busy predecessor is optional. Real users already own
+            // it if reservation fails. Weak observers preclude exclusive reuse.
+            if Rc::weak_count(old) == 0 && self.in_flight.try_reserve(1).is_ok() {
+                self.in_flight.push(old.clone());
+            }
         } else {
             // Intermediate sizes have no place in the next stream, even if still in use.
             self.in_flight.clear();

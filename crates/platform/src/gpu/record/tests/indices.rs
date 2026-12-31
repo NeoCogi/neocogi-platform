@@ -63,10 +63,10 @@ fn index(block: &Block<Backend>, base: u32) -> &Rc<BufferVersion<Backend>> {
     &draw.index.as_ref().unwrap().buffer
 }
 
-/// A bad envelope sees no token. A bad second token cannot reopen the
-/// first block's private prefix, even though the add never owns an ordinal.
+/// Failed and successful additions preserve the private index snapshots.
+/// Only submission validation freezes the blocks' shared uploads.
 #[test]
-fn failed_batch_add_seals_only_the_accepted_prefix() {
+fn failed_batch_add_preserves_indices_and_leaves_uploads_open() {
     for release_first in [false, true] {
         let mut gpu = Fixture::new(Core::new()).unwrap();
         let attachment = gpu.targets().create_attachment(GpuAttachmentDesc::color(SIZE)).into_result().unwrap();
@@ -104,14 +104,15 @@ fn failed_batch_add_seals_only_the_accepted_prefix() {
         };
 
         assert_eq!(add(&mut gpu, 0), Err(NC_E_INVALID_ARG));
+        assert_eq!(calls.get(), 0);
 
         if release_first {
             drop(mesh);
             assert_eq!(original.bytes().as_slice(), &SETS[..8]);
         } else {
             assert_eq!(add(&mut gpu, 1), Err(NC_E_INVALID_ARG));
-
-            assert!(first.sealed.get().is_some() && second.sealed.get().is_none());
+            assert_eq!(calls.get(), 2);
+            assert!(first.sealed.get().is_none() && second.sealed.get().is_none());
             assert_eq!(original.bytes().as_slice(), &SETS[..8]);
             gpu.append_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1, 2, 0]))
                 .into_result()
@@ -122,10 +123,14 @@ fn failed_batch_add_seals_only_the_accepted_prefix() {
         }
         for ordinal in 0..2 {
             assert_eq!(add(&mut gpu, 2), Ok(ordinal));
-            assert!(first.sealed.get().is_some() && second.sealed.get().is_some());
+            assert!(first.sealed.get().is_none() && second.sealed.get().is_none());
             assert_eq!(index(&first, 0).bytes().as_slice(), &SETS[..8]);
             assert_eq!(index(&second, 0).bytes().as_slice(), &SETS[8..]);
         }
+        // This fixture rejects native preparation after validating the first pass.
+        let receipt = gpu.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        assert_eq!(receipt.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+        assert!(first.sealed.get().is_some() && second.sealed.get().is_some());
     }
 }
 

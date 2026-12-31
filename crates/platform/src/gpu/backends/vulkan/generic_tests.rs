@@ -1703,11 +1703,10 @@ fn uploads_reuse_idle_buffers_and_textures_without_overwriting_captures() {
         crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
-    // The last upload has completed. The two unused native slots stay
-    // alive through their captures, then expire without polling the executor.
-    drop(image);
-
-    drop(pinned);
+    // Completed slots remain unavailable through their captures. The next
+    // maintenance pass can discard both surplus stores once those owners go.
+    drop((image, pinned));
+    gpu.maintain().unwrap();
     assert_eq!(core.live_allocations(), 1, "only the final append backing survives");
     drop(gpu);
     assert_eq!(core.live_allocations(), 0);
