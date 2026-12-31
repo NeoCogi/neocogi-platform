@@ -3,14 +3,28 @@ use super::*;
 
 use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_RANGE};
 
-/// One-shot upload retained through submission completion.
+/// One mapping generation retained through submission and optional write remap.
 pub(super) struct LinearCopy {
     /// Destination associated with the exact revision.
     buffer: Rc<Buffer>,
-    /// Unmapped after initialization and released after the copy.
+    /// Unmapped before encoding. Only a completed transient copy may recycle it.
     staging: wgpu::Buffer,
     /// Word-aligned source and destination interval.
     span: std::ops::Range<u64>,
+    /// A callback can only resolve its own generation. Immutable uploads stay one-shot.
+    remap: Option<Arc<std::sync::OnceLock<Result<(), wgpu::BufferAsyncError>>>>,
+}
+
+impl LinearCopy {
+    /// Called only for a known completed submission. Cancellation, failed maps
+    /// and uncertain submission teardown all discard the staging allocation.
+    pub(super) fn retire(&self) {
+        if let Some(slot) = &self.buffer.staging
+            && matches!(self.remap.as_ref().and_then(|result| result.get()), Some(Ok(())))
+        {
+            slot.set(Some(self.staging.clone()));
+        }
+    }
 }
 
 /// Region in an aligned, dedicated staging buffer, using block units for rows.
@@ -273,15 +287,20 @@ impl Executor {
         Ok(())
     }
 
-    /// One initialization per physical version. No CPU remap is needed.
+    /// A transient store lends its last successful mapping without polling.
+    /// A new mapping spans its capacity, but the copy includes only the initialized words.
     pub(super) fn fill_buffer(&mut self, buffer: &Rc<Buffer>, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
         self.reserve_uploads(1)?;
-        let staging = self.staging(bytes.len().next_multiple_of(4) as u64)?;
+        let staging = match buffer.staging.as_ref().and_then(std::cell::Cell::take) {
+            Some(mapped) => mapped,
+            None => self.staging(buffer.raw.size())?,
+        };
         let span = Self::write_mapped(&staging, bytes, dirty)?;
         self.uploads.push(Upload::Copy(LinearCopy {
             buffer: buffer.clone(),
             staging,
             span,
+            remap: buffer.staging.as_ref().map(|_| Arc::default()),
         }));
         buffer.retry.set(false);
         Ok(())
@@ -348,10 +367,19 @@ impl Executor {
 }
 
 impl Upload {
-    /// Only a readback requires a mapping callback after submission.
+    /// Schedule mapping only after queue submission. A cancelled copy needs no callback.
     pub(super) fn start(&self) {
-        if let Self::Read(read) = self {
-            read.start();
+        match self {
+            Self::Read(read) => read.start(),
+            Self::Copy(copy) => {
+                if let Some(result) = &copy.remap {
+                    let result = result.clone();
+                    copy.staging.map_async(wgpu::MapMode::Write, .., move |outcome| {
+                        let _ = result.set(outcome);
+                    });
+                }
+            }
+            _ => {}
         }
     }
 
@@ -359,6 +387,7 @@ impl Upload {
     pub(super) fn pending(&self) -> bool {
         match self {
             Self::Read(read) => read.pending(),
+            Self::Copy(copy) => copy.remap.as_ref().is_some_and(|result| result.get().is_none()),
             _ => false,
         }
     }

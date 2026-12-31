@@ -2563,6 +2563,13 @@ lifetimes. In a render operation, Vulkan and wgpu defer initialization
 until the dependent graphics submission. The executor retains native
 buffer, image and uniform owners until it observes completion. Explicit scoped buffer creation and
 checked mapped writes return native allocation errors without mapped-helper panics.
+A wgpu append destination can retain one staging buffer at its current
+capacity. The executor requests an asynchronous write mapping only after
+submission. Both successful remapping and queue completion are required
+before that buffer returns to its destination. A cancelled plan discards
+its staging and retries the full initialized prefix on the next use.
+A failed remap only prevents reuse. Neither path waits for a mapping.
+
 Every WGPU error scope is popped, including failures after capturing imported
 ordinary-image initialization. Each candidate's scopes finish before its native
 slot becomes Ready. A failed candidate leaves its own slot retryable and preserves

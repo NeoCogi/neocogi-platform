@@ -415,6 +415,9 @@ impl NativeResources for Backend {
 pub struct Buffer {
     /// Native destination retained through the final GPU use.
     raw: wgpu::Buffer,
+    /// Only transient destinations can reuse a write mapping. The shared native
+    /// owner lends it to one upload and receives it back on confirmed retirement.
+    staging: Option<std::cell::Cell<Option<wgpu::Buffer>>>,
     /// A pre-issue abort must replay the whole current version on next use.
     retry: std::cell::Cell<bool>,
 
@@ -436,6 +439,14 @@ impl Buffer {
     /// Compare physical destination identities without retaining the version or slot.
     pub(super) fn destination(&self) -> &wgpu::Buffer {
         &self.raw
+    }
+
+    /// Inspect the returned mapping without holding the destination live.
+    pub(super) fn mapped_staging(&self) -> Option<wgpu::Buffer> {
+        let slot = self.staging.as_ref()?;
+        let mapped = slot.take()?;
+        slot.set(Some(mapped.clone()));
+        Some(mapped)
     }
 
     /// Let native tests read the actual destination after its staging copy
@@ -655,14 +666,19 @@ impl Executor {
             if self.hold_graphics {
                 return true;
             }
-            match &entry.completion {
-                Completion::Pending(done) => {
-                    done.load(Ordering::Acquire) != 0
-                        || entry._blocks.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
-                        || entry._uploads.iter().any(Upload::pending)
-                }
-                Completion::Uncertain => true,
+            let Completion::Pending(done) = &entry.completion else { return true };
+            if done.load(Ordering::Acquire) != 0
+                || entry._blocks.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
+                || entry._uploads.iter().any(Upload::pending)
+            {
+                return true;
             }
+            for upload in &entry._uploads {
+                if let Upload::Copy(copy) = upload {
+                    copy.retire();
+                }
+            }
+            false
         });
         result?;
         self.core.check()
@@ -972,6 +988,7 @@ impl Executor {
             _core: self.core.clone(),
             raw,
             retry: std::cell::Cell::new(false),
+            staging: source.transient().then(Default::default),
         });
         if let Some(bytes) = bytes {
             self.fill_buffer(&value, bytes, 0..bytes.len())?;

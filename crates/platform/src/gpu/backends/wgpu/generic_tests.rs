@@ -932,6 +932,7 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         mapped_at_creation: false,
     });
     let mut expected = None;
+    let mut staging = None;
     for fill in 1..=8u8 {
         let len = if fill % 2 == 0 { 17 } else { 20 };
         let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![fill; len]).unwrap();
@@ -957,11 +958,20 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         }
         let mut encoder = native.create_command_encoder(&Default::default());
         backing.read_into(&mut encoder, &readback);
-        drop((backing, texture));
+        assert!(backing.mapped_staging().is_none());
+        drop(texture);
         executor.submit(Some(encoder.finish()), Vec::new(), Vec::new()).unwrap();
+        let hold = executor.delay_latest();
         readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
         native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         executor.collect().unwrap();
+        assert!(backing.mapped_staging().is_none(), "a successful map alone cannot retire the copy");
+        assert_eq!(hold.fetch_sub(1, std::sync::atomic::Ordering::Release), 1);
+        executor.collect().unwrap();
+        let mapped = backing.mapped_staging().unwrap();
+        assert_eq!(mapped.size(), backing.destination().size());
+        assert_eq!(staging.get_or_insert_with(|| mapped.clone()), &mapped);
+        drop(backing);
         {
             let bytes = readback.get_mapped_range(..).unwrap();
             assert!(bytes[..len].iter().all(|&v| v == fill));
@@ -1560,6 +1570,7 @@ fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     assert!(executor.end_batch(None, Vec::new(), Vec::new()).unwrap().is_none());
     assert!(!executor.upload_state.attempted());
     assert!(source.native.idle());
+    assert!(source.native.inspect(false).unwrap().unwrap().mapped_staging().is_none());
     executor.prepare_transfer_buffer(&source).unwrap();
     assert_eq!(executor.upload_status, None);
     assert!(executor.upload_state.attempted());
@@ -1577,6 +1588,7 @@ fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[1, 2, 3, 4, 5, 0, 0, 0]);
     readback.unmap();
     executor.collect().unwrap();
+    assert!(source.native.inspect(false).unwrap().unwrap().mapped_staging().is_some());
     assert!(pollster::block_on(scope.pop()).is_none());
 }
 
