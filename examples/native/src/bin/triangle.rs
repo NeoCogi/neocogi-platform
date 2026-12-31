@@ -3,9 +3,22 @@
 #[path = "../../triangle.rs"]
 mod triangle;
 
+/// The min-size profile strips Debug formatting, including the default
+/// diagnostic for a Result returned by main. Preserve the driver's message.
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 /// Acquires one selected platform root and window, then runs the ordinary triangle drawing loop.
 #[cfg(not(target_arch = "wasm32"))]
-fn main() -> Result<(), neocogi_platform_examples::sdk::render::abi::RenderError> {
+fn run() -> Result<(), neocogi_platform_examples::sdk::render::abi::RenderError> {
     use neocogi_com_sdk::NcCopyFromBufferOffset;
     use neocogi_platform_examples::{Backend, parse_backend};
     let mut backend = None;
