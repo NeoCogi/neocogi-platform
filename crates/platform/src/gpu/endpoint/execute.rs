@@ -402,6 +402,7 @@ impl Driver<Backend> for Renderer {
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.initialize_linear(buffer)
     }
+    #[cfg(any(feature = "glow", feature = "webgl"))]
     fn drain_deletions(&mut self) -> Result<bool, String> {
         Renderer::drain_deletions(self)
     }

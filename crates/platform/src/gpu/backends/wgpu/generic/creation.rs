@@ -76,7 +76,6 @@ impl Executor {
                 );
                 let target = self.wait_target(account, need).ok_or(NC_E_OUT_OF_RANGE)?;
                 self.wait_initialization(target)?;
-                self.drain_deletions().map_err(|_| RENDER_E_BACKEND)?;
             }
         }
         if issue {

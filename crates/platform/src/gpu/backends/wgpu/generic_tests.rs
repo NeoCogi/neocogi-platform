@@ -826,8 +826,8 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
         );
         drop((snapshot, owner));
         assert!(source.upgrade().is_none(), "native siblings must not retain their parent version");
+        // The prepared variants never reached the queue.
         drop((first, second, repeated));
-        executor.collect().unwrap();
         assert_eq!(gpu.live_bytes().unwrap(), 0);
         assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
     }
@@ -1090,8 +1090,11 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
-    drop((pinned, buffer, image));
-    executor.collect().unwrap();
+    // The last upload has completed. The two unused native slots stay
+    // alive through their captures, then expire without polling the executor.
+    drop((buffer, image));
+    assert!(gpu.live_bytes().unwrap() > 0);
+    drop(pinned);
     assert_eq!(gpu.live_bytes().unwrap(), 0);
     assert!(pollster::block_on(scope.pop()).is_none());
 }

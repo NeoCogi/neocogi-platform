@@ -7,7 +7,7 @@
 /// Shared OpenGL ES/WebGL executor, including resource-owned physical context lifetime.
 #[cfg(any(feature = "glow", feature = "webgl"))]
 pub mod glow;
-#[cfg(any(test, feature = "glow", feature = "webgl", feature = "vulkan", feature = "wgpu"))]
+#[cfg(any(feature = "glow", feature = "webgl"))]
 mod retirement;
 /// Vulkan execution, native allocations and completion-fenced retirement.
 #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]

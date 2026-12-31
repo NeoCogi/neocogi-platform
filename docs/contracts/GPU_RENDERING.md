@@ -64,7 +64,8 @@ recorded operation keeps its own references.
 Dropping an exclusive [mesh](#geometry-ranges-and-instances) seals its
 private index page and releases the mesh metadata and stream references.
 A recorded indexed draw still owns the exact vertex and index versions.
-Final native release queues idle storage for [batched deletion](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
+Vulkan and wgpu release idle native storage on final drop.
+GL queues idle storage for [batched deletion](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
 Native frame finish and explicit maintenance poll completed work and
 drain ready allocations without waiting. Closing a CPU recording does
 neither. Storage stays charged until its users retire and deletion runs.
@@ -2832,7 +2833,7 @@ issues its own token once. A matching backend type or metadata token alone
 cannot establish compatibility. Terminal
 native loss invalidates previously Ready slots and rejects future native realization.
 
-For every backend the last native owner transfers ready storage and its
+On GL the last native owner transfers ready storage and its
 charges to the executor's [deletion batch](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
 Frame-end processing polls for completion without blocking and drains
 ready deletions. In-flight owners keep their allocations until completion.

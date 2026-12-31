@@ -163,8 +163,7 @@ fn creation_rejection_and_uncertain_submission_have_distinct_lifetimes() {
     local(&mut fixture).creation_probe().fail_before_submit = true;
     assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(RENDER_E_BACKEND));
     assert_eq!(local(&mut fixture).creation_probe().submissions, 0);
-    assert_eq!(account.linear_bytes(), 21);
-    fixture.window.device.maintain().unwrap();
+    // Nothing reached the queue. Drop the rejected native candidate immediately.
     assert_eq!(account.linear_bytes(), 0);
     local(&mut fixture).creation_probe().fail_before_submit = false;
     local(&mut fixture).creation_probe().fail_after_submit = true;

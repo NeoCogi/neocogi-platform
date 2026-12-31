@@ -184,9 +184,7 @@ impl Core {
     }
 }
 /// Immutable native image. Release the view before storage and its reservation.
-pub type Image = crate::gpu::backends::retirement::Deferred<ImageData>;
-/// Native state and receipts moved together into the deletion batch.
-pub struct ImageData {
+pub struct Image {
     /// Preserve the storage encoding when the host exports a rendered image.
     format: crate::gpu::abi::GpuTextureFormat,
     /// Sampling/output view of exactly this allocation.
@@ -594,11 +592,6 @@ impl WgpuRenderer {
     /// Drain callbacks before releasing any presentation or resource dependencies.
     pub(crate) fn shutdown(&mut self) {
         self.generic.shutdown();
-    }
-    /// Service only already idle allocations. Never re-poll submitted work
-    /// when publication has committed the caller's outcome.
-    pub(crate) fn drain_deletions(&mut self) -> std::result::Result<bool, String> {
-        self.generic.drain_deletions()
     }
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
@@ -1117,5 +1110,3 @@ mod tests;
 /// The packed image is copied as a unit, then each aspect is loaded or
 /// cleared independently. The optional stencil load is absent on windows.
 type PassDepth = (wgpu::TextureView, wgpu::LoadOp<f32>, Option<wgpu::LoadOp<u32>>);
-
-impl crate::gpu::backends::retirement::Release for ImageData {}

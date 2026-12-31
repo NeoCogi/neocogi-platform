@@ -35,7 +35,7 @@ Dropping the geometry [seals its private index page](../../crates/platform/src/g
 and releases the mesh. An existing block can still replay that exact
 page. If the application drops the block after submission, the backend
 keeps the allocation alive through the last native use. Final release of
-an idle native allocation queues its deletion for frame-end maintenance.
+an idle Vulkan or wgpu allocation runs its destructor immediately. GL queues deletion for frame-end maintenance.
 
 ## Common renderer responsibilities
 
@@ -72,7 +72,7 @@ already retain those dependencies alongside completion evidence.
 
 If two submissions use the same buffer, each retains it directly or through
 shared prepared work. Retiring one releases only its ownership. The final
-native owner's destructor hands off the deletion exactly once. This requires
+native owner's destructor releases the allocation exactly once. This requires
 no resource ID lookup or per-resource list of submissions.
 
 Check exclusivity when overwriting reusable storage. Both the logical version
@@ -85,7 +85,7 @@ the backend when the GPU has finished.
 | Prepare | Acquire the exact native allocations, staging storage and budget charges before issue. Release tentative ownership on cancellation or rejection before issue. |
 | Issue | Once an operation may have reached the GPU, retain everything it can still access, even if issue reports an error or the caller discards the receipt. This includes initialization, copies, maps and readback. |
 | Retire | Release each use only on evidence covering that work. Reuse or destroy storage only after every remaining use and independent owner permits it. A handle drop, an unrelated fence or a fixed number of frames proves nothing about completion. |
-| Destroy | Batch native deletions on the issuing device or context. Keep the backing charged until deletion or terminal loss. |
+| Destroy | Release Vulkan and wgpu storage directly. Batch GL deletions on the issuing context. Keep the backing charged until deletion or terminal loss. |
 | Shut down | Stop issue first. Keep dependencies alive while settling pending work or following the backend's loss rules. Revoke surviving payloads and drain all resulting deletions before releasing the driver. Late public drops cannot issue commands, present or call a dead provider. |
 
 The existing [native completion rules](../contracts/GPU_RENDERING.md#immutable-native-preparation-data-and-identity)
@@ -97,7 +97,15 @@ deletion on a replacement context or converts a failed operation into success.
 
 ## Frame-end deletion
 
-Keep two decisions separate. The final native reference decides **what is
+Vulkan and wgpu release idle objects when the last native reference drops,
+including during recording or a period without rendering. Vulkan allocations
+retain their physical device through destruction. Dropping a wgpu handle
+returns control to wgpu, which can defer physical memory reclamation.
+Neither backend needs a renderer call to process an idle release. A pending
+wgpu initialization is itself an owner. Even a buffer never drawn can need
+a completion poll before it becomes idle.
+
+For GL, keep two decisions separate. The final native reference decides **what is
 safe to delete**. The backend decides **when to pay the driver cost**.
 
 1. During recording, drop CPU ownership normally. On the last native drop,
@@ -150,7 +158,7 @@ would still select the context for each object.
    `NC_E_DROPPED` because the error rejects the whole view.
 2. Submit two uses of one buffer. Drop the public owners, blocks and receipts.
    Complete only the first use and verify that storage stays charged and
-   unavailable for reuse. Retire the second, drain and verify a single refund.
+   unavailable for reuse. Retire the second and verify a single refund. Only GL requires a deletion drain.
    Exercise cancellation before issue and failure after possible issue separately.
 3. Destroy a device with live handles, recorded work and pending transfers.
    Verify revocation and exactly one release of each device-owned allocation.

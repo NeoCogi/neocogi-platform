@@ -1102,7 +1102,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         )
     }
     .unwrap();
-    let image = executor.own_image(native.clone(), size, None).unwrap();
+    let image = executor.own_image(native.clone(), size, None);
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
         depth_regions: Vec::new(),
         target: crate::gpu::direct::identity::<crate::gpu::backends::vulkan::Backend>(&core, &image),
@@ -1628,7 +1628,6 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
                 assert_eq!(pixels.native.upload_index.get(), 1);
             }
             drop(executor.end_uploads());
-            executor.drain_deletions().unwrap();
             assert_eq!(core.live_allocations(), allocations);
             // A caught panic after indexing a live version must not let
             // the next preparation reuse its position in a discarded list.
@@ -1685,7 +1684,6 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
             let (existing, dirty) = pixels.plan_native().unwrap();
             assert_eq!((existing.is_none(), dirty), (first, image_dirty));
             drop(existing);
-            executor.drain_deletions().unwrap();
             assert_eq!(core.live_allocations(), allocations);
         }
         executor.upload_state = Default::default();
@@ -1751,8 +1749,11 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
         crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[fill; 4]).unwrap();
         crate::gpu::testing::write_pixels(&mut gpu, image.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[fill; 4]).unwrap();
     }
-    drop((pinned, buffer, image));
-    executor.collect().unwrap();
+    // The last upload has completed. The two unused native slots stay
+    // alive through their captures, then expire without polling the executor.
+    drop((buffer, image));
+    assert!(gpu.live_bytes().unwrap() > 0);
+    drop(pinned);
     assert_eq!(core.live_allocations(), 0);
     assert_eq!(gpu.live_bytes().unwrap(), 0);
 }

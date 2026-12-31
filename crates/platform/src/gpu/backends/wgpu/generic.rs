@@ -421,9 +421,7 @@ impl NativeResources for Backend {
     }
 }
 /// Linear storage and all persistent mapping handles share one reservation.
-pub type Buffer = crate::gpu::backends::retirement::Deferred<BufferData>;
-/// Native state and receipts moved together into the deletion batch.
-pub struct BufferData {
+pub struct Buffer {
     /// Native destination retained through the final GPU use.
     raw: wgpu::Buffer,
     /// Writable upload mapping for reusable linear storage.
@@ -439,9 +437,7 @@ pub struct BufferData {
 }
 
 /// Native sampler owned directly by its logical version and prepared uses.
-pub type Sampler = crate::gpu::backends::retirement::Deferred<SamplerData>;
-/// Native state and receipts moved together into the deletion batch.
-pub struct SamplerData {
+pub struct Sampler {
     /// Native handle released before its reservation.
     raw: wgpu::Sampler,
     /// Shared original reservation.
@@ -468,9 +464,7 @@ impl Buffer {
     }
 }
 /// Target-specific native variant owned by its immutable logical version.
-pub type Pipeline = crate::gpu::backends::retirement::Deferred<PipelineData>;
-/// Native state and receipts moved together into the deletion batch.
-pub struct PipelineData {
+pub struct Pipeline {
     /// Clamped post-clip range used with each dynamic viewport.
     range: [f32; 2],
     /// An empty scissor preserves vertex work while suppressing fragments.
@@ -505,8 +499,6 @@ enum ClearKind {
 /// One existing driver owns completion. Only tiny host clear variants are cached here;
 /// application realizations live in their returned versions and are never indexed globally.
 pub(in crate::gpu::backends::wgpu) struct Executor {
-    /// Final native drops enqueue here until the next safe maintenance boundary.
-    retired: crate::gpu::backends::retirement::Retirements<BufferData, super::ImageData, SamplerData, PipelineData>,
     /// After the final wait no further submissions may be admitted.
     closed: bool,
     /// Set at an actual upload or queue call. The exclusive transfer entry
@@ -667,11 +659,6 @@ enum Upload {
 }
 
 impl Executor {
-    /// Select at most once for a complete batch, after completion owners drop.
-    pub(super) fn drain_deletions(&mut self) -> Result<bool, String> {
-        self.retired.drain(|| Ok(()))
-    }
-
     /// Native regression construction retains the same exclusive executor borrow.
     #[cfg(test)]
     pub(in crate::gpu::backends::wgpu) fn test_preparation(&mut self) -> Preparation<'_> {
@@ -682,7 +669,6 @@ impl Executor {
     pub(in crate::gpu::backends::wgpu) fn new(core: Rc<Core>, queue: wgpu::Queue) -> Self {
         Self {
             core,
-            retired: Default::default(),
             closed: false,
             upload_state: Default::default(),
             upload_status: None,
@@ -725,7 +711,7 @@ impl Executor {
             pending
         });
         self.collect_initializations();
-        result.and(self.drain_deletions())?;
+        result?;
         self.core.check()
     }
     /// Authenticate the core before any native operation, including a clear-only block.
@@ -1079,14 +1065,14 @@ impl Executor {
             Ok((raw, staging, readback))
         })?;
         let one_use = if initialize { staging.take() } else { None };
-        let value = self.retired.buffers.own(BufferData {
+        let value = Rc::new(Buffer {
             _core: self.core.clone(),
             raw,
             staging: reusable.then(|| std::cell::Cell::new(staging)),
             retry: std::cell::Cell::new(false),
             readback,
             _charge: source.receipt(),
-        })?;
+        });
         Ok((value, one_use))
     }
 
@@ -1131,11 +1117,11 @@ impl Executor {
             },
             ..Default::default()
         });
-        self.retired.samplers.own(SamplerData {
+        Ok(Rc::new(Sampler {
             _core: self.core.clone(),
             raw,
             _charge: source.receipt(),
-        })
+        }))
     }
     /// Use the same validated format for the native view and later exports.
     pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat, samples: u32) -> Result<Rc<Image>, String> {
@@ -1213,7 +1199,7 @@ impl Executor {
                     height: height as i32,
                 }
             };
-            let image = self.retired.images.own(super::ImageData {
+            let image = Rc::new(Image {
                 core: core.clone(),
                 _texture: raw,
                 format: desc.format,
@@ -1221,7 +1207,7 @@ impl Executor {
                 size,
                 _charge: charge,
                 retry: std::cell::Cell::new(false),
-            })?;
+            });
             Ok(image)
         })?;
         if let Some(bytes) = pixels {
@@ -1414,7 +1400,7 @@ impl Executor {
             multiview_mask: None,
             cache: None,
         });
-        let value = self.retired.pipelines.own(PipelineData {
+        let value = Rc::new(Pipeline {
             discard: state.rasterization.discard
                 || (state.rasterization.cull == GpuCullMode::FrontAndBack
                     && crate::gpu::resource::primitive_list(state.primitive.topology) == GpuPrimitiveTopology::Triangles),
@@ -1432,7 +1418,7 @@ impl Executor {
             groups,
             empty,
             _charges: source.receipts(),
-        })?;
+        });
         Ok(value)
     }
 
@@ -1661,7 +1647,6 @@ impl Executor {
 impl Drop for Executor {
     fn drop(&mut self) {
         self.shutdown();
-        let _ = self.drain_deletions();
     }
 }
 
@@ -1877,9 +1862,3 @@ fn aligned_updates_preserve_neighbors_and_only_pad_the_last_word() {
         }
     }
 }
-
-impl crate::gpu::backends::retirement::Release for BufferData {}
-
-impl crate::gpu::backends::retirement::Release for SamplerData {}
-
-impl crate::gpu::backends::retirement::Release for PipelineData {}

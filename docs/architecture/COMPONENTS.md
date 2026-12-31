@@ -225,7 +225,8 @@ ownership across callbacks. The device holds weak shutdown observers
 solely to take the contents of handles that survive it.
 
 The [backend contract](RENDERER_RESOURCE_LIFETIME.md) separates immediate
-CPU release from native destruction. An idle native allocation joins a
+CPU release from native destruction. Vulkan and wgpu destroy idle owners
+on final release. An idle GL allocation joins a
 preallocated deletion batch on the executor that created it. Work in
 flight keeps the backing alive. At native frame finish and during
 maintenance the executor polls completion and destroys ready allocations
@@ -247,7 +248,7 @@ needed to reclaim the device's resources.
 2. The device drops recording state and takes the typed payload from
    each surviving handle once. Expired observers own no payload.
    Remaining submission and transfer state drops before the driver.
-3. The executor drains ready native deletions before its queues close.
+3. The GL executor drains ready native deletions before its queues close.
    Any independent private owner releases its final backing through the
    retained physical dependencies when it drops. It cannot submit or present.
 

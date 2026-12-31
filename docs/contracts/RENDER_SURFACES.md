@@ -294,7 +294,7 @@ Charges for attempts span the frame, across surfaces and views. Replay
 counts each occurrence. Clipping, zero instances, cancellation and reset
 do not return attempted work. Dropping the last handle releases its logical
 ownership immediately. Geometry, sealed blocks, in-flight work and readable
-results can keep individual versions charged longer. Backends batch final
+results can keep individual versions charged longer. Vulkan and wgpu drop idle allocations immediately. GL batches final
 native deletions at [frame completion](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
 Call `maintain` to poll pending work and drain ready deletions when no
 frames are submitted. Resource creation can reclaim ready allocations under

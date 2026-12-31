@@ -76,7 +76,7 @@ impl Preparation<'_> {
             Some(native) => (native, source.dirty_range()),
             None => {
                 let allocation = Allocation::reserve(core, len, Executor::buffer_usage(source))?;
-                (self.executor.retired.buffers.own(BufferData { allocation, _charge: source.receipt() })?, 0..len)
+                (Rc::new(Buffer { allocation, _charge: source.receipt() }), 0..len)
             }
         };
         if span.start > span.end || span.end > len || Allocation::padded_size(len)? > native.allocation.size {
@@ -141,13 +141,13 @@ impl Preparation<'_> {
                     image_aspects(desc.format).0,
                 )?;
                 let staging = Rc::new(Allocation::reserve(core, pixels.len(), vk::BufferUsageFlags::TRANSFER_SRC)?);
-                let native = self.executor.retired.images.own(TextureData {
+                let native = Rc::new(Texture {
                     format: desc.format,
                     native: image,
                     size: desc.size(),
                     upload: matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed).then(|| staging.clone()),
                     _charge: Some(source.receipt()),
-                })?;
+                });
                 (native, staging)
             }
         };
