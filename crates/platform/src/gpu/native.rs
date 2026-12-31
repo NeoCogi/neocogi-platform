@@ -102,9 +102,9 @@ pub trait NativeResources: crate::gpu::resource::handle::LocalBackend + Sized + 
     fn first_provoking(_core: &Self::Core) -> bool {
         false
     }
-    /// True only after enabling the complete portable capture limits.
-    fn transform_feedback(_core: &Self::Core) -> bool {
-        false
+    /// Maximum byte size of one native capture slot, or None if capture is unavailable.
+    fn max_feedback_buffer_bytes(_core: &Self::Core) -> Option<u64> {
+        None
     }
     /// Some adapters expose only conservative occlusion tests.
     fn exact_occlusion(_core: &Self::Core) -> bool {
@@ -145,6 +145,10 @@ pub trait NativeResources: crate::gpu::resource::handle::LocalBackend + Sized + 
     fn render_extent(_core: &Self::Core) -> [u32; 2] {
         [u32::MAX; 2]
     }
+    /// Largest individual linear allocation accepted by this backend.
+    fn max_buffer_bytes(_core: &Self::Core) -> u64 {
+        crate::gpu::abi::MAX_BUFFER_BYTES as u64
+    }
     /// Maximum cube side, volume side and array layer count in that order.
     /// CPU fixtures have no native constraint beyond the byte limits.
     fn texture_limits(_core: &Self::Core) -> [u32; 3] {
@@ -177,7 +181,7 @@ pub trait NativeResources: crate::gpu::resource::handle::LocalBackend + Sized + 
     type Buffer: 'static;
     /// Shared initialized native image, with no public COM owner or source-version back-reference.
     type Image: physical::Image<Self::Core> + 'static;
-    /// Immutable native sampling state and its lifetime/accounting owners.
+    /// Immutable native sampling state.
     type Sampler: 'static;
     /// Linked target-compatible native pipeline; never owns its parent version.
     type Pipeline: 'static;
@@ -219,7 +223,7 @@ pub trait NativeResources: crate::gpu::resource::handle::LocalBackend + Sized + 
     /// Refreshes the same idle allocation after a published upload. No older
     /// logical capture or native prepared/completion owner may still access it.
     fn update_buffer(source: &BufferVersion<Self>, native: &Rc<Self::Buffer>, preparation: &mut Self::Preparation<'_>) -> Result<(), String>;
-    /// Creates an image or captures an authenticated import; import-use receipts remain independent.
+    /// Create an image or capture an authenticated import for this draw.
     fn image(source: &TextureVersion<Self>, preparation: &mut Self::Preparation<'_>) -> Result<Rc<Self::Image>, String>;
     /// Refreshes existing idle image storage; imports and immutable data never call this.
     fn update_image(source: &TextureVersion<Self>, native: &Rc<Self::Image>, preparation: &mut Self::Preparation<'_>) -> Result<(), String>;
@@ -346,8 +350,8 @@ pub(crate) struct UniformCopy<T> {
     key: crate::gpu::resource::ContentKey,
     /// Exact logical bytes excluding native padding.
     range: std::ops::Range<usize>,
-    /// Prepared draws and outstanding writes keep storage charged. A cache
-    /// hit is possible only while at least one such strong owner remains.
+    /// Prepared draws and outstanding writes keep storage alive. A cache hit requires an existing strong
+    /// owner.
     native: std::rc::Weak<T>,
 }
 

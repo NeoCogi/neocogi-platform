@@ -10,6 +10,9 @@ pub mod abi {
 /// One primitive can reference at most this many joint transforms.
 pub const MAX_JOINTS: usize = 64;
 
+/// Maximum decoded image accepted by the scene providers and viewer.
+pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Maximum UTF-8 payload of a scene, conversion or viewer failure.
 pub const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 

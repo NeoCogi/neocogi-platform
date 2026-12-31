@@ -9,10 +9,10 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
     use neocogi_platform_contracts::render::shader::ast::TextureOp;
     let bindings = crate::render::shader::BindingLimits::MAX;
     GpuLimits {
-        attributes: 16,
+        attributes: MAX_VERTEX_ATTRIBUTES,
         streams: MAX_VERTEX_STREAMS as u32,
         max_stride: MAX_VERTEX_STRIDE,
-        max_element_index: (1 << 24) - 1,
+        max_element_index: MAX_ELEMENT_INDEX,
         vertex_output_components: 64,
         feedback_buffers: 0,
         feedback_components: 0,
@@ -21,10 +21,9 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         textures_per_stage: bindings.textures,
         uniform_blocks_per_stage: bindings.uniforms,
         total_bindings: 2 * bindings.total(),
-        uniform_bytes: 16 * 1024,
+        uniform_bytes: MAX_UNIFORM_BYTES,
         uniform_alignment: crate::gpu::UNIFORM_ALIGNMENT,
-        // A 1-pixel high RGBA8 image must still fit the allocation policy.
-        max_2d: max_2d.min((MAX_IMAGE_BYTES / 4) as u32),
+        max_2d,
         max_cube: 0,
         max_3d: 0,
         max_layers: 0,
@@ -37,10 +36,10 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_texel_offset: TextureOp::MAX_OFFSET,
         max_render_width: max_2d,
         max_render_height: max_2d,
-        max_color_targets: 4,
+        max_color_targets: MAX_COLOR_TARGETS,
         max_color_attachment_bytes_per_sample: 0,
         max_samples: 1,
-        max_buffer_bytes: crate::gpu::resource::MAX_BUFFER_BYTES as u64,
+        max_buffer_bytes: MAX_BUFFER_BYTES as u64,
         max_texture_bytes: MAX_IMAGE_BYTES as u64,
     }
 }
@@ -387,8 +386,7 @@ impl IGpuCapabilities for Capabilities {
             if desc.byte_len > self.limits.max_buffer_bytes || (self.limits.feedback_buffers == 0 && desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK)) {
                 return Ok(GpuSupport::Unsupported);
             }
-            // Copies use the charged staging path in both directions.
-            // The least direct requested use determines the result.
+            // The least direct requested use determines the result. Both copy directions use staging.
 
             if (desc.memory == GpuMemory::Upload && cfg!(any(feature = "wgpu", feature = "webgl")))
                 || desc.usage.contains(GpuBufferUsage::COPY_DST)
@@ -504,6 +502,27 @@ impl IGpuCapabilities for Capabilities {
             readback: copy,
         })
     }
+}
+
+/// A four-sample renderbuffer and its resolve are independent images.
+/// Validate the single-image extent and the actual multisample support.
+#[test]
+fn multisample_resolve_does_not_consume_a_shared_image_allowance() {
+    use crate::gpu::{native::AttachmentLimits, resource::attachment};
+    let mut desc = GpuAttachmentDesc::color(Size { width: 8, height: 8 });
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
+    desc.samples = 4;
+    let mut limits = limits(8);
+    limits.max_samples = 4;
+    limits.max_texture_bytes = 8 * 8 * 4;
+    let mut color = AttachmentLimits::new(desc.texture.format, [8, 8]).unwrap();
+    color.multisample_extent = [8, 8];
+    assert_eq!(attachment::validate(desc, &limits, Some(color)), Ok(()));
+    color.multisample_extent = [4, 8];
+    assert_eq!(attachment::validate(desc, &limits, Some(color)), Err(RENDER_E_UNSUPPORTED));
+    color.multisample_extent = [8, 8];
+    limits.max_texture_bytes -= 1;
+    assert_eq!(attachment::validate(desc, &limits, Some(color)), Err(NC_E_OUT_OF_RANGE));
 }
 
 /// Verify physical cost independently of native adapters. An inner hole

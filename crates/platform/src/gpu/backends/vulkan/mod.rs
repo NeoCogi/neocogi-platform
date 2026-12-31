@@ -50,7 +50,6 @@ mod queries;
 pub(crate) use queries::QueryPool;
 mod dispatch;
 mod generic;
-pub(crate) use generic::NativeRows;
 mod offscreen;
 mod pass;
 use crate::gpu::direct::{self, Replay};
@@ -466,7 +465,7 @@ impl VulkanRenderer {
             } else {
                 generic::Image::allocate(core, size, storage, usage, aspect)?
             };
-            Ok(self.generic.own_color(native, size, None, format))
+            Ok(self.generic.own_color(native, size, format))
         })?;
         let depth_regions = set
             .depth
@@ -542,7 +541,6 @@ impl VulkanRenderer {
         block: &crate::gpu::record::Block<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
-        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> std::result::Result<PreparedBlock, RenderError> {
         let (pass, signature) = match output {
             Some(output) => {
@@ -555,7 +553,7 @@ impl VulkanRenderer {
             }
             None => (self.context.render_pass, self.context.signature()),
         };
-        self.generic.prepare_checked(block, pass, signature, outputs, replay)
+        self.generic.prepare_checked(block, pass, signature, outputs)
     }
     #[cfg(test)]
     /// Compiles immutable resources before acquiring or clearing a presentation target.
@@ -605,10 +603,7 @@ impl VulkanRenderer {
 const SLOTS: usize = 2;
 
 use crate::gpu::abi::{RENDER_E_BACKEND, RENDER_E_BUSY};
-use crate::gpu::endpoint::{
-    batch::{ChargedList, Issue},
-    execute::Prepared,
-};
+use crate::gpu::endpoint::{batch::Issue, execute::Prepared};
 
 /// Explicit public calls cannot block waiting for a graphics slot.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -621,8 +616,8 @@ pub(crate) enum Delivery {
 
 /// A direct Rust frame does not have to allocate a second pass vector.
 enum Passes {
-    /// Includes the actual capacity charge, through the last GPU use.
-    Ordered(ChargedList<Prepared>),
+    /// Holds the submitted storage through the last GPU use.
+    Ordered(Vec<Prepared>),
     /// A direct Rust frame owns exactly one destination.
     Direct(Prepared),
     /// Headless test harness uses an independent target and command buffer.
@@ -634,7 +629,7 @@ impl Passes {
     /// Borrow the entire painter sequence without copying command owners.
     fn items(&self) -> &[Prepared] {
         match self {
-            Self::Ordered(list) => &list.items,
+            Self::Ordered(list) => list,
             Self::Direct(pass) => std::slice::from_ref(pass),
             #[cfg(test)]
             Self::Fixture(blocks) => {
@@ -690,7 +685,7 @@ impl VulkanRenderer {
     /// One graphics submission, regardless of destination count.
     pub(crate) fn render_batch(
         &mut self,
-        passes: ChargedList<Prepared>,
+        passes: Vec<Prepared>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
         capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
         delivery: Delivery,
@@ -762,15 +757,14 @@ impl VulkanRenderer {
                 .map_err(FrameError::new)?;
             match &mut passes {
                 Passes::Ordered(list) => {
-                    for pass in &mut list.items {
+                    for pass in list {
                         pass.compile(self, outputs)?;
                     }
                 }
                 Passes::Direct(pass) => {
                     let replay = replay.expect("direct invocation");
                     if !replay.is_empty() {
-                        pass.blocks =
-                            replay.lower(|block, charge| self.prepare_pass_block(block, pass.target.as_ref(), &[], charge).map_err(FrameError::from))?;
+                        pass.blocks = replay.lower(|block| self.prepare_pass_block(block, pass.target.as_ref(), &[]).map_err(FrameError::from))?;
                     }
                 }
                 #[cfg(test)]
@@ -781,7 +775,7 @@ impl VulkanRenderer {
                     None => self.context.signature(),
                     Some(output) => output.state.signature(),
                 };
-                for block in &pass.blocks.items {
+                for block in &pass.blocks {
                     self.generic.admit(block, signature).map_err(FrameError::new)?;
                 }
             }
@@ -868,7 +862,7 @@ impl VulkanRenderer {
         }
         self.ensure_usable().map_err(TextureError::backend)?;
         self.generic
-            .create_image(size, vk::Format::R8G8B8A8_UNORM, pixels, None)
+            .create_image(size, vk::Format::R8G8B8A8_UNORM, pixels)
             .map_err(TextureError::backend)
     }
 }
@@ -995,7 +989,7 @@ impl RendererBackend for VulkanRenderer {
             raw,
             pass: None,
         };
-        let image = self.generic.own_image(native, size, None);
+        let image = self.generic.own_image(native, size);
         Ok(Output {
             state: Rc::new(OutputState {
                 target: direct::identity::<Backend>(&self.context.core, &image),
@@ -1954,7 +1948,7 @@ impl VulkanContext {
         if let Some(acquired) = acquired {
             let image_index = acquired.image_index;
             let last = passes.last().ok_or("empty window sequence")?;
-            let commands = &last.blocks.items;
+            let commands = &last.blocks;
             let clear_values = [
                 VulkanRenderer::color_to_vk_clear(last.frame_info.clear()),
                 vk::ClearValue {
@@ -2160,7 +2154,6 @@ struct QueueFamilyIndices {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
 
     /// Every defined combination, including defensive empty input, has one policy.

@@ -685,8 +685,7 @@ fn late_image_output_and_marker_share_one_final_idle() {
     let output = renderer.create_render_texture(size).unwrap();
     let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(1, 2, 3, 255)).unwrap();
     let image = renderer.texture_frame(info, output).unwrap().finish().unwrap().unwrap();
-    // A synchronous private read may immediately spend the refunded byte
-    // budget after consuming pixels. No collection or next frame intervenes.
+    // A second private read can start as soon as the previous pixels are consumed.
     use crate::gpu::native::Fence;
     let read = crate::gpu::readback::PixelRead::window(size, crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 }).unwrap();
     for _ in 0..2 {
@@ -1006,8 +1005,7 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
                     .texture_frame(FrameInfo::try_new(Dimensioni::new(2, 2), color(0, 0, 0, 255)).unwrap(), output)
                     .is_err()
             );
-            // Consuming a rejected output drops its one image directly.
-            // No maintenance call should be needed for the refund.
+            // Consuming a rejected output drops its image without maintenance.
             assert!(pixels.upgrade().is_none());
             assert_eq!(renderer.context.core.live_allocations(), before - 1);
             let core = renderer.context.core.clone();
@@ -1042,18 +1040,18 @@ fn offscreen_pressure_preserves_both_graphics_slots_before_window_admission() {
     let video = sdl.video().unwrap();
     let window = video.window("Shared graphics slots", 64, 64).vulkan().hidden().build().unwrap();
     let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
-    let account = crate::gpu::budget::Account::new(Default::default()).unwrap();
+
     let size = Size { width: 2, height: 2 };
     let frame = |width, height| FrameInfo::try_new(Dimensioni::new(width, height), color(123, 45, 67, 255)).unwrap();
     let submit = |r: &mut VulkanRenderer, window, delivery| {
-        let mut list = ChargedList::new(&account, 2).unwrap();
+        let mut list = crate::gpu::resource::batch::reserve(2).unwrap();
         let output = r.create_render_texture(size).unwrap();
         let image = Rc::downgrade(&output.state.image);
-        list.items.push(Prepared::direct(frame(2, 2), Some(output), Vec::new()));
+        list.push(Prepared::direct(frame(2, 2), Some(output), Vec::new()));
         if window {
             let extent = r.drawable_size().unwrap();
             r.prepare_window(extent).unwrap();
-            list.items.push(Prepared::direct(frame(extent.width, extent.height), None, Vec::new()));
+            list.push(Prepared::direct(frame(extent.width, extent.height), None, Vec::new()));
         }
         (image, r.render_batch(list, &[], None, delivery))
     };
@@ -1091,7 +1089,7 @@ fn offscreen_pressure_preserves_both_graphics_slots_before_window_admission() {
     renderer.context.core.wait_idle();
     renderer.maintain().unwrap();
     assert!(b.upgrade().is_none());
-    assert_eq!(account.pending_bytes(), 0);
+
     WINDOW_PROBE.with_borrow(|p| {
         let p = p.as_ref().unwrap();
         assert_eq!((p.graphics_submits, p.acquires), (3, 1));
@@ -1147,15 +1145,15 @@ fn earlier_observation_error_does_not_mask_device_loss() {
     let video = sdl.video().unwrap();
     let window = video.window("Two observation errors", 64, 64).vulkan().hidden().build().unwrap();
     let mut renderer = VulkanRenderer::new(&window, 64, 64).unwrap();
-    let account = crate::gpu::budget::Account::new(Default::default()).unwrap();
+
     WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = true);
     let mut images = Vec::new();
     let info = FrameInfo::try_new(Dimensioni::new(2, 2), color(0, 0, 0, 255)).unwrap();
     for _ in 0..SLOTS {
-        let mut list = ChargedList::new(&account, 1).unwrap();
+        let mut list = crate::gpu::resource::batch::reserve(1).unwrap();
         let output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
         images.push(Rc::downgrade(&output.state.image));
-        list.items.push(Prepared::direct(info, Some(output), Vec::new()));
+        list.push(Prepared::direct(info, Some(output), Vec::new()));
         assert!(matches!(renderer.render_batch(list, &[], None, Delivery::Receipt), Issue::Submitted(_)));
     }
     WINDOW_PROBE.with_borrow_mut(|p| {
@@ -1171,5 +1169,4 @@ fn earlier_observation_error_does_not_mask_device_loss() {
     assert!(images.iter().all(|i| i.upgrade().is_some()));
     renderer.shutdown();
     assert!(images.iter().all(|i| i.upgrade().is_none()));
-    assert_eq!(account.pending_bytes(), 0);
 }

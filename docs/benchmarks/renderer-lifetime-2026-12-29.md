@@ -288,7 +288,7 @@ additional challenges from review.
 
 ## Recording cost
 
-The [thread-local allocator fixture](../../crates/platform/tests/gpu_shader_budget.rs)
+The [thread-local allocator fixture](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/tests/gpu_shader_budget.rs)
 counts heap requests through generated device calls from the first command
 through view sealing. Setup, native driver allocation and application scene
 construction are outside that interval. The baseline used the same counting

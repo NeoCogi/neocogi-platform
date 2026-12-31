@@ -25,7 +25,7 @@ pub(crate) mod endpoint;
 
 pub(crate) mod attachment;
 mod blit;
-pub(crate) mod budget;
+
 pub mod command;
 mod direct;
 mod feedback;

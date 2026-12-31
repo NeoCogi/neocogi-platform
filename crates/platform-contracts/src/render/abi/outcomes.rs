@@ -224,7 +224,7 @@ pub fn shader_creation_result(result: Result<ComBox<IGpuShaderAbi>, RenderError>
 #[com_object(persist = false, interfaces(ITextureImportResult), ownership = exclusive)]
 /// Exclusive carrier for a prepared logical texture import or an owned failure.
 struct TextureImport {
-    /// Untaken imported resources retain their own normal quota/native ownership.
+    /// An untaken import keeps its native resource alive.
     outcome: Outcome<ComBox<IGpuTextureAbi>>,
 }
 impl IRenderOutcome for TextureImport {
@@ -464,18 +464,8 @@ impl crate::render::platform::PlatformWrapper {
     /// # }
     /// ```
     pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
-        self.create_window_with_budget(title, size, RenderBudget::default())
-    }
-
-    /// Open a window with application limits specific to this device.
-    pub fn create_window_with_budget(
-        &self,
-        title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>,
-        size: Size,
-        budget: RenderBudget,
-    ) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
         let mut report = self
-            .create_window_result(title, size, budget)
+            .create_window_result(title, size)
             .into_result()
             .map_err(|status| RenderError::from(status).context("create window"))?;
         check_outcome(&report, "create window")?;

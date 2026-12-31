@@ -145,7 +145,7 @@ jobs:
             NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform --no-default-features --features "$backend,test-support" --test compiler --test sexp_compiler --test compiler_plugin --test shader_optimization
             NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform --no-default-features --features "$backend,test-support,shader-python" --test compiler --test sexp_compiler --test shader_optimization --test python_compiler --test shader_targets --test compiler_plugin
           done
-          cargo test --locked -p neocogi-platform --features test-support --test gpu_shader_budget
+          cargo test --locked -p neocogi-platform --features test-support --test gpu_allocations
           NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform-examples --no-default-features --features static,vulkan,test-support,shader-python --test shader_corpus
       - name: Check both Vulkan compilers and report provider sizes
         run: |
@@ -226,7 +226,7 @@ jobs:
           cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib --test compiler --test sexp_compiler --test python_compiler --test shader_targets --test shader_optimization
           xvfb-run -a cargo test --locked -p neocogi-platform --no-default-features --features ${{ matrix.backend }},test-support,shader-python --lib -- \
             surface_targets \
-            unsubmitted_target_variants_release_the_source_and_all_charges \
+            unsubmitted_target_variants_release_the_source_on_drop \
             all_direct_vertex_formats_reach_native_pixels \
             gl_adapter_preserves_flat_primitive_order \
             unsubmitted_variants_reuse_native_objects_and_reject_other_cores \

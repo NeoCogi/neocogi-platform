@@ -83,7 +83,7 @@ impl<'a> AtlasLayout<'a> {
         let bottom = shapes[2].1.max(shapes[3].1);
         let width = left.checked_add(right).ok_or("material atlas width overflow")?;
         let height = top.checked_add(bottom).ok_or("material atlas height overflow")?;
-        let byte_len = rgba_len(width, height).ok_or("material atlas exceeds the portable 64 MiB image budget")?;
+        let byte_len = rgba_len(width, height).ok_or("material atlas exceeds the viewer’s 64 MiB image limit")?;
         let tiles = std::array::from_fn(|index| Tile {
             x: if index % 2 == 0 { 0 } else { left },
             y: if index < 2 { 0 } else { top },
@@ -144,7 +144,7 @@ fn rgba_len(width: u32, height: u32) -> Option<u64> {
     u64::from(width)
         .checked_mul(u64::from(height))?
         .checked_mul(4)
-        .filter(|bytes| *bytes <= neocogi_platform_contracts::render::abi::MAX_IMAGE_BYTES as u64)
+        .filter(|bytes| *bytes <= neocogi_scene_contracts::MAX_IMAGE_BYTES as u64)
 }
 
 /// Reads a validated tightly packed image; callers supply coordinates inside the image.

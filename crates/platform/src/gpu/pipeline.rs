@@ -1,16 +1,8 @@
 //! Complete copied pipeline validation; no semantic material or vertex type is imposed.
-use crate::gpu::{abi::*, resource, budget::Account, target::PipelineTarget};
+use crate::gpu::{abi::*, resource, target::PipelineTarget};
 use crate::gpu::vertex::Input;
 use neocogi_com_sdk::{ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
-
-/// Logical cost of the validated layout and its copied arrays.
-fn byte_len(info: &GpuPipelineInfo) -> usize {
-    std::mem::size_of::<GpuPipelineInfo>()
-        + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
-        + info.attribute_count as usize * std::mem::size_of::<GpuVertexAttribute>()
-        + info.binding_count as usize * std::mem::size_of::<GpuShaderBinding>()
-}
 
 /// Reads bounded descriptor arrays then captures shader snapshots.
 /// Validate pipeline operations against the logical target before allocating storage.
@@ -18,7 +10,7 @@ fn byte_len(info: &GpuPipelineInfo) -> usize {
 pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     manager: &resource::ResourceManager<B>,
     core: &Rc<B::Core>,
-    account: &Rc<Account>,
+
     target_layout: PipelineTarget,
     mut info: GpuPipelineInfo,
     limits: &GpuLimits,
@@ -55,9 +47,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     if let neocogi_com_sdk::ComOption::Some(feedback) = info.feedback {
         crate::gpu::feedback::Layout::count(feedback, limits)?;
     }
-    let owner = account.resource()?;
-    let byte_len = byte_len(&info);
-    let charge = account.bytes(byte_len)?;
+
     let mut layouts = NcOutputBuffer::new();
     let mut attributes = NcOutputBuffer::new();
     let mut bindings = NcOutputBuffer::new();
@@ -180,13 +170,12 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         bindings,
         vertex,
         fragment,
-        _charge: Rc::new(charge),
     };
     let version = resource::PipelineVersion {
-        feedback: crate::gpu::feedback::pipeline(&version, account, limits, source, byte_len)?,
+        feedback: crate::gpu::feedback::pipeline(&version, limits, source)?,
         ..version
     };
-    Ok(resource::PipelineObject { current: Rc::new(version), _owner: owner })
+    Ok(resource::PipelineObject { current: Rc::new(version) })
 }
 
 /// WebGL and wgpu expose one reference and one pair of masks per draw.

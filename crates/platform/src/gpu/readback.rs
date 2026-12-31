@@ -60,7 +60,7 @@ impl PixelRead {
             // GLES reads four native 32-bit integers for an integer texel.
             // Bound the PBO and the host result separately before allocation.
             let bytes = if format.info()?.class == GpuTextureClass::Float { 4 } else { 16 };
-            if rect.width as u64 * rect.height as u64 * bytes > MAX_IMAGE_BYTES as u64 {
+            if rect.width as u64 * rect.height as u64 > MAX_IMAGE_BYTES as u64 / bytes {
                 return Err(NC_E_OUT_OF_RANGE);
             }
         }
@@ -198,7 +198,7 @@ mod tests {
             assert_eq!(info.colors[0], Selected(T::Texture(selected)));
         }
         for mut info in [
-            window_info(Size { width: 4097, ..size }, T::Bgra8Unorm, T::Depth24Plus, 1),
+            window_info(Size { width: 32768, height: 16384 }, T::Bgra8Unorm, T::Depth24Plus, 1),
             window_info(Size { width: 65537, height: 1 }, T::Bgra8Unorm, T::Depth24Plus, 1),
             window_info(Size { width: 1, height: 65537 }, T::Bgra8Unorm, T::Depth24Plus, 1),
             window_info(Size { height: 0, ..size }, T::Bgra8Unorm, T::Depth24Plus, 1),
@@ -209,7 +209,7 @@ mod tests {
             window_intermediate::<Backend>(&core, &mut info, None);
             assert_eq!(info, before);
         }
-        let mut info = window_info(size, T::Bgra8Unorm, T::Depth24Plus, 1);
+        let mut info = window_info(Size { width: 16384, height: 16384 }, T::Bgra8Unorm, T::Depth24Plus, 1);
         window_intermediate::<Backend>(&core, &mut info, Some(F::Depth32FloatStencil8));
         assert_eq!(info.window_capture, GpuSupport::Unsupported);
     }

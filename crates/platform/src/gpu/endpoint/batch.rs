@@ -3,16 +3,12 @@
 use super::*;
 use crate::gpu::{
     resource::{
-        batch::{Destination, Entry, Op},
+        batch::{Destination, Op},
         attachment::{self, Heads, StagedHeads},
     },
     readback::PixelRead,
     command::PassInput,
-    record::FrameCounters,
 };
-use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
-
-pub(crate) use crate::gpu::resource::batch::ChargedList;
 
 /// A rejected operation has no native effects. An accepted failure can have
 /// an observable proof or require retaining all work until device teardown.
@@ -31,9 +27,9 @@ fn target<B: NativeResources>(surface: &SurfaceTarget<B>) -> Result<&attachment:
 }
 /// A pass can consume only a stored result at its declared ordinal and
 /// attachment. Aliased later writes cannot silently redirect an earlier read.
-fn check_input<B: NativeResources>(prior: &[Entry<B>], input: &PassInput<B>) -> Result<(), NcStatus> {
+fn check_input<B: NativeResources>(prior: &[Op<B>], input: &PassInput<B>) -> Result<(), NcStatus> {
     let producer = prior.get(input.producer as usize).ok_or(RENDER_E_STATE)?;
-    let (surface, stored) = match &producer.op {
+    let (surface, stored) = match producer {
         Op::Pass(Destination::Target(surface), pass, _) => {
             let valid = match input.point {
                 GpuAttachmentPoint::Color(i) => matches!(pass.colors.get(i as usize),Some(ComOption::Some(ops)) if ops.store==GpuStore::Store),
@@ -82,11 +78,11 @@ fn envelope(pass: GpuPassInfo) -> Result<RenderInfo, NcStatus> {
     Ok(info)
 }
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Charge the builder independently of future appends.
+    /// Create a device-owned builder with no operations.
     pub(super) fn create_batch_handle(&mut self) -> Result<ComBox<IRenderBatchAbi>, NcStatus> {
         self.render.require_idle()?;
         self.collect_storage()?;
-        self.resources.new_batch(self.identity.clone(), &self.account)
+        self.resources.new_batch(self.identity.clone())
     }
     /// Standalone loads must already be possible at the first callback.
     /// A builder may load a plane stored by an earlier operation in the same list.
@@ -112,17 +108,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         Ok(info)
     }
 
-    /// Retain exact, charged storage independently for every successful add.
-    fn snapshot_pass(
-        &mut self,
-        private: bool,
-        dest: &Destination<B>,
-        info: RenderInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
-    ) -> Result<ChargedList<Rc<Block<B>>>, RenderError> {
-        let account = if private { &self.blit_account } else { &self.account };
-        let mut blocks = ChargedList::new(account, info.block_count as usize)?;
-        Submission::read_into(&mut blocks.items, info, stream, &mut self.resources)?;
+    /// Retain the exact snapshots for each successful add.
+    fn snapshot_pass(&mut self, dest: &Destination<B>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<Vec<Rc<Block<B>>>, RenderError> {
+        let mut blocks = crate::gpu::resource::batch::reserve(info.block_count as usize)?;
+        Submission::read_into(&mut blocks, info, stream, &mut self.resources)?;
         if matches!(dest, Destination::Window(_)) {
             check_window_extent(info.size, self.synchronize()?, "window drawable size changed during frame preparation")?;
         }
@@ -131,8 +120,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.collect_result()?;
         Ok(blocks)
     }
-    /// Return completed native owners before the first charged list. Retiring
-    /// a proof may run a provider callback that abandons a recording.
+    /// Retire completed work before collecting the next stream. Recheck state after any release callbacks.
     pub(super) fn prepare_submission(&mut self) -> Result<(), RenderError> {
         self.render.require_idle()?;
         self.driver.retire().map_err(failure)?;
@@ -140,21 +128,19 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
     /// Implement one-operation receipt APIs without a public builder handle.
     /// Reserve before the first client callback just like an explicit batch.
-    pub(super) fn single(&mut self, private: bool, build: impl FnOnce(&mut Self) -> Result<Op<B>, RenderError>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let Some(reservation) = self.work.reserve(&self.success)? else {
-            return completion::rejected(RENDER_E_BUSY.into());
-        };
+    pub(super) fn single(&mut self, build: impl FnOnce(&mut Self) -> Result<Op<B>, RenderError>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let reservation = self.work.reserve(&self.success)?;
         let plan = (|| -> Result<_, RenderError> {
             self.collect_result()?;
             self.render.require_idle()?;
             let op = build(self)?;
-            let account = if private { &self.blit_account } else { &self.account };
-            let mut list = ChargedList::new(account, 1)?;
-            list.items.push(Entry::new(op, account)?);
+
+            let mut list = crate::gpu::resource::batch::reserve(1)?;
+            list.push(op);
             Ok(list)
         })();
         match plan {
-            Ok(list) => self.submit_entries(list, reservation, private),
+            Ok(list) => self.submit_entries(list, reservation),
             Err(e) if e.status == RENDER_E_WINDOW_RETRY => completion::rejected(self.cleanup::<()>(Err(e)).unwrap_err()),
             Err(e) => {
                 self.collect();
@@ -169,19 +155,18 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         pass: GpuPassInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.single(false, |device| {
+        self.single(|device| {
             let target = device.resources.get(surface)?.read().target.clone();
             target.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
             let dest = Destination::Target(target);
             let info = device.pass_info(&dest, pass, true)?;
-            let blocks = device.snapshot_pass(false, &dest, info, stream)?;
+            let blocks = device.snapshot_pass(&dest, info, stream)?;
             Ok(Op::Pass(dest, pass, blocks))
         })
     }
-    /// A private window blit draws from its independent transfer budget.
+    /// Prepare the private window blit before issue.
     pub(super) fn submit_window(&mut self, request: completion::Window<'_>, capture: ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let private = matches!(request, completion::Window::Blit(..));
-        self.single(private, |device| {
+        self.single(|device| {
             let internal;
             let (pass, stream) = match request {
                 completion::Window::Draw(pass, stream) => (pass, stream),
@@ -199,7 +184,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 }
             });
             let info = device.pass_info(&dest, pass, true)?;
-            let blocks = device.snapshot_pass(private, &dest, info, stream)?;
+            let blocks = device.snapshot_pass(&dest, info, stream)?;
             Ok(Op::Pass(dest, pass, blocks))
         })
     }
@@ -214,22 +199,22 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> Result<u32, RenderError> {
         let info = self.pass_info(&dest, pass, false)?;
         self.collect_result()?;
-        let candidate = self.resources.get(batch.as_com_ref())?.read().candidate(&self.account)?;
-        let blocks = self.snapshot_pass(false, &dest, info, stream)?;
+
+        let blocks = self.snapshot_pass(&dest, info, stream)?;
         let builder = self.resources.get(batch.as_com_ref())?;
         let mut builder = builder.edit();
-        let entries = &builder.list.as_ref().ok_or(RENDER_E_STATE)?.items;
+        let entries = &builder.list.as_ref().ok_or(RENDER_E_STATE)?;
         let target = match &dest {
             Destination::Window(_) => SubmissionTarget::Framebuffer,
             Destination::Target(surface) => SubmissionTarget::Exact(surface),
         };
-        for block in &blocks.items {
+        for block in &blocks {
             target.check(block.target())?;
             for input in block.inputs() {
                 check_input(entries, input)?;
             }
         }
-        Ok(builder.push(Op::Pass(dest, pass, blocks), candidate, &self.account)?)
+        Ok(builder.push(Op::Pass(dest, pass, blocks))?)
     }
     /// Capture a fixed explicit target, including otherwise empty clear passes.
     pub(super) fn batch_add_pass(
@@ -240,7 +225,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.read().check(pass.block_count)?;
+        self.resources.get(batch.as_com_ref())?.read().check()?;
         let surface = self.resources.get(surface)?.read().target.clone();
         if pass.size != target(&surface)?.info.size {
             return Err(NC_E_INVALID_ARG);
@@ -256,7 +241,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         blit: GpuBlit,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.read().check(0)?;
+        self.resources.get(batch.as_com_ref())?.read().check()?;
         let src = self.resources.get(src)?.read().target.clone();
         let dst = self.resources.get(dst)?.read().target.clone();
         crate::gpu::blit::check_rect(blit.src_rect, target(&src)?.info.size)?;
@@ -267,8 +252,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.collect_storage()?;
         let builder = self.resources.get(batch.as_com_ref())?;
         let mut builder = builder.edit();
-        let candidate = builder.candidate(&self.account)?;
-        builder.push(Op::Blit(src, dst, blit), candidate, &self.account)
+
+        builder.push(Op::Blit(src, dst, blit))
     }
     /// No operation can follow presentation.
     pub(super) fn batch_add_window_pass(
@@ -279,7 +264,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         capture: ComOption<Rect>,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.read().check(pass.block_count)?;
+        self.resources.get(batch.as_com_ref())?.read().check()?;
         let capture = match capture {
             ComOption::None => None,
             ComOption::Some(rect) => {
@@ -299,14 +284,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             Ok(entries) => entries,
             Err(e) => return completion::rejected(e.into()),
         };
-        let Some(reservation) = self.work.reserve(&self.success)? else {
-            return completion::rejected(RENDER_E_BUSY.into());
-        };
+        let reservation = self.work.reserve(&self.success)?;
         if let Err(error) = self.prepare_submission() {
             drop(entries);
             return completion::rejected(self.cleanup::<()>(Err(error)).unwrap_err());
         }
-        self.submit_entries(entries, reservation, false)
+        self.submit_entries(entries, reservation)
     }
     /// Plan a private color draw or a depth/stencil copy against the same
     /// heads used for loads. A sparse color blit uses native location zero.
@@ -327,7 +310,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             let (depth, aspects) = self.depth_init(heads, src, dst, blit)?;
             let write = heads.blit_write(dst.depth.as_ref().ok_or(NC_E_INVALID_ARG)?)?;
-            let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(to), &self.account)?;
+            let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(to))?;
             let prepared = self.driver.prepare(
                 frame,
                 blocks,
@@ -358,7 +341,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let block = self.blit_block(draw, &cache, size);
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&cache.target), &self.blit_account)?;
+        let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&cache.target))?;
         let write = heads.blit_write(destination)?;
         let prepared = self.driver.prepare(
             frame,
@@ -386,13 +369,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         heads: &mut StagedHeads<B>,
         surface: &Rc<SurfaceTarget<B>>,
         pass: GpuPassInfo,
-        blocks: ChargedList<Rc<Block<B>>>,
+        blocks: Vec<Rc<Block<B>>>,
         prior: &[PassImages<B::Image>],
         queries: &mut query::Results,
     ) -> Result<(D::Prepared, PassImages<B::Image>), RenderError> {
         let target = target(surface)?;
         let (color, (depth, aspects)) = targets::pass_inputs(heads, target, pass)?;
-        let blocks = ValidatedBlocks::ordered(blocks, self.driver.core_ref(), SubmissionTarget::Exact(surface), &self.account, prior)?;
+        let blocks = ValidatedBlocks::ordered(blocks, self.driver.core_ref(), SubmissionTarget::Exact(surface), prior)?;
         let writes = heads.writes(target)?;
         let prepared = self.driver.prepare(
             color.frame,
@@ -418,22 +401,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
     /// Reserve one report before any native work, regardless of pass count.
     /// All staged heads die together if any preflight check fails.
-    fn submit_entries(
-        &mut self,
-        mut entries: ChargedList<Entry<B>>,
-        mut reservation: completion::Reservation,
-        private: bool,
-    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let account = if private { self.blit_account.clone() } else { self.account.clone() };
+    fn submit_entries(&mut self, mut entries: Vec<Op<B>>, mut reservation: completion::Reservation) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let mut heads = StagedHeads::default();
         let mut capture = None;
         let mut result = None;
         let plan = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
-            let entries = &mut entries.items;
+            let entries = &mut entries;
             // A window is always last. Its provider can release a receipt
             // or builder, just like a stream or native retirement callback.
-            let window = match &entries.last().ok_or(NC_E_INVALID_ARG)?.op {
+            let window = match &entries.last().ok_or(NC_E_INVALID_ARG)? {
                 Op::Pass(Destination::Window(_), pass, _) => {
                     check_window_extent(pass.size, self.synchronize()?, "stale batch window at submission")?;
                     Some(pass.size)
@@ -442,71 +419,47 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             };
             self.work.maintain();
             self.collect_result()?;
-            let mut outputs = ChargedList::new(&account, entries.len())?;
-            let mut passes = ChargedList::new(&account, entries.len() + 1)?;
-            let mut totals = FrameCounters::default();
-            let mut queries = 0usize;
+            let mut outputs = crate::gpu::resource::batch::reserve(entries.len())?;
+            let mut passes = crate::gpu::resource::batch::reserve(entries.len() + 1)?;
+
             for entry in entries.iter() {
-                let (surface, point) = match &entry.op {
-                    Op::Pass(dest, pass, blocks) => {
-                        totals.include(&blocks.items, &account.limits)?;
-                        for block in &blocks.items {
-                            queries = queries.checked_add(block.operations.len()).ok_or(NC_E_OUT_OF_RANGE)?;
-                            if queries > query::MAX_RESULTS {
-                                return Err(NC_E_OUT_OF_RANGE.into());
+                let (surface, point) = match entry {
+                    Op::Pass(dest, pass, _) => match dest {
+                        Destination::Window(rect) => {
+                            if let Some(rect) = rect {
+                                let read = PixelRead::window(pass.size, *rect)?;
+                                result = Some(transfer::Readback::Native(crate::gpu::resource::zeroed(read.len)?));
+                                capture = Some(WindowCapture { read, fence: None });
                             }
+                            continue;
                         }
-                        match dest {
-                            Destination::Window(rect) => {
-                                if let Some(rect) = rect {
-                                    let read = PixelRead::window(pass.size, *rect)?;
-                                    if read.len > MAX_IMAGE_BYTES.saturating_sub(self.work.pixel_bytes()) {
-                                        return Err(RENDER_E_BUSY.into());
-                                    }
-                                    result = Some(transfer::Readback::Pixels(crate::gpu::resource::zeroed(read.len)?));
-                                    capture = Some(WindowCapture { read, fence: None });
-                                }
-                                continue;
-                            }
-                            Destination::Target(surface) => (surface, None),
-                        }
-                    }
+                        Destination::Target(surface) => (surface, None),
+                    },
                     Op::Blit(from, to, blit) => {
-                        heads.stage(&self.resources.images, target(from)?.blit_plane(blit.src)?, &self.account)?;
+                        heads.stage(&self.resources.images, target(from)?.blit_plane(blit.src)?)?;
                         (to, Some(blit.dst))
                     }
                 };
                 let selection = target(surface)?;
-                // Only actual inputs and outputs consume staging budget.
-                // Every output remains occupied until one proof retires.
-                let mut stage_output = |plane: &attachment::Selection<B>| -> Result<(), RenderError> {
-                    let head = heads.stage(&self.resources.images, plane, &self.account)?;
-                    let p = &mut head.planes[plane.plane];
-                    p.planned += 1;
-                    if p.planned > 3 {
-                        return Err(NC_E_OUT_OF_RANGE.into());
-                    }
-                    Ok(())
-                };
                 if let Some(point) = point {
-                    stage_output(selection.blit_plane(point)?)?;
+                    heads.stage(&self.resources.images, selection.blit_plane(point)?)?;
                 } else {
                     for plane in selection.colors.iter().flatten().chain(&selection.depth) {
-                        stage_output(plane)?;
+                        heads.stage(&self.resources.images, plane)?;
                     }
                 }
             }
-            reservation.queries.reserve_passes(entries.len(), &account)?;
+            reservation.queries.reserve_passes(entries.len())?;
             for (i, entry) in entries.iter_mut().enumerate() {
                 let queries = reservation.queries.pass(i);
-                let (prepared, images) = match &mut entry.op {
+                let (prepared, images) = match entry {
                     Op::Pass(Destination::Target(surface), pass, blocks) => {
-                        self.plan_pass(&mut heads, surface, *pass, blocks.take(), &outputs.items, queries)?
+                        self.plan_pass(&mut heads, surface, *pass, std::mem::take(blocks), &outputs, queries)?
                     }
                     Op::Blit(src, dst, region) => self.plan_blit(&mut heads, src, dst, *region)?,
                     Op::Pass(Destination::Window(_), pass, blocks) => {
                         let (_, frame) = targets::window_pass(*pass)?;
-                        let blocks = ValidatedBlocks::ordered(blocks.take(), self.driver.core_ref(), SubmissionTarget::Framebuffer, &account, &outputs.items)?;
+                        let blocks = ValidatedBlocks::ordered(std::mem::take(blocks), self.driver.core_ref(), SubmissionTarget::Framebuffer, &outputs)?;
                         let prepared = self.driver.prepare(frame, blocks, None, Some(queries))?;
                         let info = self.driver.window_info(pass.size)?;
                         if capture.is_some() && info.window_capture == GpuSupport::Unsupported {
@@ -515,19 +468,19 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         let images = D::prepared_images(&prepared);
                         #[cfg(any(feature = "wgpu", feature = "vulkan"))]
                         if let Some(source) = &images.colors[0] {
-                            passes.items.push(prepared);
+                            passes.push(prepared);
                             let present = self.prepare_presentation(pass.size, source)?;
-                            passes.items.push(present);
-                            outputs.items.push(images);
+                            passes.push(present);
+                            outputs.push(images);
                             continue;
                         }
                         (prepared, images)
                     }
                 };
-                passes.items.push(prepared);
-                outputs.items.push(images);
+                passes.push(prepared);
+                outputs.push(images);
             }
-            reservation.queries.validate_segments()?;
+
             if let Some(size) = window {
                 check_window_extent(size, self.driver.window_size(&self.extent)?, "stale batch drawable before issue")?;
             }
@@ -544,7 +497,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             #[cfg(feature = "vulkan")]
             crate::gpu::backends::vulkan::Delivery::Receipt,
             passes,
-            &outputs.items,
+            &outputs,
             capture.as_mut(),
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
             &mut self.last_pixels,
@@ -560,7 +513,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 self.work.register(reservation, Ok((proof, result)))
             }
             Issue::Failed(error, fence) => {
-                heads.retain_slots();
                 let proof = transfer::SubmissionFence::batch(fence, outputs, entries);
                 Ok(self.work.failed(reservation, error, (proof, result)))
             }

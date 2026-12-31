@@ -17,7 +17,7 @@ struct Case {
     owner: ComArc<IRenderSurfaceAbi>,
     /// The provider can drop a frame and fail selection independently.
     counts: Rc<Counts>,
-    /// Observe quota without triggering a normal reclamation pass.
+    /// Inspect recording state without triggering collection.
     probe: NativeProbe,
 }
 impl Case {
@@ -28,8 +28,8 @@ impl Case {
         Self { device, owner, counts, probe }
     }
 
-    /// Pending bytes establish whether the abandoned frame was discarded.
-    fn pending(&mut self) -> u64 {
+    /// Check that the abandoned frame was discarded.
+    fn pending(&mut self) -> bool {
         self.probe.local(self.device.as_com_mut()).unwrap().audit_publications().0
     }
 
@@ -37,15 +37,14 @@ impl Case {
     fn check<T>(
         &mut self,
         (abandon, lose): (bool, bool),
-        baseline: (u32, u64),
+
         prior: Option<NcStatus>,
         create: impl FnOnce(&mut ComBox<IRenderDeviceAbi>) -> Result<T, NcStatus>,
     ) -> Result<T, NcStatus> {
-        let charges = self.probe.local(self.device.as_com_mut()).unwrap().observe_charges();
-        assert_eq!(self.pending(), 0);
-        let (frame, mut view) = charged_view(&mut self.device, &self.owner, None);
+        assert!(!self.pending());
+        let (frame, mut view) = recorded_view(&mut self.device, &self.owner, None);
         let before = self.pending();
-        assert!(before > 0);
+        assert!(before);
 
         let mut live = Some(frame);
         let dropped = if abandon { live.take() } else { None };
@@ -56,14 +55,8 @@ impl Case {
         });
         let result = create(&mut self.device);
         assert_eq!(self.counts.select.remaining.get(), 0);
-        assert_eq!(self.pending(), if abandon { 0 } else { before });
+        assert_eq!(self.pending(), !abandon);
         assert_eq!(result.as_ref().err().copied(), prior.or(lose.then_some(RENDER_E_BACKEND)));
-        if result.is_err() {
-            assert_eq!(charges(), baseline);
-        } else {
-            assert_eq!(charges().0, baseline.0 + 1);
-            assert!(charges().1 > baseline.1);
-        }
         if !lose {
             if let Some(mut frame) = live.take() {
                 self.device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -82,7 +75,7 @@ impl Case {
     /// strong reference in the public pipeline about to be released.
     fn warm(&mut self, pipeline: &ComBox<IGpuPipelineAbi>) {
         let device = &mut self.device;
-        let (mut frame, mut view) = charged_view(device, &self.owner, None);
+        let (mut frame, mut view) = recorded_view(device, &self.owner, None);
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         device.end_view(view.as_com_mut()).into_result().unwrap();
@@ -165,7 +158,7 @@ fn pipeline_publication_finishes_native_program_deletion() {
             let fs = device
                 .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
                 .unwrap();
-            let baseline = case.probe.local(device.as_com_mut()).unwrap().observe_charges()();
+
             let owner = case.owner.clone();
             let desc = PipelineDesc::default().source().unwrap();
             let old = device
@@ -176,7 +169,7 @@ fn pipeline_publication_finishes_native_program_deletion() {
             let release = Hook::default();
             release.arm(1, move || drop(old));
             let desc: ComArc<IGpuPipelineSourceAbi> = ComArc::new(Descriptor { early, fail, release });
-            let _result = case.check((abandon, lose), baseline, fail.then_some(NC_E_INVALID_ARG), |device| {
+            let _result = case.check((abandon, lose), fail.then_some(NC_E_INVALID_ARG), |device| {
                 device
                     .create_pipeline(owner.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
                     .into_result()
@@ -198,7 +191,7 @@ enum Release {
     RegistrationError,
 }
 
-/// Valid candidates retain their own report. Rejection refunds both copies.
+/// Valid candidates retain the report. Rejection drops both copies.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn shader_publication_finishes_export_and_report_deletion() {
@@ -210,7 +203,7 @@ fn shader_publication_finishes_export_and_report_deletion() {
             let device = &mut case.device;
             let local = case.probe.local(device.as_com_mut()).unwrap();
             let events = local.observe_compiler();
-            let baseline = local.observe_charges()();
+
             let source = Bytes::source(PROGRAM.to_vec());
             let compile = |device: &mut ComBox<IRenderDeviceAbi>| {
                 device
@@ -241,7 +234,7 @@ fn shader_publication_finishes_export_and_report_deletion() {
                     Some(NC_E_OUT_OF_MEMORY)
                 }
             };
-            let shader = case.check(action, baseline, prior, compile);
+            let shader = case.check(action, prior, compile);
             assert!(retained.take().is_none());
             assert_eq!(events.reports_dropped.get(), u32::from(release == OldReport) + u32::from(shader.is_err()));
         }

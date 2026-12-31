@@ -65,8 +65,7 @@ impl IRenderStream for Transfer {
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Compile once per device and output format using the profiled writer. A failed
-    /// initialization drops all temporary handles and their private charges.
+    /// Compile once per device and output format. Failed initialization releases temporary handles.
     pub(in crate::gpu::endpoint) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
         if let Some(resources) = self.resources.blits.iter().find(|r| r.output == output) {
             return Ok(resources.clone());
@@ -83,12 +82,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             GpuTextureClass::Uint => GpuSampleType::Uint,
             _ => return Err(NC_E_INVALID_ARG.into()),
         };
-        let account = self.blit_account.clone();
+
         let code = Bytes::source(program(sample));
         let mut shader = |stage, name: &[u8]| -> Result<_, RenderError> {
-            let mut result = self
-                .shader_for(&account, stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name))
-                .into_result()?;
+            let mut result = self.shader_for(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, name)).into_result()?;
             check_outcome(&result, "compile color blit")?;
             Ok(result.take_shader().into_result()?)
         };
@@ -114,17 +111,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         .source()?;
         let pipeline = self
-            .pipeline_for(&account, target.pipeline_target()?, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+            .pipeline_for(target.pipeline_target()?, desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
             .into_result()?;
         let mut sampler = |filter| {
-            self.sampler_for(
-                &account,
-                GpuSamplerDesc {
-                    min_filter: filter,
-                    mag_filter: filter,
-                    ..Default::default()
-                },
-            )
+            self.sampler_for(GpuSamplerDesc {
+                min_filter: filter,
+                mag_filter: filter,
+                ..Default::default()
+            })
             .into_result()
         };
         let samplers = [sampler(GpuFilter::Nearest)?, sampler(GpuFilter::Linear)?];
@@ -160,9 +154,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if self.driver.window_info(size)?.window_blit == GpuSupport::Unsupported {
             return Err(RENDER_E_UNSUPPORTED.into());
         }
-        // Native packets retain charges for each private import independently
-        // of public receipts. Reclaim completed packets before charging again,
-        // even when a full account would prevent reaching the next frame.
+        // Retire completed packets before preparing a new private import.
         self.driver.retire().map_err(failure)?;
         let cache = self.blit_resources(None)?;
         let block = self.blit_block(blit, &cache, size);
@@ -172,18 +164,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         Ok((GpuPassInfo::window(size, 1, 1, [0.; 4]), stream))
     }
 
-    /// Charge private attachment copies to the presentation reserve.
+    /// Prepare a private attachment copy for presentation.
     pub(in crate::gpu::endpoint) fn blit_block(
         &mut self,
         blit: Blit<B::Image>,
         cache: &BlitResources<B>,
         size: Size,
     ) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
-        let account = self.blit_account.clone();
         let d = blit.region.dst_rect;
         let data = Bytes::source(blit.uniforms());
         let uniform = self.allocate_buffer(
-            &account,
             GpuBufferDesc {
                 byte_len: 48,
                 usage: GpuBufferUsage::UNIFORM,
@@ -193,11 +183,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         )?;
         let uniform = self
             .resources
-            .register_page(self.identity.clone(), &account, self.resources.get(uniform.as_com_ref())?, false)?;
+            .register_page(self.identity.clone(), self.resources.get(uniform.as_com_ref())?, false)?;
         let imported = self.resources.import_texture(
             self.identity.clone(),
             self.driver.core_ref(),
-            &account,
             &TextureRecord::Native {
                 image: blit.source,
                 usage: GpuTextureUsage::SAMPLED,
@@ -212,7 +201,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             height: size.height,
         };
         let mut view = self
-            .begin_view_on(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, cache.target.clone(), &account)
+            .begin_view_on(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, cache.target.clone())
             .into_result()?;
         self.push_clip(view.as_com_mut(), d).into_result()?;
         self.bind_pipeline(view.as_com_mut(), cache.pipeline.as_com_ref()).into_result()?;
@@ -279,12 +268,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         };
 
         let cache = self.blit_resources(None)?;
-        // The private import charges the full color allocation to the
-        // device's private reserve even for a tiny capture rectangle.
         let block = self.blit_block(Blit { source: image.clone(), region }, &cache, size);
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let batch = ValidatedBlocks::present(&snapshots, self.driver.core_ref(), &self.blit_account)?;
+        let batch = ValidatedBlocks::present(&snapshots, self.driver.core_ref())?;
         if !D::VALIDATES_WINDOW_SIZE {
             check_window_extent(
                 size,

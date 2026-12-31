@@ -47,8 +47,8 @@ an idle allocation runs its destructor immediately on every backend.
   edit during native issue if the caller lends the destination throughout
   and the provider cannot reach it.
 - Bind weakly. A successful draw captures the exact versions, ranges and
-  dependencies it needs. Release the public owner's charges on final drop.
-  Charge storage for as long as a recording, alias or native operation owns it.
+  dependencies it needs. Storage stays live while a recording, alias or
+  native operation owns it.
 - Keep frame and view validity in the recording state machine. Preserve
   abandonment, cancellation, expiry and first-error behavior. Sealed blocks,
   batches, surfaces and attachment histories retain their own dependencies.
@@ -82,10 +82,10 @@ the backend when the GPU has finished.
 
 | Boundary | Required behavior |
 | --- | --- |
-| Prepare | Acquire the exact native allocations, staging storage and budget charges before issue. Release tentative ownership on cancellation or rejection before issue. |
+| Prepare | Acquire the exact native allocations and staging storage before issue. Release tentative ownership on cancellation or rejection before issue. |
 | Issue | Once an operation may have reached the GPU, retain everything it can still access, even if issue reports an error or the caller discards the receipt. This includes initialization, copies, maps and readback. |
 | Retire | Release each use only on evidence covering that work. Reuse or destroy storage only after every remaining use and independent owner permits it. A handle drop, an unrelated fence or a fixed number of frames proves nothing about completion. |
-| Destroy | Release storage on final native drop through its retained physical dependencies. Keep it charged through release or terminal loss. |
+| Destroy | Release storage on final native drop through its retained physical dependencies. |
 | Shut down | Stop issue first. Keep dependencies alive while settling pending work or following the backend's loss rules. Revoke surviving payloads before releasing the driver. Late public drops cannot issue commands, present or call a dead provider. |
 
 The existing [native completion rules](../contracts/GPU_RENDERING.md#immutable-native-preparation-data-and-identity)
@@ -102,7 +102,6 @@ thread. This works during recording, after a rejected preparation and
 while the application is idle. The renderer has no deletion queue, release
 channel, callback into the device or scan for unreferenced objects.
 The allocation owns the dependencies needed for its own destruction.
-Its backing charge follows it through that operation.
 
 A public handle and a physical allocation have different lifetimes.
 For example, dropping an unused mesh can delete three private index
@@ -141,7 +140,7 @@ Releasing a single container, block or alias can run many destructors.
 The [EGL experiment](RENDERER_RESOURCE_LIFETIME_STUDY.md#frame-end-deletion-on-egl)
 measured a benefit from sharing context selection across deletions.
 Immediate release accepts that cost to avoid keeping idle allocations
-and their charges alive until another device call.
+alive until another device call.
 
 An independent [private native owner](COMPONENTS.md#device-destruction)
 can outlive the renderer. Its final drop uses the same retained physical
@@ -157,8 +156,8 @@ shutdown wait. Late public shells have already been revoked and do nothing.
    with the expired binding. Both that draw and `take_block` must return
    `NC_E_DROPPED` because the error rejects the whole view.
 2. Submit two uses of one buffer. Drop the public owners, blocks and receipts.
-   Complete only the first use and verify that storage stays charged and
-   unavailable for reuse. Retire the second and verify a single refund.
+   Complete only the first use and verify that storage stays alive and
+   unavailable for reuse. Retire the second and verify a single final release.
    Exercise cancellation before issue and failure after possible issue separately.
 3. Destroy a device with live handles, recorded work and pending transfers.
    Verify revocation and exactly one release of each device-owned allocation.

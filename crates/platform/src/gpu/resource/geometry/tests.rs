@@ -46,7 +46,7 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
     let mut gpu = setup();
     let a = records(&mut gpu, GpuBufferUsage::VERTEX, 1260);
     let b = records(&mut gpu, GpuBufferUsage::VERTEX, 64);
-    let before = gpu.live_bytes().unwrap();
+
     for (first, second, index, error) in [
         (1, 2, 3, None),
         (1, 2, 4, Some(NC_E_OUT_OF_RANGE)),
@@ -94,7 +94,6 @@ fn distinct_streams_use_the_tightest_remaining_record_count() {
         };
         let invalid_base = first == 5 || second == 8;
         assert_eq!(create_geometry(&mut gpu.encoder(), vertices).err(), invalid_base.then_some(NC_E_OUT_OF_RANGE));
-        assert_eq!(gpu.live_bytes().unwrap(), before);
     }
 }
 
@@ -178,9 +177,9 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
         }),
         ranges: &ranges,
     };
-    let prior = gpu.live_bytes().unwrap();
+
     assert!(matches!(create_geometry(&mut gpu.encoder(), desc(&[0, 1, 4, 3])), Err(NC_E_OUT_OF_RANGE)));
-    assert_eq!(gpu.live_bytes().unwrap(), prior);
+
     let mut a = create_geometry(&mut gpu.encoder(), desc(&[0, 1, 2, 3])).unwrap();
     let b = create_geometry(&mut gpu.encoder(), desc(&[0, 1, 2, 3])).unwrap();
     drop(v);
@@ -236,7 +235,6 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 3, 0, 0, 0, 3, 0]);
     assert_eq!(snapshot(&mut gpu, &b).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     drop((a, b));
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// Odd-width index sets share a page but preserve independent draw bases.
@@ -256,7 +254,7 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
         },
     )
     .unwrap();
-    let charge = gpu.live_bytes().unwrap();
+
     let a = snapshot(&mut gpu, &mesh);
     let append = |gpu: &mut Fixture, mesh: &mut ComBox<IGpuGeometryAbi>, data: &[u16]| {
         gpu.append_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, data)).into_result()
@@ -281,9 +279,8 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     append(&mut gpu, &mut mesh, &[12, 13, 14]).unwrap();
     assert_eq!(Rc::as_ptr(&snapshot(&mut gpu, &mesh)), address);
     assert_eq!(physical(&mut gpu, &mesh, 0), [12, 13, 14]);
-    assert_eq!(gpu.live_bytes().unwrap(), charge);
+
     drop((b, c, mesh));
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// Both index widths allow updates on their own device.
@@ -317,7 +314,7 @@ fn construction_limits_and_updates_apply_to_both_widths() {
             .is_err()
         );
     }
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
+
     let mut mesh = create_geometry(
         &mut gpu.encoder(),
         GpuGeometryDesc {
@@ -364,7 +361,7 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
     use ComOption::None as Empty;
     let mut gpu = setup();
     let r = gpu.framebuffer().unwrap();
-    let account = gpu.account().unwrap();
+
     let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
     for (wide, range_offset, index_offset) in [(false, 1, 0), (true, 1, 0), (false, 0, 1), (true, 0, 1)] {
         let mut frame = gpu.begin_frame().into_result().unwrap();
@@ -374,7 +371,6 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
             .unwrap();
         gpu.clear_color(view.as_com_mut(), 0).into_result().unwrap();
         drop(frame);
-        assert!(account.pending_bytes() > 0);
 
         let ranges = NcCopyFromBufferOffset::new(range_offset, TRIANGLE);
         let update = 0;
@@ -414,11 +410,6 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
             )
         };
         assert!(matches!(result, ComResult::Err(NC_E_INVALID_ARG)));
-        assert_eq!(
-            account.pending_bytes(),
-            0,
-            "wide={wide}, range offset={range_offset}, index offset={index_offset}"
-        );
     }
 }
 
@@ -429,8 +420,7 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
     let mut gpu = setup();
     let v = records(&mut gpu, GpuBufferUsage::VERTEX, 12);
     let u = records(&mut gpu, GpuBufferUsage::UNIFORM, 12);
-    let account = gpu.account().unwrap();
-    let prior = account.live_bytes();
+
     let mut attempt = |buffer, offset: u64, ranges, indices, update| {
         let mut streams = [GpuVertexStreamInfo::EMPTY; MAX_VERTEX_STREAMS];
         streams[0] = GpuVertexStreamInfo { offset: 0, stride: 4, element_count: 3 };
@@ -497,68 +487,26 @@ fn constructor_checks_offsets_roles_authority_and_failed_registration() {
         ),
         Err(NC_E_OUT_OF_MEMORY)
     ));
-    assert_eq!(account.live_bytes(), prior);
 }
 
-/// A failed reservation at any point must return the owner's slot, the
-/// range storage and all earlier index versions. Derive the metadata size
-/// from the target architecture instead of hard-coding a pointer size.
+/// A single application can own more than 1024 independent indexed meshes.
 #[test]
-fn each_geometry_reservation_rolls_back_and_temporary_meshes_reuse_their_budget() {
-    let metadata = (metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)) as u64;
-    for limit in [metadata - 1, metadata + 5, metadata + 11, metadata + 23, metadata + 24] {
-        let mut device = Fixture::with_budget(
-            Core::new(),
-            RenderBudget {
-                resources: 1,
-                live_bytes: limit,
-                transfer_bytes: 0,
-                feedback_bytes: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let desc = || GpuGeometryDesc {
-            primitive: Default::default(),
-            streams: &[],
-            indices: Some(GpuIndexDesc {
-                data: GpuIndexData::U16(&[0, 1, 2]),
-                sets_per_page: 1,
-            }),
-            ranges: TRIANGLE,
-        };
-        let account = device.account().unwrap();
-        for _ in 0..128 {
-            VALIDATED.set(0);
-            let result = create_geometry(&mut device.encoder(), desc());
-            if limit == metadata + 24 {
-                let mesh = result.unwrap();
-                assert_eq!(VALIDATED.get(), 3);
-                assert_eq!(device.live_bytes().unwrap(), limit);
-                assert!(matches!(create_geometry(&mut device.encoder(), desc()), Err(NC_E_OUT_OF_RANGE)));
-                drop(mesh);
-            } else {
-                assert!(matches!(result, Err(NC_E_OUT_OF_RANGE)));
-                assert_eq!(VALIDATED.get(), 0);
-            }
-            // Neither observer performs maintenance, even on rollback.
-            assert_eq!((account.live_resources(), account.live_bytes()), (0, 0));
-            assert_eq!(device.resources().occupied::<IGpuGeometryAbi>(), 0);
-            // Probe the resource count independently of the byte limit.
-            let probe = device
-                .create_buffer(
-                    GpuBufferDesc {
-                        byte_len: 4,
-                        usage: GpuBufferUsage::UNIFORM,
-                        memory: GpuMemory::Upload,
-                    },
-                    neocogi_com_sdk::ComOption::None,
-                )
-                .into_result()
-                .unwrap();
-            drop(probe);
-        }
-    }
+fn simultaneous_geometries_are_limited_by_actual_allocations() {
+    let mut device = Fixture::new(Core::new()).unwrap();
+    let desc = || GpuGeometryDesc {
+        primitive: Default::default(),
+        streams: &[],
+        indices: Some(GpuIndexDesc {
+            data: GpuIndexData::U16(&[0, 1, 2]),
+            sets_per_page: 1,
+        }),
+        ranges: TRIANGLE,
+    };
+
+    let meshes: Vec<_> = (0..1025).map(|_| create_geometry(&mut device.encoder(), desc()).unwrap()).collect();
+    assert_eq!(device.resources().occupied::<IGpuGeometryAbi>(), meshes.len());
+    drop(meshes);
+    assert_eq!(device.resources().occupied::<IGpuGeometryAbi>(), 0);
 }
 
 /// A correct identity returned by foreign code cannot replace device registration.
@@ -596,65 +544,6 @@ fn geometry_requires_registration_even_with_the_matching_driver_identity() {
         device.append_indices_u32(direct.as_com_mut(), NcCopyFromBufferOffset::new(0, &[])),
         ComResult::Err(RENDER_E_STATE)
     );
-}
-
-/// A pinned revision never requires another charge during an update, even at the exact limit.
-#[test]
-fn dynamic_slots_are_charged_before_first_use() {
-    for indices in [false, true] {
-        let metadata = if indices {
-            metadata::<Backend>() + std::mem::size_of_val(TRIANGLE)
-        } else {
-            0
-        };
-        let limit = metadata as u64 + if indices { 24 } else { 18 };
-        let mut gpu = Fixture::with_budget(
-            Core::new(),
-            RenderBudget {
-                live_bytes: limit,
-                transfer_bytes: 0,
-                feedback_bytes: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        if indices {
-            let desc = GpuGeometryDesc {
-                primitive: Default::default(),
-                streams: &[],
-                indices: Some(GpuIndexDesc {
-                    data: GpuIndexData::U16(&[0, 1, 2]),
-                    sets_per_page: 1,
-                }),
-                ranges: TRIANGLE,
-            };
-            let mut mesh = create_geometry(&mut gpu.encoder(), desc).unwrap();
-            let captured = snapshot(&mut gpu, &mesh);
-            assert_eq!(gpu.live_bytes().unwrap(), limit);
-            gpu.append_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[2, 1, 2]))
-                .into_result()
-                .unwrap();
-            assert_eq!(&captured.bytes.as_slice()[..6], &[0, 0, 1, 0, 2, 0]);
-            assert_eq!(gpu.live_bytes().unwrap(), limit);
-        } else {
-            let mut buffer = gpu
-                .create_buffer(
-                    GpuBufferDesc {
-                        byte_len: 6,
-                        usage: GpuBufferUsage::UNIFORM,
-                        memory: GpuMemory::Upload,
-                    },
-                    neocogi_com_sdk::ComOption::None,
-                )
-                .into_result()
-                .unwrap();
-            let page = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[0; 6]).unwrap();
-            let captured = gpu.page_snapshot(page.as_com_ref()).unwrap();
-            let _other = crate::gpu::testing::upload_page(&mut gpu, buffer.as_com_mut(), &[9; 6]).unwrap();
-            assert_eq!(captured.bytes.as_slice(), &[0; 6]);
-            assert_eq!(gpu.live_bytes().unwrap(), limit);
-        }
-    }
 }
 
 /// Both construction and mutation use the source width even when a backend
@@ -954,12 +843,12 @@ fn direct_loops_use_original_numbers_and_sum_overlapping_ranges() {
         )
     };
     assert_eq!(make(&mut gpu, true, TRIANGLE).err(), Some(NC_E_INVALID_ARG));
-    let baseline = gpu.live_bytes().unwrap();
+
     assert_eq!(
-        make(&mut gpu, false, &[GpuDrawRange { first: 1, count: 4_194_305 }; 2]).err(),
+        make(&mut gpu, false, &[GpuDrawRange { first: 1, count: 16_777_215 }; 17]).err(),
         Some(NC_E_OUT_OF_RANGE)
     );
-    assert_eq!(gpu.live_bytes().unwrap(), baseline);
+
     let mut mesh = make(&mut gpu, false, &[GpuDrawRange { first: 17, count: 2 }, GpuDrawRange { first: 0, count: 1 }]).unwrap();
     assert_eq!(physical(&mut gpu, &mesh, 0), [17, 18, 18, 17]);
     assert!(physical(&mut gpu, &mesh, 1).is_empty());
@@ -996,5 +885,4 @@ fn an_unrecorded_index_prefix_moves_on_mesh_release() {
     assert_eq!(page.bytes.as_slice().as_ptr(), address);
     assert_eq!(page.dirty_range(), 0..8);
     drop(page);
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }

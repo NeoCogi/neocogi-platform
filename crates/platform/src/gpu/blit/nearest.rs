@@ -4,9 +4,6 @@
 use super::*;
 use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
-/// Cap both hardware calls and the number of regions in one Vulkan command.
-const MAX_REGIONS: usize = 4096;
-
 /// Source edges have direction. Destination edges always increase.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Span {
@@ -32,8 +29,8 @@ impl<I> DepthBlit<I> {
     pub(crate) fn new(source: Rc<I>, region: GpuBlit) -> Result<Self, NcStatus> {
         let a = region.src_rect;
         let b = region.dst_rect;
-        let x = spans(a.x, a.width, b.x, b.width, region.flip_x, MAX_REGIONS)?;
-        let y = spans(a.y, a.height, b.y, b.height, region.flip_y, MAX_REGIONS / x.len())?;
+        let x = spans(a.x, a.width, b.x, b.width, region.flip_x)?;
+        let y = spans(a.y, a.height, b.y, b.height, region.flip_y)?;
         Ok(Self { source, x, y })
     }
 
@@ -48,7 +45,7 @@ impl<I> DepthBlit<I> {
 /// is limited to powers of two through 8x, keeping all centers on binary
 /// fractions at least 1/16 from either edge. No native division decides
 /// which side of a downsampling tie to use.
-fn spans(src: i32, n: i32, dst: i32, len: i32, flip: bool, limit: usize) -> Result<Vec<Span>, NcStatus> {
+fn spans(src: i32, n: i32, dst: i32, len: i32, flip: bool) -> Result<Vec<Span>, NcStatus> {
     if src + n > 32768 || dst + len > 32768 {
         return Err(RENDER_E_UNSUPPORTED);
     }
@@ -59,9 +56,6 @@ fn spans(src: i32, n: i32, dst: i32, len: i32, flip: bool, limit: usize) -> Resu
     let mut out = Vec::new();
     let mut i = 0;
     while i < len {
-        if out.len() >= limit {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
         let first = sample(i);
         let step = if flip { -1 } else { 1 };
         let (width, count) = if len % n == 0 && matches!(len / n, 1 | 2 | 4 | 8) {
@@ -97,7 +91,7 @@ mod tests {
         for n in 1..=49 {
             for len in 1..=64 {
                 for flip in [false, true] {
-                    let spans = spans(4096, n, 701, len, flip, MAX_REGIONS).unwrap();
+                    let spans = spans(4096, n, 701, len, flip).unwrap();
                     let mut next = 701;
                     for Span { src: [a, b], dst: [c, d] } in spans {
                         assert_eq!(next, c);
@@ -115,10 +109,9 @@ mod tests {
         }
     }
 
-    /// Neither a large scale ratio nor many ambiguous ties can produce
-    /// an unbounded Cartesian product on the physical device.
+    /// Large exact blits are represented as two axes until native lowering.
     #[test]
-    fn bounded_region_product_is_checked_before_issue() {
+    fn region_product_can_exceed_4096() {
         let point = GpuAttachmentPoint::Depth;
         let rect = |n| Rect { x: 0, y: 0, width: n, height: n };
         let blit = GpuBlit {
@@ -130,19 +123,18 @@ mod tests {
             flip_y: false,
             filter: GpuFilter::Nearest,
         };
-        assert_eq!(DepthBlit::new(Rc::new(()), blit).unwrap().regions().len(), MAX_REGIONS);
+        assert_eq!(DepthBlit::new(Rc::new(()), blit).unwrap().regions().len(), 4096);
         for (src, dst) in [(130, 65), (1, 8192)] {
-            assert!(matches!(
-                DepthBlit::new(
-                    Rc::new(()),
-                    GpuBlit {
-                        src_rect: rect(src),
-                        dst_rect: rect(dst),
-                        ..blit
-                    }
-                ),
-                Err(RENDER_E_UNSUPPORTED)
-            ));
+            let regions = DepthBlit::new(
+                Rc::new(()),
+                GpuBlit {
+                    src_rect: rect(src),
+                    dst_rect: rect(dst),
+                    ..blit
+                },
+            )
+            .unwrap();
+            assert!(regions.regions().len() > 4096);
         }
     }
 }

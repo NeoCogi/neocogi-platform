@@ -2,11 +2,7 @@
 //! by ordinary raster work when visible. Separating the two preserves source
 //! order even if the raster backend rotates triangles for flat interpolation.
 //! No capture variant consumes an extra raster varying or runs a fragment.
-use super::{
-    abi::*,
-    native::NativeResources,
-    resource::{PipelineVersion, MAX_BUFFER_BYTES},
-};
+use super::{abi::*, native::NativeResources, resource::PipelineVersion};
 use neocogi_com_sdk::{ComOption, ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_INVALID_TAG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
@@ -96,16 +92,15 @@ impl Layout {
 /// the sibling's receipt even after its public parent is released.
 pub(crate) fn pipeline<B: NativeResources>(
     parent: &PipelineVersion<B>,
-    account: &Rc<Account>,
+
     limits: &GpuLimits,
     source: ComRef<'_, IGpuPipelineSourceAbi>,
-    bytes: usize,
 ) -> Result<Pipeline<B>, NcStatus> {
     let ComOption::Some(state) = parent.info.feedback else {
         return Ok(Pipeline::Ordinary);
     };
     let count = Layout::count(state, limits)?;
-    let charge = account.bytes(bytes + count * size_of::<GpuFeedbackVarying>() + size_of::<PipelineVersion<B>>())?;
+
     let mut selectors = NcOutputBuffer::new();
     source.feedback_varyings(selectors.output(0, count)).into_result()?;
     let layout = Layout::new(state, selectors.into_vec(), &parent.vertex.artifact, limits)?;
@@ -123,7 +118,6 @@ pub(crate) fn pipeline<B: NativeResources>(
         fragment: parent.fragment.clone(),
         raster: Default::default(),
         variants: Default::default(),
-        _charge: Rc::new(charge),
     })))
 }
 
@@ -152,18 +146,9 @@ pub(crate) struct Segment {
 }
 impl Plan {
     /// A capacity may exceed the written prefix by a partial record.
-    pub(crate) fn new<B: NativeResources>(
-        pipeline: &PipelineVersion<B>,
-        primitive: GpuFeedbackPrimitive,
-        capacities: &[u64],
-        account: &Rc<Account>,
-    ) -> Result<Self, NcStatus> {
-        if !B::transform_feedback(&pipeline.core) {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
-        if account.limits.feedback_bytes == 0 {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
+    pub(crate) fn new<B: NativeResources>(pipeline: &PipelineVersion<B>, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> Result<Self, NcStatus> {
+        let max_bytes = B::max_feedback_buffer_bytes(&pipeline.core).ok_or(RENDER_E_UNSUPPORTED)?;
+
         let layout = pipeline.feedback.sibling()?.feedback.layout().ok_or(RENDER_E_STATE)?;
         let (topology, arity) = match primitive {
             GpuFeedbackPrimitive::Points => (GpuPrimitiveTopology::Points, 1),
@@ -182,14 +167,12 @@ impl Plan {
             if n == 0 || !n.is_multiple_of(4) {
                 return Err(NC_E_INVALID_ARG);
             }
-            if n > MAX_BUFFER_BYTES as u64 {
+            if n > max_bytes {
                 return Err(NC_E_OUT_OF_RANGE);
             }
             *dst = n;
         }
-        if slots.iter().sum::<u64>() > account.limits.feedback_bytes {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
+
         Ok(Self {
             capacities: slots,
             strides: layout.strides,
@@ -217,7 +200,6 @@ impl Plan {
     }
 }
 
-use super::budget::{Account, ByteCharge, FeedbackCharge};
 use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
 /// Ready CPU bytes are shared across an ordered store, even when the
@@ -225,10 +207,6 @@ use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 pub(crate) struct Data {
     /// Exact written prefix, in original vertex order.
     pub(crate) bytes: Vec<u8>,
-    /// Includes retained metadata and the written prefix.
-    _storage: ByteCharge,
-    /// The native and logical owners share a single capacity debit.
-    _capacity: Rc<FeedbackCharge>,
 }
 
 /// Metadata is available even when an operation wrote zero vertices.
@@ -246,10 +224,6 @@ pub(crate) struct Slot {
     pub(crate) capacity: u32,
     /// Distance in bytes per vertex.
     pub(crate) stride: u32,
-    /// Charge survives pending native work even on failure.
-    _storage: ByteCharge,
-    /// Capacity stays reserved until the last owner drops.
-    _capacity: Rc<FeedbackCharge>,
 }
 
 /// One capture draw, indexed by the prepared command map.
@@ -272,16 +246,14 @@ pub(crate) struct Batch {
 impl Batch {
     /// Reserve all capacities, native bytes and logical prefixes before
     /// exposing this layout to a backend. Each reservation rolls back on drop.
-    pub(crate) fn push(&mut self, account: &Rc<Account>, plan: &Plan, outputs: &mut Vec<Output>) -> Result<std::ops::Range<usize>, NcStatus> {
+    pub(crate) fn push(&mut self, plan: &Plan, outputs: &mut Vec<Output>) -> Result<std::ops::Range<usize>, NcStatus> {
         let first = outputs.len();
         for (capacity, stride) in plan.capacities.into_iter().zip(plan.strides).take_while(|(n, _)| *n != 0) {
             let byte_len = u64::from(plan.records) * u64::from(stride);
             if byte_len > capacity || stride == 0 {
                 return Err(NC_E_OUT_OF_RANGE);
             }
-            let charge = account.feedback(capacity)?;
-            let storage = account.bytes(byte_len as usize + size_of::<Data>() + size_of::<Output>())?;
-            let native = account.bytes(capacity as usize + size_of::<Slot>())?;
+
             outputs.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
             self.slots.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
             outputs.push(Output {
@@ -292,16 +264,9 @@ impl Batch {
                 },
                 data: Rc::new(Data {
                     bytes: super::resource::zeroed(byte_len as usize)?,
-                    _storage: storage,
-                    _capacity: charge.clone(),
                 }),
             });
-            self.slots.push(Slot {
-                capacity: capacity as u32,
-                stride,
-                _storage: native,
-                _capacity: charge,
-            });
+            self.slots.push(Slot { capacity: capacity as u32, stride });
         }
         Ok(first..outputs.len())
     }

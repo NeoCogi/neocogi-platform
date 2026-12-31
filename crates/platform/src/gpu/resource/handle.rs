@@ -2,7 +2,6 @@
 //! a weak shutdown notification list. No operation resolves an object by ID.
 use super::*;
 use crate::gpu::{
-    budget::ViewCharge,
     record::{FrameToken, ViewToken},
 };
 use neocogi_com_sdk::{ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner, __ComSharedInner};
@@ -248,7 +247,7 @@ classes! {
     SURFACE IRenderSurfaceAbi IRenderSurfaceVtblFor __ComSharedInner try_into_shared ComArc (SurfaceRecord<B>, (DriverIdentity, RenderSurfaceKind)) + IRenderDriverBoundVtblFor;
     IMAGE ITextureAbi ITextureVtblFor __ComSharedInner try_into_shared ComArc (Rc<TextureRecord<B>>, (DriverIdentity, Size)) + IRenderDriverBoundVtblFor;
     FRAME IRenderRecordingFrameAbi IRenderRecordingFrameVtblFor __ComBoxedInner try_into_exclusive ComBox (FrameToken, ());
-    VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (ViewToken, ViewCharge);
+    VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (ViewToken, ());
     BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<Block<B>>, ());
 }
 
@@ -289,11 +288,6 @@ impl<B: NativeResources> IRenderSurface for Handle<B, IRenderSurfaceAbi> {
     }
 }
 
-/// Mesh, public shell, reference counts and one weak shutdown notification.
-pub(super) const fn mesh_bytes<B: NativeResources>() -> usize {
-    size_of::<Payload<Geometry<B>>>() + 2 * size_of::<usize>() + size_of::<Handle<B, IGpuGeometryAbi>>() + size_of::<Weak<dyn Revoke>>()
-}
-
 impl<B: NativeResources> ResourceManager<B> {
     /// Allocate and subscribe before issue. Leave room for transient churn
     /// when most objects survive a sweep. This keeps append amortized O(1).
@@ -329,12 +323,6 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Bind without extending the owner's lifetime.
     pub(crate) fn observe<I: Class<B>>(&self, object: ComRef<'_, I>) -> Result<Weak<Payload<I::Data>>, NcStatus> {
         self.get(object).map(Rc::downgrade)
-    }
-
-    /// Validate and bind the very same object.
-    pub(crate) fn get_with_observer<'a, I: Class<B>>(&self, object: ComRef<'a, I>) -> Result<(&'a Rc<Payload<I::Data>>, Weak<Payload<I::Data>>), NcStatus> {
-        let payload = self.get(object)?;
-        Ok((payload, Rc::downgrade(payload)))
     }
 
     #[cfg(test)]

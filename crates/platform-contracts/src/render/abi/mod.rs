@@ -65,9 +65,6 @@ pub use pixels::*;
 mod helpers;
 pub use helpers::*;
 
-mod budget;
-pub use budget::*;
-
 mod outcomes;
 pub use outcomes::*;
 

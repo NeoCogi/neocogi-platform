@@ -38,14 +38,13 @@ mod feedback;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
-pub(crate) use generic::NativeRows;
 pub use generic::Backend;
 pub(crate) use generic::PreparedBlock;
 use crate::gpu::direct::{self, Replay};
 use std::{io, rc::Rc};
 use glow::*;
 use neocogi_platform::render::{prelude::*, abi::Size};
-use crate::gpu::resource::BackingCharge;
+
 use crate::gpu::resource_guard::ResourceGuard;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -68,8 +67,6 @@ pub struct Image {
     raw: Texture,
     /// Immutable admitted extent of this same allocation.
     size: Size,
-    /// Generic storage charge; ordinary images/import-use receipts have distinct owners.
-    _charge: Option<BackingCharge>,
 }
 impl Drop for Image {
     fn drop(&mut self) {
@@ -221,7 +218,7 @@ pub struct GLRenderer {
     /// Fail after reserving the PBO and before any drawing or swap.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_capture: bool,
-    /// Test admission ordering before the private blit cache takes any charges.
+    /// Test admission ordering before creating the private blit cache.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_retirement: bool,
     /// Settle issued work before releasing a forgotten frame's target.
@@ -372,14 +369,14 @@ impl GLRenderer {
     /// performing a user-visible upload or clearing any attachment.
     pub(crate) fn prepare_plan<T>(
         &mut self,
-        account: Option<&Rc<crate::gpu::budget::Account>>,
+
         passes: usize,
         state: &mut crate::gpu::native::IssueState,
         compile: impl FnOnce(&mut Self) -> Result<T, crate::gpu::abi::RenderError>,
     ) -> Result<T, crate::gpu::abi::RenderError> {
         self.generic.begin_plan().map_err(FrameError::new)?;
         let compiled = compile(self);
-        self.generic.end_plan(account, passes, state, compiled)
+        self.generic.end_plan(passes, state, compiled)
     }
 
     /// Prepare without consulting any completed public attachment.
@@ -388,9 +385,8 @@ impl GLRenderer {
         block: &crate::gpu::record::Block<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
-        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
-        self.generic.prepare_inputs(block, output.is_some(), outputs, replay)
+        self.generic.prepare_inputs(block, output.is_some(), outputs)
     }
     /// Realizes exact immutable objects, checking driver ownership even for empty/clear-only blocks.
     #[cfg(all(test, feature = "glow"))]
@@ -862,16 +858,16 @@ impl RendererFrame for GlFrame<'_> {
         }
         backend.begin_batch(output.is_none())?;
         let result = (|| {
-            let commands = backend.prepare_plan(replay.account(), 1, &mut Default::default(), |renderer| {
+            let commands = backend.prepare_plan(1, &mut Default::default(), |renderer| {
                 replay
-                    .lower(|block, charge| Ok(renderer.prepare_pass_block(block, output.as_ref(), &[], charge)?))
+                    .lower(|block| Ok(renderer.prepare_pass_block(block, output.as_ref(), &[])?))
                     .map_err(Into::into)
             })?;
             let mut issued = match output {
                 None => backend.begin_window(info)?,
                 Some(output) => backend.begin_output(info, output)?,
             };
-            for command in &commands.items {
+            for command in &commands {
                 issued.apply_native(command);
             }
             issued.finish()
@@ -899,7 +895,7 @@ impl RendererBackend for GLRenderer {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         self.generic.maintain().map_err(TextureError::backend)?;
         // The image stays inaccessible in the single-use Output until the complete host clear.
-        let image = self.generic.create_image(size, glow::RGBA8, None, None, false).map_err(TextureError::backend)?;
+        let image = self.generic.create_image(size, glow::RGBA8, None, false).map_err(TextureError::backend)?;
         let gl = self.gl.clone();
         let core = self.core.clone();
         // SAFETY: The matching current context owns both the guarded framebuffer and image.
@@ -972,7 +968,7 @@ impl RendererBackend for GLRenderer {
         }
         // Observe completed uploads before admitting another image.
         self.generic.maintain().map_err(TextureError::backend)?;
-        self.generic.create_image(size, glow::RGBA8, pixels, None, true).map_err(TextureError::backend)
+        self.generic.create_image(size, glow::RGBA8, pixels, true).map_err(TextureError::backend)
     }
 }
 

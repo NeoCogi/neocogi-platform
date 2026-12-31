@@ -11,7 +11,7 @@ fn draw_checks_frame_and_health_after_the_final_destructor() {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
         let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-        let (frame, mut view) = charged_view(&mut device, &owner, Some(pipeline.as_com_ref()));
+        let (frame, mut view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
         // Draw selection abandons the recording that owns the last uniform.
         let weak = Rc::downgrade(&counts);
         counts.select.arm(1, move || {
@@ -20,7 +20,7 @@ fn draw_checks_frame_and_health_after_the_final_destructor() {
         });
         let result = device.draw(view.as_com_mut(), 3, 1, 0);
         assert_eq!(result, ComResult::Err(if fail { RENDER_E_BACKEND } else { NC_E_DROPPED }));
-        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
+        assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
         check_retirement(&mut device, &counts, fail);
     }
 }
@@ -48,7 +48,7 @@ fn begin_and_clear_check_health_after_reclaiming_an_old_block() {
             };
             assert_eq!(error, fail.then_some(RENDER_E_BACKEND));
             if fail {
-                assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
+                assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
             }
             drop(frame);
             check_retirement(&mut device, &counts, fail);
@@ -56,8 +56,7 @@ fn begin_and_clear_check_health_after_reclaiming_an_old_block() {
     }
 }
 
-/// A fence result belongs to the accepted submission. Settling a frame
-/// abandoned by the provider must neither delay refunds nor reissue work.
+/// Settling an abandoned frame cannot cause an accepted fence to be issued twice.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn completion_settles_recording_and_preserves_the_queue_result() {
@@ -67,8 +66,8 @@ fn completion_settles_recording_and_preserves_the_queue_result() {
             let (mut device, probe, counts) = fixture();
             let owner = surface(&mut device);
             let fence = device.query_mut::<IRenderCompletionAbi>().unwrap().fence_result().into_result().unwrap();
-            let (frame, _view) = charged_view(&mut device, &owner, None);
-            assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0 > 0);
+            let (frame, _view) = recorded_view(&mut device, &owner, None);
+            assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0);
             let weak = Rc::downgrade(&counts);
             counts.select.arm(1, move || {
                 drop(frame);
@@ -91,7 +90,7 @@ fn completion_settles_recording_and_preserves_the_queue_result() {
                     }
                 }
             }
-            assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
+            assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
             let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
             let expected = if fail { GpuCompletion::Failed } else { GpuCompletion::Complete };
             assert_eq!(queue.wait(work, 5_000_000_000).into_result(), Ok(expected));
@@ -119,7 +118,7 @@ fn entry_checks_loss_while_retiring_abandoned_commands() {
                 device.query_mut::<IRenderHostAbi>().unwrap().render_image(image.as_com_ref(), INFO, empty.as_com_ref()).unwrap();
             }
             let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-            let (frame, _view) = charged_view(&mut device, &owner, Some(pipeline.as_com_ref()));
+            let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
             drop(frame);
             next_selection(&counts, fail);
             let resized = Size { width: 12, height: 12 };
@@ -132,7 +131,7 @@ fn entry_checks_loss_while_retiring_abandoned_commands() {
                 _ => unreachable!(),
             };
             assert_eq!(error, fail.then_some(RENDER_E_BACKEND), "{op}");
-            assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
+            assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
             let info = device.query_mut::<IRenderTargetsAbi>().unwrap().target_info(image.as_com_ref()).into_result().unwrap();
             assert_eq!(info.size, if op == "resize" && !fail { resized } else { SIZE });
             check_retirement(&mut device, &counts, fail);
@@ -140,24 +139,15 @@ fn entry_checks_loss_while_retiring_abandoned_commands() {
     }
 }
 
-/// A visible capture records both commands. At the second growth the
-/// one-command prefix coexists with the new two-command allocation. A
-/// builder released in selection must return the missing byte in time.
+/// Releasing an unrelated builder during selection cannot affect a capture.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn feedback_and_raster_charge_both_attempts_and_reuse_released_quota() {
+fn feedback_and_raster_survive_builder_release() {
     let _session = native_session();
     for release in [false, true] {
-        let (mut device, probe, counts) = fixture();
+        let (mut device, _, counts) = fixture();
         let owner = surface(&mut device);
         let pipeline = crate::gpu::testing::feedback::pipeline(&mut device, &owner, GpuFeedbackMode::Interleaved, false);
-        let sample = block(&mut device, &owner, ROOT);
-        let snapshot = probe.local(device.as_com_mut()).unwrap().snapshot(sample.as_com_ref()).unwrap();
-        let account = snapshot.account().clone();
-        let peak = 3 * std::mem::size_of_val(&snapshot.commands()[0]) as u64;
-        drop((snapshot, sample));
-        device.maintain().unwrap();
-
         let mut builder = device.create_batch().into_result().unwrap();
         let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
         device.add_window_pass(builder.as_com_mut(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), empty.as_com_ref(), neocogi_com_sdk::ComOption::None).into_result().unwrap();
@@ -165,14 +155,14 @@ fn feedback_and_raster_charge_both_attempts_and_reuse_released_quota() {
         let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT }).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device.begin_transform_feedback(view.as_com_mut(), GpuFeedbackPrimitive::Triangles, NcCopyFromBufferOffset::new(0, &[144])).into_result().unwrap();
-        let _pressure = account.pending((account.limits.pending_bytes - account.pending_bytes() - (peak - 1)) as usize).unwrap();
+
         let mut live = Some(builder);
         let abandoned = if release { live.take() } else { None };
         counts.select.arm(1, move || drop(abandoned));
         let result = device.draw(view.as_com_mut(), 3, 2, 0).into_result();
         assert_eq!(counts.select.remaining.get(), 0);
-        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_attempts(), (2, 12));
-        assert_eq!(result, if release { Ok(()) } else { Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE) });
+
+        result.unwrap();
         device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
 }

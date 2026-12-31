@@ -274,7 +274,7 @@ mod tests {
             }
             // ash has convenience length queries backed by the same PFN.
             // The descriptor allocator calls the loaded PFN directly so
-            // the driver writes into precharged set rows without a new Vec.
+            // the driver writes into preallocated set rows without a new Vec.
             if source.contains(&format!(".{field}(")) || source.contains(&format!(".{field}_len(")) || source.contains(&format!(".fp_v1_0().{field})(")) {
                 required.insert((field, name.to_owned()));
             }

@@ -88,7 +88,7 @@ fn answer(device: &mut Device, work: &ComBox<IGpuSubmissionAbi>, block_index: u3
 #[ignore = "requires a native display and graphics adapter"]
 fn replay_uses_stream_positions_and_counts_only_user_draws() {
     let _session = native_session();
-    let mut native = window_with_budget(RenderBudget { query_count: 8, ..Default::default() });
+    let mut native = window();
     let device = &mut native.window.device;
     let caps = device.capabilities().into_result().unwrap();
     let exact = caps.feature(GpuFeature::Occlusion).into_result().unwrap() == GpuSupport::Native;
@@ -103,8 +103,7 @@ fn replay_uses_stream_positions_and_counts_only_user_draws() {
         desc.texture.format = format;
         (caps.texture_support(desc.texture, 1).into_result().unwrap() != GpuSupport::Unsupported).then_some(desc)
     });
-    // Repeat the budget and callback lifetime checks on a window even
-    // when this adapter offers no readable offscreen depth format.
+    // Repeat the query and callback lifetime checks on a window.
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     replay(device, framebuffer, kind, true);
     let Some(depth) = depth else { return };
@@ -145,9 +144,9 @@ fn replay(device: &mut Device, target: Surface, kind: GpuQuery, window: bool) {
             .into_result()
             .unwrap()
     };
-    // Reject the third occurrence before issue, then use the entire budget.
+    // Independent query results can coexist across submissions.
     let excessive = submit(device, 2, 3);
-    wait(device, &excessive, NC_E_OUT_OF_RANGE);
+    wait(device, &excessive, NC_OK);
     let work = submit(device, 1, 3);
     check_outcome(&work, "repeated visibility queries").unwrap();
     assert_eq!(answer(device, &work, 1, 0), Err(RENDER_E_BUSY));
@@ -164,7 +163,7 @@ fn replay(device: &mut Device, target: Surface, kind: GpuQuery, window: bool) {
         assert_eq!(answer(device, &work, position, 4), Err(NC_E_OUT_OF_RANGE));
     }
     let retained = submit(device, 2, 1);
-    wait(device, &retained, NC_E_OUT_OF_RANGE);
+    wait(device, &retained, NC_OK);
     assert_eq!(answer(device, &work, 1, 0), Ok(1));
     // Admission must retire the receipt released during the provider call.
     release.set(Some(work));
@@ -304,12 +303,9 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let block = record(device, &surface, GpuQuery::AnySamplesPassedConservative);
     let snapshot = native.probe.local(device.as_com_mut()).unwrap().snapshot(block.as_com_ref()).unwrap();
-    let account = snapshot.account().clone();
+
     let weak = std::rc::Rc::downgrade(&snapshot);
-    let capacity = snapshot.retain_capacity().bytes() as u64;
-    let replay = snapshot.replay_bytes() as u64;
-    let ranges = account.pending_bytes() - capacity;
-    assert!(ranges > 0);
+
     drop(snapshot);
     let source = stream(vec![block]);
     let pass = GpuPassInfo::window(SIZE, 1, 1, [0.; 4]);
@@ -335,12 +331,11 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
     let pending = crate::gpu::backends::glow::WaitOverride::pending();
     let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
-    let before = account.pending_bytes();
+
     drop((source, receipt, batch, surface));
     // No maintenance call between final public release and inspection.
     assert!(weak.upgrade().is_none());
-    assert_eq!(account.pending_bytes(), before - ranges);
-    assert!(account.pending_bytes() >= capacity + replay);
+
     #[cfg(feature = "vulkan")]
     drop(pending);
     #[cfg(feature = "wgpu")]
@@ -358,7 +353,6 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
         assert_eq!(queue.wait(marker.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     }
     device.maintain().unwrap();
-    assert_eq!(account.pending_bytes(), 0);
 }
 
 /// A window can close with native queries, a pending capture and a
@@ -387,8 +381,7 @@ fn shutdown_with_unobserved_queries_capture_and_idle_buffer() {
     let image = select(device, &colors, 1);
     let first = stream(vec![record_queries(device, &image, kind, false)]);
     let commands = stream(vec![record(device, &surface, kind)]);
-    let local = fixture.probe.local(device.as_com_mut()).unwrap();
-    let account = local.creation_account();
+
     let bytes = Bytes::source(vec![1; 5]);
     let buffer = device
         .create_buffer(
@@ -415,10 +408,10 @@ fn shutdown_with_unobserved_queries_capture_and_idle_buffer() {
         .unwrap();
     let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
-    assert!(account.linear_bytes() >= 21 && account.pending_bytes() > 0);
+
     let probe = fixture.probe.clone();
     drop(fixture);
     assert!(!probe.is_alive() && !probe.native_alive());
-    assert_eq!((account.pending_bytes(), account.linear_bytes(), account.live_bytes()), (0, 0, 0));
+
     drop((receipt, batch, surface, commands, image, first, colors, buffer));
 }

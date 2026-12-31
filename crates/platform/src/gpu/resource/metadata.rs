@@ -94,13 +94,13 @@ impl StageMetadata {
         out
     }
 
-    /// Share identical consecutive metadata captures even across pipelines.
-    /// The weak reference cannot keep a failed or cancelled draw charged.
+    /// Share identical consecutive metadata captures across pipelines. A weak lookup cannot retain a
+    /// cancelled draw.
     pub(crate) fn bind<B: NativeResources>(
         &self,
         resources: &mut ResourceManager<B>,
         core: &Rc<B::Core>,
-        account: &Rc<Account>,
+
         stage: GpuShaderStage,
         last: &mut Weak<BufferVersion<B>>,
     ) -> Result<UniformBinding<B>, NcStatus> {
@@ -110,7 +110,6 @@ impl StageMetadata {
             crate::gpu::testing::derived::record(|work| work.metadata_hits += 1);
             buffer
         } else {
-            let charge = account.linear(BYTES, true, false)?;
             let mut owned = zeroed(BYTES)?;
             owned.copy_from_slice(&bytes);
             let buffer = Rc::new(BufferVersion::linear(
@@ -119,7 +118,6 @@ impl StageMetadata {
                 LinearRole::Buffer(GpuBufferUsage::UNIFORM),
                 false,
                 VersionBytes::Owned(owned),
-                charge,
             ));
             #[cfg(any(test, feature = "test-support"))]
             crate::gpu::testing::derived::record(|work| work.metadata_bytes += BYTES as u64);

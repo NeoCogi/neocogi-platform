@@ -15,17 +15,10 @@ pub(crate) struct QueryPool {
     count: u32,
     /// Per-execution vertex capture streams and optional counters.
     pub(super) feedback: super::generic::feedback::Buffers,
-    /// One native allocation charge per submitted block occurrence.
-    _storage: Vec<crate::gpu::budget::ByteCharge>,
 }
 impl QueryPool {
     /// Create the whole set before acquiring any swapchain image.
-    pub(crate) fn new(
-        core: Rc<Core>,
-        count: u32,
-        storage: Vec<crate::gpu::budget::ByteCharge>,
-        batch: crate::gpu::feedback::Batch,
-    ) -> Result<Rc<Self>, String> {
+    pub(crate) fn new(core: Rc<Core>, count: u32, batch: crate::gpu::feedback::Batch) -> Result<Rc<Self>, String> {
         core.check()?;
         let feedback = super::generic::feedback::Buffers::new(core.clone(), batch)?;
         if count == 0 {
@@ -34,19 +27,12 @@ impl QueryPool {
                 raw: vk::QueryPool::null(),
                 count,
                 feedback,
-                _storage: storage,
             }));
         }
         let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::OCCLUSION).query_count(count);
         // SAFETY: a live logical device, a positive count and no custom allocator.
         let raw = unsafe { core.device.create_query_pool(&info, None) }.map_err(|e| core.failure("create occlusion queries", e))?;
-        Ok(Rc::new(Self {
-            core,
-            raw,
-            count,
-            feedback,
-            _storage: storage,
-        }))
+        Ok(Rc::new(Self { core, raw, count, feedback }))
     }
     /// SAFETY: command must be recording outside a pass on this graphics device.
     /// The only reset precedes every use, including the first acquired frame.
@@ -61,9 +47,6 @@ impl QueryPool {
     }
 }
 impl crate::gpu::query::Reader for QueryPool {
-    fn bytes_per_slot() -> usize {
-        0
-    }
     fn read_feedback(&self, outputs: &mut [crate::gpu::feedback::Output]) -> Result<bool, String> {
         self.feedback.read(outputs)
     }

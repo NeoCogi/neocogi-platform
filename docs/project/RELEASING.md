@@ -33,10 +33,10 @@ See the [release history](HISTORY.md) for previous COM baselines.
 ## Renderer ABI transition
 
 Rebuild the provider, contracts, generated consumers and all examples together.
-The device-wide budget and direct resource constructors changed signatures
+Removing the renderer budget and changing resource constructors changed signatures
 without changing the COM runtime ABI. Verify the digest pins in
 `crates/platform-contracts/tests/application_identity.rs`, require rejection
-of the pre-budget provider (see [acceptance checks](../contracts/RENDER_SURFACES.md#acceptance-checks))
+of older providers (see [acceptance checks](../contracts/RENDER_SURFACES.md#acceptance-checks))
 and run the independently generated and mixed canonical archive consumers.
 A matching nominal interface ID alone is insufficient.
 
@@ -263,7 +263,7 @@ invalid UTF-8 rejects for either text target.
 
 Invalid zero/multiple renderer selections are compile-time errors. Identical target-free
 requests on different fixed-format compiler instances must keep their configured
-outputs after validation and quota failures. Resource regressions reject an
+outputs after validation and artifact size failures. Resource regressions reject an
 otherwise consistent result for another backend without publishing a shader or
-leaking reservations. The independent archive consumer generates the merged
+retaining rejected exports. The independent archive consumer generates the merged
 renderer schema and exercises result-target validation through the SDK reader.

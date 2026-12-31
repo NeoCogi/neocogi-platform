@@ -126,14 +126,13 @@ impl Platform for PlatformObject {
         &self,
         title: NcCopyFromBufferOffset<'_, u8>,
         size: Size,
-        budget: RenderBudget,
     ) -> ComResult<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             if title.offset() != 0 || size.width <= 0 || size.height <= 0 || title.as_slice().contains(&0) {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let title = std::str::from_utf8(title.as_slice()).map_err(|_| NC_E_INVALID_ARG)?;
-            self.window_with_budget(title, size, budget)
+            self.window(title, size)
         })();
         window_report(result.map_err(|error| error.context("create window"))).into()
     }

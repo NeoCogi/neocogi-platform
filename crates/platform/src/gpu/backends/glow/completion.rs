@@ -34,7 +34,7 @@ impl PixelRead {
         }
     }
 
-    /// PixelRead checked the expanded PBO against the staging budget.
+    /// PixelRead checked the expanded pixel pack buffer size.
     fn gl_len(self) -> usize {
         self.rect.width as usize * self.rect.height as usize * self.gl_encoding().2
     }

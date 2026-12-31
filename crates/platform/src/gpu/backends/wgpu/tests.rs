@@ -78,20 +78,20 @@ fn texture_upload_failures_are_returned_without_poisoning_later_uploads() {
         wgpu::DownlevelFlags::empty(),
     );
     let live = executor
-        .image(Size { width: 1, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, Some(&[255; 4]), None, false)
+        .image(Size { width: 1, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, Some(&[255; 4]), false)
         .unwrap();
     let too_wide = device.limits().max_texture_dimension_2d + 1;
-    let dimensions = executor.image(Size { width: too_wide as i32, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, None, None, true);
+    let dimensions = executor.image(Size { width: too_wide as i32, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, None, true);
     assert!(dimensions.err().unwrap().contains("2D limit"));
-    let zero = executor.image(Size { width: 0, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, None, None, true);
+    let zero = executor.image(Size { width: 0, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, None, true);
     assert!(zero.err().unwrap().contains("nonzero"));
 
     // Deliberately undersized bytes exercise asynchronous-shaped WGPU error scopes rather than
     // just the helper's dimension precheck. This must return Err instead of reporting success.
-    let invalid = executor.image(Size { width: 1, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, Some(&[0; 3]), None, false);
+    let invalid = executor.image(Size { width: 1, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, Some(&[0; 3]), false);
     assert!(invalid.is_err(), "malformed native upload must return its scoped error");
     let replacement = executor
-        .image(Size { width: 1, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, Some(&[17; 4]), None, false)
+        .image(Size { width: 1, height: 1 }, wgpu::TextureFormat::Rgba8Unorm, Some(&[17; 4]), false)
         .unwrap();
     assert!(pollster::block_on(outer.pop()).is_none(), "helper scopes must own their diagnostics");
     drop((replacement, live));
@@ -434,12 +434,11 @@ fn binding_counts_fit_device_and_adapter_tables() {
     assert_eq!(binding_limits(&limits, Vulkan), BindingLimits { textures: 4, uniforms: 12 });
 }
 
-/// The native device may expose a subset of adapter features. Never
-/// advertise ETC2 on an unenabled device. Reject an unaligned root and
-/// charge the whole physical prefix for a 3 by 2 restricted interval.
+/// Only expose enabled device features. Validate compressed roots and the physical prefix of a restricted
+/// ETC2 interval.
 pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backend>, enabled: wgpu::Features) {
     use crate::gpu::abi::*;
-    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
+    use neocogi_com_sdk::ComOption;
     let caps = gpu.capabilities().into_result().unwrap();
     let format = GpuTextureFormat::Etc2Rgb8Unorm;
     let supported = enabled.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2);
@@ -456,17 +455,8 @@ pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backen
     }
     // Root levels have 6, 2, 1 and 1 blocks. Selecting level two
     // requires a second image with the first three levels (nine blocks).
-    for limit in [151, 152] {
-        let mut gpu = crate::gpu::testing::TestDevice::<Backend>::with_budget(
-            gpu.core(),
-            RenderBudget {
-                live_bytes: limit,
-                feedback_bytes: 0,
-                transfer_bytes: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    {
+        let mut gpu = crate::gpu::testing::TestDevice::<Backend>::new(gpu.core()).unwrap();
 
         for invalid in [GpuTextureDesc { height: 9, ..desc }, GpuTextureDesc { width: 11, ..desc }] {
             assert_eq!(caps.texture_support(invalid, 1).into_result(), Ok(GpuSupport::Unsupported));
@@ -474,17 +464,13 @@ pub(super) fn compressed_limits(gpu: &mut crate::gpu::testing::TestDevice<Backen
         }
         let image = gpu.create_texture(desc, ComOption::None).into_result().unwrap();
         let selected = gpu.selected_texture_snapshot(image.as_com_ref(), GpuTextureView::level(2));
-        if limit == 151 {
-            assert!(matches!(selected, Err(NC_E_OUT_OF_RANGE)));
-        } else {
+        {
             let view = selected.unwrap();
             assert_eq!(view.desc().size(), Size { width: 3, height: 2 });
             assert_eq!(view.pixels().unwrap().len(), 8);
             let (physical, base, bytes) = view.prefixed_upload().unwrap();
             assert_eq!((physical.mip_count, base, bytes.len()), (3, 2, 72));
-            assert_eq!(gpu.live_bytes().unwrap(), 152);
         }
-        assert_eq!(gpu.live_bytes().unwrap(), 80);
     }
 }
 

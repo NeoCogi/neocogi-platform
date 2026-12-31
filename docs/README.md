@@ -6,7 +6,7 @@
 - [PCM playback, capture and typed capabilities](contracts/AUDIO.md)
 - [GPU resources, commands and execution](contracts/GPU_RENDERING.md)
 - [Shader compilation and reflection](contracts/SHADER_COMPILATION.md)
-- [Drawing targets and device budgets](contracts/RENDER_SURFACES.md)
+- [Drawing targets and resource lifetime](contracts/RENDER_SURFACES.md)
 - [Native artifact and resource staging](contracts/NATIVE_LAYOUT.md)
 
 ## Renderer design baseline

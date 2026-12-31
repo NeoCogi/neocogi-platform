@@ -1,4 +1,4 @@
-//! Real generated COM calls exercise quota, provenance, reentry and owner/version lifetime.
+//! Real generated COM calls exercise provenance, reentry and version lifetimes.
 use super::*;
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
 use crate::gpu::testing::device as new_device;
@@ -37,7 +37,7 @@ struct Bytes {
     mode: ReadMode,
     /// Header-call count proves changing metadata is checked.
     headers: Cell<u32>,
-    /// Bulk-call count proves quota rejection precedes copying.
+    /// Observe whether validation reached the bulk copy.
     reads: Rc<Cell<usize>>,
     /// Maximum requested capacity proves reads remain bounded.
     largest: Rc<Cell<usize>>,
@@ -100,8 +100,7 @@ fn source(bytes: Vec<u8>, mode: ReadMode) -> (ComArc<IGpuDataSourceAbi>, Rc<Cell
     (value, reads, largest)
 }
 
-/// Each permitted import owns its quota reservation; another native-image alias cannot retain that charge.
-/// Capturing native pixels retains no public image owner.
+/// An import can release its reference independently of another native image owner.
 #[test]
 fn image_import_shares_native_storage_without_public_com_cycles() {
     let mut device = new_device(ComArc::new(
@@ -124,12 +123,10 @@ fn image_import_shares_native_storage_without_public_com_cycles() {
     );
     let native = snapshot.native(&mut crate::gpu::testing::Preparation::new(&core)).unwrap();
     assert!(Rc::ptr_eq(&native, &image));
-    let receipt = snapshot.receipt();
+
     drop((imported, snapshot));
-    assert_eq!(device.live_bytes().unwrap(), 4);
-    drop(receipt);
-    assert_eq!(device.live_bytes().unwrap(), 0);
-    assert_eq!(native.origin(), Some(7), "another image owner does not retain this import's charge");
+
+    assert_eq!(native.origin(), Some(7));
 }
 
 /// Complete buffer descriptor for a supplied byte payload.
@@ -178,7 +175,7 @@ fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
 
 /// No public owner promotion occurs; captured A/B versions determine actual byte retirement.
 #[test]
-fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
+fn weak_expiry_does_not_invalidate_snapshots_of_retained_versions() {
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -201,16 +198,15 @@ fn weak_expiry_does_not_invalidate_snapshots_or_refund_retained_versions() {
     let after = device.page_snapshot(second.as_com_ref()).unwrap();
     drop((first, second));
     assert!(!Rc::ptr_eq(&before, &after));
-    assert_eq!(device.live_bytes().unwrap(), 12);
+
     drop(owner);
     assert!(weak.strong_count() == 0);
     assert_eq!(before.bytes().as_slice(), &[1, 2, 3, 4]);
     assert_eq!(after.bytes().as_slice(), &[9; 4]);
-    assert_eq!(device.live_bytes().unwrap(), 8);
+
     drop(before);
-    assert_eq!(device.live_bytes().unwrap(), 4);
+
     drop(after);
-    assert_eq!(device.live_bytes().unwrap(), 0);
 }
 
 /// A public page owns a registration independently of its mutable allocation.
@@ -238,21 +234,18 @@ fn page_registration_failure_does_not_consume_a_slot() {
         .append_buffer(pages[0].as_com_mut(), NcCopyFromBufferOffset::new(0, &[3]))
         .into_result()
         .unwrap();
-    assert_eq!(device.live_bytes().unwrap(), 12);
+
     drop(pages);
-    assert_eq!(device.live_bytes().unwrap(), 0);
 }
 
-/// Both reservations are fallible. Check refunds without triggering collection.
+/// Exercise failures at both reservation boundaries.
 #[test]
 fn failed_vertex_registration_leaves_neither_entry() {
-    let mut device = Fixture::with_compiler_and_budget(
+    let mut device = Fixture::with_compiler(
         crate::gpu::testing::Core::new(),
         ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
-        RenderBudget { resources: 1, ..Default::default() },
     );
 
-    let account = device.account().unwrap();
     {
         device.fail_next_buffer_registration();
         assert!(matches!(
@@ -266,99 +259,16 @@ fn failed_vertex_registration_leaves_neither_entry() {
             ),
             ComResult::Err(NC_E_OUT_OF_MEMORY)
         ));
-        assert_eq!(account.live_bytes(), 0);
-        drop(account.resource().unwrap());
+
         let tables = device.resources();
         assert_eq!(tables.occupied::<IGpuBufferAbi>(), 0);
         assert_eq!(tables.occupied::<IGpuBufferPageAbi>(), 0);
     }
 }
 
-/// One byte short must reject before reading even a prefix. A failed construction
-/// leaves enough capacity for a subsequent smaller owner on the same device.
-#[test]
-fn immutable_buffer_reserves_full_capacity_before_reading_initial_data() {
-    let mut device = Fixture::with_budget(
-        crate::gpu::testing::Core::new(),
-        RenderBudget {
-            live_bytes: 3,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let (input, reads, _) = source(vec![5; 4], ReadMode::Exact);
-    let desc = GpuBufferDesc {
-        byte_len: 4,
-        usage: GpuBufferUsage::VERTEX,
-        memory: GpuMemory::Device,
-    };
-    assert_eq!(
-        device
-            .create_buffer(desc, neocogi_com_sdk::ComOption::Some(input.as_com_ref()))
-            .into_result()
-            .err(),
-        Some(NC_E_OUT_OF_RANGE)
-    );
-    assert_eq!(reads.get(), 0);
-    assert_eq!(device.live_bytes().unwrap(), 0);
-}
-
-#[test]
-fn quota_admission_precedes_bulk_copy_and_retained_versions_keep_their_charge() {
-    let mut device = Fixture::with_compiler_and_budget(
-        crate::gpu::testing::Core::new(),
-        ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
-        RenderBudget {
-            resources: 2,
-            live_bytes: 16,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
-    );
-
-    let mut owner = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Upload,
-            },
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let page = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[1; 4]).unwrap();
-    let (input, reads, _) = source(vec![5; 4], ReadMode::Exact);
-    assert!(matches!(
-        device.create_buffer(
-            GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage::UNIFORM,
-                memory: GpuMemory::Device
-            },
-            neocogi_com_sdk::ComOption::Some(input.as_com_ref())
-        ),
-        ComResult::Err(NC_E_OUT_OF_RANGE)
-    ));
-    assert_eq!(reads.get(), 0);
-    let captured = device.page_snapshot(page.as_com_ref()).unwrap();
-    drop(page);
-    let next = crate::gpu::testing::upload_page(&mut device, owner.as_com_mut(), &[5; 4]).unwrap();
-    drop(next);
-    assert_eq!(device.live_bytes().unwrap(), 12);
-    assert_eq!(captured.bytes.as_slice(), &[1; 4]);
-    drop(owner);
-    assert_eq!(device.live_bytes().unwrap(), 4);
-    drop(captured);
-    assert_eq!(device.live_bytes().unwrap(), 0);
-}
-
 /// Short prefixes/errors/changing headers roll back the entire unpublished candidate.
 #[test]
-fn failed_sources_preserve_current_buffer_and_release_candidate_charges() {
+fn failed_sources_preserve_current_buffer_and_discard_candidates() {
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -382,7 +292,6 @@ fn failed_sources_preserve_current_buffer_and_release_candidate_charges() {
         );
         let after = device.buffer_snapshot(owner.as_com_ref()).unwrap();
         assert!(Rc::ptr_eq(&before, &after));
-        assert_eq!(device.live_bytes().unwrap(), 4);
     }
 }
 
@@ -425,7 +334,7 @@ fn failed_static_read_discards_an_abandoned_frame() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
-    let account = device.account().unwrap();
+
     for shader in [false, true] {
         let mut frame = device.begin_frame().into_result().unwrap();
         let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
@@ -434,7 +343,7 @@ fn failed_static_read_discards_an_abandoned_frame() {
             .into_result()
             .unwrap();
         device.clear_color(view.as_com_mut(), 0).into_result().unwrap();
-        assert!(account.pending_bytes() > 0);
+
         let (input, reads, _) = source(vec![1; 4], ReadMode::AbandonFrame(Cell::new(Some(frame))));
         if shader {
             assert_eq!(
@@ -459,7 +368,6 @@ fn failed_static_read_discards_an_abandoned_frame() {
             ));
         }
         assert_eq!(reads.get(), 1);
-        assert_eq!(account.pending_bytes(), 0);
     }
 }
 
@@ -489,9 +397,8 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
     assert!(owner.borrow().is_none());
     assert!(weak.strong_count() == 0);
     assert_eq!(captured.bytes.as_slice(), [1; 4]);
-    assert_eq!(device.live_bytes().unwrap(), 8);
+
     drop(created);
-    assert_eq!(device.live_bytes().unwrap(), 4);
 }
 
 /// CPU input methods cannot borrow native/device preparation state recursively.
@@ -618,9 +525,9 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
     assert_eq!(device.page_info(page.as_com_ref()).into_result().unwrap().initialized, 0);
 }
 
-/// Captured native owners retain hardware and receipts without retaining logical admission authority.
+/// Captured native owners keep the physical core alive after the execution device drops.
 #[test]
-fn native_backing_keeps_only_narrow_core_and_accounting_alive() {
+fn native_backing_keeps_only_the_physical_core_alive() {
     let mut device = new_device(ComArc::new(
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -630,17 +537,16 @@ fn native_backing_keeps_only_narrow_core_and_accounting_alive() {
     let metadata = device.driver_identity().into_result().unwrap();
     let surface = device.framebuffer().unwrap();
 
-    let account = device.account().unwrap();
     let owner = buffer(&mut device, &[1, 2, 3, 4]);
     let captured = device.buffer_snapshot(owner.as_com_ref()).unwrap();
     let native = captured.native(&mut crate::gpu::testing::Preparation::new(&core)).unwrap();
     drop((captured, owner, surface, device, core));
     assert!(weak_device.upgrade().is_none());
     assert!(weak_core.upgrade().is_some());
-    assert_eq!(account.live_bytes(), 4);
+
     drop(native);
     assert!(weak_core.upgrade().is_none());
-    assert_eq!(account.live_bytes(), 0);
+
     assert!(metadata.query::<IRenderDriverIdentityAbi>().is_ok());
 }
 
@@ -757,7 +663,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
         report.downgrade()
     });
     let core = device.core();
-    let account = device.account().unwrap();
+
     let first = captured.native(0, &mut crate::gpu::testing::Preparation::new(&core)).unwrap();
     core.fail_next();
     assert!(captured.native(1, &mut crate::gpu::testing::Preparation::new(&core)).is_err());
@@ -788,11 +694,11 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
         reports.iter().all(|r| r.upgrade().unwrap().is_none()),
         "native receipts cannot keep a writer alive"
     );
-    assert!(account.live_bytes() > 0);
+
     drop(first);
-    assert!(account.live_bytes() > 0);
+
     drop(second);
-    assert_eq!(account.live_bytes(), 0);
+
     assert_eq!(core.created(), MAX_PIPELINE_VARIANTS + 2);
     assert_eq!(core.destroyed(), core.created());
     assert!(weak_vertex.strong_count() == 0);
@@ -1065,7 +971,6 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
         ));
         assert!(matches!(device.create_texture(texture, source), ComResult::Err(NC_E_INVALID_ARG)));
         assert_eq!(reads.get(), 0);
-        assert_eq!(device.live_bytes().unwrap(), 0);
     }
 }
 
@@ -1118,7 +1023,7 @@ fn nominal_identity_requires_an_exact_contract_signature() {
 
 /// Same-slot textures and uniforms are distinct classes; only uniforms carry exact reflected sizes.
 #[test]
-fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
+fn typed_binding_payloads_match_reflection_and_reject_invalid_inputs() {
     use crate::gpu::source::{Bytes as Upload, PipelineDesc};
     let mut device = Fixture::new(crate::gpu::testing::Core::with_target(ShaderTarget::Wgsl)).unwrap();
     let surface = device.framebuffer().unwrap();
@@ -1146,7 +1051,7 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
         kind: GpuBindingKind::SampledTexture(GpuSampledType::FLOAT_2D),
         ..uniform
     };
-    let baseline = device.live_bytes().unwrap();
+
     let description = PipelineDesc {
         bindings: vec![uniform, texture],
         ..Default::default()
@@ -1160,7 +1065,7 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
     let snapshot = device.pipeline_snapshot(pipeline.as_com_ref()).unwrap();
     assert_eq!(snapshot.bindings, [uniform, texture]);
     drop((snapshot, pipeline));
-    assert_eq!(device.live_bytes().unwrap(), baseline);
+
     for bindings in [
         vec![],
         vec![uniform],
@@ -1213,7 +1118,6 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
                 .err(),
             Some(NC_E_INVALID_ARG)
         );
-        assert_eq!(device.live_bytes().unwrap(), baseline);
     }
     // A rejected descriptor leaves the operation gate usable for a subsequent complete pipeline.
     drop(
@@ -1222,7 +1126,6 @@ fn typed_binding_payloads_match_reflection_and_fail_without_leaking_quota() {
             .into_result()
             .unwrap(),
     );
-    assert_eq!(device.live_bytes().unwrap(), baseline);
 }
 
 /// Generated WGSL can exceed the source ceiling. First measure the actual payload
@@ -1267,32 +1170,10 @@ fn generated_wgsl_uses_the_artifact_budget_through_publication() {
         drop(prepared);
 
         let code = crate::render::source::Bytes::source(input.into_bytes());
-        for enough in [false, true] {
-            let limit = (2 * payload) as u64 + rows - u64::from(!enough);
-            let mut device = Fixture::with_compiler_and_budget(
-                crate::gpu::testing::Core::new(),
-                compiler.clone(),
-                RenderBudget {
-                    live_bytes: limit,
-                    transfer_bytes: 0,
-                    feedback_bytes: 0,
-                    ..Default::default()
-                },
-            );
-
-            let result = device.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"));
-            if enough {
-                let owner = result.unwrap();
-                let retained = limit;
-                assert_eq!(device.live_bytes().unwrap(), retained);
-                drop(owner);
-            } else {
-                assert_eq!(result.unwrap_err().status, NC_E_OUT_OF_RANGE);
-            }
-            assert_eq!(device.live_bytes().unwrap(), 0);
-            drop(shader(&mut device, stage, b"fs"));
-            assert_eq!(device.live_bytes().unwrap(), 0);
-        }
+        let mut device = Fixture::with_compiler(crate::gpu::testing::Core::new(), compiler.clone());
+        let owner = device.create_shader(stage, code.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs")).unwrap();
+        drop(owner);
+        drop(shader(&mut device, stage, b"fs"));
     }
 }
 
@@ -1303,16 +1184,7 @@ fn source_limit_is_independent_of_artifact_headroom() {
     use crate::render::compiler::CompilerObject;
     use neocogi_com_sdk::NC_OK;
     let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
-    let mut device = Fixture::with_compiler_and_budget(
-        crate::gpu::testing::Core::new(),
-        compiler.clone(),
-        RenderBudget {
-            live_bytes: 8 * 1024 * 1024,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
-    );
+    let mut device = Fixture::with_compiler(crate::gpu::testing::Core::new(), compiler.clone());
     let stage = GpuShaderStage::Fragment;
 
     for excess in [0, 1] {
@@ -1340,7 +1212,6 @@ fn source_limit_is_independent_of_artifact_headroom() {
             assert_eq!(result.unwrap_err().status, NC_E_OUT_OF_RANGE);
             assert_eq!(reads.get(), 0);
         }
-        assert_eq!(device.live_bytes().unwrap(), 0);
     }
 }
 
@@ -1357,10 +1228,9 @@ fn shader_admission_reclaims_an_owner_dropped_during_header() {
         .unwrap();
     assert_eq!(reads.get(), 1);
     drop(shader);
-    assert_eq!(device.live_bytes().unwrap(), 0);
 }
 
-/// Use the same generated source for the EGL quota regression.
+/// Use the same generated source for the EGL regression.
 #[cfg(all(feature = "glow", target_os = "linux"))]
 pub(crate) fn release_on_header<I: ComInterface>(old: ComBox<I>) -> ComArc<IGpuDataSourceAbi> {
     source(vec![5, 6, 7, 8], ReadMode::DropOnHeader(Cell::new(Some(old.query().ok().unwrap())))).0
@@ -1375,7 +1245,7 @@ fn texture_upload_reclaims_an_owner_dropped_during_header() {
     let mut image = gpu.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     let old = buffer(&mut gpu, &[1, 2, 3, 4]);
     let (input, reads, _) = source(vec![5, 6, 7, 8], ReadMode::DropOnHeader(Cell::new(Some(old.query().ok().unwrap()))));
-    assert_eq!(gpu.live_bytes().unwrap(), 8);
+
     let region = GpuTextureRegion {
         mip: 0,
         x: 0,
@@ -1389,7 +1259,7 @@ fn texture_upload_reclaims_an_owner_dropped_during_header() {
         .into_result()
         .unwrap();
     assert_eq!(reads.get(), 1);
-    assert_eq!(gpu.live_bytes().unwrap(), 4);
+
     let snapshot = gpu.texture_snapshot(image.as_com_ref()).unwrap();
     assert_eq!(snapshot.pixels().unwrap(), &[5, 6, 7, 8]);
 }
@@ -1401,7 +1271,7 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
         let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
         let owner = device.framebuffer().unwrap();
         let weak = Rc::downgrade(&device.resources().get(owner.as_com_ref()).unwrap().read().target);
-        let account = device.account().unwrap();
+
         let mode = if header {
             ReadMode::ReleaseOnHeader(Cell::new(Some(owner)))
         } else {
@@ -1423,15 +1293,13 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
         device.maintain().unwrap();
         assert!(weak.upgrade().is_none());
         assert_eq!(reads.get(), 2);
-        assert_eq!(account.live_bytes(), len as u64);
+
         drop(buffer);
         device.maintain().unwrap();
-        assert_eq!(account.live_bytes(), 0);
     }
 }
 
-/// A descriptor callback can release a separate surface reference. Its
-/// short output is still invalid and must unwind every provisional charge.
+/// A descriptor callback can release an unrelated surface. A short copy must still fail.
 #[test]
 fn pipeline_preserves_descriptor_failure_after_surface_release() {
     #[com_object(persist = false, interfaces(IGpuPipelineSource))]
@@ -1463,10 +1331,10 @@ fn pipeline_preserves_descriptor_failure_after_surface_release() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let r = device.framebuffer().unwrap();
     let owner = r.clone();
-    let account = device.account().unwrap();
+
     let vs = shader(&mut device, GpuShaderStage::Vertex, b"vs");
     let fs = shader(&mut device, GpuShaderStage::Fragment, b"fs");
-    let before = account.live_bytes();
+
     let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(Layout {
         count: Cell::new(9),
         owner: Cell::new(Some(owner)),
@@ -1480,30 +1348,21 @@ fn pipeline_preserves_descriptor_failure_after_surface_release() {
             .err(),
         Some(NC_E_OUT_OF_RANGE)
     );
-    assert_eq!(account.live_bytes(), before);
+
     // Eight buffers reach the callback and expose its short write.
     let err = device
         .create_pipeline(r.as_com_ref(), layout.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap_err();
     assert_eq!(err, NC_E_INVALID_ARG);
-    assert_eq!(account.live_bytes(), before);
 }
 
-/// Exercise all paths through collection. An old drop can precede, follow
-/// or coincide with a temporary handle's release, even at the quota limit.
+/// Exercise final release before and during temporary handle destruction.
 #[test]
 fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
-    let mut device = Fixture::with_compiler_and_budget(
+    let mut device = Fixture::with_compiler(
         crate::gpu::testing::Core::new(),
         ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
-        RenderBudget {
-            resources: 3,
-            live_bytes: 12,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
     );
 
     let oldest = buffer(&mut device, &[1; 4]);
@@ -1516,44 +1375,20 @@ fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
     let next = buffer(&mut device, &[5; 4]);
     assert_eq!(device.buffer_snapshot(newest.as_com_ref()).unwrap().bytes().as_slice(), &[4; 4]);
     drop((middle, next));
-    assert_eq!(device.live_bytes().unwrap(), 4);
+
     assert_eq!(device.resources().occupied::<IGpuBufferAbi>(), 1);
     drop(newest);
-    assert_eq!(device.live_bytes().unwrap(), 0);
 }
 
 /// A byte limit rejects before bulk reads. A late registration error must
 /// return both reservations so the identical request can immediately retry.
 #[test]
-fn static_byte_limit_and_final_reservation_failure_refund_the_candidate() {
-    let mut device = Fixture::with_compiler_and_budget(
+fn immutable_buffer_registration_can_retry_after_allocation_failure() {
+    let mut device = Fixture::with_compiler(
         crate::gpu::testing::Core::new(),
         ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
-        RenderBudget {
-            resources: 1,
-            live_bytes: 8,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
     );
 
-    let (too_large, reads, _) = source(vec![7; 12], ReadMode::Exact);
-    assert_eq!(
-        device
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: 12,
-                    usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device
-                },
-                neocogi_com_sdk::ComOption::Some(too_large.as_com_ref())
-            )
-            .into_result()
-            .err(),
-        Some(NC_E_OUT_OF_RANGE)
-    );
-    assert_eq!(reads.get(), 0);
     let (bytes, reads, _) = source(vec![8; 8], ReadMode::Exact);
     let desc = GpuBufferDesc {
         byte_len: 8,
@@ -1569,15 +1404,14 @@ fn static_byte_limit_and_final_reservation_failure_refund_the_candidate() {
         Some(NC_E_OUT_OF_MEMORY)
     );
     assert_eq!(reads.get(), 1);
-    assert_eq!(device.live_bytes().unwrap(), 0);
+
     let owner = device
         .create_buffer(desc, neocogi_com_sdk::ComOption::Some(bytes.as_com_ref()))
         .into_result()
         .unwrap();
-    assert_eq!(device.live_bytes().unwrap(), 8);
+
     assert_eq!(reads.get(), 2);
     drop(owner);
-    assert_eq!(device.live_bytes().unwrap(), 0);
 }
 
 /// Matching scalar families and contiguous locations do not make a matrix
@@ -1629,7 +1463,6 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
-    let account = device.account().unwrap();
     for (index, update) in [GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed].into_iter().enumerate() {
         let desc = GpuTextureDesc {
             width: 12,
@@ -1645,7 +1478,7 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         assert_eq!(len, 768 + 96 + 12);
         let (initial, _, _) = source(vec![55; len], ReadMode::Exact);
         let key = ContentKey { storage: 1 + index as u64, revision: 0 };
-        let mut texture = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), &account, key, desc, len, Some(initial.as_com_ref())).unwrap();
+        let mut texture = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), key, desc, len, Some(initial.as_com_ref())).unwrap();
         let old = texture.texture().unwrap().clone();
         let region = GpuTextureRegion {
             mip: 1,
@@ -1659,7 +1492,7 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         let layout = GpuImageLayout { offset: 1, row_bytes: 7, slice_bytes: 15 };
         let input = (0..27u8).collect::<Vec<_>>();
         let (data, reads, _) = source(input.clone(), ReadMode::Exact);
-        let patch = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
+        let patch = TextureUpload::read(desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
         texture.upload(patch).unwrap();
         assert_eq!(reads.get(), 1);
         let mut expected = vec![if update == GpuTextureUpdate::Dynamic { 55 } else { 0 }; len];
@@ -1727,57 +1560,41 @@ fn sampled_types_and_filters_follow_logical_storage() {
     }
 }
 
-/// Three physical lanes would lose alpha or squeeze the next mip.
-/// Preserve raw bytes and account for all canonical and native slots
-/// before reading any data. An old snapshot pins its complete receipt.
+/// Preserve raw bytes and the first texel of the next mip during RGB expansion.
 #[test]
 fn rgb_expansion_uses_exact_slots_and_preserves_canonical_mips() {
     let data = [13, 27, 49, 201, 55, 88, 255, 0, 128];
-    for (update, slots) in [(GpuTextureUpdate::Static, 1), (GpuTextureUpdate::Dynamic, 1), (GpuTextureUpdate::Streamed, 3)] {
+    for update in [GpuTextureUpdate::Static, GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed] {
         let desc = GpuTextureDesc {
             mip_count: 2,
             ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 1 }, GpuTextureFormat::Rgb8Srgb, update)
         };
-        let total = slots * (9 + 12);
-        for enough in [false, true] {
-            let mut device = Fixture::with_compiler_and_budget(
+        {
+            let mut device = Fixture::with_compiler(
                 crate::gpu::testing::Core::new(),
                 ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
-                RenderBudget {
-                    live_bytes: total - u64::from(!enough),
-                    transfer_bytes: 0,
-                    feedback_bytes: 0,
-                    ..Default::default()
-                },
             );
-            let account = device.account().unwrap();
+
             let (input, reads, _) = source(data.to_vec(), ReadMode::Exact);
             let key = ContentKey { storage: 1, revision: 0 };
-            let object = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), &account, key, desc, data.len(), Some(input.as_com_ref()));
-            if !enough {
-                assert!(matches!(object, Err(NC_E_OUT_OF_RANGE)));
-                assert_eq!(reads.get(), 0);
-                assert_eq!(account.live_bytes(), 0);
-                continue;
-            }
+            let object = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), key, desc, data.len(), Some(input.as_com_ref()));
             let texture = object.unwrap();
             assert_eq!(reads.get(), 1);
-            assert_eq!(account.live_bytes(), total);
+
             let old = texture.texture().unwrap().clone();
             drop(texture);
-            assert_eq!(account.live_bytes(), 21);
+
             let (physical, pixels) = old.upload_pixels().unwrap();
             assert_eq!(physical.format, GpuTextureFormat::Rgba8Srgb);
             assert_eq!(pixels.as_ref(), [13, 27, 49, 255, 201, 55, 88, 255, 255, 0, 128, 255]);
             assert_eq!(old.pixels().unwrap(), data);
             drop(pixels);
             drop(old);
-            assert_eq!(account.live_bytes(), 0);
         }
     }
-    // Canonical RGB8 fits at 4097 x 4096, the native backing exceeds 64 MiB.
-    for (width, ok) in [(4096, true), (4097, false)] {
-        let desc = GpuTextureDesc::sampled_2d(Size { width, height: 4096 }, GpuTextureFormat::Rgb8Unorm, GpuTextureUpdate::Static);
+    // Canonical RGB8 fits, but widening the last texel to RGBA can exceed GLsizei.
+    for (width, ok) in [(32767, true), (32768, false)] {
+        let desc = GpuTextureDesc::sampled_2d(Size { width, height: 16384 }, GpuTextureFormat::Rgb8Unorm, GpuTextureUpdate::Static);
         assert!(desc.texture_bytes(MAX_IMAGE_BYTES as u64).is_ok());
         assert_eq!(texture_bytes(desc, true).is_ok(), ok);
         if !ok {
@@ -1790,54 +1607,6 @@ fn rgb_expansion_uses_exact_slots_and_preserves_canonical_mips() {
             assert_eq!(reads.get(), 0);
             assert!(weak.upgrade().unwrap().is_some());
         }
-    }
-}
-
-/// A pinned dynamic RGB image needs a second complete backing, in
-/// addition to the three-byte patch. At one byte short no revision
-/// may change and the failed patch charge must be released.
-#[test]
-fn expanded_spare_counts_native_bytes_before_replacement() {
-    let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgb8Unorm, GpuTextureUpdate::Dynamic);
-    for live_bytes in [16, 17] {
-        let mut device = Fixture::with_compiler_and_budget(
-            crate::gpu::testing::Core::new(),
-            ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
-            RenderBudget {
-                live_bytes,
-                transfer_bytes: 0,
-                feedback_bytes: 0,
-                ..Default::default()
-            },
-        );
-        let account = device.account().unwrap();
-        let key = ContentKey { storage: 1, revision: 0 };
-        let mut texture = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), &account, key, desc, 3, None).unwrap();
-        let old = texture.texture().unwrap().clone();
-        let (data, _, _) = source(vec![1, 2, 3], ReadMode::Exact);
-        let region = GpuTextureRegion {
-            mip: 0,
-            x: 0,
-            y: 0,
-            z: 0,
-            width: 1,
-            height: 1,
-            depth: 1,
-        };
-        let layout = GpuImageLayout::tightly_packed(3, 1).unwrap();
-        let upload = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
-        let result = texture.upload(upload);
-        let head = texture.texture().unwrap();
-        if live_bytes == 16 {
-            assert_eq!(result, Err(NC_E_OUT_OF_RANGE));
-            assert!(Rc::ptr_eq(head, &old));
-            assert_eq!(account.live_bytes(), 7);
-        } else {
-            result.unwrap();
-            assert_eq!(head.upload_pixels().unwrap().1.as_ref(), [1, 2, 3, 255]);
-            assert_eq!(account.live_bytes(), 14);
-        }
-        assert_eq!(old.upload_pixels().unwrap().1.as_ref(), [0, 0, 0, 255]);
     }
 }
 
@@ -1978,8 +1747,7 @@ fn depth_uploads_validate_only_active_texels_and_leave_failed_writes_unpublished
     }
 }
 
-/// A held reader forces every update onto the other allocation. Neither
-/// storage nor the accounted high water may grow with the revision count.
+/// A held reader forces each update onto the other allocation. Reuse it across revisions.
 #[test]
 fn dynamic_texture_alternates_two_allocations_while_the_previous_version_is_live() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
@@ -1994,7 +1762,7 @@ fn dynamic_texture_alternates_two_allocations_while_the_previous_version_is_live
         .unwrap();
     let mut reader = device.texture_snapshot(texture.as_com_ref()).unwrap();
     let mut addresses = [reader.pixels().unwrap().as_ptr(); 2];
-    let bytes = device.live_bytes().unwrap();
+
     for revision in 1u32..=1_000 {
         crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), rect, &revision.to_le_bytes()).unwrap();
         let current = device.texture_snapshot(texture.as_com_ref()).unwrap();
@@ -2009,10 +1777,9 @@ fn dynamic_texture_alternates_two_allocations_while_the_previous_version_is_live
             );
         }
         assert_eq!(current.pixels().unwrap().as_ptr(), addresses[revision as usize % 2]);
-        assert_eq!(device.live_bytes().unwrap(), 2 * bytes);
+
         reader = current;
     }
     drop((reader, texture));
     device.maintain().unwrap();
-    assert_eq!(device.live_bytes().unwrap(), 0);
 }

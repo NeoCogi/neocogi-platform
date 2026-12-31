@@ -108,23 +108,7 @@ fn main() {
 /// Compile the local projection's window call without requiring a display.
 #[allow(dead_code)]
 fn local_window(platform: &ComArc<host::PlatformAbi>, info: graphics::RenderInfo, stream: neocogi_com_sdk::ComRef<'_, graphics::IRenderStreamAbi>) {
-    let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<host::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> = platform.create_window_result(
-        NcCopyFromBufferOffset::new(0, b"Preview"),
-        graphics::Size { width: 64, height: 64 },
-        graphics::RenderBudget {
-            resources: 1024,
-            live_bytes: 256 << 20,
-            linear_backing_bytes: 1 << 30,
-            pending_bytes: 8 << 20,
-            frame_draws: 16384,
-            frame_elements: 1 << 26,
-            live_views: 256,
-            stack_depth: 64,
-            query_count: 0,
-            feedback_bytes: 0,
-            transfer_bytes: 0,
-        },
-    );
+    let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<host::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> = platform.create_window_result(NcCopyFromBufferOffset::new(0, b"Preview"), graphics::Size { width: 64, height: 64 });
     let mut window = result.into_result().unwrap().take_window().into_result().unwrap();
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();

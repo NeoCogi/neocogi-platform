@@ -54,9 +54,8 @@ impl<B: NativeResources> BufferVersion<B> {
         };
         let _ = result.set(outcome);
     }
-    /// Start one charged linear version. The driver installs its native
-    /// allocation before registration for buffers and geometry indices.
-    pub(super) fn linear(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, reusable: bool, bytes: VersionBytes, charge: Rc<ByteCharge>) -> Self {
+    /// Start one linear version. Install native storage before publication.
+    pub(super) fn linear(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, reusable: bool, bytes: VersionBytes) -> Self {
         Self {
             core: core.clone(),
             key,
@@ -66,14 +65,10 @@ impl<B: NativeResources> BufferVersion<B> {
             upload: RefCell::default(),
             bytes,
             native: NativeSlot::default(),
-            _charge: charge,
         }
     }
 }
 impl<B: NativeResources> Version for TextureVersion<B> {
-    fn slot_bytes(&self) -> Result<usize, NcStatus> {
-        texture::slot_bytes(self.desc, self.contents()?.len())
-    }
     fn key(&self) -> ContentKey {
         self.key
     }
@@ -90,7 +85,7 @@ impl<B: NativeResources> Version for TextureVersion<B> {
             TextureContents::Levels { .. } | TextureContents::Packed(_) => Err(RENDER_E_PERMISSION),
         }
     }
-    fn spare(&self, charge: Rc<ByteCharge>) -> Result<Self, NcStatus> {
+    fn spare(&self) -> Result<Self, NcStatus> {
         let bytes = UploadBytes::new(self.contents()?.len())?;
         Ok(Self {
             core: self.core.clone(),
@@ -98,7 +93,7 @@ impl<B: NativeResources> Version for TextureVersion<B> {
             desc: self.desc,
             dirty: Cell::new(false),
             native: NativeSlot::default(),
-            charge,
+
             contents: TextureContents::Pixels(VersionBytes::Upload(bytes)),
         })
     }
@@ -111,14 +106,7 @@ impl<B: NativeResources> Version for TextureVersion<B> {
 /// Reserve the full slot before invoking any provider. Only the logical
 /// bytes are read, even for expanded native images. A mutable allocation
 /// may start from a complete payload or entirely initialized zeroes.
-pub(super) fn initial_bytes(
-    account: &Rc<Account>,
-    len: usize,
-    reservation: usize,
-    update: GpuTextureUpdate,
-    source: Option<ComRef<'_, IGpuDataSourceAbi>>,
-) -> Result<(VersionBytes, Rc<ByteCharge>), NcStatus> {
-    let charge = Rc::new(account.bytes(reservation)?);
+pub(super) fn initial_bytes(len: usize, update: GpuTextureUpdate, source: Option<ComRef<'_, IGpuDataSourceAbi>>) -> Result<VersionBytes, NcStatus> {
     let mut data = UploadBytes::new(len)?;
     if let Some(source) = source {
         let actual = source.byte_count().into_result()?;
@@ -132,7 +120,7 @@ pub(super) fn initial_bytes(
     } else {
         VersionBytes::Upload(data)
     };
-    Ok((bytes, charge))
+    Ok(bytes)
 }
 
 /// Validate the initialization policy before external callbacks.
@@ -144,8 +132,7 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
     }
 }
 
-/// Every backing has its own lifetime and budget receipt. Only the device can
-/// select another generation. Neither a draw nor a COM handle can mutate a slot.
+/// Only the device can select another generation. Draws and page handles retain their exact storage.
 pub(super) struct LinearStorage<B: NativeResources> {
     /// Immutable capacity. Reuse also requires the native allocation to be idle.
     pub(super) slots: Vec<Rc<BufferVersion<B>>>,
@@ -168,19 +155,16 @@ pub(crate) enum BufferSource<'a> {
 
 impl<B: NativeResources> LinearStorage<B> {
     /// Allocate every page before consulting an external source.
-    pub(super) fn new(core: &Rc<B::Core>, account: &Rc<Account>, key: ContentKey, role: LinearRole, len: usize, reusable: bool) -> Result<Self, NcStatus> {
-        if len == 0 || len > MAX_BUFFER_BYTES {
+    pub(super) fn new(core: &Rc<B::Core>, key: ContentKey, role: LinearRole, len: usize, reusable: bool) -> Result<Self, NcStatus> {
+        if len == 0 || len as u64 > B::max_buffer_bytes(core) {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        let uniform = matches!(role, LinearRole::Buffer(u) if u.contains(GpuBufferUsage::UNIFORM));
         let count = if reusable { 3 } else { 1 };
-        let physical = Account::linear_size(len, uniform, matches!(role, LinearRole::Readback))?;
         let mut slots = Vec::new();
         slots.try_reserve_exact(count).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         for _ in 0..count {
-            let charge = Rc::new(account.backing(len, physical)?);
             let bytes = VersionBytes::Upload(UploadBytes::new(len)?);
-            slots.push(Rc::new(BufferVersion::linear(core, key, role, reusable, bytes, charge)));
+            slots.push(Rc::new(BufferVersion::linear(core, key, role, reusable, bytes)));
         }
         Ok(Self { slots, current: 0, revision: 0, len })
     }
@@ -223,8 +207,6 @@ pub(crate) struct BufferObject<B: NativeResources> {
     info: GpuBufferDesc,
     /// CPU and native storage shared by snapshots of this buffer.
     pub(super) storage: LinearStorage<B>,
-    /// Bounds the number of public allocation handles.
-    _owner: ResourceCharge,
 }
 impl<B: NativeResources> BufferObject<B> {
     /// All slots are realized before publication.
@@ -232,34 +214,23 @@ impl<B: NativeResources> BufferObject<B> {
         &self.storage.slots
     }
     /// Validate access, reserve storage, then copy immutable input exactly once.
-    pub(crate) fn create(
-        core: &Rc<B::Core>,
-        account: &Rc<Account>,
-        key: ContentKey,
-        desc: GpuBufferDesc,
-        source: Option<BufferSource<'_>>,
-    ) -> Result<Self, NcStatus> {
+    pub(crate) fn create(core: &Rc<B::Core>, key: ContentKey, desc: GpuBufferDesc, source: Option<BufferSource<'_>>) -> Result<Self, NcStatus> {
         let len = desc.checked_len()?;
         let feedback = desc.usage.contains(GpuBufferUsage::TRANSFORM_FEEDBACK);
         let reusable = desc.memory != GpuMemory::Device || feedback || desc.usage.contains(GpuBufferUsage::COPY_DST);
         if reusable == source.is_some() {
             return Err(NC_E_INVALID_ARG);
         }
-        if feedback {
-            if !B::transform_feedback(core) {
-                return Err(RENDER_E_UNSUPPORTED);
-            }
-            if account.limits.feedback_bytes == 0 {
-                return Err(NC_E_OUT_OF_RANGE);
-            }
+        if feedback && B::max_feedback_buffer_bytes(core).is_none() {
+            return Err(RENDER_E_UNSUPPORTED);
         }
-        let owner = account.resource()?;
+
         let role = if desc.memory == GpuMemory::Readback {
             LinearRole::Readback
         } else {
             LinearRole::Buffer(desc.usage)
         };
-        let mut storage = LinearStorage::new(core, account, key, role, len, reusable)?;
+        let mut storage = LinearStorage::new(core, key, role, len, reusable)?;
         match source {
             Some(BufferSource::Data(source)) => {
                 if source.byte_count().into_result()? != desc.byte_len {
@@ -271,7 +242,7 @@ impl<B: NativeResources> BufferObject<B> {
             Some(BufferSource::Feedback(_)) => return Err(NC_E_INVALID_ARG),
             None => {}
         }
-        Ok(Self { info: desc, storage, _owner: owner })
+        Ok(Self { info: desc, storage })
     }
     /// Logical identity is shared by all epochs.
     pub(crate) fn content_key(&self) -> ContentKey {

@@ -30,8 +30,7 @@ pub struct Primitive {
     pub indices: Vec<u32>,
 }
 
-/// Pixel allocation budget shared by the image validator and image decoder.
-pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+pub use neocogi_scene_contracts::MAX_IMAGE_BYTES;
 
 /// Immutable tightly packed RGBA8 image with glTF row ordering (no vertical flip).
 pub struct Image {

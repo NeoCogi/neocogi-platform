@@ -2,7 +2,7 @@
 //!
 //! Recording resolves public resources into immutable backing versions, without semantic geometry
 //! or native callbacks. Trusted UI imports capture actual native images directly. Native
-//! lowering retains their allocations and per-use receipts, without public-image COM owners.
+//! lowering retains their allocations independently of public COM image owners.
 use crate::gpu::{abi::*, resource::*};
 use std::rc::Rc;
 
@@ -55,8 +55,6 @@ pub struct PassInput<B: crate::gpu::native::NativeResources> {
     pub(crate) storage: attachment::Attachment<B>,
     /// Sampling interpretation validated at bind time.
     pub(crate) desc: GpuTextureDesc,
-    /// Descriptor capacity retained during native lowering.
-    pub(crate) charge: BackingCharge,
 }
 /// Ordinary immutable texture or an invocation-local producer dependency.
 pub enum SampleSource<B: crate::gpu::native::NativeResources> {
@@ -80,13 +78,7 @@ impl<B: crate::gpu::native::NativeResources> SampleSource<B> {
             Self::Pass(_) => None,
         }
     }
-    /// Preserve either the import or dependency metadata through execution.
-    pub(crate) fn receipt(&self) -> BackingCharge {
-        match self {
-            Self::Texture(v) => v.receipt(),
-            Self::Pass(input) => input.charge.clone(),
-        }
-    }
+
     /// Identity, aspect and store were checked before backend preparation.
     pub(crate) fn native(&self, preparation: &mut B::Preparation<'_>, outputs: &[crate::gpu::blit::PassImages<B::Image>]) -> Result<Rc<B::Image>, String> {
         match self {
@@ -162,9 +154,8 @@ pub enum DrawRange {
     },
 }
 
-/// Three element ranges inside the owning block or native command list. The
-/// 64 MiB command ceiling bounds all offsets. Counts are per draw, including
-/// both shader stages and any privately supplied streams or uniforms.
+/// Three element ranges inside the owning block or native command list. Counts include both shader stages and
+/// all private streams and uniforms.
 pub(crate) struct BindingRanges {
     /// First vertex, sampled pair and uniform respectively.
     start: [u32; 3],

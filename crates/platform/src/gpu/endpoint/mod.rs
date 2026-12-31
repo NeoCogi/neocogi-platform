@@ -6,7 +6,6 @@ use crate::{
     gpu::{
         native::{IssueState, NativeResources},
         record::{Block, RenderState},
-        budget::{Account, PendingCharge},
         target::{SubmissionTarget, SurfaceTarget},
         resource::{ResourceManager, TextureVersion, TextureRecord, SurfaceRecord},
     },
@@ -63,12 +62,6 @@ pub(crate) fn check_window_extent(requested: Size, actual: Size, detail: &'stati
 /// Static dispatch over the build-selected renderer and a CPU test fixture.
 /// No independently constructed driver crosses the COM boundary.
 pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
-    /// Only native devices retain one cleared vector of their concrete
-    /// block type. The CPU fixture exercises cold admission every time.
-    fn inspection(_account: &Account) -> Option<&prepared::Inspection<B>> {
-        None
-    }
-
     /// Prepared native resources own everything needed for issue.
     type Prepared;
     /// A point in the execution order of this exact device.
@@ -78,8 +71,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// A staged native copy may briefly wait for the source pixels.
     /// Browser calls must yield to the event loop before polling again.
     const COPY_WAIT_NS: u64 = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };
-    /// Additional storage beyond the canonical result. Charge physical
-    /// copy pitches and any extra scratch before issuing the native read.
+    /// Backend footprint used to select a readback strip size.
     fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
         Ok(read.packed_len())
     }
@@ -120,7 +112,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Reclaim work only when completion is proven.
     fn retire(&mut self) -> Result<(), String>;
     /// Allocate and initialize an immutable native image.
-    fn upload_image(&mut self, account: &Rc<Account>, size: Size, pixels: Option<&[u8]>) -> Result<Rc<B::Image>, RenderError>;
+    fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<B::Image>, RenderError>;
     /// Prepare an imported version without acquiring a target.
     fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), RenderError>;
     /// Finish fallible resource preparation before target acquisition.
@@ -143,7 +135,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn issue_batch(
         &mut self,
         #[cfg(feature = "vulkan")] delivery: crate::gpu::backends::vulkan::Delivery,
-        passes: batch::ChargedList<Self::Prepared>,
+        passes: Vec<Self::Prepared>,
         outputs: &[PassImages<B::Image>],
         capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
@@ -179,10 +171,7 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     staging: Option<transfer::Staging<B, D::Fence>>,
     /// At most one in-progress multi-plane attachment export.
     export: Option<targets::Export<B, D::Fence>>,
-    /// Application limits shared across all registered surfaces.
-    account: Rc<Account>,
-    /// One private presentation reserve independent of public pressure.
-    blit_account: Rc<Account>,
+
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
     /// Stable child metadata, minted only by this device.
@@ -316,7 +305,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn submit(
         &mut self,
         target: SubmissionTarget<'_, B>,
-        account: Rc<Account>,
+
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<Option<ComArc<ITextureAbi>>, RenderError> {
@@ -334,7 +323,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.work.maintain();
             self.driver.retire().map_err(failure)?;
             self.collect_result()?;
-            let mut submission = Submission::new(&account, D::inspection(&account), info.block_count as usize)?;
+            let mut submission = Submission::new(info.block_count as usize)?;
             submission.read(info, stream, &mut self.resources)?;
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
@@ -344,7 +333,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             } else {
                 Some(self.resources.prepare::<ITextureAbi>((self.identity.clone(), info.size))?)
             };
-            let batch = submission.validate(self.driver.core_ref(), target, &account)?;
+            let batch = submission.validate(self.driver.core_ref(), target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window && !D::VALIDATES_WINDOW_SIZE {
                 check_window_extent(
@@ -358,19 +347,19 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
             };
             let prepared = self.driver.prepare(packed()?, batch, None, None)?;
-            drop(submission);
+
             // A synchronous call owns its private output from registration
             // through mandatory cleanup. Both destinations use the same
             // deferred compiler and native completion ledger as a batch.
-            let mut passes = batch::ChargedList::new(&account, if window { 2 } else { 1 })?;
+            let mut passes = crate::gpu::resource::batch::reserve(if window { 2 } else { 1 })?;
             let source = D::prepared_images(&prepared).colors[0].clone();
-            passes.items.push(prepared);
+            passes.push(prepared);
             let handle = if let Some(pending) = export {
                 Some(pending.commit(Rc::new(TextureRecord::output(source.ok_or(RENDER_E_BACKEND)?))))
             } else {
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
                 if let Some(image) = source {
-                    passes.items.push(self.prepare_presentation(info.size, &image)?);
+                    passes.push(self.prepare_presentation(info.size, &image)?);
                 }
                 if !D::VALIDATES_WINDOW_SIZE {
                     check_window_extent(info.size, self.driver.window_size(&self.extent)?, "drawable changed before synchronous issue")?;
@@ -472,7 +461,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         self.submit_window(completion::Window::Draw(pass, stream), capture).into()
     }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self.submit(SubmissionTarget::Framebuffer, self.account.clone(), info, stream).map(|_| ());
+        let result = self.submit(SubmissionTarget::Framebuffer, info, stream).map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -493,7 +482,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
                     Some(bytes)
                 }
             };
-            self.driver.upload_image(&self.account, size, bytes.as_deref())
+            self.driver.upload_image(size, bytes.as_deref())
         })();
         let result = self.cleanup(result).map(TextureRecord::output);
         let result = self.finish_export(result);
@@ -534,7 +523,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
                 return Err(NC_E_NOT_FOUND);
             }
             self.allocate_buffer(
-                &self.account.clone(),
                 GpuBufferDesc {
                     usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_SRC,
                     memory: GpuMemory::Device,
@@ -617,9 +605,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             let target = record.target.clone();
             drop(record);
-            let image = self
-                .submit(SubmissionTarget::Exact(&target), self.account.clone(), info, stream)?
-                .ok_or(RENDER_E_BACKEND)?;
+            let image = self.submit(SubmissionTarget::Exact(&target), info, stream)?.ok_or(RENDER_E_BACKEND)?;
             // Commit before dropping the displaced image. Its destructor may
             // select GL. Late loss stays latched for the next operation.
             let previous = owner.edit().completed.replace(image);
@@ -628,9 +614,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         })();
         ComResult::Ok(self.complete(result, "render image"))
     }
-    fn render_budget(&self) -> ComResult<RenderBudget, NcStatus> {
-        ComResult::Ok(self.account.limits)
-    }
+
     fn import_texture_result(&mut self, image: ComRef<'_, ITextureAbi>) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
             self.render.discard_dropped_frame();
@@ -640,9 +624,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             self.select_resource_storage()?;
             self.collect_storage()?;
-            Ok(self
-                .resources
-                .import_texture(self.identity.clone(), self.driver.core_ref(), &self.account, &record)?)
+            Ok(self.resources.import_texture(self.identity.clone(), self.driver.core_ref(), &record)?)
         })();
         ComResult::Ok(texture_import_result(result.map_err(|e| e.context("import texture"))))
     }
@@ -675,10 +657,7 @@ impl NativeDevice {
     pub(crate) fn hold_graphics(&mut self, hold: bool) {
         self.driver.hold_graphics(hold);
     }
-    /// Passive accounting can outlive destruction of the device.
-    pub(crate) fn creation_account(&self) -> Rc<Account> {
-        self.account.clone()
-    }
+
     /// Inspect publication without a maintenance call masking delayed cleanup.
     pub(crate) fn buffer_registrations(&self) -> usize {
         self.resources.occupied::<IGpuBufferAbi>()
@@ -711,50 +690,23 @@ impl NativeDevice {
     pub(crate) fn fail_block_registration(&mut self) {
         self.resources.fail_next_reservation::<IRenderViewBlockAbi>();
     }
-    /// Inspect pending bytes and live image and block handles before any
-    /// collecting call can mask a missing refund or provisional owner.
-    pub(crate) fn audit_publications(&self) -> (u64, usize, usize) {
+    /// Inspect recording state and live image and block handles before any collecting call.
+    pub(crate) fn audit_publications(&self) -> (bool, usize, usize) {
         (
-            self.account.pending_bytes(),
+            self.render.is_recording(),
             self.resources.occupied::<ITextureAbi>(),
             self.resources.occupied::<IRenderViewBlockAbi>(),
         )
-    }
-    /// Observe the account without retaining a public resource or running collection that
-    /// would hide objects the failed operation should have drained.
-    pub(crate) fn observe_charges(&self) -> impl Fn() -> (u32, u64) + use<> {
-        let account = self.account.clone();
-        move || (account.live_resources(), account.live_bytes())
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl NativeDevice {
-    /// Fill the private reserve without allocating a huge native image.
-    /// Keeping the charge alive lets the caller test retry after a failed cache miss.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn fill_blit_budget(&self) -> crate::gpu::budget::ByteCharge {
-        self.blit_account.bytes(self.blit_account.remaining_bytes() as usize).unwrap()
-    }
-    /// Exhaust only public live bytes while compiling and executing a private pass.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn fill_application_budget(&self) -> crate::gpu::budget::ByteCharge {
-        self.account.bytes(self.account.remaining_bytes() as usize).unwrap()
-    }
     /// Weak observations cannot submit, select a context, or delay teardown.
     pub(crate) fn observe(&self) -> (Weak<()>, Weak<<execute::Backend as NativeResources>::Core>) {
         (Rc::downgrade(&self.alive), Rc::downgrade(self.driver.core_ref()))
     }
-    /// Inspect quota after releasing objects whose public handles were dropped.
-    pub(crate) fn live_bytes(&mut self) -> Result<u64, NcStatus> {
-        self.collect();
-        Ok(self.account.live_bytes())
-    }
-    /// Check the final resource slot after a WebGL publication failure.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn can_allocate(&self) -> bool {
-        self.account.resource().is_ok()
-    }
+
     /// Inspect a sealed block for a test-only native measurement.
     #[cfg(any(feature = "glow", all(test, any(feature = "vulkan", feature = "wgpu"))))]
     pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
@@ -770,9 +722,9 @@ impl NativeDevice {
     }
     /// Observe pending commands without entering the device or triggering collection.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    pub(crate) fn audit_pending(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> u64 {
+    pub(crate) fn audit_pending(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> bool {
         self.resources.get(mesh).unwrap();
-        self.account.pending_bytes()
+        self.render.is_recording()
     }
     /// Read the installed stream after loss without reselecting the context.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
@@ -784,32 +736,21 @@ impl NativeDevice {
     pub(crate) fn audit_indices(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> (usize, Vec<u8>, bool) {
         self.resources.get(mesh).unwrap().with(|mesh| Ok(mesh.audit_indices())).unwrap()
     }
-    /// Check draw accounting before abort discards the rejected frame.
+
+    /// Compare committed bytes across a failed operation.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    pub(crate) fn audit_attempts(&self) -> (u32, u64) {
-        self.render.audit_attempts()
-    }
-    /// Compare bytes and charges across a failed operation.
-    #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> (u64, Vec<u8>) {
+    pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IGpuBufferAbi>) -> Vec<u8> {
         let storage = self.resources.get(buffer).unwrap();
         let storage = storage.read();
-        let account = &self.account;
-        (account.live_bytes(), storage.linear().unwrap().bytes.as_slice().to_vec())
+
+        storage.linear().unwrap().bytes.as_slice().to_vec()
     }
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {
         self.resources.texture_record(handle)?.native()
     }
-    /// Inspect CPU ownership after submission returns.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn prepared_is_empty(&self) -> bool {
-        let storage = self.account.inspection.take();
-        let empty = storage.is_empty();
-        self.account.inspection.set(storage);
-        empty
-    }
+
     /// Simulate a permanent surface failure through the real Vulkan observer.
     #[cfg(all(test, feature = "vulkan"))]
     pub(crate) fn inject_surface_loss(&self) {

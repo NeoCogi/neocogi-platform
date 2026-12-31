@@ -28,33 +28,25 @@ impl Operation<'_> {
     }
 }
 
-/// A tightly packed source interval. The transfer receipt moves into
-/// the destination submission, the temporary byte charge ends after upload.
+/// Tightly packed source pixels needed to construct a private destination.
 pub(super) struct Source {
     /// Only active source pixels, never pitch padding.
     pub(super) bytes: Vec<u8>,
-    /// Same active-byte quota as a copy from an authored texture.
-    pub(super) transfer: TransferCharge,
-    /// Scratch memory is independent of the destination candidate.
-    _storage: ByteCharge,
 }
 
 /// Retain one read across retries on this device. A browser can only
 /// observe the fence on a later event loop turn. No destination version,
 /// public handle or future write authority is retained.
 pub(in crate::gpu::endpoint) struct Staging<B: NativeResources, F> {
-    /// Own the proof before the physical source and its scratch receipts.
+    /// Release the proof before its physical source and staging memory.
     fence: Option<F>,
-    /// Retain both the native image and its per-import byte charge until
-    /// the copy retires, even if the caller has already dropped the handle.
+    /// Retain the native image until the read completes.
     version: Rc<TextureVersion<B>>,
     /// Recording a draw can pin the same version independently. Only the
     /// actual public import can authorize a retry or keep the result wanted.
     /// A failed wait clears this binding. Only retirement is then legal.
     source: Option<Weak<Payload<crate::gpu::resource::TextureObject<B>>>>,
-    /// Physical staging and conversion scratch remain charged through
-    /// successful retirement, even after an inconclusive wait error.
-    _staging: ByteCharge,
+
     /// Match all four coordinates before reusing a pending copy.
     rect: Rect,
     /// Already reserved at issue, including storage for the eventual map.
@@ -62,8 +54,7 @@ pub(in crate::gpu::endpoint) struct Staging<B: NativeResources, F> {
 }
 
 impl<B: NativeResources, F: Fence> Staging<B, F> {
-    /// A wait error never proves completion. Stop offering the read to
-    /// clients and keep the proof and charges until a later successful poll.
+    /// A wait error leaves completion uncertain. Keep the proof until a successful poll.
     fn wait(&mut self, timeout: u64) -> Result<bool, RenderError> {
         self.fence.as_mut().ok_or(RENDER_E_BACKEND)?.wait(timeout).map_err(|error| {
             self.source = None;
@@ -71,8 +62,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         })
     }
 
-    /// An abandoned request must lose its charge after completion. Skip
-    /// mapping altogether when the caller can no longer retry.
+    /// Reclaim abandoned reads after completion.
     pub(in crate::gpu::endpoint) fn collect(slot: &mut Option<Self>) {
         if let Some(old) = slot
             && old.source.as_ref().is_none_or(|s| s.strong_count() == 0)
@@ -82,12 +72,11 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         }
     }
 
-    /// Retry only the source read. Permissions, quotas, shape and the
-    /// current destination are always checked again by the caller.
+    /// Retry only the source read. Revalidate the requested destination on each call.
     pub(super) fn copy<D: Driver<B, Fence = F>>(
         slot: &mut Option<Self>,
         driver: &mut D,
-        account: &Rc<Account>,
+
         version: &Rc<TextureVersion<B>>,
         source: Weak<Payload<crate::gpu::resource::TextureObject<B>>>,
         read: PixelRead,
@@ -106,18 +95,13 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
             *slot = None;
         }
         if slot.is_none() {
-            let staging = account.bytes(D::readback_bytes(read)?)?;
-            let data = Source {
-                transfer: account.transfer(read.len)?,
-                _storage: account.bytes(read.len)?,
-                bytes: zeroed(read.len)?,
-            };
+            let data = Source { bytes: zeroed(read.len)? };
             let image = version.imported_image().ok_or(RENDER_E_PERMISSION)?;
             let pending = slot.insert(Self {
                 fence: None,
                 version: version.clone(),
                 source: Some(source),
-                _staging: staging,
+
                 rect: read.rect,
                 data,
             });

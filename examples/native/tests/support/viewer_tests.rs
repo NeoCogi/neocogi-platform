@@ -1113,7 +1113,7 @@ fn oversized_scene_texture_is_rejected_before_drawing_and_keeps_its_error() {
     let _native = NATIVE_SESSION.lock().expect("previous native viewer case panicked");
     let error = {
         let mut scene = emissive_scene(Some([1., 0., 0.]), Some([255; 4]));
-        // The atlas fits the logical byte quota, but exceeds the tested native
+        // The atlas fits the viewer’s image policy and exceeds the tested native
         // maximum width. No invalid texture should reach the first submission.
         scene.images[0] = scene::Image {
             width: 32769,

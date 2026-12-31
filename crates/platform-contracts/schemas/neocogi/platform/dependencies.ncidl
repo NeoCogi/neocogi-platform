@@ -1,5 +1,5 @@
 extern neocogi.renderer;
-use neocogi.renderer::{RenderBudget, IRenderOutcome, IRenderDevice, IRenderHost,
+use neocogi.renderer::{IRenderOutcome, IRenderDevice, IRenderHost,
     IRenderEncoder, IRenderTargets, IRenderTransfer, IRenderCompletion, Rect, Size};
 extern neocogi.audio;
 use neocogi.audio::{AudioConfig, AudioDirection, IAudioCapabilities, IAudioOpenRequest};

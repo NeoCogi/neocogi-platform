@@ -15,8 +15,6 @@ pub struct ViewState {
 pub struct ViewStack {
     /// Host-selected final visible root, never modified by recorded commands.
     root: RenderViewRoot,
-    /// Positive maximum depth including root; allocation is bounded at construction.
-    limit: usize,
     /// Exactly one saved complete state per successful push.
     states: Vec<ViewState>,
 }
@@ -27,7 +25,7 @@ impl ViewStack {
         let empty = Rect { x: 0, y: 0, width: 0, height: 0 };
         Self {
             root: RenderViewRoot { local: empty, target: empty },
-            limit: 0,
+
             states: Vec::new(),
         }
     }
@@ -36,22 +34,19 @@ impl ViewStack {
     pub(super) fn clear(&mut self) {
         self.states.clear();
         self.root = Self::idle().root;
-        self.limit = 0;
     }
 
-    /// Validates a visible host root and reserves the entire bounded stack.
-    pub fn new(root: RenderViewRoot, limit: u32) -> Result<Self, NcStatus> {
+    /// Validate a visible host root and initialize the first state.
+    pub fn new(root: RenderViewRoot) -> Result<Self, NcStatus> {
         let mut stack = Self::idle();
-        stack.begin(root, limit)?;
+        stack.begin(root)?;
         Ok(stack)
     }
 
-    /// A private blit and an application view can reuse capacity with different limits.
-    pub(super) fn begin(&mut self, root: RenderViewRoot, limit: u32) -> Result<(), NcStatus> {
+    /// Reuse the state allocation across successive views.
+    pub(super) fn begin(&mut self, root: RenderViewRoot) -> Result<(), NcStatus> {
         debug_assert!(self.states.is_empty());
-        if limit == 0
-            || limit > 64
-            || root.local.width < 0
+        if root.local.width < 0
             || root.local.height < 0
             || root.local.width != root.target.width
             || root.local.height != root.target.height
@@ -64,7 +59,7 @@ impl ViewStack {
         }
         #[cfg(test)]
         crate::gpu::testing::reservation()?;
-        self.states.try_reserve_exact(limit as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.states.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -73,7 +68,7 @@ impl ViewStack {
         };
         self.states.push(ViewState { viewport: bounds, clip: bounds });
         self.root = root;
-        self.limit = limit as usize;
+
         Ok(())
     }
 
@@ -110,7 +105,7 @@ impl ViewStack {
 
     /// Pushes a fully contained requested viewport, intersecting visibility separately.
     pub fn push_view(&mut self, local: Rect) -> Result<RenderViewInfo, NcStatus> {
-        self.capacity()?;
+        self.states.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let parent = self.current();
         if !contains(
             Rect {
@@ -138,7 +133,7 @@ impl ViewStack {
 
     /// Narrows visibility through wide arithmetic, preserving the current projection/input mapping.
     pub fn push_clip(&mut self, local: Rect) -> Result<(), NcStatus> {
-        self.capacity()?;
+        self.states.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         if local.width < 0 || local.height < 0 {
             return Err(NC_E_INVALID_ARG);
         }
@@ -184,11 +179,6 @@ impl ViewStack {
             width: local.width,
             height: local.height,
         })
-    }
-
-    /// Charges are owned by the recorder; this helper only prevents bounded storage growth.
-    fn capacity(&self) -> Result<(), NcStatus> {
-        if self.states.len() >= self.limit { Err(NC_E_OUT_OF_RANGE) } else { Ok(()) }
     }
 }
 

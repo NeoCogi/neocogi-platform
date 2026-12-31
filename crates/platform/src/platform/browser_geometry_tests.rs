@@ -228,7 +228,7 @@ pub(super) fn supplied_canvas_admission() {
     let doc = web_sys::window().unwrap().document().unwrap();
     let canvas = doc.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
     doc.body().unwrap().append_child(&canvas).unwrap();
-    let attach = || attach_canvas(&root, &canvas, Default::default()).unwrap();
+    let attach = || attach_canvas(&root, &canvas).unwrap();
     for _ in 0..2 {
         let rejection = check_outcome(&attach(), "intrinsic").unwrap_err();
         assert!(rejection.message.contains("CSS size"));
@@ -275,7 +275,7 @@ pub(super) fn supplied_canvas_admission() {
         (fbo, depth)
     };
     for _ in 0..2 {
-        let rejected = attach_canvas(&root, &depthless, Default::default()).unwrap();
+        let rejected = attach_canvas(&root, &depthless).unwrap();
         assert!(check_outcome(&rejected, "depth").unwrap_err().message.contains("depth buffer"));
         assert!(depthless.is_connected());
     }

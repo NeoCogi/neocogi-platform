@@ -69,7 +69,7 @@ The 768 KiB limit is unchanged.
 ## Heap storage
 
 The allocation counter in
-[the integration fixture](../../crates/platform/tests/gpu_shader_budget.rs)
+[the integration fixture](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/tests/gpu_shader_budget.rs)
 measured requested heap bytes. The first table includes the CPU test device,
 with the compiler and caller vectors allocated separately. Each pair consists
 of one aborted frame handle and one sampler. All handles were dropped and

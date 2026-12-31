@@ -4,17 +4,15 @@ use super::*;
 /// Idle allocations need no later device entry, even when a scene is unloaded at once.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn dropping_idle_meshes_selects_each_allocation_and_refunds_immediately() {
+fn dropping_idle_meshes_selects_each_allocation_on_release() {
     let _session = native_session();
-    let (mut device, probe, counts) = fixture();
-    let charges = probe.local(device.as_com_mut()).unwrap().observe_charges();
-    let before = charges();
+    let (mut device, _, counts) = fixture();
+
     let meshes: Vec<_> = (0..12).map(|_| indexed_mesh(&mut device).unwrap()).collect();
     let selections = counts.selections.get();
     drop(meshes);
     // Each private index buffer reserves three physical pages.
     assert_eq!(counts.selections.get(), selections + 12 * 3);
-    assert_eq!(charges(), before);
 }
 
 /// Each mesh releases its own index allocation. A failed inner selection
@@ -24,9 +22,8 @@ fn dropping_idle_meshes_selects_each_allocation_and_refunds_immediately() {
 fn nested_geometry_release_is_immediate_and_loss_is_sticky() {
     let _session = native_session();
     for fail in [false, true] {
-        let (mut device, probe, counts) = fixture();
-        let charges = probe.local(device.as_com_mut()).unwrap().observe_charges();
-        let before = charges();
+        let (mut device, _, counts) = fixture();
+
         let a = indexed_mesh(&mut device).unwrap();
         let b = Rc::new(Cell::new(Some(indexed_mesh(&mut device).unwrap())));
         let weak = Rc::downgrade(&b);
@@ -37,7 +34,6 @@ fn nested_geometry_release_is_immediate_and_loss_is_sticky() {
         });
         drop(a);
         assert!(b.take().is_none());
-        assert_eq!(charges(), before);
         check_retirement(&mut device, &counts, fail);
     }
 }
@@ -56,7 +52,7 @@ fn indexed_shell_is_inert_before_drawable_reacquisition() {
     let source = source(Pbuffer::new(counts.clone(), depth_bits)).unwrap();
     // SAFETY: the provider owns the pbuffer, context and dispatch for the
     // lifetime of each generation and is only used on this thread.
-    let mut device = unsafe { attach_graphics(&root, source.as_com_ref(), Default::default()) }.unwrap().take_device().into_result().unwrap();
+    let mut device = unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap().take_device().into_result().unwrap();
     let mesh = indexed_mesh(&mut device).unwrap();
     drop(device);
     let mut next = source.acquire_result(binding::profile().drawable).into_result().unwrap();
@@ -98,9 +94,9 @@ fn retarget_settles_the_displaced_stream_after_installation() {
         ).unwrap();
         drop(old);
         device.maintain().unwrap();
-        let (frame, _view) = charged_view(&mut device, &owner, None);
+        let (frame, _view) = recorded_view(&mut device, &owner, None);
         let pending = probe.local(device.as_com_mut()).unwrap().audit_publications().0;
-        assert!(pending > 0);
+        assert!(pending);
         let mut survivor = Some(frame);
         let dropped = if abandon { survivor.take() } else { None };
         let selected = Rc::downgrade(&counts);
@@ -112,7 +108,7 @@ fn retarget_settles_the_displaced_stream_after_installation() {
         let result = device.set_geometry_stream(mesh.as_com_mut(), 0, new.as_com_ref(), span);
         assert_eq!(result.into_result().err(), fail.then_some(RENDER_E_BACKEND));
         let local = probe.local(device.as_com_mut()).unwrap();
-        assert_eq!(local.audit_publications().0, if abandon { 0 } else { pending });
+        assert_eq!(local.audit_publications().0, !abandon);
         assert_eq!(local.audit_stream(mesh.as_com_ref()), span);
         drop(survivor);
         check_retirement(&mut device, &counts, fail);

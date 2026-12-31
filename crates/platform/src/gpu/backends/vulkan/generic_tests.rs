@@ -39,8 +39,7 @@ fn core() -> Rc<Core> {
     Core::new(entry, instance, physical, device, family, &features, support)
 }
 
-/// Uncertain submit/wait observations keep the real transfer and accounting alive,
-/// reject reuse, and leave an already produced immutable output untouched.
+/// Uncertain submissions and waits retain the transfer and prevent unsafe reuse.
 #[test]
 #[ignore = "requires a native Vulkan graphics adapter"]
 fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
@@ -62,12 +61,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
             .unwrap();
         let source = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         executor.upload_failure = Some(failure);
-        let error = match executor.upload_image(
-            source.desc().size(),
-            vk::Format::R8G8B8A8_UNORM,
-            Some(source.pixels().unwrap()),
-            Some(source.receipt()),
-        ) {
+        let error = match executor.upload_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap())) {
             Ok(_) => panic!("injected observation failure must reject the upload"),
             Err(error) => error,
         };
@@ -75,11 +69,11 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         assert!(executor.unusable());
         assert!(executor.transfer.is_some());
         drop((image, source));
-        assert_eq!(gpu.live_bytes().unwrap(), 4);
+
         assert_eq!(core.memory_count.get(), baseline + 2);
         assert!(
             executor
-                .upload_image(Size { width: 1, height: 1 }, vk::Format::R8G8B8A8_UNORM, Some(&[0; 4]), None)
+                .upload_image(Size { width: 1, height: 1 }, vk::Format::R8G8B8A8_UNORM, Some(&[0; 4]))
                 .is_err()
         );
         executor.collect().unwrap();
@@ -89,7 +83,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         // normal executor teardown performs its production idle-before-release path.
         unsafe { core.device.wait_for_fences(&[executor.transfer.as_ref().unwrap().fence], true, 5_000_000_000) }.unwrap();
         drop(executor);
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
+
         assert_eq!(core.memory_count.get(), baseline);
     }
 }
@@ -519,10 +513,9 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
         );
     }
     drop((first, second, third, view, second_view, third_view, frame, pipeline, hidden));
-    let charged = gpu.recording_usage().unwrap().0;
-    assert!(charged > 0);
+
     target.render(&mut executor, blocks, Size { width: 32, height: 32 });
-    assert_eq!(gpu.recording_usage().unwrap(), (charged, 0));
+
     let pixels = target.read(&target.pixels);
     let depth = target.read(&target.depths);
     let pixel = |x: usize, y: usize| &pixels[(y * 64 + x) * 4..(y * 64 + x) * 4 + 4];
@@ -538,8 +531,6 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
     assert_eq!(z(24, 24), 0.75);
     assert_eq!(z(2, 2), 0.5);
     executor.collect().unwrap();
-    assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// Every direct format must support vertex buffers independently of
@@ -890,8 +881,6 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     assert_eq!(pixel(6, 3), [255, 0, 255, 255]);
 
     executor.collect().unwrap();
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
-    assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
 }
 
 /// Portable front-face state preserves winding across canonical-to-Vulkan coordinates.
@@ -1017,7 +1006,7 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
     let core = core();
     let mut executor = Executor::new(core.clone()).unwrap();
     let width = core.limits.max_image_dimension2_d.checked_add(1).unwrap();
-    // Keep the probe bounded even on a future device whose dimensions exceed ordinary CPU quotas.
+    // Keep the host allocation small even on devices with larger limits.
     if width > 262144 {
         assert!(core.image_extent(vk::Format::R8G8B8A8_UNORM, width, 1, vk::ImageUsageFlags::SAMPLED).is_err());
         return;
@@ -1068,7 +1057,7 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
 fn import_native_image(gpu: &mut Fixture, executor: &mut Executor, pixel: ComBox<IGpuTextureAbi>) -> ComBox<IGpuTextureAbi> {
     let source = gpu.texture_snapshot(pixel.as_com_ref()).unwrap();
     let native = executor
-        .create_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap()), None)
+        .create_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap()))
         .unwrap();
     gpu.import_native(native).unwrap()
 }
@@ -1102,7 +1091,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
         )
     }
     .unwrap();
-    let image = executor.own_image(native.clone(), size, None);
+    let image = executor.own_image(native.clone(), size);
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
         depth_regions: Vec::new(),
         target: crate::gpu::direct::identity::<crate::gpu::backends::vulkan::Backend>(&core, &image),
@@ -1283,8 +1272,7 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
         assert!(source.upgrade().is_none());
         drop((first, second, repeated));
         executor.collect().unwrap();
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
-        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
+
         // Retiring final native owners releases every resource allocation.
         assert_eq!(core.live_allocations(), baseline);
     }
@@ -1385,13 +1373,12 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     assert_eq!(executor.pools.cached.iter().filter(|pool| Rc::strong_count(pool) == 1).count(), 1);
     let reused = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     assert_eq!(reused.0._pool.as_ref().unwrap().raw, handle);
-    assert_eq!(columns(&reused), original);
     target.render_color(&mut executor, vec![reused], Size { width: 8, height: 8 }, [0., 0., 0., 1.]);
     assert_eq!(target.read(&target.pixels), expected);
     drop((second, snapshot, owner));
     gpu.maintain().unwrap();
     executor.collect().unwrap();
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
+
     assert!(executor.pools.sets <= IDLE_DESCRIPTOR_SETS);
     assert_eq!(executor.pools.cached.len(), 2);
 }
@@ -1433,22 +1420,14 @@ fn large_descriptor_batch_checks_rows_before_pool_creation_and_replays_every_ran
     let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
     let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-    let account = gpu.account().unwrap();
+
     let (counts, capacity) = NativeRows::counts(&snapshot).unwrap();
     assert_eq!(counts, [draws + 2, 0, 0, 2 * draws, draws, draws]);
     assert_eq!(capacity.sets as usize, 4 * draws);
-    let bytes = NativeRows::bytes(counts).unwrap() as u64;
-    let baseline = account.pending_bytes();
-    let pressure = account.pending((account.limits.pending_bytes - baseline - bytes + 1) as usize).unwrap();
-    let error = executor.prepare_checked(&snapshot, target.pass, target.signature, &[], None).err().unwrap();
-    assert_eq!(error.status, neocogi_com_sdk::NC_E_OUT_OF_RANGE);
-    assert_eq!(account.pending_bytes(), account.limits.pending_bytes - bytes + 1);
-    assert!(executor.pools.cached.is_empty());
-    drop(pressure);
-    let prepared = executor.prepare_checked(&snapshot, target.pass, target.signature, &[], None).unwrap();
-    assert_eq!(account.pending_bytes(), baseline + bytes);
+    let prepared = executor.prepare_checked(&snapshot, target.pass, target.signature, &[]).unwrap();
+
     let rows = &prepared.0.rows;
-    assert_eq!(rows.capacities(), counts);
+    assert_eq!(rows.commands.len(), counts[0]);
     assert_eq!(rows.groups.len(), draws);
     assert!(rows.layouts.is_empty());
     assert!(rows.groups.as_flattened().iter().all(|set| *set != vk::DescriptorSet::null()));
@@ -1468,8 +1447,6 @@ fn large_descriptor_batch_checks_rows_before_pool_creation_and_replays_every_ran
     assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
     assert_eq!(&pixels[28..32], &[0, 255, 0, 255]);
     executor.collect().unwrap();
-    assert_eq!(account.pending_bytes(), baseline);
-    assert_eq!(account.idle_bytes(), bytes);
 }
 
 /// Descriptor caches bound both opaque native pool count and total declared set capacity.
@@ -1752,10 +1729,9 @@ fn uploaded_buffers_and_textures_reuse_their_own_native_allocations() {
     // The last upload has completed. The two unused native slots stay
     // alive through their captures, then expire without polling the executor.
     drop((buffer, image));
-    assert!(gpu.live_bytes().unwrap() > 0);
+
     drop(pinned);
     assert_eq!(core.live_allocations(), 0);
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// A failed rewrite keeps the entire published slot alive, including its native allocation.
@@ -1830,7 +1806,6 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         gpu.maintain().unwrap();
         compatible.collect().unwrap();
         assert_eq!(core.live_allocations(), 0);
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }
 

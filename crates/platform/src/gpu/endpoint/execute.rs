@@ -110,7 +110,6 @@ impl NativeDevice {
         actual: Size,
         profile: BackendProfile,
         compiler: ComArc<ShaderCompilerAbi>,
-        budget: RenderBudget,
     ) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
         let request = profile.drawable;
         if actual.width <= 0 || actual.height <= 0 {
@@ -151,8 +150,6 @@ impl NativeDevice {
         let source = Rc::new(ExtentSource::Native(drawable));
         let extent = source.observer(identity.clone())?;
         let device = Self {
-            account: Account::new(budget).map_err(|s| OpenError::Rejected(s.into()))?,
-            blit_account: Account::blits(),
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
             work: completion::Queue::new(),
@@ -182,7 +179,6 @@ impl NativeDevice {
         drawable: ComArc<IDrawableAbi>,
         profile: BackendProfile,
         compiler: ComArc<ShaderCompilerAbi>,
-        budget: RenderBudget,
     ) -> Result<ComBox<IRenderDeviceAbi>, OpenError> {
         if !matches!(profile.drawable, DrawableRequest::WebGl2) {
             return Err("incompatible canvas profile".into());
@@ -205,8 +201,6 @@ impl NativeDevice {
         let source = Rc::new(ExtentSource::Canvas(core));
         let extent = source.observer(identity.clone())?;
         let device = Self {
-            account: Account::new(budget).map_err(|s| OpenError::Rejected(s.into()))?,
-            blit_account: Account::blits(),
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
             work: completion::Queue::new(),
@@ -232,7 +226,7 @@ impl NativeDevice {
         let target = Backend::shader_target(core);
         validate_target(target, profile)?;
         {
-            self.limits.max_color_targets = Backend::color_targets(core).min(4);
+            self.limits.max_color_targets = Backend::color_targets(core).min(MAX_COLOR_TARGETS);
             self.limits.max_samples = self.sampled_formats.max_samples();
             self.limits.max_color_attachment_bytes_per_sample = Backend::color_byte_limit(core);
             [self.limits.max_render_width, self.limits.max_render_height] = Backend::render_extent(core).map(|n| n.min(self.limits.max_2d));
@@ -240,7 +234,8 @@ impl NativeDevice {
             [self.limits.min_point_size, self.limits.max_point_size] = Backend::point_sizes(core);
             [self.limits.max_cube, self.limits.max_3d, self.limits.max_layers] = Backend::texture_limits(core);
         }
-        if Backend::transform_feedback(core) {
+        self.limits.max_buffer_bytes = Backend::max_buffer_bytes(core);
+        if Backend::max_feedback_buffer_bytes(core).is_some() {
             self.limits.feedback_buffers = 4;
             self.limits.feedback_components = 64;
             self.limits.feedback_separate_components = 4;
@@ -264,12 +259,11 @@ pub(crate) struct Prepared {
     /// Validated clear and render dimensions.
     pub(crate) frame_info: FrameInfo,
     /// Owned native draws and the versions they reference.
-    pub(crate) blocks: batch::ChargedList<PreparedBlock>,
+    pub(crate) blocks: Vec<PreparedBlock>,
     /// Both standalone and ordered calls compile these snapshots after
     /// output reservations and all stream callbacks have finished.
-    pending: batch::ChargedList<Rc<Block<Backend>>>,
-    /// Synchronous calls have no batch entry to keep replay bytes live.
-    replay: Option<PendingCharge>,
+    pending: Vec<Rc<Block<Backend>>>,
+
     /// Pre-allocated query slots, attached after lowering the native commands.
     bindings: Vec<query::Binding<QueryPool>>,
     /// Offscreen destination, absent for the window.
@@ -285,32 +279,32 @@ impl Prepared {
             frame_info,
             target,
             #[cfg(test)]
-            blocks: batch::ChargedList::fixture(blocks),
+            blocks,
             #[cfg(not(test))]
-            blocks: batch::ChargedList::empty(),
-            pending: batch::ChargedList::empty(),
-            replay: None,
+            blocks: Vec::new(),
+            pending: Vec::new(),
+
             bindings: Vec::new(),
         }
     }
     /// Reserve the complete native command list before queue initialization.
     #[cfg(feature = "wgpu")]
     pub(crate) fn block_count(&self) -> usize {
-        self.pending.items.len()
+        self.pending.len()
     }
     /// Realize retained snapshots exactly once, with all dependencies resolved
     /// against this invocation. The ABI stream is already out of scope.
     pub(crate) fn compile(&mut self, driver: &mut Renderer, outputs: &[PassImages<<Backend as NativeResources>::Image>]) -> Result<(), RenderError> {
-        let pending = self.pending.take();
-        for block in pending.items {
-            let prepared = driver.prepare_pass_block(&block, self.target.as_ref(), outputs, self.replay.clone());
+        let pending = std::mem::take(&mut self.pending);
+        for block in pending {
+            let prepared = driver.prepare_pass_block(&block, self.target.as_ref(), outputs);
             #[cfg(not(feature = "vulkan"))]
             let prepared = prepared.map_err(FrameError::new);
-            self.blocks.items.push(prepared?);
+            self.blocks.push(prepared?);
         }
         // Only the bound native queries need to survive in the graphics slot.
         for binding in std::mem::take(&mut self.bindings) {
-            self.blocks.items[binding.block].bind_queries(binding)?;
+            self.blocks[binding.block].bind_queries(binding)?;
         }
         Ok(())
     }
@@ -336,9 +330,7 @@ impl Renderer {
 }
 impl Driver<Backend> for Renderer {
     type Prepared = Prepared;
-    fn inspection(account: &Account) -> Option<&prepared::Inspection<Backend>> {
-        Some(&account.inspection)
-    }
+
     type Fence = CompletionFence;
     fn fence(&mut self, state: &mut IssueState) -> Result<Self::Fence, String> {
         #[cfg(feature = "vulkan")]
@@ -404,14 +396,11 @@ impl Driver<Backend> for Renderer {
         self.select()?;
         self.maintain().map_err(|error| error.to_string())
     }
-    fn upload_image(&mut self, _account: &Rc<Account>, size: Size, pixels: Option<&[u8]>) -> Result<Rc<<Backend as NativeResources>::Image>, RenderError> {
+    fn upload_image(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<<Backend as NativeResources>::Image>, RenderError> {
         self.select().map_err(failure)?;
         #[cfg(feature = "wgpu")]
         {
-            // Ordinary host images have a separate pixel limit, but every
-            // provider-owned upload contributes to the same staging budget.
-            let receipt = crate::gpu::resource::BackingCharge::bytes(Rc::new(_account.bytes(0)?));
-            self.track_upload(&mut IssueState::default(), |renderer| renderer.upload_rgba(size, pixels, receipt))
+            self.track_upload(&mut IssueState::default(), |renderer| renderer.upload_rgba(size, pixels))
         }
         #[cfg(not(feature = "wgpu"))]
         self.create_texture(size, pixels).map_err(|e| failure(e.to_string()))
@@ -446,10 +435,8 @@ impl Driver<Backend> for Renderer {
             width: dimensions.width,
             height: dimensions.height,
         };
-        let (pending, destination, account, replay) = batch.into_parts();
-        let bindings = query::Results::prepare(queries, &pending.items, size, &account, |count, storage, batch| {
-            QueryPool::new(self.core_ref().clone(), count, storage, batch)
-        })?;
+        let (pending, destination) = batch.into_parts();
+        let bindings = query::Results::prepare(queries, &pending, size, |count, batch| QueryPool::new(self.core_ref().clone(), count, batch))?;
         let offscreen = destination == prepared::Destination::Offscreen;
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
@@ -484,13 +471,13 @@ impl Driver<Backend> for Renderer {
         };
         // Both owner lists coexist during lowering, then only the
         // prepared references travel with the submitted commands.
-        let blocks = batch::ChargedList::new(&account, pending.items.len())?;
+        let blocks = crate::gpu::resource::batch::reserve(pending.len())?;
         Ok(Prepared {
             frame_info,
             blocks,
             target,
             pending,
-            replay,
+
             bindings,
         })
     }
@@ -500,22 +487,11 @@ impl Driver<Backend> for Renderer {
     fn issue_batch(
         &mut self,
         #[cfg(feature = "vulkan")] delivery: crate::gpu::backends::vulkan::Delivery,
-        passes: batch::ChargedList<Self::Prepared>,
+        passes: Vec<Self::Prepared>,
         outputs: &[PassImages<<Backend as NativeResources>::Image>],
         mut capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> batch::Issue<Self::Fence> {
-        // Private blits can precede or follow public draws. Their own
-        // budget never contributes a position to the public cache.
-        if let Some(account) = passes.account() {
-            let count = passes
-                .items
-                .iter()
-                .filter(|p| p.pending.account().is_some_and(|a| Rc::ptr_eq(a, account)))
-                .map(|p| p.pending.items.len())
-                .sum();
-            account.begin_native(count);
-        }
         #[cfg(feature = "vulkan")]
         return self.render_batch(passes, outputs, capture.take(), delivery);
         #[cfg(feature = "wgpu")]
@@ -523,8 +499,8 @@ impl Driver<Backend> for Renderer {
         #[cfg(any(feature = "glow", feature = "webgl"))]
         {
             use batch::Issue;
-            let account = passes.account().cloned();
-            let mut passes = passes.items;
+
+            let mut passes = passes;
             let Some(last) = passes.last() else {
                 return Issue::Rejected(NC_E_INVALID_ARG.into());
             };
@@ -540,7 +516,7 @@ impl Driver<Backend> for Renderer {
             // A definite rejection never manufactures an empty marker.
             let mut issue = IssueState::default();
             let result = (|| -> Result<(), RenderError> {
-                self.prepare_plan(account.as_ref(), passes.len(), &mut issue, |renderer| {
+                self.prepare_plan(passes.len(), &mut issue, |renderer| {
                     for pass in &mut passes {
                         pass.compile(renderer, outputs)?;
                     }
@@ -550,11 +526,11 @@ impl Driver<Backend> for Renderer {
                 for pass in passes {
                     match pass.target {
                         Some(output) => {
-                            self.render_offscreen(pass.frame_info, output, &pass.blocks.items)?;
+                            self.render_offscreen(pass.frame_info, output, &pass.blocks)?;
                         }
                         None => self.draw_window(
                             pass.frame_info,
-                            &pass.blocks.items,
+                            &pass.blocks,
                             copy.take(),
                             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                             pixels,
@@ -654,9 +630,9 @@ impl NativeDevice {
             pipelines,
         } = sample;
         self.render.require_idle()?;
-        let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), SubmissionTarget::Framebuffer, &self.account).map_err(|error| error.status)?;
-        let (blocks, _, _, _) = batch.into_parts();
-        let blocks = &blocks.items;
+        let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), SubmissionTarget::Framebuffer).map_err(|error| error.status)?;
+        let (blocks, _) = batch.into_parts();
+        let blocks = &blocks;
         self.driver.select().map_err(|_| RENDER_E_BACKEND)?;
         // SAFETY: The live owning GL context is selected throughout this measurement.
         let adapter = unsafe { self.driver.core_ref().dispatch().get_parameter_string(glow::RENDERER) };
@@ -668,14 +644,10 @@ impl NativeDevice {
             let start = Instant::now();
             let prepared = self
                 .driver
-                .prepare_plan(Some(&self.account), 1, &mut Default::default(), |driver| {
+                .prepare_plan(1, &mut Default::default(), |driver| {
                     blocks
                         .iter()
-                        .map(|block| {
-                            driver
-                                .prepare_pass_block(block, None, &[], None)
-                                .map_err(|e| RenderError::from(FrameError::new(e)))
-                        })
+                        .map(|block| driver.prepare_pass_block(block, None, &[]).map_err(|e| RenderError::from(FrameError::new(e))))
                         .collect::<Result<Vec<_>, _>>()
                 })
                 .map_err(|error| error.status)?;
@@ -733,7 +705,7 @@ impl NativeDevice {
         self.driver.reject_retirement = true;
     }
 
-    /// A rejected first blit must leave the private account unallocated.
+    /// A rejected first blit must leave the private cache empty.
     pub(crate) fn has_window_blit_resources(&self) -> bool {
         self.resources.blits.iter().any(|r| r.output.is_none())
     }

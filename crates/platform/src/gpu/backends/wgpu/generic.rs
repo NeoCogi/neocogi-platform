@@ -1,8 +1,8 @@
 //! Native WGPU realization of the shared immutable command vocabulary.
 //! No drawing callbacks or COM owners enter a render pass or completion collection.
-use crate::gpu::resource::batch::ChargedList;
+
 use crate::gpu::{command::IndexFormat, resource::LinearRole};
-use crate::gpu::{abi::*, command::DrawRange, budget::PendingCharge, resource::BackingCharge, native::NativeResources, scope::physical_rect};
+use crate::gpu::{abi::*, command::DrawRange, native::NativeResources, scope::physical_rect};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
@@ -280,6 +280,9 @@ impl NativeResources for Backend {
     fn render_extent(core: &Self::Core) -> [u32; 2] {
         [core.device.limits().max_texture_dimension_2d; 2]
     }
+    fn max_buffer_bytes(core: &Self::Core) -> u64 {
+        core.device.limits().max_buffer_size.min(MAX_BUFFER_BYTES as u64)
+    }
     fn texture_limits(core: &Self::Core) -> [u32; 3] {
         let limits = core.device.limits();
         [
@@ -402,7 +405,6 @@ impl NativeResources for Backend {
                 base,
                 sampled_format(desc.format).ok_or("unsupported compressed texture encoding")?,
                 Some(pixels),
-                Some(source.receipt()),
                 None,
             );
         }
@@ -412,7 +414,6 @@ impl NativeResources for Backend {
             0,
             sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?,
             Some(&bytes),
-            Some(source.receipt()),
             None,
         )
     }
@@ -427,8 +428,7 @@ pub struct Buffer {
     retry: std::cell::Cell<bool>,
     /// Read-only mapping for feedback.
     readback: Option<Rc<ReadPage>>,
-    /// Storage remains charged until all native handles have been dropped.
-    _charge: BackingCharge,
+
     /// Compatible device without execution or presentation authority.
     _core: Rc<Core>,
 }
@@ -437,8 +437,7 @@ pub struct Buffer {
 pub struct Sampler {
     /// Native handle released before its reservation.
     raw: wgpu::Sampler,
-    /// Shared original reservation.
-    _charge: BackingCharge,
+
     /// Compatible device without execution or presentation authority.
     _core: Rc<Core>,
 }
@@ -476,8 +475,7 @@ pub struct Pipeline {
     raw: wgpu::RenderPipeline,
     /// Stage-separated layouts remain with the matching executable.
     groups: [wgpu::BindGroupLayout; 4],
-    /// Shared definition/shader reservations have no parent-version back-reference.
-    _charges: [BackingCharge; 3],
+
     /// Compatible device outlives the executable and layouts.
     _core: Rc<Core>,
 }
@@ -517,8 +515,7 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     pub(super) hold_graphics: bool,
     /// Actual native owners follow their real queue completion signals.
     submitted: Vec<Submitted>,
-    /// During render preparation the blocks already retain their original
-    /// capacity. Only standalone upload submissions need a separate receipt.
+    /// During batch preparation uploads wait for the dependent graphics submission.
     batch: bool,
     /// Unpublished storage is retained before its first queued initialization use.
     uploads: Vec<Upload>,
@@ -551,16 +548,10 @@ impl PreparedBlock {
             })
             .expect("a prepared draw")
     }
-    /// Observe reuse of the cleared command vector across successful submissions.
-    pub(in crate::gpu::backends::wgpu) fn native_storage(&self) -> (usize, u64) {
-        (self.0.rows.commands.as_ptr() as usize, self.0.native.bytes() as u64)
-    }
 }
 
 /// Concrete native lowering and original metadata receipts share one completion lifetime.
 struct PreparedData {
-    /// Ordered COM calls retain this cost in the submission receipt instead.
-    _replay: Option<PendingCharge>,
     /// Pass-specific query storage, retained as long as the submitted commands.
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,
     /// Exact physical device and target signature are checked before replay.
@@ -569,10 +560,6 @@ struct PreparedData {
     signature: Signature,
     /// Ordered native commands and the binding owners referenced by those commands.
     rows: NativeRows,
-    /// All native columns, released or parked only after completion.
-    native: PendingCharge,
-    /// Original recording capacity remains charged through native completion.
-    _capacity: PendingCharge,
 }
 /// Fully prepared native operations require no allocation or foreign reads in a pass.
 enum PreparedCommand {
@@ -592,14 +579,14 @@ enum PreparedCommand {
         clip: Rect,
     },
 }
-/// Complete draw state; bind-group ownership alone does not refund logical bytes early.
+/// Complete draw state including native resource owners.
 struct PreparedDraw {
     /// Exactly four explicit groups, including empty groups where a stage has no resources.
     groups: [wgpu::BindGroup; 4],
-    /// Executable/layout plus device-free pipeline/shader accounting.
+    /// Executable pipeline and layout.
     pipeline: Rc<Pipeline>,
-    /// Checked interval of under 64 MiB of native stream records.
-    vertices: std::ops::Range<u32>,
+    /// Interval in the prepared vertex stream array.
+    vertices: std::ops::Range<usize>,
     /// Whole geometry index allocation and its physical element format.
     index: Option<(Rc<Buffer>, wgpu::IndexFormat)>,
     /// Checked direct triangle ranges.
@@ -615,26 +602,25 @@ enum Completion {
     Cancelled,
     /// One queue signal. Every map also has an independent per-use flag.
     Pending(Arc<AtomicUsize>),
-    /// An error after submit does not establish which native work ran; callbacks cannot refund it.
+    /// A submit error leaves execution uncertain even after a callback.
     Uncertain,
 }
 /// UI-thread resources are released only after the queue's ordered completion callback fires.
 struct Submitted {
     /// Actual submission outcome controls when its native owners may be collected.
     completion: Completion,
-    /// Exact snapshots/accounting used by the submitted encoder.
-    _blocks: ChargedList<PreparedBlock>,
+    /// Exact snapshots used by the submitted encoder.
+    _blocks: Vec<PreparedBlock>,
     /// Copies and their consumers share one queue submission.
     _uploads: Vec<Upload>,
-    /// Partial preparation retains original capacity without retaining domain authority.
-    _capacity: Vec<PendingCharge>,
+
     /// Includes offscreen clear-only attachments until actual submission completion.
-    _attachments: ChargedList<Rc<Image>>,
+    _attachments: Vec<Rc<Image>>,
 }
 
 /// Exact typed backing references for asynchronous initialization; none owns a public registration.
 enum Upload {
-    /// Vertex/index logical bytes remain charged while the native upload is in flight.
+    /// Keep vertex and index destinations alive while native uploads are in flight.
     Buffer { _resource: Rc<Buffer> },
     /// An explicit copy with a one-use or reusable MAP_WRITE source.
     Copy(upload::LinearCopy),
@@ -646,11 +632,7 @@ enum Upload {
     /// This whole-buffer mapping outlives any abandoned or failed proof.
     Read(Staging),
     /// Private clear values use the containing command's retained capacity receipt.
-    Clear {
-        raw: wgpu::Buffer,
-        staging: wgpu::Buffer,
-        _charge: crate::gpu::budget::ByteCharge,
-    },
+    Clear { raw: wgpu::Buffer, staging: wgpu::Buffer },
 }
 
 impl Executor {
@@ -683,26 +665,20 @@ impl Executor {
     /// Poll actual completion and release proven owners even when polling reports failure.
     pub(in crate::gpu::backends::wgpu) fn collect(&mut self) -> Result<(), String> {
         let result = self.core.device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string());
-        self.submitted.retain_mut(|entry| {
+        self.submitted.retain(|entry| {
             #[cfg(test)]
             if self.hold_graphics {
                 return true;
             }
-            let pending = match &entry.completion {
+            match &entry.completion {
                 Completion::Pending(done) => {
                     done.load(Ordering::Acquire) != 0
-                        || entry._blocks.items.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
+                        || entry._blocks.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
                         || entry._uploads.iter().any(Upload::pending)
                 }
                 Completion::Cancelled => entry._uploads.iter().any(Upload::pending),
                 Completion::Uncertain => true,
-            };
-            if !pending {
-                for block in entry._blocks.items.drain(..) {
-                    block.recycle();
-                }
             }
-            pending
         });
         result?;
         self.core.check()
@@ -715,7 +691,7 @@ impl Executor {
     /// Use the destination signature for all pipelines, including regional clears.
     #[cfg(test)]
     pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
-        self.prepare_inputs(block, signature, &[], None)
+        self.prepare_inputs(block, signature, &[])
     }
     /// Resolve each dependency against this invocation before lowering the draw.
     pub(super) fn prepare_inputs(
@@ -723,16 +699,13 @@ impl Executor {
         block: &Block,
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Image>],
-        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
-        self.preflight((!self.batch).then(|| block.retain_capacity()), |executor| {
-            executor.prepare_inner(block, signature, outputs, replay)
-        })
+        self.preflight(|executor| executor.prepare_inner(block, signature, outputs))
     }
     /// A fresh copy destination follows the normal native upload path.
     pub(in crate::gpu::backends::wgpu) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        self.preflight(None, |executor| source.native(&mut Preparation { executor }).map(|_| ()))
+        self.preflight(|executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
     /// Reserve space for the eventual owner before acquisition, without
     /// scheduling any map or taking ownership of the capture prematurely.
@@ -747,10 +720,10 @@ impl Executor {
         Ok(())
     }
 
-    /// A second read can start only after the previous mapping has been
-    /// consumed and unmapped. The page snapshot retains the primary and charge.
+    /// A second read must wait for the previous mapping to be consumed and unmapped. The page snapshot
+    /// retains the primary buffer.
     pub(super) fn read_linear_page(&mut self, source: &BufferVersion, offset: usize) -> Result<Option<super::CompletionFence>, String> {
-        self.preflight(None, |executor| {
+        self.preflight(|executor| {
             let native = source.native(&mut Preparation { executor })?;
             let staging = native.readback.as_ref().ok_or("missing dedicated readback storage")?;
             let core = executor.core.clone();
@@ -767,13 +740,13 @@ impl Executor {
             executor.reserve_uploads(2)?;
             executor.hold_read(&staging)?;
             executor.uploads.push(Upload::Buffer { _resource: native });
-            let index = executor.submit(Some(command), ChargedList::empty(), ChargedList::empty(), Vec::new())?;
+            let index = executor.submit(Some(command), Vec::new(), Vec::new())?;
             Ok(Some(staging.map(core, index)))
         })
     }
     /// Native slots resolve all constructor scopes before publishing Ready; no global rollback exists.
     pub(in crate::gpu::backends::wgpu) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
-        self.preflight(None, |executor| source.native(&mut Preparation { executor }).map(|_| ()))
+        self.preflight(|executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
     /// Compile all snapshots before acquisition. No upload issues until submit.
     pub(super) fn begin_batch(&mut self) -> Result<(), String> {
@@ -788,30 +761,25 @@ impl Executor {
     pub(super) fn end_batch(
         &mut self,
         command: Option<wgpu::CommandBuffer>,
-        blocks: ChargedList<PreparedBlock>,
-        attachments: ChargedList<Rc<Image>>,
+        blocks: Vec<PreparedBlock>,
+        attachments: Vec<Rc<Image>>,
     ) -> Result<Option<wgpu::SubmissionIndex>, String> {
         if command.is_none() {
             self.cancel_batch();
             return Ok(None);
         }
         assert!(std::mem::take(&mut self.batch), "paired batch");
-        self.submit(command, blocks, attachments, Vec::new()).map(Some)
+        self.submit(command, blocks, attachments).map(Some)
     }
     /// Explicit preparation has its own proof. Within a render batch,
     /// all prepared operations remain tentative until the common submit.
-    fn preflight<T>(&mut self, capacity: Option<PendingCharge>, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+    fn preflight<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         if self.batch {
             return self.core.clone().scoped(|| operation(self));
         }
         self.upload_status = None;
         self.collect()?;
         self.reserve_submission()?;
-        let mut held = Vec::new();
-        if let Some(charge) = capacity {
-            held.try_reserve_exact(1).map_err(|e| e.to_string())?;
-            held.push(charge);
-        }
         let core = self.core.clone();
         match core.scoped(|| operation(self)) {
             Err(first) => {
@@ -820,7 +788,7 @@ impl Executor {
             }
             Ok(value) => {
                 if !self.uploads.is_empty() {
-                    self.submit(None, ChargedList::empty(), ChargedList::empty(), held)?;
+                    self.submit(None, Vec::new(), Vec::new())?;
                 }
                 Ok(value)
             }
@@ -838,9 +806,8 @@ impl Executor {
     pub(in crate::gpu::backends::wgpu) fn submit(
         &mut self,
         command: Option<wgpu::CommandBuffer>,
-        blocks: ChargedList<PreparedBlock>,
-        attachments: ChargedList<Rc<Image>>,
-        capacity: Vec<PendingCharge>,
+        blocks: Vec<PreparedBlock>,
+        attachments: Vec<Rc<Image>>,
     ) -> Result<wgpu::SubmissionIndex, String> {
         let copies = match self.reserve_submission().and_then(|()| self.encode_uploads()) {
             Ok(copies) => copies,
@@ -857,7 +824,7 @@ impl Executor {
             completion: Completion::Pending(done),
             _blocks: blocks,
             _uploads: std::mem::take(&mut self.uploads),
-            _capacity: capacity,
+
             _attachments: attachments,
         });
         let core = self.core.clone();
@@ -878,7 +845,7 @@ impl Executor {
             let submission = self.queue.submit(commands);
             // A discarded encoder can never trigger a map. Arm only after
             // the queue call, while all actual owners are still installed.
-            for pool in self.submitted[index]._blocks.items.iter().filter_map(PreparedBlock::query_pool) {
+            for pool in self.submitted[index]._blocks.iter().filter_map(PreparedBlock::query_pool) {
                 pool.start();
             }
             for upload in &self.submitted[index]._uploads {
@@ -924,14 +891,8 @@ impl Executor {
     }
 
     /// Converts only authenticated immutable CPU snapshots, without entering a native pass.
-    fn prepare_inner(
-        &mut self,
-        block: &Block,
-        signature: Signature,
-        outputs: &[crate::gpu::blit::PassImages<Image>],
-        replay: Option<crate::gpu::budget::PendingCharge>,
-    ) -> Result<PreparedBlock, String> {
-        let (mut rows, native) = self.admission(NativeRows::reserve(block))?;
+    fn prepare_inner(&mut self, block: &Block, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
+        let mut rows = self.admission(NativeRows::reserve(block))?;
         for (position, command) in block.commands().iter().enumerate() {
             let (kind, color, value, reference, clip) = match command {
                 Command::Draw(_) => {
@@ -959,7 +920,7 @@ impl Executor {
             for (target, number) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(color.into_iter().chain([value, 0., 0., 0.])) {
                 target.copy_from_slice(&number.to_le_bytes());
             }
-            let buffer = self.clear_buffer(block, &bytes)?;
+            let buffer = self.clear_buffer(&bytes)?;
             let group = self.core.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("neocogi.gpu.clear.bindings"),
                 layout: &pipeline.layout,
@@ -977,13 +938,10 @@ impl Executor {
             });
         }
         Ok(PreparedBlock(Rc::new(PreparedData {
-            _replay: replay,
             queries: None,
             core: self.core.clone(),
             signature,
             rows,
-            native,
-            _capacity: block.retain_capacity(),
         })))
     }
 
@@ -1057,7 +1015,6 @@ impl Executor {
             staging: reusable.then(|| std::cell::Cell::new(staging)),
             retry: std::cell::Cell::new(false),
             readback,
-            _charge: source.receipt(),
         });
         if let Some(bytes) = bytes {
             self.fill_buffer(&value, bytes, 0..bytes.len())?;
@@ -1106,17 +1063,13 @@ impl Executor {
             },
             ..Default::default()
         });
-        Ok(Rc::new(Sampler {
-            _core: self.core.clone(),
-            raw,
-            _charge: source.receipt(),
-        }))
+        Ok(Rc::new(Sampler { _core: self.core.clone(), raw }))
     }
     /// Use the same validated format for the native view and later exports.
     pub(super) fn color_image(&mut self, size: Size, format: GpuTextureFormat, samples: u32) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, format, GpuTextureUpdate::Device);
         let native = attachment_format(format).ok_or("unsupported wgpu attachment format")?;
-        self.preflight(None, |executor| executor.create_image(desc, 0, native, None, None, Some(samples)))
+        self.preflight(|executor| executor.create_image(desc, 0, native, None, Some(samples)))
     }
 
     /// Standalone ordinary/output construction owns initialization progress without a later frame.
@@ -1125,11 +1078,11 @@ impl Executor {
         size: Size,
         format: wgpu::TextureFormat,
         pixels: Option<&[u8]>,
-        charge: Option<BackingCharge>,
+
         target: bool,
     ) -> Result<Rc<Image>, String> {
         let desc = GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
-        self.preflight(None, |executor| executor.create_image(desc, 0, format, pixels, charge, target.then_some(1)))
+        self.preflight(|executor| executor.create_image(desc, 0, format, pixels, target.then_some(1)))
     }
     /// Generic textures, ordinary images and private outputs use exactly
     /// one owned native allocation. A nonzero base hides earlier mips
@@ -1140,7 +1093,7 @@ impl Executor {
         base_mip: u32,
         format: wgpu::TextureFormat,
         pixels: Option<&[u8]>,
-        charge: Option<BackingCharge>,
+
         target: Option<u32>,
     ) -> Result<Rc<Image>, String> {
         let size = desc.size();
@@ -1194,7 +1147,7 @@ impl Executor {
                 format: desc.format,
                 view,
                 size,
-                _charge: charge,
+
                 retry: std::cell::Cell::new(false),
             });
             Ok(image)
@@ -1406,7 +1359,6 @@ impl Executor {
             raw,
             groups,
             empty,
-            _charges: source.receipts(),
         });
         Ok(value)
     }
@@ -1589,8 +1541,13 @@ impl Executor {
         }
     }
 
-    /// Delay observation of a real submission without blocking the queue.
-    /// The caller releases this extra count after the real callback runs.
+    /// Check whether a queued submission still owns this exact block.
+    #[cfg(test)]
+    pub(super) fn owns_block(&self, block: &PreparedBlock) -> bool {
+        self.submitted.iter().any(|entry| entry._blocks.iter().any(|b| Rc::ptr_eq(&b.0, &block.0)))
+    }
+
+    /// Defer observation of the most recent submission until the caller releases its extra count.
     #[cfg(test)]
     pub(super) fn delay_latest(&self) -> Arc<AtomicUsize> {
         let Completion::Pending(done) = &self.submitted.last().unwrap().completion else {
@@ -1610,10 +1567,10 @@ impl Executor {
         });
         self.submitted.push(Submitted {
             completion: Completion::Pending(done),
-            _blocks: ChargedList::fixture(blocks),
+            _blocks: blocks,
             _uploads: Vec::new(),
-            _capacity: Vec::new(),
-            _attachments: ChargedList::fixture(attachments),
+
+            _attachments: attachments,
         });
     }
 }

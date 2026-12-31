@@ -53,12 +53,11 @@ impl Independent {
     /// The vector is in queue submission order. A successful later marker
     /// waits at ALL_COMMANDS behind preceding work on this same queue. In
     /// particular, this is how a fallback marker retires a failed private
-    /// read alongside its staging charge. Never poll an uncertain fence or
+    /// read alongside its staging allocation. Never poll an uncertain fence or
     /// let an *earlier* completion authorize reuse of a later allocation.
     pub(super) fn collect(pending: &Pending, observed: Option<&Rc<Self>>) {
         let mut proofs = pending.borrow_mut();
-        // Prune immediately on a successful caller wait, before it can
-        // refund staging. Only maintenance polls abandoned native fences.
+        // Prune after a successful caller wait. Only maintenance polls abandoned native fences.
         let mut covered = false;
         for index in (0..proofs.len()).rev() {
             let proof = &proofs[index];

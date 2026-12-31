@@ -144,15 +144,13 @@ pub(super) struct Expansion {
     pub(super) marker: Option<u32>,
     /// Physical draw ordinals. First is fixed, count changes after a patch.
     pub(super) ranges: Vec<GpuDrawRange>,
-    /// Original input copy and the private range table live with this mesh.
-    _charge: ByteCharge,
 }
 
 /// Allocate all range slots and any retained editable source before publishing
 /// the first version. Subsequent writes cannot make an interval overflow.
 pub(super) fn build<B: NativeResources>(
     core: &Rc<B::Core>,
-    account: &Rc<Account>,
+
     key: ContentKey,
     primitive: GpuPrimitiveState,
     ranges: &[GpuDrawRange],
@@ -168,7 +166,7 @@ pub(super) fn build<B: NativeResources>(
         // A lowered direct range must still meet the physical index limit.
         // Empty/incomplete input produces no index, even at the last vertex.
         for range in ranges {
-            if maximum(topology, range.count) != 0 && range.first + range.count > 1 << 24 {
+            if maximum(topology, range.count) != 0 && range.first + range.count > MAX_ELEMENT_INDEX + 1 {
                 return Err(NC_E_OUT_OF_RANGE);
             }
         }
@@ -183,18 +181,16 @@ pub(super) fn build<B: NativeResources>(
         .checked_mul(format.width() as u64)
         .filter(|&n| n <= MAX_BUFFER_BYTES as u64)
         .ok_or(NC_E_OUT_OF_RANGE)? as usize;
-    let metadata = std::mem::size_of_val(ranges);
-    let charge = account.backing(metadata, metadata)?;
+
     let rotate = B::first_provoking(core) && list(topology) == T::Triangles;
     let mut expansion = Expansion {
         topology,
         rotate,
         marker,
         ranges: Vec::new(),
-        _charge: charge,
     };
     expansion.ranges.try_reserve_exact(ranges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-    let (mut storage, stride) = IndexBuffer::allocate(core, account, key, sets_per_page, len)?;
+    let (mut storage, stride) = IndexBuffer::allocate(core, key, sets_per_page, len)?;
     if let Input::Initial(values) = input {
         values.validate_with_marker(vertices, marker)?;
     }
@@ -251,7 +247,7 @@ impl<B: NativeResources> Ramp<B> {
         cache: &mut Option<Self>,
         resources: &mut ResourceManager<B>,
         core: &Rc<B::Core>,
-        account: &Rc<Account>,
+
         primitive: GpuPrimitiveState,
         range: GpuDrawRange,
         instances: u32,
@@ -263,7 +259,7 @@ impl<B: NativeResources> Ramp<B> {
             *cache = None;
             // Procedural ramps are prepared with the draw. They cannot issue
             // an independent copy during command recording.
-            let buffer = build(core, account, resources.content_key()?, primitive, &[range], None, None)?;
+            let buffer = build(core, resources.content_key()?, primitive, &[range], None, None)?;
             *cache = Some(Self { key, buffer });
             #[cfg(any(test, feature = "test-support"))]
             crate::gpu::testing::derived::record(|work| work.ramps += 1);

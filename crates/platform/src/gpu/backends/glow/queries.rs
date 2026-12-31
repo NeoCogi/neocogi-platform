@@ -12,25 +12,13 @@ pub(crate) struct QueryPool {
     names: Vec<glow::Query>,
     /// Private capture objects and primitive counters for this same pass.
     pub(super) feedback: super::feedback::Buffers,
-    /// One native allocation charge per submitted block occurrence.
-    _storage: Vec<crate::gpu::budget::ByteCharge>,
 }
 impl QueryPool {
     /// A failed allocation deletes all preceding names before returning.
-    pub(crate) fn new(
-        core: Rc<Core>,
-        count: u32,
-        storage: Vec<crate::gpu::budget::ByteCharge>,
-        batch: crate::gpu::feedback::Batch,
-    ) -> Result<Rc<Self>, String> {
+    pub(crate) fn new(core: Rc<Core>, count: u32, batch: crate::gpu::feedback::Batch) -> Result<Rc<Self>, String> {
         core.current()?;
         let feedback = super::feedback::Buffers::new(core.clone(), batch)?;
-        let mut pool = Self {
-            core,
-            names: Vec::new(),
-            feedback,
-            _storage: storage,
-        };
+        let mut pool = Self { core, names: Vec::new(), feedback };
         pool.names.try_reserve_exact(count as usize).map_err(|e| e.to_string())?;
         for _ in 0..count {
             // SAFETY: this context is current and the new name is immediately owned.
@@ -62,9 +50,6 @@ impl QueryPool {
 }
 
 impl crate::gpu::query::Reader for QueryPool {
-    fn bytes_per_slot() -> usize {
-        size_of::<glow::Query>()
-    }
     fn read_feedback(&self, outputs: &mut [crate::gpu::feedback::Output]) -> Result<bool, String> {
         self.feedback.read(outputs)
     }

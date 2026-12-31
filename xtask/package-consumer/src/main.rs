@@ -226,23 +226,7 @@ fn mixed_window(
     stream: neocogi_com_sdk::ComRef<'_, gpu_contracts::IRenderStreamAbi>,
 ) {
     let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<platform_contracts::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> = platform
-        .create_window_result(
-            NcCopyFromBufferOffset::new(0, b"Preview"),
-            gpu_contracts::Size { width: 64, height: 64 },
-            gpu_contracts::RenderBudget {
-                resources: 1024,
-                live_bytes: 256 << 20,
-                linear_backing_bytes: 1 << 30,
-                pending_bytes: 8 << 20,
-                frame_draws: 16384,
-                frame_elements: 1 << 26,
-                live_views: 256,
-                stack_depth: 64,
-                query_count: 0,
-                feedback_bytes: 0,
-                transfer_bytes: 0,
-            },
-        );
+        .create_window_result(NcCopyFromBufferOffset::new(0, b"Preview"), gpu_contracts::Size { width: 64, height: 64 });
     let mut window = result.into_result().unwrap().take_window().into_result().unwrap();
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();
@@ -257,11 +241,7 @@ fn sdk_window(
     stream: neocogi_com_sdk::ComRef<'_, neocogi_platform::render::abi::IRenderStreamAbi>,
 ) {
     let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<neocogi_platform::render::platform::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> =
-        platform.create_window_result(
-            NcCopyFromBufferOffset::new(0, b"Preview"),
-            neocogi_platform::render::abi::Size { width: 64, height: 64 },
-            Default::default(),
-        );
+        platform.create_window_result(NcCopyFromBufferOffset::new(0, b"Preview"), neocogi_platform::render::abi::Size { width: 64, height: 64 });
     let mut window = result.into_result().unwrap().take_window().into_result().unwrap();
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();

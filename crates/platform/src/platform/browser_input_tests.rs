@@ -421,7 +421,7 @@ async fn restoration_requires_a_fresh_driver() {
     assert_eq!(identity(&original), identity(&device.driver_identity().into_result().unwrap()));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale window must not resize the canvas");
 
-    let busy = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default())
+    let busy = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
         .unwrap()
         .take_device()
         .into_result()
@@ -431,7 +431,7 @@ async fn restoration_requires_a_fresh_driver() {
     assert!(!canvas.is_connected());
     assert_eq!(window.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&canvas).unwrap();
-    let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default())
+    let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
         .unwrap()
         .take_device()
         .into_result()
@@ -536,15 +536,13 @@ impl IGpuDataSource for LosingBufferSource {
     }
 }
 
-/// Public buffer creation/import rejects observed loss before publication and refunds failed reservations.
+/// Buffer creation and import reject observed loss before publication.
 fn buffer_publication_requires_live_storage() {
     let size = Size { width: 1, height: 1 };
     let mut object = PlatformObject::new()
-        .window_with_budget("WebGL buffer publication", size, RenderBudget { resources: 1, ..Default::default() })
+        .window("WebGL buffer publication", size)
         .unwrap();
     let device = &mut object.device;
-    // SAFETY: this fixture called the built-in constructor in this binary.
-    let probe = unsafe { testing::NativeProbe::observe(device) };
     let context = object
         .window
         .get_context("webgl2")
@@ -593,8 +591,6 @@ fn buffer_publication_requires_live_storage() {
     let failure = device.import_texture(image.as_com_ref()).err().unwrap();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
-    assert_eq!(probe.live_bytes(device.as_com_mut()).unwrap(), 0);
-    assert!(probe.local(device.as_com_mut()).unwrap().can_allocate(), "the only owner slot was refunded");
 }
 
 /// Mutable native slots must ignore application unpack addressing on every reuse.
@@ -1175,16 +1171,12 @@ impl IInputSink for ShortcutSink {
 fn browser_shortcuts_through_com() {
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
     let mut invalid = root
-        .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), Size { width: 8, height: 8 }, Default::default())
+        .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), Size { width: 8, height: 8 })
         .into_result()
         .unwrap();
     assert_eq!(invalid.take_window().into_result().err(), Some(NC_E_INVALID_ARG));
     let create = || {
-        root.create_window_result(
-            NcCopyFromBufferOffset::new(0, b"browser shortcut contract"),
-            Size { width: 8, height: 8 },
-            Default::default(),
-        )
+        root.create_window_result(NcCopyFromBufferOffset::new(0, b"browser shortcut contract"), Size { width: 8, height: 8 })
         .into_result()
         .unwrap()
     };
@@ -1503,11 +1495,7 @@ fn canvas_creation_failures() {
 
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
     let create = move || {
-        root.create_window_result(
-            NcCopyFromBufferOffset::new(0, b"canvas allocation"),
-            Size { width: 8, height: 8 },
-            Default::default(),
-        )
+        root.create_window_result(NcCopyFromBufferOffset::new(0, b"canvas allocation"), Size { width: 8, height: 8 })
         .into_result()
     };
     for fault in [Some(CanvasTarget), None, Some(Owner), Some(Report)] {
@@ -1543,7 +1531,7 @@ fn canvas_creation_failures() {
             // A supplied canvas has no full-window report at this boundary.
             FAIL_ALLOCATION.set(Some(CanvasTarget));
             assert_eq!(
-                window::attach_canvas(&PlatformObject::new(), &canvas, Default::default()).err(),
+                window::attach_canvas(&PlatformObject::new(), &canvas).err(),
                 Some(NC_E_OUT_OF_MEMORY)
             );
             assert!(FAIL_ALLOCATION.get().is_none());
@@ -1592,7 +1580,7 @@ pub async fn run_platform_input_tests() {
     let calls = std::rc::Rc::new(Cell::new(0));
     let seen = calls.clone();
     let check = Closure::wrap(Box::new(move |canvas: HtmlCanvasElement| {
-        let mut result = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default()).unwrap();
+        let mut result = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas).unwrap();
         assert_eq!(result.take_device().into_result().err(), Some(PLATFORM_E_BUSY));
         seen.set(seen.get() + 1);
     }) as Box<dyn FnMut(HtmlCanvasElement)>);
@@ -1635,7 +1623,7 @@ pub async fn run_platform_input_tests() {
     canvas.set_height(200);
     canvas.style().set_css_text("width:100px;height:100px");
     document.body().unwrap().append_child(&canvas).unwrap();
-    let gpu = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas, Default::default())
+    let gpu = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
         .unwrap()
         .take_device()
         .into_result()
@@ -1745,11 +1733,7 @@ async fn supplied_canvas() {
     let canvas = document.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
     canvas.style().set_css_text("width:24px;height:16px");
     document.body().unwrap().append_child(&canvas).unwrap();
-    let disabled = RenderBudget { resources: 0, ..Default::default() };
-    let mut rejected = attach_canvas(&root, &canvas, disabled).unwrap();
-    assert_eq!(rejected.take_device().into_result().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
-    let budget = RenderBudget { resources: 64, ..Default::default() };
-    let attach = || attach_canvas(&root, &canvas, budget).unwrap();
+    let attach = || attach_canvas(&root, &canvas).unwrap();
     let busy = || assert_eq!(attach().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     let unused = attach();
     check_outcome(&unused, "canvas").unwrap();
@@ -1757,7 +1741,6 @@ async fn supplied_canvas() {
     drop(unused);
     assert!(canvas.is_connected());
     let mut endpoint = attach().take_device().into_result().unwrap();
-    assert_eq!(endpoint.render_budget().into_result().unwrap(), budget);
     busy();
     let original = endpoint.driver_identity().into_result().unwrap();
     let initial = endpoint.synchronize_size().into_result().unwrap();

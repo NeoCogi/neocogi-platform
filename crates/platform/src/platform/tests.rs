@@ -204,7 +204,7 @@ fn native_order_ownership_reentry_and_final_release() {
     assert_eq!(input.reentries.get(), 1);
     {
         assert!(released.upgrade().unwrap().is_none());
-        assert!(probe.local(device.as_com_mut()).unwrap().prepared_is_empty());
+
         #[cfg(feature = "glow")]
         {
             let pixels = probe.pixels(device.as_com_mut()).unwrap();
@@ -478,14 +478,16 @@ fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
 #[test]
 fn split_window_abi_is_rejected_before_activation() {
     use neocogi_com_sdk::ComInterface;
-    const PREVIOUS: [u8; 32] = [
+    const SPLIT_WINDOW: [u8; 32] = [
         0x0d, 0x3f, 0x44, 0x3e, 0xa3, 0x46, 0x22, 0xc3, 0xab, 0x49, 0xb6, 0x5b, 0x96, 0x3b, 0x16, 0xd6, 0x88, 0x99, 0x22, 0x3c, 0x44, 0x53, 0x7f, 0x3c, 0x62,
         0xac, 0xb7, 0x9d, 0x61, 0x34, 0x8e, 0xed,
     ];
+    // Last interface with a configurable renderer budget.
+    const WITH_BUDGET: [u8; 32] = [0xad, 0xe4, 0x7d, 0x3, 0xea, 0x0, 0x9c, 0x75, 0x1d, 0xa0, 0x92, 0x60, 0x1e, 0x82, 0xdd, 0xca, 0xee, 0x31, 0x76, 0x70, 0x70, 0x5e, 0xd3, 0x38, 0x97, 0xae, 0xf9, 0x47, 0xcc, 0x3d, 0xf5, 0x72];
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
-    assert_eq!(
-        root.supports_interface_bytes(PlatformAbi::INTERFACE_ID.iid, &PREVIOUS),
+    for old in [SPLIT_WINDOW, WITH_BUDGET] { assert_eq!(
+        root.supports_interface_bytes(PlatformAbi::INTERFACE_ID.iid, &old),
         Err(neocogi_com_sdk::NC_E_ABI_VERSION)
     );
-    assert!(root.supports_interface_id(&PlatformAbi::INTERFACE_ID).is_ok());
+    } assert!(root.supports_interface_id(&PlatformAbi::INTERFACE_ID).is_ok());
 }

@@ -1,5 +1,10 @@
 # Runtime command matrices
 
+> **Historical snapshot.** The renderer has since removed device quotas,
+> accounting objects and cached command arrays. For current lifetime rules,
+> see [resource ownership](RENDERER_RESOURCE_LIFETIME.md) and
+> [application resource policy](../contracts/RENDER_SURFACES.md#application-resource-policy).
+
 **Renderer at `73b7f06`** · [Current rendering contract](../contracts/GPU_RENDERING.md)
 
 [**Open the command explorer**](RENDERER_OWNERSHIP.html#runtime/G16) · [**Download the workbook**](RENDERER_MATRICES.xlsx) · [Command overview](RENDERER_OWNERSHIP.html#commands) · [Ownership matrix](RENDERER_OBJECTS.md)

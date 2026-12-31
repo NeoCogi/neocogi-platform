@@ -14,10 +14,11 @@ use std::ops::Range;
 use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
 
 /// Bound native staging independently of the canonical image limit.
-/// Sixteen 4 MiB transfers cover at most another 64 MiB. Most planes
-/// need one read. A narrow integer or heavily padded row may need more.
+/// Process a bounded group of native readbacks before advancing the export.
+/// Each group can span multiple event-loop turns on WebGL.
 const BATCH: usize = 16;
-const CHUNK: usize = MAX_IMAGE_BYTES / BATCH;
+/// Preferred staging size. A full row must always fit in one read.
+const CHUNK: usize = 4 * 1024 * 1024;
 
 /// One pending strip. Its proof must retire before the physical source.
 struct Strip<B: NativeResources, F> {
@@ -150,8 +151,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
     }
 
     /// Reject partially defined images before reading any bytes. Repeated
-    /// exports of a live revision share one immutable payload. A held copy
-    /// blocks a fourth distinct snapshot until one of the three expires.
+    /// exports of a live revision share one immutable payload. Earlier exports retain their own bytes.
     pub(super) fn complete<D: Driver<B, Fence = F>>(
         slot: &mut Option<Self>,
         driver: &mut D,
@@ -162,7 +162,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
         if contents.planes.iter().any(|p| p.image.is_none()) {
             return Err(NC_E_NOT_FOUND);
         }
-        if let Some(head) = contents.snapshots.iter().filter_map(Weak::upgrade).find(|v| v.key == contents.key) {
+        if let Some(head) = contents.snapshot.upgrade().filter(|v| v.key == contents.key) {
             return Ok(head);
         }
         // Serialize only requests that need fresh work. Another
@@ -173,7 +173,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
         {
             return Err(RENDER_E_BUSY);
         }
-        let target = contents.snapshots.iter().position(|v| v.strong_count() == 0).ok_or(RENDER_E_BUSY)?;
+
         if slot.is_none() {
             let mut pending = Vec::new();
             pending.try_reserve_exact(BATCH).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -197,7 +197,7 @@ impl<B: NativeResources, F: Fence> Export<B, F> {
             return Err(status);
         }
         let snapshot = Rc::new(slot.take().expect("completed export").snapshot);
-        contents.snapshots[target] = Rc::downgrade(&snapshot);
+        contents.snapshot = Rc::downgrade(&snapshot);
         Ok(snapshot)
     }
 }

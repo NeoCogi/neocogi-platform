@@ -30,7 +30,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Uncapped dynamic glTF launch with NCB and runtime serialization | Native | Native | Native | Outside native deployment |
 | `reduced_texture_limit_is_enforced_and_independent_of_device_lifetime`, `framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles` and target compatibility | Passed | Passed | Passed | Framebuffer and image selection only |
 | Standalone fence, GPU wait, positive CPU wait and retirement after early release | Native | Native | Native | Poll, zero timeout, GPU wait and early drop. Positive CPU wait unsupported |
-| `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_stay_charged_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
+| `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_survive_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |
 | Ordered linear copy, disjoint self-copy and retained readback | Emulated | Emulated | Emulated | Pending |
 | CPU mapping, explicit flush and readback through the same device | Emulated | Emulated | Emulated | Pending |
@@ -68,7 +68,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Depth and stencil blits, retained regions, disjoint self copies, rejected packed sources and x = 4096 precision | Six formats with regions | Six formats with regions | Three whole-image formats on Vulkan, regional requests rejected | Pending |
 | Front and back stencil operations, masked regional clears and independent packed loads and discards | S8, D24S8, D32FS8 | S8, D24S8, D32FS8 | S8 and D32FS8 on Vulkan | Gallery stencil mask only |
 | Packed depth/stencil and window capture | Packed aspects tested separately from RGBA capture | Packed aspects tested separately from BGRA capture | D32FS8 aspects tested separately from BGRA capture | Pending |
-| Repeated block visibility, clear exclusion, query budgets and shared window capture | GLES 3.2 | Vulkan 1.1 path with validation | Vulkan adapter | Discarded geometry visibility only |
+| Repeated block visibility, clear exclusion, query lifetimes and shared window capture | GLES 3.2 | Vulkan 1.1 path with validation | Vulkan adapter | Discarded geometry visibility only |
 | Interleaved and separate feedback, pause, clipped and instanced draws, repeated blocks, stores and vertex reuse | Native counters and bytes | EXT counters and bytes | Unsupported | Interleaved replay, separate bytes, pause and counters only |
 | Canonical position with all 64 varying components live, one primitive, one visibility result, one blend and stencil update | Pass | Pass | Unsupported | Pending |
 | `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
@@ -85,19 +85,18 @@ draw retains one reference to each captured backing. Dropping the last
 block releases both draws. A uniform page released before sealing leaves
 its recorded bytes intact and causes a later dependent draw to fail.
 
-The Glow `gpu_shader_budget` test `sampler_release_burst_needs_no_allocation`
+The Glow `gpu_allocations` test `sampler_release_burst_needs_no_allocation`
 drops 512 public samplers in two groups and repeats on the same device.
-Release and observation must allocate nothing. The final charge is zero.
+Release and observation must allocate nothing.
 
 `device_drop_reclaims_resources_before_surviving_handles_are_released`
 destroys a device with an unfinished view and live geometry, page and
-surface handles. The physical core must expire and resource, byte, linear
-and recording charges must reach zero. The surviving view returns its
-separate count on final drop. See [device destruction](../architecture/COMPONENTS.md#device-destruction).
+surface handles. The physical core must expire. Releasing surviving
+handles must remain safe. See [device destruction](../architecture/COMPONENTS.md#device-destruction).
 
 On Linux, run `platform::window::egl::tests::callbacks::` with Glow and
 `--include-ignored --test-threads=1`. Check weak expiry inside selection,
-abandonment, exact-budget admission and terminal context loss. Require
+abandonment, allocation failure and terminal context loss. Require
 idle destruction and nested releases to finish during drop. Exercise
 `observe_all_syncs_before_destructor_selection` on SDL GLES. Test shutdown
 separately with live public shells.
@@ -135,20 +134,19 @@ separately on submissions that actually reach the queue.
 
 ### Direct vertex fetch and geometry release checks
 
-Run `direct_draws_keep_exact_revisions_and_release_each_charge`
+Run `direct_draws_keep_exact_revisions`
 and `instance_spans_share_the_source_and_pin_only_recorded_pages` with each
-backend. Check quota recovery after geometry replacement, parent release and
+backend. Check storage lifetime after geometry replacement, parent release and
 page expiry. Verify that differently based draws share the original buffer revision. Exercise both [shader syntaxes](SHADER_COMPILATION.md#vertex-input-types)
 through compilation, reflection, import and execution. Require a `snorm8x4`
 declaration to reject `Unorm8x4` and a plain `vec4` to accept either encoding.
 
-Read passive resource and byte counters immediately
-after release, before any call that collects resources or seals pages. Verify
+Observe native release before collecting resources or sealing pages. Verify
 that recorded draws retain their bytes, two views can share a private index
 page until submission preparation, and an old geometry handle cannot delay
 EGL reacquisition. Drop twelve idle indexed meshes without another
-device call. Require one selection per physical index buffer and all
-charges returned. Release another mesh during selection. Verify nested
+device call. Require one selection per physical index buffer.
+Release another mesh during selection. Verify nested
 release completes immediately and an inner selection failure remains
 terminal even if the outer call succeeds. Test loss when discarding the
 last captured uniform after a successful reservation. Retarget an occupied
@@ -158,8 +156,14 @@ Drop an old block before transferring a committed view. If selecting
 the context during release fails, require `RENDER_E_BACKEND` on transfer
 and retry. Separately inject a registration failure with a healthy context.
 Require `NC_E_OUT_OF_MEMORY`, the committed view intact and a successful
-retry. A rejected feedback buffer must refund even a successfully reserved
+retry. A rejected feedback buffer must release any successfully reserved
 native store before the next device call.
+
+Run the viewer inventory regression with 1,025 live geometries. Exercise
+257 operations against one target, retain completed receipts across later
+submissions and verify that old images remain readable. Verify rejected
+descriptors before bulk copies, occupied page reuse, native allocation
+failure and completion after public release.
 
 In optimized builds run `interface_round_trips_recover_the_same_payload`
 and `every_family_expires_immediately_without_collection` to exercise
@@ -175,7 +179,7 @@ same fence. Require a real completion and verify the callback ran.
 
 `same_frame_uniform_draws_capture_only_the_requested_revisions` checks
 the command stream without a GPU. The same recording goes through pixel
-readback in `unsubmitted_target_variants_release_the_source_and_all_charges`
+readback in `unsubmitted_target_variants_release_the_source_on_drop`
 on GLES, `independent_texture_frames_preserve_pixels_and_native_surface_configuration`
 on Vulkan and wgpu, and `cargo xtask test-browser` on WebGL 2.
 
@@ -245,7 +249,7 @@ streamed textures.
 
 ```sh
 cargo test --locked -p neocogi-platform --features test-support \
-    --test gpu_shader_budget -- --include-ignored --nocapture --test-threads=1
+    --test gpu_allocations -- --include-ignored --nocapture --test-threads=1
 cargo test --locked -p neocogi-platform --no-default-features \
     --features vulkan,test-support --lib \
     offscreen_pressure_preserves_both_graphics_slots_before_window_admission \

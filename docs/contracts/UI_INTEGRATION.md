@@ -21,7 +21,7 @@ The device keeps the recording stack and the current binding tables across
 views. Start each view with its own bindings. A sealed block owns the exact
 binding ranges captured by its draws. A widget can release the original
 handles after recording. The compositor can repeat a block within a stream.
-Each occurrence consumes execution budget and produces its own ordered
+Each occurrence executes separately and produces its own ordered
 results. Neither side needs to track native slots, binding offsets inside
 the block or the previous frame's scratch capacity.
 

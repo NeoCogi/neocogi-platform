@@ -106,9 +106,7 @@ impl IRenderHost for Device {
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn render_budget(&self) -> ComResult<RenderBudget, NcStatus> {
-        ComResult::Ok(RenderBudget::default())
-    }
+
     fn import_texture_result(&mut self, _image: ComRef<'_, ITextureAbi>) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

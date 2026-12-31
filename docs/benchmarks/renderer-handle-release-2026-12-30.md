@@ -57,7 +57,7 @@ cargo test --locked --release -p neocogi-platform --no-default-features \
   --include-ignored --nocapture --test-threads=1
 ```
 
-The timed copies of the [allocation fixture](../../crates/platform/tests/gpu_shader_budget.rs)
+The timed copies of the [allocation fixture](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/tests/gpu_shader_budget.rs)
 used `Instant` with allocation tracing off. Both used logical CPU 2,
 alternating revision order. Each test ran 110 iterations and discarded
 the first ten. The CSV gives the median and the 95th sorted sample of

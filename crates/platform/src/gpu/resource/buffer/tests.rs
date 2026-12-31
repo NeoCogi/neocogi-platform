@@ -110,7 +110,7 @@ fn mixed_usage_alignment_overflow_sealing_and_exact_read() {
 
 /// No staging growth, no overwrite under pressure, no alias through a second device.
 #[test]
-fn three_pinned_pages_refund_only_after_their_last_owner() {
+fn three_pinned_pages_become_reusable_after_their_last_owner() {
     let mut gpu = setup();
     let mut buffer = upload(&mut gpu, GpuBufferUsage::VERTEX, 9);
     let other = upload(&mut gpu, GpuBufferUsage::VERTEX, 9);
@@ -139,10 +139,8 @@ fn three_pinned_pages_refund_only_after_their_last_owner() {
     assert_ne!(old, new.key);
     assert_eq!(new.bytes.as_slice(), &[7]);
     drop((page, buffer, other));
-    assert_eq!(gpu.live_bytes().unwrap(), 27);
+
     drop((pins, new));
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
-    assert_eq!(gpu.linear_backing_bytes().unwrap(), 0);
 }
 
 /// A failed refresh retries the full initialized prefix, including gaps.
@@ -177,40 +175,8 @@ fn native_owners_and_failed_uploads_preserve_exact_epochs() {
     drop((second, third));
 }
 
-/// Test both limits independently at and immediately below the exact footprint.
 #[test]
-fn all_backing_is_charged_before_publication() {
-    let physical = if cfg!(feature = "wgpu") { 144 } else { 96 };
-    for (live_bytes, linear_backing_bytes, success) in [(48, physical, true), (47, physical, false), (48, physical - 1, false)] {
-        let mut gpu = testing::TestDevice::<Backend>::with_budget(
-            testing::Core::new(),
-            RenderBudget {
-                live_bytes,
-                linear_backing_bytes,
-                feedback_bytes: 0,
-                transfer_bytes: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let result = gpu
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: 16,
-                    usage: GpuBufferUsage::UNIFORM,
-                    memory: GpuMemory::Upload,
-                },
-                ComOption::None,
-            )
-            .into_result();
-        assert_eq!(result.is_ok(), success);
-        assert_eq!(gpu.linear_backing_bytes().unwrap(), if success { physical } else { 0 });
-        assert_eq!(gpu.live_bytes().unwrap(), if success { 48 } else { 0 });
-    }
-}
-
-#[test]
-fn failed_native_reservation_refunds_all_slots() {
+fn failed_native_reservation_releases_all_slots() {
     for successful in 0..3 {
         let mut gpu = setup();
         gpu.fail_buffer_reservation_after(successful);
@@ -227,8 +193,6 @@ fn failed_native_reservation_refunds_all_slots() {
             .err(),
             Some(RENDER_E_BACKEND)
         );
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
-        assert_eq!(gpu.linear_backing_bytes().unwrap(), 0);
     }
 }
 
@@ -283,7 +247,7 @@ fn validate_masks_and_initial_contents_on_the_generated_interfaces() {
             ComResult::Err(NC_E_INVALID_ARG)
         ));
     }
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
+
     let provider = neocogi_platform::render::source::Bytes::source(vec![1, 2, 3, 4]);
     let source = ComOption::Some(provider.as_com_ref());
     let buffer = gpu
@@ -296,7 +260,6 @@ fn validate_masks_and_initial_contents_on_the_generated_interfaces() {
     assert_eq!(gpu.texture_info(texture.as_com_ref()).into_result(), Ok(image));
     assert_eq!(gpu.texture_snapshot(texture.as_com_ref()).unwrap().pixels().unwrap(), &[1, 2, 3, 4]);
     assert_eq!(gpu.buffer_snapshot(buffer.as_com_ref()).unwrap().bytes().as_slice(), &[1, 2, 3, 4]);
-    assert_eq!(gpu.live_bytes().unwrap(), 8);
 }
 
 #[test]
@@ -366,9 +329,9 @@ fn observed_native_loss_rejects_transfers() {
     assert_eq!(gpu.acquire_upload_page(buffer.as_com_mut()).into_result().err(), Some(RENDER_E_BACKEND));
 }
 
-/// Texture capacity is charged exactly once per slot, with no extra mapping scratch.
+/// Texture mapping uses the existing slot without separate scratch.
 #[test]
-fn texture_capacity_is_fixed_and_failed_creation_refunds_every_slot() {
+fn dynamic_and_streamed_textures_can_be_created_without_initial_data() {
     let mut gpu = setup();
     let desc = GpuTextureDesc::sampled_2d(Size { width: 2, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static);
     let texture = gpu
@@ -381,21 +344,10 @@ fn texture_capacity_is_fixed_and_failed_creation_refunds_every_slot() {
         )
         .into_result()
         .unwrap();
-    let account = gpu.account().unwrap();
-    assert_eq!(account.live_bytes(), 16);
+
     drop(texture);
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
-    assert_eq!(account.live_bytes(), 0);
-    let mut gpu = testing::TestDevice::<Backend>::with_budget(
-        testing::Core::new(),
-        RenderBudget {
-            live_bytes: 47,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+
+    let mut gpu = testing::TestDevice::<Backend>::new(testing::Core::new()).unwrap();
     assert!(matches!(
         gpu.create_texture(
             GpuTextureDesc {
@@ -404,7 +356,6 @@ fn texture_capacity_is_fixed_and_failed_creation_refunds_every_slot() {
             },
             neocogi_com_sdk::ComOption::None
         ),
-        neocogi_com_sdk::ComResult::Err(NC_E_OUT_OF_RANGE)
+        neocogi_com_sdk::ComResult::Ok(_)
     ));
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }

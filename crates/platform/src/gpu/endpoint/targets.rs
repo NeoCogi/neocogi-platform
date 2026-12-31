@@ -358,7 +358,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             && self.resources.get(dst).is_ok_and(|s| s.read().target.selection.is_some())
         {
             return self
-                .single(false, |device| {
+                .single(|device| {
                     let src = device.resources.get(src)?.read().target.clone();
                     let dst = device.resources.get(dst)?.read().target.clone();
                     if dst.samples() != 1 {
@@ -373,8 +373,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             return completion::rejected(error).into();
         }
         let reservation = match self.work.reserve(&self.success) {
-            Ok(Some(reservation)) => reservation,
-            Ok(None) => return completion::rejected(RENDER_E_BUSY.into()).into(),
+            Ok(reservation) => reservation,
             Err(error) => return ComResult::Err(error),
         };
         let mut partial = None;
@@ -418,7 +417,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let block = self.blit_block(draw, &cache, size);
             self.render.discard_dropped_frame();
             let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-            let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&cache.target), &self.blit_account)?;
+            let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&cache.target))?;
             let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
             let prepared = self.driver.prepare(
                 frame,
@@ -448,15 +447,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 .zip(plane)
                 .map(|(c, p)| c.write([Some(p.plane), None, None, None]))
                 .transpose()?;
-            let mut passes = batch::ChargedList::new(&self.blit_account, 1)?;
-            let mut outputs = batch::ChargedList::new(&self.blit_account, 1)?;
-            passes.items.push(prepared);
-            outputs.items.push(images);
+            let mut passes = crate::gpu::resource::batch::reserve(1)?;
+            let mut outputs = crate::gpu::resource::batch::reserve(1)?;
+            passes.push(prepared);
+            outputs.push(images);
             let issued = self.driver.issue_batch(
                 #[cfg(feature = "vulkan")]
                 crate::gpu::backends::vulkan::Delivery::Receipt,
                 passes,
-                &outputs.items,
+                &outputs,
                 None,
                 #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                 &mut self.last_pixels,
@@ -464,19 +463,16 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             match issued {
                 batch::Issue::Rejected(error) => Err(error),
                 batch::Issue::Failed(error, fence) => {
-                    if let Some(write) = write {
-                        write.retain_slots(&outputs.items[0].colors);
-                    }
-                    partial = Some(transfer::SubmissionFence::batch(fence, outputs, batch::ChargedList::empty()));
+                    partial = Some(transfer::SubmissionFence::batch(fence, outputs, Vec::new()));
                     Err(error)
                 }
                 batch::Issue::Submitted(fence) => {
                     if let Some(write) = write {
-                        previous_planes = Some(write.accept(&outputs.items[0].colors, [GpuStore::Store; 4]));
+                        previous_planes = Some(write.accept(&outputs[0].colors, [GpuStore::Store; 4]));
                     } else {
                         previous_handle = std::mem::replace(&mut destination.completed, handle);
                     }
-                    Ok((transfer::SubmissionFence::batch(Some(fence), outputs, batch::ChargedList::empty()), None))
+                    Ok((transfer::SubmissionFence::batch(Some(fence), outputs, Vec::new()), None))
                 }
             }
         })();
@@ -500,7 +496,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             return completion::rejected(error).into();
         }
         self.work
-            .issue_result(&self.success, |retained, failed| {
+            .issue_result(&self.success, |failed| {
                 self.render.require_idle()?;
                 let surface = self.resources.get(src)?;
                 if surface.read().target.samples() != 1 {
@@ -508,10 +504,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 }
                 let image = stored(&self.resources, &surface.read(), point)?.ok_or(NC_E_NOT_FOUND)?;
                 let read = crate::gpu::readback::PixelRead::color(B::image_size(&image), B::image_format(&image), rect, layout)?;
-                if read.len > MAX_IMAGE_BYTES.saturating_sub(retained) {
-                    return Err(RENDER_E_BUSY.into());
-                }
-                let result = transfer::Readback::Pixels(crate::gpu::resource::zeroed(read.len)?);
+                let result = transfer::Readback::Native(crate::gpu::resource::zeroed(read.len)?);
                 self.driver.retire().map_err(failure)?;
                 let fence = transfer::issue(failed, &mut self.driver, |d, state| d.read_pixels(state, &image, read).map_err(failure));
                 transfer::finish_read(failed, fence, image, result)

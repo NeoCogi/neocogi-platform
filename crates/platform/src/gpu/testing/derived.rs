@@ -25,8 +25,6 @@ pub struct Counts {
     pub mip_selections: u64,
     /// Tight bytes visible through those intervals.
     pub mip_visible_bytes: u64,
-    /// Total charges for those intervals, including expansion or prefix.
-    pub mip_reserved_bytes: u64,
     /// Reused regional clear pipelines.
     pub clear_hits: u64,
     /// Successfully specialized regional clear pipelines.
@@ -53,7 +51,7 @@ pub fn measure<T>(run: impl FnOnce() -> T) -> (T, Counts) {
     (result, CURRENT.take().unwrap())
 }
 
-/// Record scalar data only, without retaining resource owners or charge guards.
+/// Record scalar observations without retaining resource owners.
 pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
     if let Some(mut counters) = CURRENT.get() {
         update(&mut counters);

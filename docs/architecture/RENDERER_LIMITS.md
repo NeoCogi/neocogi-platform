@@ -2,13 +2,13 @@
 
 [Ownership and lifetime guide](RENDERER_OWNERSHIP.md) · [Object matrices](RENDERER_OBJECTS.md)
 
-**Design baseline.** The portable vertex profile below covers GLES 3.0, WebGL 2, Vulkan and native wgpu. The other common limits use core ES 3.0 and WebGL 2 as their reference, with NeoCogi policy for budgets. Use the common values to design content. The [vertex contract](../contracts/GPU_RENDERING.md#vertex-input) applies to every device. Historical implementation links describe `73b7f06`.
+**Design baseline.** The portable vertex profile below covers GLES 3.0, WebGL 2, Vulkan and native wgpu. The other common limits use core ES 3.0 and WebGL 2 as their reference. Use the common values to design content. The [vertex contract](../contracts/GPU_RENDERING.md#vertex-input) applies to every device. Historical implementation links describe `73b7f06`.
 
 Three kinds of number answer different questions.
 
 1. **Shape** determines the size of a fixed table, for example four color selections in a target.
 2. **Capability** determines whether a particular operation works on this device, for example the sample counts for an RGBA8 target at a given size.
-3. **Occupancy** determines how many live owners or bytes the device can currently afford, for example three outstanding versions of one plane.
+3. **Occupancy** determines whether a particular physical slot is available, for example an upload page still used by a draw.
 
 A standard's minimum value for a maximum specifies what a conforming implementation must support in that dimension. Use the tightest applicable limit when several APIs constrain a field. A maximum alignment requirement works in the other direction. The standards do not set an application frame count, number of cached pipelines, GPU memory budget or submission queue length.
 
@@ -111,35 +111,32 @@ See [ES 3.0.6 dimensions, raster ranges and framebuffer limits](https://registry
 | `max_color_targets` | 4 | Four color locations, four draw buffers and four color attachments in the common layout. Depth and stencil handled separately. Current clamp ≤4 |
 | `max_color_attachment_bytes_per_sample` | 0 sentinel | No common aggregate byte counter in ES 3.0. Zero skips this extra cap. Respect any nonzero provider cap and each format's eligibility |
 | `max_samples` | 4 ceiling, 1 default | ES minimum for the maximum is 4. Query supported counts for every selected format, usage and resolve path. One sample is the base case |
-| `max_buffer_bytes` | 64 MiB | NeoCogi limit for one logical allocation. Native storage, widening, padding and staging have additional checks |
-| `max_texture_bytes` | 64 MiB | NeoCogi limit for one complete logical allocation including mips, layers, faces, depth and format blocks |
+| `max_buffer_bytes` | `MAX_BUFFER_BYTES` or smaller | Signed native extent rounded down for 16-byte uniform alignment. The device can report a smaller buffer limit |
+| `max_texture_bytes` | `MAX_IMAGE_BYTES` or smaller | Signed GL transfer extent. Validate both canonical and expanded uploads |
 
 Four outputs can require identical blend state or fewer active outputs depending on the provider. [Vulkan's current color-target check](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/backends/vulkan/generic.rs#L334) can reduce the limit to one. A supported sampled format need not be renderable, blendable, filterable, resolvable or readable. Use [format and feature probes](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/endpoint/capabilities.rs#L89) in addition to these numbers. In particular check the format-specific sample sets **by intersection**, since a scalar maximum cannot describe holes.
 
-**Worked memory checks.** One RGBA8 2048 × 2048 plane costs 16 MiB at one sample. Four cost 64 MiB before depth and historical versions. A single 2048 × 2048 RGBA8 cube at level zero costs 96 MiB and fails the 64 MiB texture check. A 256³ RGBA8 texture takes exactly 64 MiB at level zero. A full mip chain exceeds the cap.
+**Worked memory checks.** A 2048 × 2048 RGBA8 plane needs 16 MiB at one sample. Four planes need 64 MiB before any multisample storage, resolves or staging. Plan for each allocation in the application.
 
 ## 2. Object counts and lifetime limits
 
-These are design limits. The geometry, pipeline and resource-budget rows include direct fetch and the proposed geometry ownership changes. The [runtime contract](../contracts/GPU_RENDERING.md#geometry-ranges-and-instances) describes how the current renderer handles them.
+The following constraints come from the operation shape, storage lifetime or backend implementation.
 
 | Scope | Set value | What consumes it and how capacity returns |
 | --- | --- | --- |
 | Window | 1 device | Created with the window. Teardown revokes execution before the host disappears |
 | Device | 1 active recording, 1 current view | Take or resolve each view before starting the next. End or abort the frame before batch execution |
-| View | 1 root included in stack limit | Push takes a slot. Pop returns it. A committed block keeps flattened values |
+| View | One root | The stack grows fallibly. Reset restores the root and clip |
 | Geometry | 8 stream positions, 1 optional private index store | Geometry owns vertex references and private indices. Instance data comes from the view and shares the eight-slot limit. Final release drops mesh ownership immediately. Device shutdown revokes surviving meshes. Draws retain the versions they captured |
 | Read-only Device buffer | 1 fixed slot | Initial data at creation. No public writable page |
 | Upload buffer | 3 fixed slots | Independent appendable generations. Multiple appends can use one open page until full or sealed |
 | Device buffer with copy destination or feedback usage, or Readback buffer | 3 fixed slots | Initial logical zero contents. A write uses an eligible destination, with earlier contents pinned as required |
 | Private geometry indices | 1 immutable or 3 reusable storage slots | Preserve validated ranges and account for physical expansion. Repeated sets within one page consume its declared capacity |
-| Authored texture | Static 1, Dynamic ≤2, Streamed 3, Device current plus at most 2 previous | Immutable imports have one selected version. Updates are governed by the texture policy |
-| Attachment plane | 3 outstanding image versions | Current head and other real owners count. Weak occupancy releases when the last image owner goes away |
-| Whole attachment storage | 3 outstanding packed snapshots | Weak revision entries. A single native D2 export follows its image instead |
-| Explicit batch | 1–256 entries, at most 1 window pass, final if present | Passes, blits and clear-only entries count. Builder consumed on authenticated submit |
-| Stream or batch | 1,048,576 block occurrences | Includes repetitions. Budget and operation ceilings can reject much earlier |
-| Device completion table | 64 live accepted records | Pending work or a live receipt can occupy a record. Retire work and release receipts |
-| Query and capture processing | 4096 visibility segments and 4096 captures, 65,536 result operations | Per-execution structural limits alongside per-block and live result quotas |
-| Host pixel results | 64 MiB aggregate | Pending and retained readable results share the cap. GLES packing has a separate 64 MiB staging ceiling |
+| Authored texture | Static 1, Dynamic up to 2, Streamed 3 | Reusable slots must be idle. Device writes publish fresh storage |
+| Attachment | One committed head per plane | Exports, reads and native work may retain earlier versions |
+| Explicit batch | Nonempty, at most one window pass, final if present | Each operation has a representable ordinal |
+| Query and capture processing | Backend dependent | A wgpu pass must fit one native query set. Vulkan checks the maximum byte size of each transform feedback range |
+| Host results and receipts | Application controlled | Outstanding work owns its inputs. A live receipt can retain completed results |
 | Private asynchronous helpers | 1 import read and 1 multi-plane export per device | Separate from public receipts. Export issues strips in groups of up to 16, with a 4 MiB allowance each |
 | Vulkan window path | 2 in-flight command slots | A slot can be reused after its own completion. Presentation image count is negotiated independently |
 | Vulkan standalone offscreen path | 1 command buffer and fence per lazy session | Shared across successive standalone jobs. No bound of one on the number of color outputs or passes |
@@ -148,34 +145,16 @@ These are design limits. The geometry, pipeline and resource-budget rows include
 | Backend clear pipelines | 64 per Vulkan stencil cache or wgpu clear cache | Clear corresponding lookup on a miss at capacity |
 | Vulkan idle descriptor pools | 32 pools, 8192 sets, 8192 of each descriptor category | Counts idle retained capacity across pools. In-use pools follow native prepared owners |
 
-Sources for these policies include [linear slots](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/resource/buffer.rs#L160), [texture history](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/resource/storage.rs#L36), [attachment slots](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/resource/attachment.rs#L28), [batch entries](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/resource/batch.rs#L7), [block and image bounds](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform-contracts/src/render/abi/helpers.rs#L10), [completion table](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/endpoint/completion.rs#L16), [query caps](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/query.rs#L18), [pixel readback](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/docs/contracts/GPU_RENDERING.md?plain=1#L1481), [export strips](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/endpoint/targets/snapshot.rs#L17) and [backend caches](RENDERER_OWNERSHIP.md#4-what-persists-between-frames).
+See [buffer slots](../../crates/platform/src/gpu/resource/buffer.rs),
+[texture storage](../../crates/platform/src/gpu/resource/storage.rs),
+[attachments](../../crates/platform/src/gpu/resource/attachment.rs),
+[completion](../../crates/platform/src/gpu/endpoint/completion.rs) and the
+[common constants](../../crates/platform-contracts/src/render/abi/helpers.rs).
 
-## 3. Device budgets
+## 3. Application resource policy
 
-Keep the [current defaults](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform-contracts/src/render/abi/helpers.rs#L273) as the common configuration. The [validator](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/budget.rs#L30) accepts the ranges below. These values are quotas, not the sizes of arrays to allocate up front.
-
-| `RenderBudget` field | Set default | Allowed configuration | Charge lifetime |
-| --- | ---: | --- | --- |
-| `resources` | 1024 | 1–65,536 | Pages, builders and geometry count until final public release or device teardown. Captures can keep backing bytes charged separately |
-| `live_bytes` | 256 MiB | 1 byte–1 GiB | Charged versions, metadata, inputs and results until corresponding owners release them |
-| `linear_backing_bytes` | 1 GiB | Positive u64 | Separate cumulative linear backing requests including CPU, native and staging allocations |
-| `pending_bytes` | 8 MiB | 1 byte–64 MiB | Live command, replay, uniform and temporary payload charges. Can span frames |
-| `frame_draws` | 16,384 | Positive u32 | Attempted draws and regional clears. Recording and execution have their own checks |
-| `frame_elements` | 67,108,864 | Positive u64 | Attempted element work with instance multiplication and rules for clipped and zero-instance draws |
-| `live_views` | 256 | Positive u32 | View handles held, including expired ones, until handle drop |
-| `stack_depth` | 64 | 1–64 | Includes the root of the current view |
-| `query_count` | 64 | 0–65,536 | Per recorded block and live results across submissions. Zero disables |
-| `feedback_bytes` | 2 MiB | 0 to `live_bytes` | Reserved transform feedback including pending data. Zero disables |
-| `transfer_bytes` | 32 MiB | 0 to `live_bytes` | Explicit transfers and retained readback. Zero disables |
-
-The [internal blit account](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/budget.rs#L53) uses independent defaults with query, transfer and feedback quotas set to zero. Application objects cannot borrow that budget. Driver allocations, transient internal data, live logical bytes and charged backing requests use different measurements. Their sum is not a measurement of resident memory.
-
-## 4. Admission rules for the common profile
-
-1. Keep the common table shape stable. Freeze device capabilities after provider selection. Require the full portable vertex profile before admitting a device. For other ordinary numeric maxima, the usable common value is the smaller of the common ceiling and the reported device capability. Treat unavailable features, disabled budgets and the aggregate color sentinel according to the meaning of each field.
-2. For intervals, intersect the ranges. For offsets, require divisibility by the binding and data-type alignments. For masks and formats, intersect the supported sets. For vertex input use the declared bytes directly. Validate widened private indices separately.
-3. Validate the entire byte span with checked arithmetic. Each bound vertex or instance stream has a positive record count, `VERTEX` usage and `base + count × stride ≤ initialized_bytes`, including padding of the final record. Use an empty span only for an unbound slot. Match direct ranges to vertex capacity, indexed ranges to index count and each referenced vertex to vertex capacity.
-4. Check creation, update and replay against their own counts and bytes. Excessive size cannot be fixed by waiting. Temporary occupancy can clear only when the blocking owners release or the relevant work retires. Reporting unsupported hardware separately prevents useless retries.
-5. Use fixed arrays for small shape bounds where appropriate, such as four colors, eight stream positions or sixteen attribute locations. A 256-entry batch ceiling, a million possible block occurrences and an 8 MiB budget do not imply a requirement to allocate those maxima on every frame. Reuse reserved capacity where its owner and release point are known.
-
-This profile establishes design values and their provenance. Applying new clamps to existing applications or changing backend allocation policy would be a separate implementation change.
+The application chooses its total memory use and rendering workload.
+The renderer validates descriptors, checked sizes, access rights and
+backend capabilities. It retains exact resources through completion and
+can reject reuse of occupied physical storage. Independent allocations
+have no aggregate device quota. See [drawing targets and resource lifetime](../contracts/RENDER_SURFACES.md#application-resource-policy).

@@ -36,8 +36,7 @@ use std::{
     },
 };
 use neocogi_platform::render::abi::{MAX_VERTEX_STREAMS, MAX_VERTEX_STRIDE, Size};
-use crate::gpu::resource::batch::ChargedList;
-use crate::gpu::resource::BackingCharge;
+
 use neocogi_platform::render::prelude::*;
 use crate::gpu::native_window::NativeWindow;
 mod completion;
@@ -45,7 +44,7 @@ pub(crate) use completion::CompletionFence;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
-pub(crate) use generic::{NativeRows, PreparedBlock};
+pub(crate) use generic::PreparedBlock;
 pub use generic::Backend;
 use crate::gpu::direct::{self, Replay};
 /// One fixed native depth format is an executor detail, never drawing authority.
@@ -191,8 +190,7 @@ pub struct Image {
     _texture: wgpu::Texture,
     /// Admitted logical pixel extent.
     size: Size,
-    /// Only generic allocation storage owns its original reservation. Imports own separate receipts.
-    _charge: Option<BackingCharge>,
+
     /// Unsubmitted staged content is invalid until a fresh full upload.
     retry: std::cell::Cell<bool>,
     /// The device outlives this storage, including release after renderer shutdown.
@@ -578,13 +576,12 @@ impl WgpuRenderer {
         block: &crate::gpu::record::Block<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
-        replay: Option<crate::gpu::budget::PendingCharge>,
     ) -> Result<PreparedBlock, String> {
         let signature = match output {
             Some(output) => output.signature(),
             None => generic::Signature::single(self.presentation.config().format, true),
         };
-        self.generic.prepare_inputs(block, signature, outputs, replay)
+        self.generic.prepare_inputs(block, signature, outputs)
     }
 
     /// Drain callbacks before releasing any presentation or resource dependencies.
@@ -600,10 +597,9 @@ impl WgpuRenderer {
     pub(crate) fn hold_graphics(&mut self, hold: bool) {
         self.generic.hold_graphics = hold;
     }
-    /// The COM endpoint has checked RGBA size and input length. Its account
-    /// covers staging through completion, including ordinary host images.
-    pub(crate) fn upload_rgba(&mut self, size: Size, pixels: Option<&[u8]>, receipt: crate::gpu::resource::BackingCharge) -> Result<Rc<Image>, String> {
-        self.generic.image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, Some(receipt), false)
+    /// The COM endpoint checks the RGBA size and input length. The upload owns staging through completion.
+    pub(crate) fn upload_rgba(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<Image>, String> {
+        self.generic.image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, false)
     }
     /// Read once at the public error boundary. Every fresh operation clears it.
     pub(crate) fn take_upload_status(&mut self) -> Option<neocogi_com_sdk::NcStatus> {
@@ -638,10 +634,10 @@ impl WgpuRenderer {
     fn finish(&mut self, output: Option<Output>, replay: &Replay<Backend>) -> Result<Option<Rc<Image>>, FrameError> {
         replay.check()?;
         self.generic.begin_batch()?;
-        let mut attachments = ChargedList::empty();
+        let mut attachments = Vec::new();
         let encoded = (|| -> Result<_, FrameError> {
-            attachments = ChargedList::frame(replay.account(), 14).map_err(crate::gpu::abi::RenderError::from)?;
-            let blocks = replay.lower(|block, charge| Ok(self.prepare_pass_block(block, output.as_ref(), &[], charge)?))?;
+            attachments = crate::gpu::resource::batch::reserve(14).map_err(crate::gpu::abi::RenderError::from)?;
+            let blocks = replay.lower(|block| Ok(self.prepare_pass_block(block, output.as_ref(), &[])?))?;
             let target = match output {
                 Some(output) => FrameTarget::Texture(output),
                 None => {
@@ -654,7 +650,7 @@ impl WgpuRenderer {
             };
             let command = self.core.scoped(|| {
                 let mut encoder = self.core.device.create_command_encoder(&Default::default());
-                self.record_target(&target, &blocks.items, &mut encoder, &mut attachments.items)
+                self.record_target(&target, &blocks, &mut encoder, &mut attachments)
                     .map_err(|error| error.to_string())?;
                 Ok(encoder.finish())
             })?;
@@ -800,26 +796,26 @@ impl WgpuRenderer {
     /// and every render pass then share one ordered queue submission.
     pub(crate) fn render_batch(
         &mut self,
-        mut passes: ChargedList<crate::gpu::endpoint::execute::Prepared>,
+        mut passes: Vec<crate::gpu::endpoint::execute::Prepared>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
         capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
     ) -> crate::gpu::endpoint::batch::Issue<CompletionFence> {
         use crate::gpu::endpoint::batch::Issue;
-        let mut attachments = ChargedList::empty();
-        let mut blocks = ChargedList::empty();
+        let mut attachments = Vec::new();
+        let mut blocks = Vec::new();
         let start = (|| -> Result<_, crate::gpu::abi::RenderError> {
             self.generic.begin_batch().map_err(FrameError::new)?;
-            let last = passes.items.last().ok_or_else(|| FrameError::new("empty render batch"))?;
+            let last = passes.last().ok_or_else(|| FrameError::new("empty render batch"))?;
             let size = last.frame_info.dimensions();
-            let account = passes.account().ok_or(neocogi_com_sdk::NC_E_INVALID_ARG)?;
-            attachments = ChargedList::new(account, 14 * passes.items.len())?;
-            blocks = ChargedList::new(account, passes.items.iter().map(|p| p.block_count()).sum())?;
+
+            attachments = crate::gpu::resource::batch::reserve(14 * passes.len())?;
+            blocks = crate::gpu::resource::batch::reserve(passes.iter().map(|p| p.block_count()).sum())?;
             if last.target.is_none() {
                 self.configure_surface(size.width as u32, size.height as u32)?;
             }
             let copy = capture.map(|out| self.prepare_capture(out)).transpose().map_err(FrameError::new)?;
             let window = last.target.is_none();
-            for pass in &mut passes.items {
+            for pass in &mut passes {
                 pass.compile(self, outputs)?;
             }
             if copy.is_some() {
@@ -843,7 +839,7 @@ impl WgpuRenderer {
         let encoded = core.scoped(|| {
             let mut encoder = core.device.create_command_encoder(&Default::default());
             let mut copied = false;
-            for mut pass in passes.items.drain(..) {
+            for mut pass in passes.drain(..) {
                 let size = pass.frame_info.dimensions();
                 self.begin(size.width, size.height, pass.frame_info.clear());
                 self.clear_depth = pass.frame_info.clear_depth();
@@ -851,9 +847,9 @@ impl WgpuRenderer {
                     None => FrameTarget::Window(window.take().ok_or("missing acquired output")?),
                     Some(output) => FrameTarget::Texture(output),
                 };
-                self.record_target(&target, &pass.blocks.items, &mut encoder, &mut attachments.items)
+                self.record_target(&target, &pass.blocks, &mut encoder, &mut attachments)
                     .map_err(|e| e.to_string())?;
-                blocks.items.append(&mut pass.blocks.items);
+                blocks.append(&mut pass.blocks);
                 if let Some(request) = &copy
                     && !copied
                 {
@@ -1042,7 +1038,7 @@ impl RendererBackend for WgpuRenderer {
     fn create_render_texture(&mut self, size: Size) -> Result<Output, TextureError> {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         self.generic
-            .image(size, wgpu::TextureFormat::Rgba8Unorm, None, None, true)
+            .image(size, wgpu::TextureFormat::Rgba8Unorm, None, true)
             .map(|image| Output {
                 target: direct::identity::<Backend>(&image.core, &image),
                 image,
@@ -1083,7 +1079,7 @@ impl RendererBackend for WgpuRenderer {
             neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         }
         self.generic
-            .image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, None, false)
+            .image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, false)
             .map_err(TextureError::backend)
     }
 }

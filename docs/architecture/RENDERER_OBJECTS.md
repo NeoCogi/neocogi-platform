@@ -1,5 +1,10 @@
 # Renderer ownership matrix
 
+> **Historical snapshot.** The renderer has since removed device quotas,
+> accounting objects and cached command arrays. For current lifetime rules,
+> see [resource ownership](RENDERER_RESOURCE_LIFETIME.md) and
+> [application resource policy](../contracts/RENDER_SURFACES.md#application-resource-policy).
+
 **Renderer at `73b7f06`** · [Current rendering contract](../contracts/GPU_RENDERING.md)
 
 [**Open the 139 × 139 ownership matrix**](RENDERER_OWNERSHIP.html#ownership) · [**Download the workbook**](RENDERER_MATRICES.xlsx) · [Runtime matrices](RENDERER_COMMANDS.md) · [Frame timeline](RENDERER_OWNERSHIP.md) · [Limits](RENDERER_LIMITS.md)

@@ -25,10 +25,7 @@ pub(crate) mod batch;
 pub(crate) use page::Page;
 pub(crate) use buffer::{BufferObject, BufferSource};
 
-use crate::gpu::{
-    abi::*,
-    budget::{Account, ByteCharge, ResourceCharge},
-};
+use crate::gpu::{abi::*};
 use crate::render::shader::Shader;
 #[cfg(test)]
 use neocogi_com_sdk::com_object;
@@ -42,8 +39,6 @@ use std::{
     rc::{Rc, Weak},
 };
 
-/// Shared maximum logical slot capacity for linear buffers and texture pixels.
-pub const MAX_BUFFER_BYTES: usize = MAX_IMAGE_BYTES;
 /// Bounded one-way output reads keep codec scratch separate from owned payload admission.
 pub const SOURCE_CHUNK: usize = 64 * 1024;
 
@@ -97,19 +92,6 @@ pub(crate) enum TextureRecord<B: NativeResources> {
 }
 
 impl<B: NativeResources> TextureRecord<B> {
-    /// Imported snapshots reserve their encoded and expanded byte extent.
-    fn reservation(&self) -> Result<usize, NcStatus> {
-        let desc = self.desc();
-        if !desc.usage.valid() {
-            return Err(RENDER_E_PERMISSION);
-        }
-        let len = desc.texture_bytes(MAX_IMAGE_BYTES as u64)? as usize;
-        match self {
-            Self::Native { .. } => Ok(len),
-            Self::Packed(_) => texture::slot_bytes(desc, len),
-        }
-    }
-
     /// Exports are immutable and never include a writer usage.
     pub(crate) fn desc(&self) -> GpuTextureDesc {
         match self {
@@ -138,15 +120,13 @@ impl<B: NativeResources> TextureRecord<B> {
     }
 }
 
-/// Immutable objects have independently charged public ownership and data.
+/// Immutable handles own their current version. Draws can outlive them.
 macro_rules! resource_object {
     ($name:ident,$version:ident) => {
         /// The handle owns this payload directly.
         pub(crate) struct $name<B: NativeResources> {
             /// Draws retain this version independently of the handle.
             pub(crate) current: Rc<$version<B>>,
-            /// Refunded on final release or shutdown.
-            pub(crate) _owner: ResourceCharge,
         }
     };
 }
@@ -157,7 +137,7 @@ resource_object!(PipelineObject, PipelineVersion);
 /// Allocate an exclusive inert handle and install its private value atomically.
 macro_rules! register {
     ($method:ident,$abi:ident,$value:ident) => {
-        /// Move the value and its charges into the returned handle.
+        /// Move the value into the returned handle.
         pub(crate) fn $method(&mut self, identity: DriverIdentity, value: $value<B>) -> Result<ComBox<$abi>, NcStatus> {
             Ok(self.prepare::<$abi>(identity)?.commit(value))
         }
@@ -191,32 +171,33 @@ impl<B: NativeResources> ResourceManager<B> {
     register!(register_sampler, IGpuSamplerAbi, SamplerObject);
     register!(register_shader, IGpuShaderAbi, ShaderObject);
     register!(register_pipeline, IGpuPipelineAbi, PipelineObject);
-    /// Allocate a single receipt for the imported native image. Check physical ownership on Device.
+    /// Register a native image after the device has checked physical ownership.
     pub(crate) fn import_texture(
         &mut self,
         identity: DriverIdentity,
         core: &Rc<B::Core>,
-        account: &Rc<Account>,
+
         record: &TextureRecord<B>,
     ) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         let desc = record.desc();
-        let len = record.reservation()?;
+        if !desc.usage.valid() {
+            return Err(RENDER_E_PERMISSION);
+        }
+        desc.texture_bytes(MAX_IMAGE_BYTES as u64)?;
         let contents = match record {
             TextureRecord::Native { image, .. } => TextureContents::Imported { image: image.clone() },
             TextureRecord::Packed(snapshot) => TextureContents::Packed(snapshot.clone()),
         };
-        let owner = account.resource()?;
+
         let current = Rc::new(TextureVersion::<B> {
             key: self.content_key()?,
             core: core.clone(),
             native: NativeSlot::default(),
             desc,
             contents,
-            charge: Rc::new(account.bytes(len)?),
             dirty: Cell::new(false),
         });
-
-        self.register_gpu_texture(identity, TextureObject::imported(current, owner))
+        self.register_gpu_texture(identity, TextureObject::imported(current))
     }
 }
 /// Reserves initialized bytes without panicking on allocation failure.
@@ -227,8 +208,7 @@ pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, NcStatus> {
     Ok(bytes)
 }
 
-/// Copy exact bounded input into charged storage and recheck the source length.
-/// No payload borrow survives a callback.
+/// Copy exact bounded input and recheck the source length.
 pub(crate) fn read_bytes(source: ComRef<'_, IGpuDataSourceAbi>, dest: &mut [u8]) -> Result<(), NcStatus> {
     let mut output = NcOutputBuffer::new();
     for (i, chunk) in dest.chunks_mut(SOURCE_CHUNK).enumerate() {
@@ -309,24 +289,6 @@ impl VersionBytes {
     }
 }
 
-/// Shared device-free reservation retained by actual native use and retirement.
-#[derive(Clone)]
-pub struct BackingCharge {
-    /// Cloning this token shares one original byte admission.
-    _receipt: Rc<ByteCharge>,
-}
-impl BackingCharge {
-    /// Dedicated copy staging adds physical capacity without duplicating logical pixels.
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn staging(&self, physical: usize) -> Result<ByteCharge, NcStatus> {
-        self._receipt.staging(physical)
-    }
-    /// Only admitted resource storage can create a native receipt.
-    pub(crate) fn bytes(receipt: Rc<ByteCharge>) -> Self {
-        Self { _receipt: receipt }
-    }
-}
-
 /// Native linear targets. Only geometry can construct the index variant.
 #[derive(Clone, Copy, Debug)]
 pub enum LinearRole {
@@ -384,8 +346,6 @@ pub struct BufferVersion<B: NativeResources> {
     /// GL retains private padded ranges on this same native slot.
     #[cfg(any(feature = "glow", feature = "webgl"))]
     pub(crate) native: NativeSlot<B::Buffer, Vec<crate::gpu::native::UniformCopy<B::Buffer>>>,
-    /// Shared opaque bytes remain charged until the last native owner drops.
-    pub(crate) _charge: Rc<ByteCharge>,
 }
 /// Immutable sampled version owns either initialized pixels or a directly shared native image.
 pub struct TextureVersion<B: NativeResources> {
@@ -399,10 +359,8 @@ pub struct TextureVersion<B: NativeResources> {
     dirty: Cell<bool>,
     /// Import keeps no public image COM capability, numeric key, or renderer facade.
     contents: TextureContents<B>,
-    /// First imported use also crosses backend initialization/accounting admission.
+    /// First use of an imported image can require backend initialization.
     pub(crate) native: NativeSlot<B::Image>,
-    /// Per-import reservation stays with that import/use, never globally on a shared image.
-    charge: Rc<ByteCharge>,
 }
 /// Authoritative slot contents; captures freeze pixel storage and imports are always read-only.
 enum TextureContents<B: NativeResources> {
@@ -446,10 +404,6 @@ impl<B: NativeResources> TextureVersion<B> {
             TextureContents::Levels { .. } | TextureContents::Packed(_) => None,
         }
     }
-    /// No passive source expiry or COM owner is retained in native work.
-    pub fn receipt(&self) -> BackingCharge {
-        BackingCharge::bytes(self.charge.clone())
-    }
 }
 /// Immutable sampler version owns its one device-local realization.
 pub struct SamplerVersion<B: NativeResources> {
@@ -459,11 +413,8 @@ pub struct SamplerVersion<B: NativeResources> {
     pub(crate) desc: GpuSamplerDesc,
     /// Shared native state is populated only after successful backend construction.
     pub(crate) native: NativeSlot<B::Sampler>,
-    /// Descriptor reservation follows actual logical/native ownership.
-    pub(crate) _charge: Rc<ByteCharge>,
 }
-/// One provider report per shader. Drop order keeps the provider's
-/// entry, code and decoded program charged through its final COM release.
+/// Retain the provider report and decoded program for shader specialization.
 pub(crate) struct ShaderCompilation {
     /// Retains the immutable program and writer for linked variants.
     pub(crate) report: ComArc<IShaderCompilationAbi>,
@@ -471,10 +422,6 @@ pub(crate) struct ShaderCompilation {
     pub(crate) header: ShaderHeader,
     /// Code limit of the original compilation, after entry deduction.
     pub(crate) max_code_bytes: usize,
-    /// Provider-side standalone code plus entry.
-    pub(crate) _payload: ByteCharge,
-    /// Decoded program rows. Reflection has independent structural limits.
-    pub(crate) _program: ByteCharge,
 }
 
 /// Driver-bound validated shader artifacts; pipelines retain these exact immutable dependencies.
@@ -486,8 +433,6 @@ pub struct ShaderVersion<B: NativeResources> {
     pub(crate) compilation: ShaderCompilation,
     /// Validated code and reflection copied from the renderer-owned compiler.
     pub(crate) artifact: Shader,
-    /// Native pipelines retain only the opaque receipt, not this source version.
-    pub(crate) _charge: Rc<ByteCharge>,
 }
 /// A single logical pipeline can see a different filtering class at each
 /// slot. Bound the retained combinations independently of draw count.
@@ -523,8 +468,6 @@ pub struct PipelineVersion<B: NativeResources> {
     pub(crate) raster: std::cell::OnceCell<link::Raster>,
     /// Required shared memoization; no borrow spans native pipeline construction.
     pub(crate) variants: RefCell<PipelineVariants<B>>,
-    /// Native variant receipts share this and both shader reservations exactly once.
-    pub(crate) _charge: Rc<ByteCharge>,
 }
 
 /// One realization rule for each non-variant native resource family.
@@ -647,12 +590,6 @@ impl<B: NativeResources> TextureVersion<B> {
     }
 }
 native_resource!(SamplerVersion, Sampler, sampler);
-impl<B: NativeResources> BufferVersion<B> {
-    /// Device-free shared reservation for actual native buffer use and disposal.
-    pub fn receipt(&self) -> BackingCharge {
-        BackingCharge::bytes(self._charge.clone())
-    }
-}
 impl<B: NativeResources> SamplerVersion<B> {
     /// Vulkan and wgpu always select a mip. For a non-mipmapped
     /// sampler, retain the sign test for minification but keep the
@@ -663,26 +600,8 @@ impl<B: NativeResources> SamplerVersion<B> {
         let ceiling = if self.desc.mipmap_filter == GpuMipmapFilter::None { 0.25 } else { 32. };
         [self.desc.min_lod, self.desc.max_lod].map(|n| n.clamp(0., ceiling))
     }
-    /// Native sampling state keeps no resource-version back-reference.
-    pub fn receipt(&self) -> BackingCharge {
-        BackingCharge::bytes(self._charge.clone())
-    }
-}
-impl<B: NativeResources> ShaderVersion<B> {
-    /// Receipt only; native modules/programs must not retain a source version.
-    pub fn receipt(&self) -> BackingCharge {
-        BackingCharge::bytes(self._charge.clone())
-    }
 }
 impl<B: NativeResources> PipelineVersion<B> {
-    /// Keeps the admitted definition and both exact shader dependencies charged during native use.
-    pub fn receipts(&self) -> [BackingCharge; 3] {
-        let receipts = [BackingCharge::bytes(self._charge.clone()), self.vertex.receipt(), self.fragment.receipt()];
-        if let Some(link) = self.raster.get() {
-            return link.receipts(receipts);
-        }
-        receipts
-    }
     /// Code for the selected vertex entry after CPU preparation.
     pub fn vertex_code(&self) -> &crate::render::shader::ShaderCode {
         if let Some(code) = self.raster.get().and_then(link::Raster::vertex) {
@@ -751,11 +670,7 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     pub fn role(&self) -> LinearRole {
         self.role
     }
-    /// A padded range owns its quota independently of this version.
-    #[cfg(any(feature = "glow", feature = "webgl"))]
-    pub(crate) fn uniform_charge(&self, size: usize) -> Result<BackingCharge, NcStatus> {
-        Ok(BackingCharge::bytes(Rc::new(self._charge.additional(size)?)))
-    }
+
     /// Reads the admitted bytes without granting mutation authority.
     pub fn bytes(&self) -> &VersionBytes {
         &self.bytes

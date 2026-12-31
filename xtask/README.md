@@ -201,7 +201,7 @@ valgrind --tool=memcheck --leak-check=full --num-callers=40 -s \
 ```
 
 Compare the SDL-only control with `frame_arrays_end_before_indexed_buffer_retirement`
-and `native_completion_owns_resource_and_command_charges`. Use the same SDL
+and `native_completion_retains_native_resources`. Use the same SDL
 and driver for all three. For an isolated offscreen comparison, build the SDL
 sources bundled with the locked `sdl2-sys` using CMake with
 `-DSDL_SHARED=ON -DSDL_OFFSCREEN=ON -DSDL_DBUS=OFF -DSDL_IBUS=OFF`.

@@ -7,11 +7,8 @@ pub(crate) mod mip;
 pub(crate) struct TextureObject<B: NativeResources> {
     /// All revisions share shape, format and access policy.
     storage: VersionedStorage<TextureVersion<B>>,
-    /// Non-owning lookup for simultaneously captured intervals of
-    /// this exact head. Never pins a slot or retains a quota charge.
+    /// Non-owning lookup for simultaneously captured intervals of this head. Never pins a slot.
     views: Vec<LevelSelection<B>>,
-    /// Public registration quota independent of retained physical contents.
-    owner: ResourceCharge,
 }
 
 /// Three-component arrays use four native lanes on every backend.
@@ -40,27 +37,28 @@ pub(crate) fn physical_format(format: GpuTextureFormat) -> GpuTextureFormat {
     expanded(format).map_or(format, |(physical, _)| physical)
 }
 
-/// Report expansion even when the device also supports an RGB format
-/// directly. The device budget accounts for the selected implementation.
+/// Check the native upload representation as well as canonical storage before
+/// asking a provider to supply any bytes. RGB widens to RGBA. Vulkan may need
+/// separate aligned planes for depth and stencil.
+pub(super) fn validate_upload(desc: GpuTextureDesc, _len: usize) -> Result<(), NcStatus> {
+    if expanded(desc.format).is_some() {
+        GpuTextureDesc {
+            format: physical_format(desc.format),
+            ..desc
+        }
+        .texture_bytes(MAX_IMAGE_BYTES as u64)?;
+    }
+    #[cfg(feature = "vulkan")]
+    depth::split_size(desc, _len)?;
+    Ok(())
+}
+
+/// Report the selected implementation's expansion even if native RGB is also available.
 pub(crate) fn sampled_support(_format: GpuTextureFormat) -> GpuSupport {
     if expanded(_format).is_some() {
         return GpuSupport::Emulated;
     }
     GpuSupport::Native
-}
-
-/// A direct upload reuses the ordinary backing reservation. For RGB,
-/// cover the canonical payload and the complete expanded upload in one
-/// receipt, pinned through physical retirement. Each has its own limit.
-pub(super) fn slot_bytes(_desc: GpuTextureDesc, len: usize) -> Result<usize, NcStatus> {
-    if expanded(_desc.format).is_some() {
-        // The canonical length is a whole number of RGB texels, each
-        // containing three equally sized components.
-        let physical = len.checked_add(len / 3).filter(|&n| n <= MAX_IMAGE_BYTES).ok_or(NC_E_OUT_OF_RANGE)?;
-        return len.checked_add(physical).ok_or(NC_E_OUT_OF_RANGE);
-    }
-    let len = len.checked_add(depth::extra(_desc, len)?).ok_or(NC_E_OUT_OF_RANGE)?;
-    Ok(len)
 }
 
 impl<B: NativeResources> TextureVersion<B> {
@@ -89,7 +87,7 @@ impl<B: NativeResources> TextureVersion<B> {
         }
         #[cfg(feature = "vulkan")]
         {
-            let size = depth::extra(self.desc, pixels.len()).map_err(|e| e.to_string())?;
+            let size = depth::split_size(self.desc, pixels.len()).map_err(|e| e.to_string())?;
             if size > 0 {
                 return Ok((self.desc, Cow::Owned(depth::split(self.desc, pixels, size)?)));
             }
@@ -107,12 +105,13 @@ pub(crate) fn texture_bytes(desc: GpuTextureDesc, supplied: bool) -> Result<usiz
         return Err(NC_E_INVALID_ARG);
     }
     let bytes = desc.texture_bytes(MAX_IMAGE_BYTES as u64)?;
+    validate_upload(desc, bytes as usize)?;
     // Wider encodings and shapes have a checked CPU representation,
     // but need matching storage and shader support before sampling.
     if !sampled_format(desc.format, desc.dimension, 1) {
         return Err(RENDER_E_UNSUPPORTED);
     }
-    slot_bytes(desc, bytes as usize)?;
+
     if desc.update == GpuTextureUpdate::Device {
         if supplied {
             return Err(NC_E_INVALID_ARG);
@@ -209,41 +208,33 @@ impl<B: NativeResources> TextureObject<B> {
     /// A complete provider is read only for the initial version.
     pub(crate) fn create(
         core: &Rc<B::Core>,
-        account: &Rc<Account>,
+
         key: ContentKey,
         desc: GpuTextureDesc,
         len: usize,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
     ) -> Result<Self, NcStatus> {
-        let owner = account.resource()?;
-        let reservation = slot_bytes(desc, len)?;
-        let storage = VersionedStorage::new(
-            desc.update,
-            reservation,
-            || {
-                let (bytes, charge) = buffer::initial_bytes(account, len, reservation, desc.update, source)?;
-                depth::validate(desc.format, bytes.as_slice())?;
-                Ok(TextureVersion {
-                    core: core.clone(),
-                    key,
-                    desc,
-                    contents: TextureContents::Pixels(bytes),
-                    native: NativeSlot::default(),
-                    charge,
-                    dirty: Cell::new(false),
-                })
-            },
-            account,
-        )?;
-        Ok(Self { storage, views: Vec::new(), owner })
+        let storage = VersionedStorage::new(desc.update, || {
+            let bytes = buffer::initial_bytes(len, desc.update, source)?;
+            depth::validate(desc.format, bytes.as_slice())?;
+            Ok(TextureVersion {
+                core: core.clone(),
+                key,
+                desc,
+                contents: TextureContents::Pixels(bytes),
+                native: NativeSlot::default(),
+
+                dirty: Cell::new(false),
+            })
+        })?;
+        Ok(Self { storage, views: Vec::new() })
     }
 
     /// No staging or writable CPU storage is created for an import.
-    pub(super) fn imported(value: Rc<TextureVersion<B>>, owner: ResourceCharge) -> Self {
+    pub(super) fn imported(value: Rc<TextureVersion<B>>) -> Self {
         Self {
             storage: VersionedStorage::immutable(value),
             views: Vec::new(),
-            owner,
         }
     }
     /// Capture a sampled or transferred revision.
@@ -252,43 +243,33 @@ impl<B: NativeResources> TextureObject<B> {
     }
     /// A device write builds an isolated canonical version first. Only
     /// storage whose complete contents are known can use this path.
-    pub(crate) fn copy_candidate(&self, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<(usize, Rc<TextureVersion<B>>), NcStatus> {
-        let (slot, key) = self.storage.reserve_device()?;
+    pub(crate) fn copy_candidate(&self, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<Rc<TextureVersion<B>>, NcStatus> {
+        let key = self.storage.next_device_key()?;
         let previous = self.texture()?;
         let pixels = previous.pixels().ok_or(RENDER_E_UNSUPPORTED)?;
-        let charge = Rc::new(self.owner.account().bytes(slot_bytes(previous.desc, pixels.len())?)?);
+
         let mut bytes = zeroed(pixels.len())?;
         bytes.copy_from_slice(pixels);
         write(&mut bytes)?;
-        Ok((
-            slot,
-            Rc::new(TextureVersion {
-                core: previous.core.clone(),
-                key,
-                desc: previous.desc,
-                dirty: Cell::new(false),
-                contents: TextureContents::Pixels(VersionBytes::Owned(bytes)),
-                native: NativeSlot::default(),
-                charge,
-            }),
-        ))
+        Ok(Rc::new(TextureVersion {
+            core: previous.core.clone(),
+            key,
+            desc: previous.desc,
+            dirty: Cell::new(false),
+            contents: TextureContents::Pixels(VersionBytes::Owned(bytes)),
+            native: NativeSlot::default(),
+        }))
     }
 
-    /// A failed upload cannot make its private slot immediately reusable.
-    pub(crate) fn retain_copy(&mut self, slot: usize, candidate: &TextureVersion<B>) {
-        self.storage.retain_device(slot, &candidate.charge);
-    }
-
-    /// Change the visible revision only after queue acceptance. Existing
-    /// views still pin the old charge independently of this weak lookup.
-    pub(crate) fn install_copy(&mut self, slot: usize, previous: &TextureVersion<B>, value: Rc<TextureVersion<B>>) {
-        self.storage.install_device(slot, &previous.charge, value);
+    /// Publish only after queue acceptance. Existing captures keep the old version alive.
+    pub(crate) fn install_copy(&mut self, value: Rc<TextureVersion<B>>) {
+        self.storage.install_device(value);
         self.views.clear();
     }
 
-    /// The staging owner remains charged during spare admission.
+    /// Retain staging until the candidate is ready.
     pub(crate) fn upload(&mut self, upload: TextureUpload) -> Result<(), NcStatus> {
-        self.storage.patch(self.owner.account(), |dest| {
+        self.storage.patch(|dest| {
             let slices = upload.slices;
             for z in 0..slices {
                 let (first, target) = upload.offsets(z);
@@ -299,8 +280,7 @@ impl<B: NativeResources> TextureObject<B> {
                 }
             }
         })?;
-        // Only a successful mutation replaces the head. Live recorded
-        // selections still own their original version and its charge.
+        // Only a successful mutation replaces the head. Recorded selections own their original version.
         self.views.clear();
         Ok(())
     }
@@ -308,8 +288,6 @@ impl<B: NativeResources> TextureObject<B> {
 
 /// Fully staged, bounds-checked input for one write. No source borrow survives.
 pub(crate) struct TextureUpload {
-    /// Reservation covering the actual input span, including padding.
-    _charge: ByteCharge,
     /// Input bytes acquired once before the commit boundary.
     bytes: Vec<u8>,
     /// Offset of the first supplied texel.
@@ -339,7 +317,6 @@ impl TextureUpload {
     /// Check complete rectangular extents and pitches in constant time. The
     /// last row needs only its active bytes. Trailing source bytes are legal.
     pub(crate) fn read(
-        account: &Rc<Account>,
         desc: GpuTextureDesc,
         region: GpuTextureRegion,
         layout: GpuImageLayout,
@@ -357,16 +334,16 @@ impl TextureUpload {
             footprint.texture_offset as usize,
             footprint.texture_row_bytes as usize,
         );
-        if end > MAX_BUFFER_BYTES as u64 {
+        if end > MAX_IMAGE_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);
         }
         let size = source.byte_count().into_result()?;
-        if size < end || size > MAX_BUFFER_BYTES as u64 {
+        if size < end || size > MAX_IMAGE_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        // A header callback can abandon the frame holding our scratch headroom.
+        // Settle any frame abandoned by the header callback before copying.
         after_header()?;
-        let charge = account.bytes(size as usize)?;
+
         let mut bytes = zeroed(size as usize)?;
         read_bytes(source, &mut bytes)?;
         if matches!(desc.format.info()?.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil) {
@@ -380,7 +357,6 @@ impl TextureUpload {
             }
         }
         Ok(Self {
-            _charge: charge,
             bytes,
             first: layout.offset as usize,
             pitch: layout.row_bytes as usize,
@@ -450,13 +426,9 @@ impl<B: NativeResources> ResourceManager<B> {
         if source.pixels().and_then(|data| data.get(bytes.clone())).is_none() {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        // An independent native allocation can start on the first
-        // selected mip unless the driver would reject its block extent.
-        // In that case reserve the actual uploaded prefix up front.
+        // wgpu requires block-aligned roots, so a partial block can require the original prefix.
+        #[cfg(feature = "wgpu")]
         let prefixed = B::BLOCK_ALIGNED_TEXTURES && partial_blocks(selected);
-        let capacity = if prefixed { bytes.end } else { len };
-        let reserved = slot_bytes(selected, capacity)?;
-        let charge = Rc::new(texture.owner.account().bytes(reserved)?);
         let source = source.clone();
         let current = Rc::new(TextureVersion {
             core: source.core.clone(),
@@ -470,7 +442,6 @@ impl<B: NativeResources> ResourceManager<B> {
                 base_mip: if prefixed { selection.base_mip } else { 0 },
             },
             native: NativeSlot::default(),
-            charge,
         });
         let views = &mut texture.views;
         // At most one live entry per distinct interval. Prune expired
@@ -485,7 +456,6 @@ impl<B: NativeResources> ResourceManager<B> {
         crate::gpu::testing::derived::record(|work| {
             work.mip_selections += 1;
             work.mip_visible_bytes += len as u64;
-            work.mip_reserved_bytes += reserved as u64;
         });
         Ok(current)
     }

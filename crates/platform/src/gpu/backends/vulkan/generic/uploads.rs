@@ -33,7 +33,7 @@ struct Sample {
     expanded: Option<Vec<u8>>,
     /// Also covers temporary staging for immutable initializations.
     staging: Rc<Allocation>,
-    /// Keeps destination, charge and any reusable staging alive.
+    /// Retains the destination and any reusable staging.
     native: Rc<Texture>,
     /// Validated copy footprints and initial layout.
     copy: ImageCopy,
@@ -76,7 +76,7 @@ impl Preparation<'_> {
             Some(native) => (native, source.dirty_range()),
             None => {
                 let allocation = Allocation::reserve(core, len, Executor::buffer_usage(source))?;
-                (Rc::new(Buffer { allocation, _charge: source.receipt() }), 0..len)
+                (Rc::new(Buffer { allocation }), 0..len)
             }
         };
         if span.start > span.end || span.end > len || Allocation::padded_size(len)? > native.allocation.size {
@@ -146,7 +146,6 @@ impl Preparation<'_> {
                     native: image,
                     size: desc.size(),
                     upload: matches!(desc.update, GpuTextureUpdate::Dynamic | GpuTextureUpdate::Streamed).then(|| staging.clone()),
-                    _charge: Some(source.receipt()),
                 });
                 (native, staging)
             }

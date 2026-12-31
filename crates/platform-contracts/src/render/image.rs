@@ -68,7 +68,7 @@ pub enum ImageValidationError {
         /// Positive height converted to the platform allocation type.
         height: usize,
     },
-    /// The valid extent exceeds the platform's shared image budget.
+    /// The valid extent exceeds the signed image byte extent.
     TooLarge {
         /// Positive width in pixels.
         width: usize,
@@ -127,7 +127,8 @@ mod tests {
         for (width, height, expected) in [
             (1, 1, Some(4)),
             (8192, 2048, Some(64 * 1024 * 1024)),
-            (8193, 2048, None),
+            (8193, 2048, Some(8193 * 2048 * 4)),
+            (32768, 16384, None),
             (0, 1, None),
             (1, -1, None),
             (i32::MAX, i32::MAX, None),

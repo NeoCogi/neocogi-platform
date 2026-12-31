@@ -126,10 +126,10 @@ avoids adding that dependency to every backend.
 | Vulkan | [Prepare typed buffer references](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1654). [Install the batch and fence](../../crates/platform/src/gpu/backends/vulkan/mod.rs#L826) before queue submission. | [Check that batch's fence](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1490). Keep uncertain work through [final synchronization](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L2354). [Allocation drop](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L913) releases the native storage. |
 | wgpu | [Capture native buffers in prepared rows](../../crates/platform/src/gpu/backends/wgpu/generic/rows.rs#L96). [Retain blocks, uploads, charges and attachments](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L859) before submitting. | [Poll the device](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L690) for the [queue callback](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L912) and outstanding query or upload maps. Cancelled work can still need remapping. Uncertain submissions stay owned through shutdown. |
 
-wgpu already [checks the strong count](../../crates/platform/src/gpu/backends/wgpu/generic/creation.rs#L89)
-to choose an initialization worth waiting for under budget pressure.
-[Releasing that initialization](../../crates/platform/src/gpu/backends/wgpu/generic/creation.rs#L153)
-still requires acceptance and completion. Keep these two decisions separate.
+The [earlier wgpu implementation](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/src/gpu/backends/wgpu/generic/creation.rs#L89)
+used reference counts to choose an initialization to wait for. Immutable
+buffers now upload on first use. The executor still observes completion
+before releasing storage used by submitted work.
 
 ## Frame-end deletion on EGL
 
@@ -222,7 +222,7 @@ must never force unrelated GPU work to finish.
    Detach state before dropping it because GL deletion can reenter the provider.
 4. Remove [release polling and drains](../../crates/platform/src/gpu/resource.rs#L251)
    when the last registration family is gone. Keep [selection and health checks](../../crates/platform/src/gpu/endpoint/encoder.rs#L228),
-   completion processing and quota accounting. Rerun the
+   and completion processing. Rerun the
    [recording benchmark](../benchmarks/renderer-handle-mpsc-2026-12-30.md#cost-of-checking-empty-channels).
 
 ## Validation scope
@@ -245,7 +245,7 @@ for backend in glow vulkan wgpu; do
         --no-default-features --features "$backend,test-support" -- \
         "gpu::backends::$backend::" gpu::resource::buffer::tests:: \
         gpu::record::tests::release:: gpu::resource::geometry::tests:: \
-        gpu::resource::tests::native_backing_keeps_only_narrow_core_and_accounting_alive \
+        gpu::resource::tests::native_backing_keeps_only_the_physical_core_alive \
         platform::tests::surface_targets::creation:: --include-ignored --test-threads=1
 done
 ```

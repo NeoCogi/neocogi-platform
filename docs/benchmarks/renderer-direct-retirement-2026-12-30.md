@@ -43,7 +43,7 @@ pin both to logical CPU 2 and run one test thread. For each workload collect
 110 elapsed times using `Instant`, omit the first ten and use the 95th
 ordered remaining value for p95.
 
-- Use [the recording fixture](../../crates/platform/tests/gpu_shader_budget.rs)
+- Use [the recording fixture](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/tests/gpu_shader_budget.rs)
   with its uniform and pipeline bound before the clock. Read `live_bytes`
   to drain the temporary buffer release first. Time only the loop and
   `end_view`. Take the block, end the frame, drop the block and its owners

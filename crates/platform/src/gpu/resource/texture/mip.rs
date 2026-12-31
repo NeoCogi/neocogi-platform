@@ -21,18 +21,16 @@ pub(crate) fn supported(format: F) -> bool {
     )
 }
 
-/// Admit a nonempty chain. The transfer budget covers exactly the
-/// generated levels. The slot reservation covers the full destination.
-pub(crate) fn size(desc: GpuTextureDesc, base: u32, last: u32) -> Result<usize, NcStatus> {
+/// Validate the requested nonempty interval of generated levels.
+pub(crate) fn validate(desc: GpuTextureDesc, base: u32, last: u32) -> Result<(), NcStatus> {
     if last <= base {
         return Err(NC_E_INVALID_ARG);
     }
-    let first = desc.level(base + 1)?;
-    let end = desc.level(last)?;
+    desc.level(last)?;
     if !supported(desc.format) {
         return Err(RENDER_E_UNSUPPORTED);
     }
-    Ok((end.offset + end.slice * u64::from(end.extent[2]) - first.offset) as usize)
+    Ok(())
 }
 
 /// Source indices with nonzero coverage and integer overlap lengths.
@@ -144,7 +142,7 @@ mod tests {
     fn odd_reductions_preserve_neighbours_and_linear_light() {
         let mut bytes = vec![0, 0, 255, 255, 255, 91, 92, 93];
         let image = desc(F::R8Unorm, 5, 1, 3);
-        assert_eq!(size(image, 0, 1), Ok(2));
+        assert_eq!(validate(image, 0, 1), Ok(()));
         generate(image, 0, 1, &mut bytes).unwrap();
         assert_eq!(bytes, [0, 0, 255, 255, 255, 51, 255, 93]);
         generate(image, 1, 2, &mut bytes).unwrap();

@@ -8,8 +8,8 @@ type DeviceFixture = TestDevice<Backend>;
 type Buffer = ComBox<IGpuBufferAbi>;
 
 /// Configure transfer pressure independently of the live storage ceiling.
-fn setup(transfer_bytes: u64) -> DeviceFixture {
-    DeviceFixture::with_budget(Core::new(), RenderBudget { transfer_bytes, ..Default::default() }).unwrap()
+fn setup() -> DeviceFixture {
+    DeviceFixture::new(Core::new()).unwrap()
 }
 
 fn buffer(gpu: &mut DeviceFixture, memory: GpuMemory, usage: GpuBufferUsage) -> Buffer {
@@ -56,7 +56,7 @@ fn wait(gpu: &mut DeviceFixture, work: &ComBox<IGpuSubmissionAbi>) {
 /// preserve the prior generation, and the same copy can run after end_frame.
 #[test]
 fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
-    let mut gpu = setup(32);
+    let mut gpu = setup();
     let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let mut dst = destination(&mut gpu);
     let region = GpuBufferCopy {
@@ -94,7 +94,7 @@ fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
 
 #[test]
 fn exact_copy_and_readback_retain_the_submitted_revisions() {
-    let mut gpu = setup(24);
+    let mut gpu = setup();
     let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let mut dst = destination(&mut gpu);
     let src = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
@@ -175,7 +175,7 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
 
 #[test]
 fn invalid_ranges_and_failed_issue_preserve_the_old_destination() {
-    let mut gpu = setup(4);
+    let mut gpu = setup();
     let mut dst = destination(&mut gpu);
     let old = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     for (src_offset, dst_offset, byte_len, error) in [
@@ -202,9 +202,7 @@ fn invalid_ranges_and_failed_issue_preserve_the_old_destination() {
     };
     let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
     failed_issue(&mut gpu, work);
-    let denied = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
-    rejected(&mut gpu, denied, NC_E_OUT_OF_RANGE);
-    assert_eq!(gpu.live_bytes().unwrap(), 24);
+
     assert!(Rc::ptr_eq(&old, &gpu.buffer_snapshot(dst.as_com_ref()).unwrap()));
     let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
     wait(&mut gpu, &work);
@@ -213,7 +211,7 @@ fn invalid_ranges_and_failed_issue_preserve_the_old_destination() {
 
 #[test]
 fn host_only_writes_and_transfer_authority_cannot_be_bypassed() {
-    let mut gpu = setup(8);
+    let mut gpu = setup();
     let mut dst = destination(&mut gpu);
     let mut bytes = NcOutputBuffer::new();
     let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
@@ -273,8 +271,8 @@ fn host_only_writes_and_transfer_authority_cannot_be_bypassed() {
 }
 
 #[test]
-fn completed_reads_retain_budget_and_pinned_slots_apply_backpressure() {
-    let mut gpu = setup(8);
+fn completed_reads_can_coexist_while_pinned_buffer_slots_remain_busy() {
+    let mut gpu = setup();
     let mut dst = destination(&mut gpu);
     let handle = {
         let page = gpu.current_buffer_page(dst.as_com_ref()).into_result().unwrap();
@@ -291,7 +289,7 @@ fn completed_reads_retain_budget_and_pinned_slots_apply_backpressure() {
             .into_result()
             .unwrap()
     };
-    rejected(&mut gpu, work, NC_E_OUT_OF_RANGE);
+    wait(&mut gpu, &work);
     drop(handle);
     let region = GpuBufferCopy {
         src_offset: 0,
@@ -310,16 +308,15 @@ fn completed_reads_retain_budget_and_pinned_slots_apply_backpressure() {
     let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
     wait(&mut gpu, &work);
     // Idle backing is reserved until the allocation is dropped.
-    assert_eq!(gpu.live_bytes().unwrap(), 24);
+
     drop(dst);
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// A pitched pair of small array layers. The four holes in the source
 /// are deliberately distinguishable from the destination padding.
 #[test]
 fn pitched_array_pack_unpack_and_readback_preserve_distinct_padding() {
-    let mut gpu = setup(64);
+    let mut gpu = setup();
     let desc = GpuTextureDesc {
         dimension: GpuTextureDimension::D2Array,
         depth_or_layers: 2,
@@ -403,8 +400,8 @@ fn pitched_array_pack_unpack_and_readback_preserve_distinct_padding() {
 /// Two failed native markers pin two different private texture versions
 /// beside the unchanged committed image. Neither one can be reused early.
 #[test]
-fn failed_texture_uploads_pin_their_history_slots() {
-    let mut gpu = setup(64);
+fn failed_texture_uploads_leave_the_destination_available() {
+    let mut gpu = setup();
     let source = GpuTextureDesc {
         usage: GpuTextureUsage::COPY_SRC,
         ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Static)
@@ -445,8 +442,7 @@ fn failed_texture_uploads_pin_their_history_slots() {
         let work = submit(&mut gpu);
         failed_issue(&mut gpu, work);
     }
-    let denied = submit(&mut gpu);
-    rejected(&mut gpu, denied, RENDER_E_BUSY);
+
     let issued = submit(&mut gpu);
     wait(&mut gpu, &issued);
     assert_eq!(gpu.texture_snapshot(dst.as_com_ref()).unwrap().key.revision, 1);
@@ -456,7 +452,7 @@ fn failed_texture_uploads_pin_their_history_slots() {
 /// even when the destination grants no permission to export texels.
 #[test]
 fn texture_copies_and_generation_are_atomic_and_obey_usage() {
-    let mut gpu = setup(8);
+    let mut gpu = setup();
     let source = GpuTextureDesc {
         usage: GpuTextureUsage::COPY_SRC,
         ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 1 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Static)
@@ -506,15 +502,6 @@ fn texture_copies_and_generation_are_atomic_and_obey_usage() {
         .unwrap();
     failed_issue(&mut gpu, bad);
     assert!(Rc::ptr_eq(&old, &gpu.texture_snapshot(dst.as_com_ref()).unwrap()));
-    // The fallback marker is pending. The earlier five-byte transfer
-    // still occupies five of eight bytes despite its failed status.
-    let denied = gpu
-        .transfer()
-        .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, denied, NC_E_OUT_OF_RANGE);
-    assert!(Rc::ptr_eq(&old, &gpu.texture_snapshot(dst.as_com_ref()).unwrap()));
     let work = gpu
         .transfer()
         .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
@@ -534,7 +521,7 @@ fn texture_copies_and_generation_are_atomic_and_obey_usage() {
     assert_eq!(old.pixels().unwrap(), [0; 8]);
     assert_eq!(middle.pixels().unwrap(), [0, 0, 255, 255, 255, 0, 0, 0]);
     let busy = gpu.transfer().generate_mipmaps_result(dst.as_com_mut(), 0, 1).into_result().unwrap();
-    rejected(&mut gpu, busy, RENDER_E_BUSY);
+    wait(&mut gpu, &busy);
     let bad = gpu
         .transfer()
         .read_texture_result(dst.as_com_ref(), region, GpuImageLayout::tightly_packed(5, 1).unwrap())
@@ -551,7 +538,7 @@ fn texture_copies_and_generation_are_atomic_and_obey_usage() {
 #[cfg(target_endian = "little")]
 #[test]
 fn invalid_depth_unpack_and_overlapping_copies_leave_revision_zero() {
-    let mut gpu = setup(16);
+    let mut gpu = setup();
     let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let src = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[[0; 4], f32::NAN.to_le_bytes()].concat()).unwrap();
     let desc = GpuTextureDesc {
@@ -607,7 +594,7 @@ fn invalid_depth_unpack_and_overlapping_copies_leave_revision_zero() {
 /// short row at a mip edge. Reject a partial block in the interior.
 #[test]
 fn compressed_edge_copies_preserve_exact_blocks_and_bound_readback() {
-    let mut gpu = setup(96);
+    let mut gpu = setup();
     for format in (0..=GpuTextureFormat::Stencil8.0)
         .map(GpuTextureFormat)
         .filter(|f| f.info().unwrap().compressed())
@@ -667,7 +654,7 @@ fn compressed_edge_copies_preserve_exact_blocks_and_bound_readback() {
         }
         assert_eq!(gpu.texture_snapshot(dst.as_com_ref()).unwrap().pixels().unwrap(), expected);
         let layout = GpuImageLayout::tightly_packed(n as u64, 2).unwrap();
-        for offset in [97 - 2 * n as u64, u64::MAX] {
+        for offset in [MAX_IMAGE_BYTES as u64 + 1 - 2 * n as u64, u64::MAX] {
             let bad = gpu
                 .transfer()
                 .read_texture_result(dst.as_com_ref(), edge, GpuImageLayout { offset, ..layout })
@@ -688,7 +675,7 @@ fn compressed_edge_copies_preserve_exact_blocks_and_bound_readback() {
 #[test]
 fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destination() {
     use crate::gpu::testing::Image;
-    let mut gpu = setup(4);
+    let mut gpu = setup();
     let image = Image::ordinary(gpu.core(), Size { width: 4, height: 1 }, 1);
     let source = gpu.import_native(image.clone()).unwrap();
     let mut first = destination(&mut gpu);
@@ -713,32 +700,32 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
     // A failed observation retains all eight bytes of staging (the
     // private buffer plus the canonical scratch) until actual completion.
     // Never reuse that failed read on a later successful observation.
-    let baseline = gpu.live_bytes().unwrap();
+
     // Both calls return the same status. Only the attempted native read
     // owns staging and needs a fallback proof. Neither owns a destination.
     for attempted in [false, true] {
         gpu.fail_read_issue(attempted);
         let work = request(&mut gpu, &source, 1, &mut first, 0);
         rejected(&mut gpu, work, RENDER_E_BACKEND);
-        assert_eq!(gpu.live_bytes().unwrap(), baseline + if attempted { 8 } else { 0 });
+
         assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 0);
     }
     // The old request times out again when a new rectangle supersedes it.
     // Keep its source alive. Maintenance alone must release the allowance.
     gpu.maintain_result().into_result().unwrap();
-    let account = gpu.account().unwrap();
+
     gpu.delay_read();
     for x in [1, 2] {
         let denied = request(&mut gpu, &source, x, &mut first, 0);
         rejected(&mut gpu, denied, RENDER_E_BUSY);
     }
-    assert_eq!(account.live_bytes(), baseline + 8);
+
     gpu.maintain_result().into_result().unwrap();
-    assert_eq!(account.live_bytes(), baseline);
+
     gpu.fail_next_read_wait();
     let uncertain = request(&mut gpu, &source, 1, &mut first, 0);
     rejected(&mut gpu, uncertain, RENDER_E_BACKEND);
-    assert_eq!(gpu.live_bytes().unwrap(), baseline + 8);
+
     let pending = request(&mut gpu, &source, 1, &mut first, 0);
     rejected(&mut gpu, pending, RENDER_E_BUSY);
     let replaced = request(&mut gpu, &source, 2, &mut first, 0);
@@ -751,11 +738,9 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
     assert_eq!(gpu.buffer_snapshot(second.as_com_ref()).unwrap().bytes.as_slice(), &[0, 0, 0, 2, 2, 2, 2, 0]);
     drop(accepted);
 
-    // Dropping the import refunds the entire pending four-byte allowance
-    // even when the native image still has another public import.
+    // Dropping the import can abandon an in-flight read.
     let other = gpu.import_native(image).unwrap();
-    // A recorded draw still owns this version. Its lifetime must neither
-    // authorize another read nor keep abandoned staging charged.
+    // An existing recorded draw can retain the source independently.
     let sealed_draw = gpu.texture_snapshot(source.as_com_ref()).unwrap();
     let owners = Rc::strong_count(&sealed_draw);
     let abandoned = request(&mut gpu, &source, 1, &mut first, 0);
@@ -781,13 +766,13 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
 
     // No proof for the private read. Its staging must stay protected and
     // the failed read can never be used to complete a different copy.
-    let baseline = gpu.live_bytes().unwrap();
+
     gpu.fail_read_issue(true);
     gpu.reject_next_submission();
     for _ in 0..3 {
         let denied = request(&mut gpu, &other, 1, &mut first, 0);
         rejected(&mut gpu, denied, RENDER_E_BACKEND);
-        assert_eq!(gpu.live_bytes().unwrap(), baseline + 8);
+
         assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 1);
     }
 }
@@ -795,19 +780,10 @@ fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destinat
 /// One four-byte image, its four-byte readback and a native four-byte
 /// staging allocation must all fit before any GPU work can be accepted.
 #[test]
-fn imported_read_charges_native_staging_only_until_completion() {
+fn imported_read_waits_for_native_staging() {
     use crate::gpu::testing::Image;
-    for live_bytes in [11, 12] {
-        let mut gpu = DeviceFixture::with_budget(
-            Core::new(),
-            RenderBudget {
-                live_bytes,
-                transfer_bytes: 4,
-                feedback_bytes: 0,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    {
+        let mut gpu = DeviceFixture::new(Core::new()).unwrap();
         let image = Image::ordinary(gpu.core(), Size { width: 1, height: 1 }, 1);
         let source = gpu.import_native(image).unwrap();
         let region = GpuTextureRegion {
@@ -821,14 +797,7 @@ fn imported_read_charges_native_staging_only_until_completion() {
         };
         let layout = GpuImageLayout::tightly_packed(4, 1).unwrap();
         let work = gpu.transfer().read_texture_result(source.as_com_ref(), region, layout).into_result().unwrap();
-        if live_bytes == 11 {
-            rejected(&mut gpu, work, NC_E_OUT_OF_RANGE);
-            assert_eq!(gpu.live_bytes().unwrap(), 4);
-        } else {
-            assert_eq!(gpu.live_bytes().unwrap(), 12);
-            wait(&mut gpu, &work);
-            assert_eq!(gpu.live_bytes().unwrap(), 8);
-        }
+        wait(&mut gpu, &work);
     }
 }
 
@@ -860,9 +829,9 @@ fn window_copy_waits_for_the_final_draw_and_the_readback() {
         colors: [Some(image), None, None, None],
         depth: None,
     };
-    let mut outputs = batch::ChargedList::new(&Account::new(RenderBudget::default()).unwrap(), 1).unwrap();
-    outputs.items.push(images);
-    let mut work = SubmissionFence::<Backend, _>::batch(Some(Proof { polls: 0 }), outputs, batch::ChargedList::empty());
+
+    let outputs = vec![images];
+    let mut work = SubmissionFence::<Backend, _>::batch(Some(Proof { polls: 0 }), outputs, Vec::new());
     work.wait_gpu().unwrap();
     assert!(!work.wait(100).unwrap());
     assert!(!work.wait(100).unwrap());
@@ -879,7 +848,7 @@ fn window_copy_waits_for_the_final_draw_and_the_readback() {
 /// native owners but cannot make an unsuccessful write readable.
 #[test]
 fn failed_write_denies_partial_preservation_and_all_reads_until_replaced() {
-    let mut gpu = setup(64);
+    let mut gpu = setup();
     let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let page = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[42; 8]).unwrap();
     let mut dst = destination(&mut gpu);
@@ -927,7 +896,7 @@ fn failed_write_denies_partial_preservation_and_all_reads_until_replaced() {
 /// The native copy-source bit on a dedicated readback primary is private.
 #[test]
 fn readback_allows_only_ordered_host_results() {
-    let mut gpu = setup(32);
+    let mut gpu = setup();
     let mut readback = buffer(&mut gpu, GpuMemory::Readback, GpuBufferUsage::COPY_DST);
     let mut src = buffer(&mut gpu, GpuMemory::Upload, GpuBufferUsage::COPY_SRC);
     let input = crate::gpu::testing::upload_page(&mut gpu, src.as_com_mut(), &[8, 9, 10]).unwrap();

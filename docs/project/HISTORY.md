@@ -1,5 +1,10 @@
 # 0.5.0-alpha.1 (unreleased)
 
+Renderer resource policy now belongs to the application. Window creation
+and attachment no longer accept a budget, and the host budget query has
+been removed. Rebuild providers and consumers together. See the
+[resource lifetime and migration notes](../contracts/RENDER_SURFACES.md#application-resource-policy).
+
 This provisional candidate updates Windows clipboard ownership for exclusive
 windows. Completed transform feedback now reserves vertex storage
 before returning a buffer. Package checks cover Windows path separators,

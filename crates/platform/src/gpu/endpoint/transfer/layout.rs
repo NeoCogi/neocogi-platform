@@ -85,17 +85,21 @@ pub(super) enum Edit {
     /// Buffer and texture copies, packs, unpacks and readbacks.
     Copy(Rows),
     /// Replace all levels after base up to the inclusive last level.
-    Mips(GpuTextureDesc, u32, u32, usize),
+    Mips(GpuTextureDesc, u32, u32),
 }
 
 impl Edit {
-    /// Charge active bytes for a write and the whole visible result for a read.
-    pub(super) fn count(&self, read: bool) -> usize {
+    /// The full visible footprint of a read includes any leading and intermediate padding.
+    pub(super) fn read_len(&self) -> Result<usize, NcStatus> {
         match self {
-            Self::Copy(rows) if read => rows.end(),
-            Self::Copy(rows) => rows.width * rows.height * rows.depth,
-            Self::Mips(_, _, _, bytes) => *bytes,
+            Self::Copy(rows) => Ok(rows.end()),
+            Self::Mips(..) => Err(NC_E_INVALID_ARG),
         }
+    }
+    /// Count only the bytes actually overwritten. Pitched copies must preserve gaps.
+    pub(super) fn buffer_write_len(&self) -> Result<usize, NcStatus> {
+        let Self::Copy(rows) = self else { return Err(NC_E_INVALID_ARG) };
+        Ok(rows.width * rows.height * rows.depth)
     }
     /// Native import reads are tightly packed relative to the selection.
     /// Keep the validated destination pitches and replace only the source
@@ -116,7 +120,7 @@ impl Edit {
     /// The caller installs a complete candidate only after all rows succeed.
     pub(super) fn apply(&self, source: &[u8], target: &mut [u8]) -> Result<(), NcStatus> {
         let rows = match self {
-            Self::Mips(desc, base, last, _) => return mip::generate(*desc, *base, *last, target),
+            Self::Mips(desc, base, last) => return mip::generate(*desc, *base, *last, target),
             Self::Copy(rows) => rows,
         };
         for z in 0..rows.depth {
@@ -213,7 +217,8 @@ impl Operation<'_> {
             }
             Self::Generate(_, base, last) => {
                 let desc = source.desc()?;
-                return Ok(Edit::Mips(desc, base, last, mip::size(desc, base, last)?));
+                mip::validate(desc, base, last)?;
+                return Ok(Edit::Mips(desc, base, last));
             }
         };
         Ok(Edit::Copy(rows))

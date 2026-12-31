@@ -8,8 +8,6 @@ use crate::gpu::command::Command;
 pub(super) enum Action {
     /// Return the actual selected standalone bytes for both stages.
     Identical,
-    /// Require the first incoming export to obey the caller's one-byte allowance.
-    CheckLimit,
     /// Reject just the first fragment link and emit distinct code on retry.
     Retry,
     /// Complete the operation with a rejected report.
@@ -46,7 +44,7 @@ impl IShaderVariant for Variant {
 }
 
 /// Forward through the real V3 writer first. A trailing newline makes a
-/// distinct, still valid WGSL variant with a measurable reservation.
+/// distinct, still valid WGSL variant.
 pub(super) fn respond(
     report: &ReportProxy,
     action: Action,
@@ -57,12 +55,9 @@ pub(super) fn respond(
 ) -> Result<ComArc<IShaderVariantAbi>, NcStatus> {
     let calls = report.probe.links.get() + 1;
     report.probe.links.set(calls);
-    if matches!(action, Action::CheckLimit) && calls == 1 && max_code_bytes != 1 {
-        return Err(RENDER_E_BUSY);
-    }
     let variant = report.inner.specialize_result(request, assignments, captures, max_code_bytes).into_result()?;
     match action {
-        Action::Identical | Action::CheckLimit => return Ok(variant),
+        Action::Identical => return Ok(variant),
         Action::ReleaseSurface => {
             drop(report.probe.released_surface.borrow_mut().take());
             return Ok(variant);
@@ -125,7 +120,7 @@ fn submit(device: &mut Fixture, stream: &ComArc<IRenderStreamAbi>, count: u32) -
 /// successful replay observes only one immutable pair for every target key.
 #[test]
 fn link_failure_rolls_back_both_stages_and_success_reuses_them() {
-    let (mut device, resources, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::Retry), 8 * 1024 * 1024);
+    let (mut device, resources, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::Retry));
     let owner = block(&mut device, &resources);
     let snapshot = device.resources().block_snapshot(owner.as_com_ref()).unwrap();
     let draw = snapshot
@@ -138,14 +133,13 @@ fn link_failure_rolls_back_both_stages_and_success_reuses_them() {
         .unwrap();
     let pipeline = &draw.pipeline;
     let stream = ComArc::<IRenderStreamAbi>::new(Stream { release: None, blocks: vec![owner] });
-    let account = device.account().unwrap();
-    let initial = account.live_bytes();
+
     assert_eq!(probe.links.get(), 0);
     assert!(pipeline.needs_link());
     assert_eq!(submit(&mut device, &stream, 1), RENDER_E_BUSY);
     assert!(pipeline.needs_link());
     assert_eq!(probe.links.get(), 2);
-    assert_eq!(account.live_bytes(), initial);
+
     assert_eq!(submit(&mut device, &stream, 1), RENDER_E_BACKEND);
     assert!(!pipeline.needs_link());
     assert_eq!(probe.links.get(), 4);
@@ -153,16 +147,10 @@ fn link_failure_rolls_back_both_stages_and_success_reuses_them() {
     let fragment = pipeline.fragment_code().byte_len();
     assert_eq!(vertex, pipeline.vertex.artifact.code.byte_len() + 1);
     assert_eq!(fragment, pipeline.fragment.artifact.code.byte_len() + 1);
-    assert_eq!(account.live_bytes(), initial + (vertex + fragment) as u64);
+
     assert_eq!(submit(&mut device, &stream, 1), RENDER_E_BACKEND);
     assert_eq!(probe.links.get(), 4);
-    let [definition, vs, fs] = pipeline.receipts();
-    drop((definition, stream, snapshot));
-    assert_eq!(account.live_bytes(), (vertex + fragment) as u64);
-    drop(vs);
-    assert_eq!(account.live_bytes(), fragment as u64);
-    drop(fs);
-    assert_eq!(account.live_bytes(), 0);
+    drop((stream, snapshot));
 }
 
 /// Distinguish writer rejection, corrupt code and an unchanged result. A
@@ -174,25 +162,23 @@ fn invalid_linked_exports_never_reach_native_preparation() {
         (Action::Malformed, NC_E_INVALID_ARG, 1),
         (Action::Identical, RENDER_E_BACKEND, 2),
     ] {
-        let (mut device, resources, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(action), 8 * 1024 * 1024);
+        let (mut device, resources, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(action));
         let stream = ComArc::<IRenderStreamAbi>::new(Stream {
             release: None,
             blocks: vec![block(&mut device, &resources)],
         });
-        let account = device.account().unwrap();
-        let initial = account.live_bytes();
+
         assert_eq!(submit(&mut device, &stream, 1), status);
         assert_eq!(probe.links.get(), calls);
-        assert_eq!(account.live_bytes(), initial);
+
         drop(stream);
-        assert_eq!(account.live_bytes(), 0);
     }
 }
 
 /// The first block is already sealed when a later writer drops its last surface reference.
 #[test]
 fn last_writer_cannot_invalidate_a_sealed_block() {
-    let (mut device, first, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::ReleaseSurface), 8 * 1024 * 1024);
+    let (mut device, first, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::ReleaseSurface));
     let second = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let target = Rect { x: 0, y: 0, width: 4, height: 4 };
@@ -212,56 +198,4 @@ fn last_writer_cannot_invalidate_a_sealed_block() {
     assert_eq!(submit(&mut device, &stream, 2), RENDER_E_BACKEND);
     assert_eq!(probe.links.get(), 2);
     assert!(probe.released_surface.borrow().is_none());
-}
-
-/// Each stage has an incoming export and a receiving copy. An identity
-/// pair refunds both temporary receipts, even if the second one failed.
-#[test]
-fn linked_copy_needs_exact_temporary_headroom() {
-    let (mut device, resources, _probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::CheckLimit), 8 * 1024 * 1024);
-    let owner = block(&mut device, &resources);
-    let snapshot = device.resources().block_snapshot(owner.as_com_ref()).unwrap();
-    let pipeline = snapshot
-        .commands
-        .iter()
-        .find_map(|cmd| match cmd {
-            Command::Draw(draw) => Some(&draw.pipeline),
-            _ => None,
-        })
-        .unwrap();
-    let release = Rc::new(Cell::new(None));
-    let stream = ComArc::<IRenderStreamAbi>::new(Stream {
-        release: Some(release.clone()),
-        blocks: vec![owner],
-    });
-    let account = device.account().unwrap();
-    let required = 2 * pipeline.vertex.artifact.code.byte_len().max(pipeline.fragment.artifact.code.byte_len());
-    let remaining = account.remaining_bytes() as usize;
-    let mut reservation = account.bytes(remaining - 1).unwrap();
-    assert_eq!(submit(&mut device, &stream, 1), NC_E_OUT_OF_RANGE);
-    assert_eq!(account.remaining_bytes(), 1);
-    reservation.shrink(remaining - required + 1).unwrap();
-    assert_eq!(submit(&mut device, &stream, 1), NC_E_OUT_OF_RANGE);
-    assert!(pipeline.needs_link());
-    assert_eq!(account.remaining_bytes() as usize, required - 1);
-    reservation.shrink(remaining - required).unwrap();
-    // A real resource is released by the final view callback. Its bytes
-    // have to be available before linking this same submission.
-    let source = crate::gpu::source::Bytes::source(vec![0; 4]);
-    let buffer = device
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
-        .into_result()
-        .unwrap();
-    release.set(Some(buffer));
-    assert_eq!(account.remaining_bytes() as usize, required - 4);
-    assert_eq!(submit(&mut device, &stream, 1), RENDER_E_BACKEND);
-    assert!(!pipeline.needs_link());
-    assert_eq!(account.remaining_bytes() as usize, required);
 }

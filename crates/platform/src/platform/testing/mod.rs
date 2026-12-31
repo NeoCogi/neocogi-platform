@@ -49,6 +49,7 @@ pub struct NativeWindow {
 #[derive(Clone)]
 pub struct NativeProbe {
     /// Canonical address used only for equality.
+    #[cfg(any(test, feature = "glow", feature = "webgl"))]
     address: usize,
     /// Only the original local Device holds this strong marker.
     alive: Weak<()>,
@@ -58,12 +59,7 @@ pub struct NativeProbe {
 
 /// Construct the direct built-in device. A foreign plugin cannot supply this result.
 pub fn window(title: &str, size: Size) -> Result<NativeWindow, RenderError> {
-    window_with_budget(title, size, RenderBudget::default())
-}
-
-/// Construct the observed window with explicit application limits on this device.
-pub fn window_with_budget(title: &str, size: Size, budget: RenderBudget) -> Result<NativeWindow, RenderError> {
-    let mut native = PlatformObject::new().window_with_budget(title, size, budget)?;
+    let mut native = PlatformObject::new().window(title, size)?;
     // SAFETY: the direct platform constructs the selected NativeDevice in this library.
     let probe = unsafe { NativeProbe::observe(&mut native.device) };
     Ok(NativeWindow { window: ComBox::try_new(native)?, probe })
@@ -78,6 +74,7 @@ impl NativeProbe {
         // SAFETY: required by the caller. No reference escapes this exclusive borrow.
         let (alive, core) = unsafe { NativeDevice::borrow_abi_mut(object) }.unwrap().observe();
         Self {
+            #[cfg(any(test, feature = "glow", feature = "webgl"))]
             address: object.as_ptr() as usize,
             alive,
             core,
@@ -86,6 +83,7 @@ impl NativeProbe {
 
     /// Construction provenance is checked before using the SDK's typed hook.
     /// Replacing the owner or dropping the original invalidates this observation.
+    #[cfg(any(test, feature = "glow", feature = "webgl"))]
     pub(super) fn local<'a>(&self, device: neocogi_com_sdk::ComMut<'a, IRenderDeviceAbi>) -> Result<&'a mut NativeDevice, NcStatus> {
         let object = std::ptr::NonNull::new(device.as_raw().object).ok_or(RENDER_E_OWNER)?;
         if self.address != object.as_ptr() as usize || !self.is_alive() {
@@ -103,10 +101,7 @@ impl NativeProbe {
     pub fn native_alive(&self) -> bool {
         self.core.strong_count() > 0
     }
-    /// Count storage still retained by live versions.
-    pub fn live_bytes(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) -> Result<u64, NcStatus> {
-        self.local(device)?.live_bytes()
-    }
+
     /// Copy test-only readback from this device.
     #[cfg(feature = "glow")]
     pub fn pixels(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) -> Result<Vec<u8>, NcStatus> {

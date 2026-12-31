@@ -89,7 +89,7 @@ pub(super) struct Buffers {
     buffers: Vec<glow::Buffer>,
     /// Segment counters in command order.
     counters: Vec<glow::Query>,
-    /// Fixed ranges and native storage charges.
+    /// Fixed capture ranges and native storage.
     batch: Batch,
 }
 impl Buffers {

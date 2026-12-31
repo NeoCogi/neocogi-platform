@@ -5,13 +5,7 @@ use crate::gpu::resource::attachment::Heads as _;
 use neocogi_com_sdk::NC_E_DROPPED;
 #[cfg(test)]
 use neocogi_com_sdk::com_object;
-use crate::gpu::{
-    abi::*,
-    budget::{Account, PendingCharge},
-    command::*,
-    resource::*,
-    scope::ViewStack,
-};
+use crate::gpu::{abi::*, command::*, resource::*, scope::ViewStack};
 use neocogi_com_sdk::{ComBox, ComRef, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{
     rc::{Rc, Weak},
@@ -28,20 +22,12 @@ pub struct Block<B: crate::gpu::native::NativeResources> {
     pub(crate) commands: Vec<Command<B>>,
     /// Immutable binding arrays, indexed only by draws from this block.
     bindings: Bindings<B>,
-    /// Logical bytes per occurrence, independent of the storage retained.
-    replay_bytes: usize,
-    /// Source work retained for checking each submitted occurrence.
-    draws: u32,
-    /// Includes instance multiplication.
-    elements: u64,
     /// Immutable captures need one sealing walk, even on repeated replay.
     sealed: std::cell::OnceCell<()>,
     /// Balanced ranges into the immutable command list, in begin order.
     pub(crate) operations: Vec<crate::gpu::query::Operation>,
     /// Exact destination survives even for empty or clear-only contributions.
     target: Rc<crate::gpu::target::SurfaceTarget<B>>,
-    /// Capacity of the original bounded recorder, retained with its transferred data.
-    capacity: PendingCharge,
 }
 impl<B: crate::gpu::native::NativeResources> Block<B> {
     /// Freeze only the versions read by this block. An ended view may
@@ -69,22 +55,7 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
         &self.target
     }
 
-    /// Account bound to the original authenticated recording.
-    pub(crate) fn account(&self) -> &Rc<Account> {
-        self.capacity.account()
-    }
-
-    /// Retain just the shared accounting guard through native completion.
-    pub(crate) fn retain_capacity(&self) -> PendingCharge {
-        self.capacity.clone()
-    }
-
-    /// Charge every replay even when multiple occurrences share physical data.
-    pub(crate) fn replay_bytes(&self) -> usize {
-        self.replay_bytes
-    }
-
-    /// Exact initialized column lengths for precharged native lowering.
+    /// Initialized column lengths for native lowering.
     #[cfg(any(feature = "wgpu", feature = "vulkan"))]
     pub(crate) fn binding_counts(&self) -> [usize; 3] {
         self.bindings.lengths()
@@ -125,10 +96,10 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
 
     /// Resolve shader variants on the CPU before any native driver borrows
     /// the block. This never consults a mutable registration table.
-    pub(crate) fn prepare_links(&self, account: &Rc<Account>) -> Result<(), RenderError> {
+    pub(crate) fn prepare_links(&self) -> Result<(), RenderError> {
         for command in &self.commands {
             if let Command::Draw(draw) = command {
-                draw.pipeline.prepare_link(account)?;
+                draw.pipeline.prepare_link()?;
             }
         }
         Ok(())
@@ -151,9 +122,9 @@ impl<B: NativeResources> ResourceManager<B> {
         let key = pending.observer();
         Ok((pending.commit(FrameToken), key))
     }
-    /// Reserve the live-view count before returning the handle. Failures refund it.
-    pub(crate) fn create_view_handle(&mut self, account: &Rc<Account>) -> Result<(ComBox<IRenderViewAbi>, ViewKey), NcStatus> {
-        let pending = self.prepare::<IRenderViewAbi>(account.view()?)?;
+    /// Create a view handle for this recording.
+    pub(crate) fn create_view_handle(&mut self) -> Result<(ComBox<IRenderViewAbi>, ViewKey), NcStatus> {
+        let pending = self.prepare::<IRenderViewAbi>(())?;
         let key = pending.observer();
         Ok((pending.commit(ViewToken), key))
     }
@@ -164,61 +135,6 @@ impl<B: NativeResources> ResourceManager<B> {
     /// The snapshot outlives its wrapper without keeping that wrapper registered.
     pub(crate) fn block_snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
         Ok(self.get(block)?.read().clone())
-    }
-}
-
-/// Source work includes regional clears and attempts skipped during lowering.
-#[derive(Default)]
-struct Cost {
-    /// Number of user draw and regional clear commands.
-    draws: u32,
-    /// Source elements, including instance multiplication.
-    elements: u64,
-}
-
-/// Attempted work survives cancellation until a new recording frame starts.
-#[derive(Default)]
-pub(crate) struct FrameCounters {
-    /// Draws and regional clear attempts across every view.
-    draws: u32,
-    /// Vertex or index count including instancing.
-    elements: u64,
-    /// Remember even arithmetic overflow until the next frame.
-    exhausted: bool,
-}
-impl FrameCounters {
-    /// Every occurrence is charged, even a duplicate from an earlier recording.
-    pub(crate) fn validate_stream<B: NativeResources>(blocks: &[Rc<Block<B>>], limits: &RenderBudget) -> Result<(), NcStatus> {
-        if blocks.len() > MAX_RENDER_BLOCKS as usize {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
-        Self::default().include(blocks, limits)
-    }
-    /// Accumulate source costs across the entire list.
-    pub(crate) fn include<B: NativeResources>(&mut self, blocks: &[Rc<Block<B>>], limits: &RenderBudget) -> Result<(), NcStatus> {
-        for block in blocks {
-            self.add(limits, block.draws, block.elements)?;
-            if self.draws > MAX_RENDER_BLOCKS {
-                return Err(NC_E_OUT_OF_RANGE);
-            }
-        }
-        Ok(())
-    }
-
-    /// Recording and submission have independent totals with identical limits.
-    fn add(&mut self, limits: &RenderBudget, draws: u32, elements: u64) -> Result<(), NcStatus> {
-        let next = self.draws.checked_add(draws).zip(self.elements.checked_add(elements));
-        match next {
-            Some((d, n)) if !self.exhausted && d <= limits.frame_draws && n <= limits.frame_elements => {
-                self.draws = d;
-                self.elements = n;
-                Ok(())
-            }
-            _ => {
-                self.exhausted = true;
-                Err(NC_E_OUT_OF_RANGE)
-            }
-        }
     }
 }
 
@@ -233,8 +149,7 @@ enum Recording<B: NativeResources> {
     Recording {
         /// Weak proof of the application's exclusive frame.
         frame: FrameKey,
-        /// Counts attempted work across successive views.
-        work: FrameCounters,
+
         /// Most recent recording or terminal state.
         current: CurrentView<B>,
     },
@@ -289,6 +204,18 @@ impl<B: NativeResources> RenderState<B> {
             scratch: RecorderScratch::new(),
         }
     }
+    /// Inspect abandonment without discarding the active recording.
+    #[cfg(all(test, feature = "glow", target_os = "linux"))]
+    pub(crate) fn is_recording(&self) -> bool {
+        matches!(
+            self.recording,
+            Recording::Recording {
+                current: CurrentView::Recording(..) | CurrentView::Committed(..),
+                ..
+            }
+        )
+    }
+
     /// Observe abandonment on entry and again after external callbacks.
     pub(crate) fn discard_dropped_frame(&mut self) {
         if let Recording::Recording { frame, .. } = &self.recording
@@ -309,24 +236,20 @@ impl<B: NativeResources> RenderState<B> {
     /// No frame can overlap another, including one from a different host borrow.
     pub(crate) fn begin_frame(&mut self, frame: FrameKey) -> Result<(), NcStatus> {
         self.require_idle()?;
-        self.recording = Recording::Recording {
-            frame,
-            work: FrameCounters::default(),
-            current: CurrentView::Empty,
-        };
+        self.recording = Recording::Recording { frame, current: CurrentView::Empty };
         Ok(())
     }
     /// Only the supplied frame may end, transfer or replace its view.
-    fn frame(&mut self, key: &FrameKey) -> Result<(&mut FrameCounters, &mut CurrentView<B>), NcStatus> {
+    fn frame(&mut self, key: &FrameKey) -> Result<&mut CurrentView<B>, NcStatus> {
         self.discard_dropped_frame();
         match &mut self.recording {
-            Recording::Recording { frame, work, current } if frame.ptr_eq(key) => Ok((work, current)),
+            Recording::Recording { frame, current } if frame.ptr_eq(key) => Ok(current),
             _ => Err(NC_E_DROPPED),
         }
     }
     /// Ending never submits. A failed end still permits explicit abort.
     pub(crate) fn end_frame(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        match self.frame(key)?.1 {
+        match self.frame(key)? {
             CurrentView::Rejected(_, error) => return Err(*error),
             CurrentView::Committed(..) | CurrentView::Recording(..) => return Err(RENDER_E_STATE),
             _ => {}
@@ -343,7 +266,7 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Restrict replacement to an empty or already resolved view.
     pub(crate) fn can_begin_view(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        match self.frame(key)?.1 {
+        match self.frame(key)? {
             CurrentView::Empty | CurrentView::Cancelled(_) | CurrentView::Expired(_) => Ok(()),
             CurrentView::Rejected(_, e) => Err(*e),
             _ => Err(RENDER_E_BUSY),
@@ -356,10 +279,9 @@ impl<B: NativeResources> RenderState<B> {
         view: ViewKey,
         root: RenderViewRoot,
         target: Rc<crate::gpu::target::SurfaceTarget<B>>,
-        account: &Rc<Account>,
     ) -> Result<(), NcStatus> {
         self.can_begin_view(key)?;
-        let data = ViewData::new(root, target, account, &mut self.scratch)?;
+        let data = ViewData::new(root, target, &mut self.scratch)?;
         let Recording::Recording { current, .. } = &mut self.recording else {
             unreachable!()
         };
@@ -369,15 +291,11 @@ impl<B: NativeResources> RenderState<B> {
     /// A widget borrows just a view. The frame owner may have dropped it in a callback.
     fn view(&mut self, key: &ViewKey) -> Result<ActiveView<'_, B>, NcStatus> {
         self.discard_dropped_frame();
-        let Recording::Recording { work, current, .. } = &mut self.recording else {
+        let Recording::Recording { current, .. } = &mut self.recording else {
             return Err(NC_E_DROPPED);
         };
         current.check(key)?;
-        Ok(ActiveView {
-            work,
-            current,
-            scratch: &mut self.scratch,
-        })
+        Ok(ActiveView { current, scratch: &mut self.scratch })
     }
     /// Reject once for a local error or a failed selection.
     pub(crate) fn reject_command(&mut self, key: &ViewKey, error: NcStatus) {
@@ -390,25 +308,21 @@ impl<B: NativeResources> RenderState<B> {
         }
     }
     /// Access a live recording only, and remember the first command error.
-    pub(crate) fn command<T>(
-        &mut self,
-        key: &ViewKey,
-        apply: impl FnOnce(&mut FrameCounters, &mut Recorder<'_, B>) -> Result<T, NcStatus>,
-    ) -> Result<T, NcStatus> {
-        let (work, mut recorder) = self.recorder(key)?;
-        let result = apply(work, &mut recorder);
+    pub(crate) fn command<T>(&mut self, key: &ViewKey, apply: impl FnOnce(&mut Recorder<'_, B>) -> Result<T, NcStatus>) -> Result<T, NcStatus> {
+        let mut recorder = self.recorder(key)?;
+        let result = apply(&mut recorder);
         if let Err(error) = result {
             self.reject_command(key, error);
         }
         result
     }
     /// Validate the current recording before lending out local command state.
-    fn recorder(&mut self, key: &ViewKey) -> Result<(&mut FrameCounters, Recorder<'_, B>), NcStatus> {
-        let ActiveView { work, current, scratch } = self.view(key)?;
+    fn recorder(&mut self, key: &ViewKey) -> Result<Recorder<'_, B>, NcStatus> {
+        let ActiveView { current, scratch } = self.view(key)?;
         let CurrentView::Recording(_, recorder) = current else {
             return Err(RENDER_E_STATE);
         };
-        Ok((work, Recorder { data: recorder, scratch }))
+        Ok(Recorder { data: recorder, scratch })
     }
     /// Metadata on a sealed view describes the original balanced root.
     pub(crate) fn view_info(&mut self, key: &ViewKey) -> Result<RenderViewInfo, NcStatus> {
@@ -435,19 +349,18 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Seal exactly once. A failed balance check rejects the view.
     pub(crate) fn end_view(&mut self, key: &ViewKey) -> Result<(), NcStatus> {
-        let replay_bytes = self.command(key, |_, r| {
+        self.command(key, |r| {
             r.data.scopes.balanced()?;
             if r.scratch.stack.depth() != 1 {
                 return Err(RENDER_E_STATE);
             }
-            r.data.compact()?;
-            r.data.replay_bytes()
+            Ok(())
         })?;
         let ActiveView { current, scratch, .. } = self.view(key)?;
         let CurrentView::Recording(k, r) = std::mem::replace(current, CurrentView::Empty) else {
             unreachable!()
         };
-        let block = r.into_block(scratch.stack.root(), replay_bytes);
+        let block = r.into_block(scratch.stack.root());
         scratch.clear();
         *current = CurrentView::Committed(k, Rc::new(block));
         Ok(())
@@ -467,7 +380,7 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Inspect the current session through the frame, independently of the view handle.
     pub(crate) fn view_state(&mut self, key: &FrameKey) -> Result<RenderViewState, NcStatus> {
-        Ok(match self.frame(key)?.1 {
+        Ok(match self.frame(key)? {
             CurrentView::Empty => return Err(RENDER_E_STATE),
             CurrentView::Recording(..) => RenderViewState::Recording,
             CurrentView::Committed(..) => RenderViewState::Committed,
@@ -479,7 +392,7 @@ impl<B: NativeResources> RenderState<B> {
     /// Check before reclaiming previous blocks. A rejected session must
     /// report its own failure even if cleanup would lose the context.
     pub(crate) fn can_take_block(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        match self.frame(key)?.1 {
+        match self.frame(key)? {
             CurrentView::Committed(..) => Ok(()),
             CurrentView::Rejected(_, e) => Err(*e),
             _ => Err(RENDER_E_STATE),
@@ -487,7 +400,7 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Register first. If registration fails the same block can be taken again.
     pub(crate) fn take_block(&mut self, key: &FrameKey, resources: &mut ResourceManager<B>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        let current = self.frame(key)?.1;
+        let current = self.frame(key)?;
         match current {
             CurrentView::Committed(k, b) => {
                 let handle = resources.register_block(b.clone())?;
@@ -500,7 +413,7 @@ impl<B: NativeResources> RenderState<B> {
     }
     /// Explicit abandonment discards pending data but never resets attempted work.
     pub(crate) fn expire_view(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        let current = self.frame(key)?.1;
+        let current = self.frame(key)?;
         let k = match current {
             CurrentView::Empty => return Err(RENDER_E_STATE),
             CurrentView::Rejected(_, e) => return Err(*e),
@@ -582,8 +495,6 @@ struct BoundUniform<B: NativeResources> {
 
 /// Disjoint exclusive borrows after authenticating a view key.
 struct ActiveView<'a, B: NativeResources> {
-    /// Attempts survive cancellation of a sibling view.
-    work: &'a mut FrameCounters,
     /// Only the current view can transition on success or rejection.
     current: &'a mut CurrentView<B>,
     /// Capacity owned by the device even after a frame ends.
@@ -603,7 +514,7 @@ struct RecorderScratch<B: NativeResources> {
 }
 
 impl<B: NativeResources> RecorderScratch<B> {
-    /// Allocate lazily once the first view has passed budget admission.
+    /// Allocate lazily for the first view.
     fn new() -> Self {
         Self {
             stack: ViewStack::idle(),
@@ -655,8 +566,7 @@ struct ViewData<B: NativeResources> {
     ramp: Option<Ramp<B>>,
     /// Last captured private block per stage, scoped to this recording.
     metadata: [Weak<BufferVersion<B>>; 2],
-    /// Source cost of this view, excluding sibling views on the same frame.
-    cost: Cost,
+
     /// Open scopes and balanced ranges belong to this view alone.
     scopes: crate::gpu::query::Scopes<B>,
     /// Commands already contain immutable resource versions and flattened bounds.
@@ -667,31 +577,15 @@ struct ViewData<B: NativeResources> {
     target: Rc<crate::gpu::target::SurfaceTarget<B>>,
     /// Detached layout is sufficient for checking pipeline bindings.
     layout: crate::gpu::target::PipelineTarget,
-    /// Supplies command and transient storage reservations for this recording.
-    account: Rc<Account>,
-    /// Unique reservation for the base plus all four array capacities.
-    base: PendingCharge,
 }
 impl<B: NativeResources> ViewData<B> {
     /// Reserve all binding and stack capacity before exposing the view.
-    fn new(
-        root: RenderViewRoot,
-        target: Rc<crate::gpu::target::SurfaceTarget<B>>,
-        account: &Rc<Account>,
-        scratch: &mut RecorderScratch<B>,
-    ) -> Result<Self, NcStatus> {
+    fn new(root: RenderViewRoot, target: Rc<crate::gpu::target::SurfaceTarget<B>>, scratch: &mut RecorderScratch<B>) -> Result<Self, NcStatus> {
         let limits = B::binding_limits(&target.core);
         let texture_slots = 2 * limits.textures as usize;
         let uniform_slots = 2 * limits.uniforms as usize;
-        let bytes = std::mem::size_of::<Self>()
-            + std::mem::size_of::<RecorderScratch<B>>()
-            + account.limits.stack_depth as usize * std::mem::size_of::<crate::gpu::scope::ViewState>()
-            + MAX_VERTEX_STREAMS * std::mem::size_of::<Option<BoundInstance<B>>>()
-            + texture_slots * std::mem::size_of::<BoundTexture<B>>()
-            + uniform_slots * std::mem::size_of::<BoundUniform<B>>();
-        let base = account.pending(bytes)?;
         let layout = target.pipeline_target()?;
-        scratch.stack.begin(root, account.limits.stack_depth)?;
+        scratch.stack.begin(root)?;
         scratch.reserve_bindings(texture_slots, uniform_slots).inspect_err(|_| scratch.clear())?;
         Ok(Self {
             pipeline: None,
@@ -700,27 +594,23 @@ impl<B: NativeResources> ViewData<B> {
             commands: Vec::new(),
             bindings: Bindings::new(),
             scopes: Default::default(),
-            cost: Cost::default(),
+
             layout,
             target,
-            account: account.clone(),
-            base,
         })
     }
 
     /// Move the immutable payload, dropping all uncaptured state.
-    fn into_block(self, root: RenderViewRoot, replay_bytes: usize) -> Block<B> {
+    fn into_block(self, root: RenderViewRoot) -> Block<B> {
         Block {
             root,
             commands: self.commands,
             operations: self.scopes.operations,
-            draws: self.cost.draws,
-            elements: self.cost.elements,
+
             sealed: Default::default(),
             target: self.target,
-            capacity: self.base,
+
             bindings: self.bindings,
-            replay_bytes,
         }
     }
 }
@@ -748,7 +638,7 @@ impl<B: NativeResources> Recorder<'_, B> {
 
     /// Post-selection admission resolves all registrations again. Geometry
     /// already proved the index and vertex bounds for every range at creation.
-    pub(crate) fn draw(&mut self, resources: &mut ResourceManager<B>, request: DrawRequest<&Geometry<B>>, work: &mut FrameCounters) -> Result<(), NcStatus> {
+    pub(crate) fn draw(&mut self, resources: &mut ResourceManager<B>, request: DrawRequest<&Geometry<B>>) -> Result<(), NcStatus> {
         if let Some((operation, plan)) = self.data.scopes.active() {
             let (count, instances) = match request {
                 DrawRequest::Procedural { count, instances, .. } => (count, instances),
@@ -764,9 +654,7 @@ impl<B: NativeResources> Recorder<'_, B> {
                 let discard = original.read().current.info.rasterization.discard;
                 let clip = self.scratch.stack.current().clip;
                 let raster = !discard && clip.width != 0 && clip.height != 0;
-                if raster {
-                    self.charge(work, u64::from(count) * u64::from(instances))?;
-                }
+
                 self.emit_draw(resources, request, Some(segment))?;
                 if !raster {
                     return Ok(());
@@ -801,7 +689,6 @@ impl<B: NativeResources> Recorder<'_, B> {
                         &mut self.data.ramp,
                         resources,
                         &self.data.target.core,
-                        &self.data.account,
                         primitive,
                         GpuDrawRange { first, count },
                         instances,
@@ -944,13 +831,9 @@ impl<B: NativeResources> Recorder<'_, B> {
         for binding in pipeline.metadata_bindings() {
             let stage = binding.stage;
             let data = metadata::StageMetadata::capture(stage, &bindings.textures[start[1]..], &pipeline);
-            bindings.uniforms.push(data.bind(
-                resources,
-                &self.data.target.core,
-                &self.data.account,
-                stage,
-                &mut self.data.metadata[stage.0 as usize],
-            )?);
+            bindings
+                .uniforms
+                .push(data.bind(resources, &self.data.target.core, stage, &mut self.data.metadata[stage.0 as usize])?);
         }
         #[cfg(any(test, feature = "test-support"))]
         for stream in &bindings.vertices[start[0]..] {
@@ -988,24 +871,13 @@ impl<B: NativeResources> Recorder<'_, B> {
     pub(crate) fn pop(&mut self) -> Result<(), NcStatus> {
         self.scratch.stack.pop()
     }
-    /// A successful checked frame charge also bounds this view's partial sum.
-    pub(crate) fn charge(&mut self, work: &mut FrameCounters, elements: u64) -> Result<(), NcStatus> {
-        work.add(&self.data.account.limits, 1, elements)?;
-        {
-            self.data.cost.draws += 1;
-            self.data.cost.elements += elements;
-        }
-        Ok(())
-    }
+
     /// A logical capture starts at the current pipeline and no native destination.
     pub(crate) fn begin_capture(&mut self, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> Result<u32, NcStatus> {
-        self.data.reserve_scope()?;
         let binding = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?;
         let pipeline = binding.upgrade().ok_or(NC_E_DROPPED)?;
-        let plan = crate::gpu::feedback::Plan::new(&pipeline.read().current, primitive, capacities, &self.data.account)?;
-        self.data
-            .scopes
-            .begin_capture(&self.data.account, binding.clone(), plan, self.data.commands.len())
+        let plan = crate::gpu::feedback::Plan::new(&pipeline.read().current, primitive, capacities)?;
+        self.data.scopes.begin_capture(binding.clone(), plan, self.data.commands.len())
     }
     /// Permit ordinary draws and program changes.
     pub(crate) fn pause_capture(&mut self) -> Result<(), NcStatus> {
@@ -1021,16 +893,13 @@ impl<B: NativeResources> Recorder<'_, B> {
     }
     /// Append an operation without allocating any native query.
     pub(crate) fn begin_query(&mut self, kind: GpuQuery) -> Result<u32, NcStatus> {
-        self.data.reserve_scope()?;
-        self.data
-            .scopes
-            .begin(&self.data.target.core, &self.data.account, kind, self.data.commands.len())
+        self.data.scopes.begin(&self.data.target.core, kind, self.data.commands.len())
     }
     /// Finish the matching operation without changing other open classes.
     pub(crate) fn end_query(&mut self, operation: u32) -> Result<(), NcStatus> {
         self.data.scopes.end(operation, self.data.commands.len())
     }
-    /// Retains bindings, commands, attachment depth and all attempted-work charges.
+    /// Retains bindings, commands and attachment depth.
     pub(crate) fn reset(&mut self) -> Result<(), NcStatus> {
         self.data.scopes.balanced()?;
         self.scratch.stack.reset();
@@ -1038,7 +907,8 @@ impl<B: NativeResources> Recorder<'_, B> {
     }
     /// Binding checks liveness and compatibility now and observes it again at each consuming draw.
     pub(crate) fn bind_pipeline(&mut self, resources: &ResourceManager<B>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> Result<(), NcStatus> {
-        let (pipeline, observer) = resources.get_with_observer(pipeline)?;
+        let pipeline = resources.get(pipeline)?;
+        let observer = Rc::downgrade(pipeline);
         if pipeline.read().current.target_layout != self.data.layout {
             return Err(NC_E_INVALID_ARG);
         }
@@ -1056,7 +926,8 @@ impl<B: NativeResources> Recorder<'_, B> {
         stream: GpuVertexStreamInfo,
     ) -> Result<(), NcStatus> {
         let dst = self.scratch.instances.get_mut(slot as usize).ok_or(NC_E_INVALID_ARG)?;
-        let (page, object) = resources.get_with_observer(buffer)?;
+        let page = resources.get(buffer)?;
+        let object = Rc::downgrade(page);
         let value = page.read().initialized()?;
         crate::gpu::vertex::validate_span(stream, value)?;
         *dst = Some(BoundInstance { object, stream });
@@ -1073,8 +944,10 @@ impl<B: NativeResources> Recorder<'_, B> {
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot, B::binding_limits(&self.data.target.core).textures)?;
-        let (image, texture) = resources.get_with_observer(texture)?;
-        let (state, sampler) = resources.get_with_observer(sampler)?;
+        let image = resources.get(texture)?;
+        let texture = Rc::downgrade(image);
+        let state = resources.get(sampler)?;
+        let sampler = Rc::downgrade(state);
         let desc = image.read().texture()?.desc();
         selection.validate(desc)?;
         if !desc.usage.contains(GpuTextureUsage::SAMPLED) {
@@ -1097,9 +970,6 @@ impl<B: NativeResources> Recorder<'_, B> {
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot, B::binding_limits(&self.data.target.core).textures)?;
-        if producer as usize >= batch::MAX_OPS {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
         let storage = resources.get(attachment)?.read().clone();
         let allocation = resources.images.contents(&storage)?.desc;
         let desc = allocation.texture;
@@ -1116,9 +986,10 @@ impl<B: NativeResources> Recorder<'_, B> {
             _ => return Err(NC_E_INVALID_ARG),
         }
         selection.validate(desc)?;
-        let (state, sampler) = resources.get_with_observer(sampler)?;
-        let charge = BackingCharge::bytes(Rc::new(self.data.account.bytes(std::mem::size_of::<PassInput<B>>())?));
-        let input = PassInput { producer, point, storage, desc, charge };
+        let state = resources.get(sampler)?;
+        let sampler = Rc::downgrade(state);
+
+        let input = PassInput { producer, point, storage, desc };
         self.set_texture(state.read().current.desc(), stage, slot, Source::Pass(Rc::new(input)), desc, selection, sampler)
     }
     /// Both sources use exactly the same binding and sampler rules.
@@ -1160,10 +1031,11 @@ impl<B: NativeResources> Recorder<'_, B> {
         byte_len: u64,
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot, B::binding_limits(&self.data.target.core).uniforms)?;
-        if byte_len == 0 || byte_len > 16 * 1024 || !offset.is_multiple_of(u64::from(crate::gpu::UNIFORM_ALIGNMENT)) {
+        if byte_len == 0 || byte_len > MAX_UNIFORM_BYTES || !offset.is_multiple_of(u64::from(crate::gpu::UNIFORM_ALIGNMENT)) {
             return Err(NC_E_INVALID_ARG);
         }
-        let (page, object) = resources.get_with_observer(buffer)?;
+        let page = resources.get(buffer)?;
+        let object = Rc::downgrade(page);
         let buffer = page.read().initialized()?;
         if !buffer.usage.contains(GpuBufferUsage::UNIFORM) {
             return Err(RENDER_E_PERMISSION);
@@ -1185,10 +1057,8 @@ impl<B: NativeResources> Recorder<'_, B> {
         }
         Ok(())
     }
-    /// Checks the target color class independently of the pipeline's blend/write masks.
-    /// Attempted work remains charged on denial, which rejects the session without appending a command.
-    pub(crate) fn clear_color(&mut self, work: &mut FrameCounters, rgba: u32) -> Result<(), NcStatus> {
-        self.charge(work, 3)?;
+    /// Check the target color class before appending a command. Failure rejects the recording.
+    pub(crate) fn clear_color(&mut self, rgba: u32) -> Result<(), NcStatus> {
         self.data.scopes.check_binding(None)?;
         // This regional operation carries normalized RGBA bytes. Integer
         // targets use their own signed or unsigned pass initialization.
@@ -1205,8 +1075,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     /// Preserve the explicit normalized depth at the current clip.
     /// Requires a depth attachment and a finite value in the normalized range.
     /// This explicit command is independent of the pipeline depth test and write mask.
-    pub(crate) fn clear_depth(&mut self, work: &mut FrameCounters, depth: f32) -> Result<(), NcStatus> {
-        self.charge(work, 3)?;
+    pub(crate) fn clear_depth(&mut self, depth: f32) -> Result<(), NcStatus> {
         self.data.scopes.check_binding(None)?;
         if !self.data.layout.has_depth() {
             return Err(NC_E_INVALID_ARG);
@@ -1222,8 +1091,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         Ok(())
     }
     /// Require a stencil plane even if the effective write mask is empty.
-    pub(crate) fn clear_stencil(&mut self, work: &mut FrameCounters, value: u32, mask: u32) -> Result<(), NcStatus> {
-        self.charge(work, 3)?;
+    pub(crate) fn clear_stencil(&mut self, value: u32, mask: u32) -> Result<(), NcStatus> {
         self.data.scopes.check_binding(None)?;
         if !self.data.layout.has_stencil() {
             return Err(NC_E_INVALID_ARG);

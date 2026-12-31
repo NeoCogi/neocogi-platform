@@ -18,8 +18,7 @@ use std::{
 /// Lighting layout is shared with the exact shader sources qualified by the native corpus.
 pub use super::shaders::{SPECULAR_LEVELS, DIFFUSE_REGION, BRDF_REGION, REGION_COUNT, UNIFORM_BYTES};
 
-/// The renderer's portable RGBA8 image cap; cache validation uses this before allocation.
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+use neocogi_scene_contracts::MAX_IMAGE_BYTES;
 /// Changes whenever sampling, encoding, layout or cache interpretation changes.
 const MAGIC: &[u8; 8] = b"NCIBL002";
 /// Header is magic, source key, payload checksum, dimensions and explicit integer rectangles.
@@ -200,7 +199,7 @@ impl Environment {
     /// Reads bounded exact storage and validates every shader-visible rectangle before reuse.
     fn read_cache(path: &Path, key: [u8; 32]) -> Option<Self> {
         let size = fs::metadata(path).ok()?.len();
-        if size < HEADER_BYTES as u64 || size > (MAX_BYTES + HEADER_BYTES) as u64 {
+        if size < HEADER_BYTES as u64 || size > (MAX_IMAGE_BYTES + HEADER_BYTES) as u64 {
             return None;
         }
         let bytes = fs::read(path).ok()?;
@@ -313,12 +312,15 @@ fn cache_key(bytes: &[u8], quality: Quality) -> [u8; 32] {
     hash.finalize().into()
 }
 
-/// Checked positive RGBA8 image size, matching the portable renderer's byte budget.
+/// Checked positive RGBA8 image size, bounded by the viewer's cache policy.
 fn image_bytes(width: u32, height: u32) -> Option<usize> {
     if width == 0 || height == 0 {
         return None;
     }
-    (width as usize).checked_mul(height as usize)?.checked_mul(4).filter(|size| *size <= MAX_BYTES)
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+        .filter(|size| *size <= MAX_IMAGE_BYTES)
 }
 
 /// Encodes finite nonnegative radiance with a shared exponent; zero has a unique all-zero representation.

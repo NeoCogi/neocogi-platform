@@ -40,15 +40,7 @@ pub fn observe<T: Observe>(mut inner: ComBox<IPlatformWindowAbi>, observer: T) -
     let extent = device.extent().into_result().unwrap();
     let caps = device.capabilities().into_result().unwrap();
     let identity = device.driver_identity().into_result().unwrap();
-    let budget = device.render_budget().into_result().unwrap();
-    let device = ComBox::new(Observed {
-        budget,
-        inner,
-        observer,
-        extent,
-        caps,
-        identity,
-    });
+    let device = ComBox::new(Observed { inner, observer, extent, caps, identity });
     ComBox::new(Window::<T> { device, script: std::marker::PhantomData })
 }
 
@@ -112,8 +104,6 @@ struct Observed<T: Observe> {
     inner: ComBox<IPlatformWindowAbi>,
     /// Read-only metadata projected at construction for shared methods.
     extent: ComArc<IRenderExtentAbi>,
-    /// The device budget is immutable for the lifetime of this window.
-    budget: RenderBudget,
     /// Device capabilities remain immutable.
     caps: ComArc<IGpuCapabilitiesAbi>,
     /// Stable identity returned by the original device.
@@ -177,9 +167,6 @@ impl<T: Observe> IRenderDriverBound for Observed<T> {
     }
 }
 impl<T: Observe> IRenderHost for Observed<T> {
-    fn render_budget(&self) -> ComResult<RenderBudget, NcStatus> {
-        ComResult::Ok(self.budget)
-    }
     forward! {
         maintain_result() -> ComArc<IRenderOutcomeAbi>;
         create_surface(desc: RenderSurfaceDesc) -> ComArc<IRenderSurfaceAbi>;

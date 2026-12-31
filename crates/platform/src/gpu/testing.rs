@@ -3,7 +3,7 @@ pub mod derived;
 pub use crate::gpu::endpoint::fixture::TestDevice;
 use crate::gpu::{
     native::NativeResources,
-    resource::{BackingCharge, BufferVersion, TextureVersion, SamplerVersion, PipelineVersion},
+    resource::{BufferVersion, TextureVersion, SamplerVersion, PipelineVersion},
     abi::*,
 };
 use std::{cell::Cell, rc::Rc};
@@ -14,8 +14,7 @@ thread_local! {
     pub(crate) static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// A deterministic failure after precharge and before a fallible allocation.
-/// Do not hook the process allocator or objects created by the test harness.
+/// A deterministic failure immediately before a fallible allocation.
 #[cfg(test)]
 pub(crate) fn reservation() -> Result<(), neocogi_com_sdk::NcStatus> {
     match FAIL_AFTER.take() {
@@ -297,8 +296,6 @@ impl<'a> Preparation<'a> {
 pub struct Storage {
     /// Native device lifetime stays independent of its logical source.
     core: Rc<Core>,
-    /// Opaque reservation follows the actual virtual allocation.
-    _receipt: BackingCharge,
 }
 impl Drop for Storage {
     fn drop(&mut self) {
@@ -316,8 +313,6 @@ pub struct Image {
     size: Size,
     /// Optional test observation of the original ordinary-image capability identity.
     origin: Option<usize>,
-    /// Private imports have their own separate use receipts rather than changing this field.
-    _receipt: Option<BackingCharge>,
 }
 impl Image {
     /// Explicit trusted fixture ordinary image; this does not authenticate an application capability.
@@ -329,7 +324,6 @@ impl Image {
             origin: Some(origin),
             #[cfg(test)]
             lose_on_release: false,
-            _receipt: None,
         })
     }
     /// Headless observations never re-query a captured public COM capability.
@@ -346,12 +340,10 @@ impl Drop for Image {
         self.core.destroyed.set(self.core.destroyed.get() + 1);
     }
 }
-/// Virtual target variant retains only actual native lifetime and opaque dependency receipts.
+/// A target variant retains its native dependencies.
 pub struct Pipeline {
     /// No path leads back to a logical pipeline version or driver facade.
     core: Rc<Core>,
-    /// Definition and both shader reservations share one final refund per source.
-    _receipts: [BackingCharge; 3],
 }
 impl Drop for Pipeline {
     fn drop(&mut self) {
@@ -397,12 +389,9 @@ impl NativeResources for Backend {
     fn image_size(image: &Image) -> Size {
         image.size
     }
-    fn buffer(source: &BufferVersion<Self>, preparation: &mut Preparation<'_>) -> Result<Rc<Storage>, String> {
+    fn buffer(_source: &BufferVersion<Self>, preparation: &mut Preparation<'_>) -> Result<Rc<Storage>, String> {
         preparation.core.allocate()?;
-        Ok(Rc::new(Storage {
-            core: preparation.core.clone(),
-            _receipt: source.receipt(),
-        }))
+        Ok(Rc::new(Storage { core: preparation.core.clone() }))
     }
     fn update_buffer(_source: &BufferVersion<Self>, _: &Rc<Storage>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)?;
@@ -422,12 +411,9 @@ impl NativeResources for Backend {
     fn update_image(_: &TextureVersion<Self>, _: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)
     }
-    fn sampler(source: &SamplerVersion<Self>, preparation: &mut Preparation<'_>) -> Result<Rc<Storage>, String> {
+    fn sampler(_source: &SamplerVersion<Self>, preparation: &mut Preparation<'_>) -> Result<Rc<Storage>, String> {
         preparation.core.allocate()?;
-        Ok(Rc::new(Storage {
-            core: preparation.core.clone(),
-            _receipt: source.receipt(),
-        }))
+        Ok(Rc::new(Storage { core: preparation.core.clone() }))
     }
     fn image(source: &TextureVersion<Self>, preparation: &mut Preparation<'_>) -> Result<Rc<Image>, String> {
         if let Some(image) = source.imported_image() {
@@ -440,15 +426,11 @@ impl NativeResources for Backend {
             origin: None,
             #[cfg(test)]
             lose_on_release: false,
-            _receipt: Some(source.receipt()),
         }))
     }
-    fn pipeline(source: &PipelineVersion<Self>, _: &u8, preparation: &mut Preparation<'_>) -> Result<Rc<Pipeline>, String> {
+    fn pipeline(_source: &PipelineVersion<Self>, _: &u8, preparation: &mut Preparation<'_>) -> Result<Rc<Pipeline>, String> {
         preparation.core.allocate()?;
-        Ok(Rc::new(Pipeline {
-            core: preparation.core.clone(),
-            _receipts: source.receipts(),
-        }))
+        Ok(Rc::new(Pipeline { core: preparation.core.clone() }))
     }
 }
 /// Explicit fixture constructor used by common CPU tests; production always supplies a real core.
@@ -473,8 +455,6 @@ pub mod uniforms;
 pub fn device_with_target(
     compiler: neocogi_com_sdk::ComArc<crate::render::abi::ShaderCompilerAbi>,
     target: crate::render::shader::ShaderTarget,
-    budget: RenderBudget,
 ) -> Result<TestDevice<Backend>, neocogi_com_sdk::NcStatus> {
-    crate::gpu::budget::Account::validate(budget)?;
-    Ok(TestDevice::with_compiler_and_budget(Core::with_target(target), compiler, budget))
+    Ok(TestDevice::with_compiler(Core::with_target(target), compiler))
 }

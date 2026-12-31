@@ -131,12 +131,10 @@ low-level ownership contract above. The lifecycle hooks stay inside their plugin
 
 ### Device resources and drawing targets
 
-There is one application budget per device. Select it when creating a
-window, attaching a supplied window or drawable, or opening a canvas.
-`IRenderHost::render_budget` reports that immutable value. The platform
-checks it before registering input, acquiring a drawable or creating a
-context. Private presentation and color blits use a separate bounded account.
-Application handles cannot select that account.
+The application chooses its working set and how much work to queue.
+Window creation and attachment take no renderer policy argument. The
+renderer checks [common hardware limits](RENDERER_LIMITS.md) and native
+capabilities. The same validation and ownership rules apply to private blits.
 
 Each [resource handle](#direct-resource-ownership) owns its payload.
 A binding observes that payload weakly until the draw captures a version.
@@ -202,7 +200,7 @@ its frame and the bindings still needed to record new commands. A host lending
 the encoder trusts the recipient to use the shared device limits responsibly.
 Isolate less trusted drawing code in application-owned interfaces.
 
-[Drawing targets and device budgets](../contracts/RENDER_SURFACES.md)
+[Drawing targets and resource lifetime](../contracts/RENDER_SURFACES.md)
 defines the exact rules for explicit clears, reuse, ownership and failure.
 Local tests and writes require matching attachments. A sampled depth image
 is a separate input and works on a color-only output.
@@ -252,8 +250,7 @@ needed to reclaim the device's resources.
 The normal application runner drops the application before the window.
 A host can still retain a texture returned through `Update::Continue(texture)`
 and `Step::Running(texture)`. Its size and identity remain readable after
-shutdown. A retained view keeps its separate view count in a detached
-account, which can retain cleared CPU capacity. These shells cannot recover
+shutdown. Surviving metadata and expired views cannot recover
 the device or keep its resources alive. Dropping one after shutdown
 requires no call into the driver.
 

@@ -1240,49 +1240,21 @@ The source limit (`MAX_SHADER_SOURCE_BYTES`) is one MiB. The entry name is at
 most 128 UTF-8 bytes. Generated text, including WGSL, may exceed one MiB.
 For every target, `entry bytes + selected code bytes` must fit both the caller
 cap and the four MiB artifact limit (`MAX_SHADER_ARTIFACT_BYTES`).
-SPIR-V code bytes are exactly four times its word count. Inputs and temporary
-intermediate representations are not retained code and do not inflate this charge. The bounded GLSL writer checks growth before allocating. This is
-not a total compiler scratch/RSS, shader-time or native-device fault guarantee.
+SPIR-V code bytes are exactly four times its word count. These limits apply
+per artifact. They do not depend on other live shaders, submitted work or
+device memory. Structural limits still apply to source, reflection, binding
+names and the decoded program.
 
-Reflection has independent bounds of 16 attribute locations, 64 logical
-interstage leaves and one stage's binding counts from the compiler
-profile. The admitted GLSL length bounds each GL-only native name.
-The checked aggregate covers at most 28 names.
-Both emission and import require the canonical name for every stage,
-class and slot. This keeps a singleton in one stage from aliasing an
-independently compiled array in the other stage.
+The importer checks the immutable report, selected stage, target, entry,
+header, reflection and bounded lengths before allocating the receiving
+copy. It checks the copied entry and code encoding and rechecks the
+provider metadata. Reject malformed or inconsistent exports without
+publishing a shader. A fallible allocation failure returns `NC_E_OUT_OF_MEMORY`.
 
-The device operation gate encloses the complete transaction. Input bytes are
-charged before counted-source callbacks. A provider reservation C is admitted
-from actual remaining bytes before compile and passed as the compiler cap. Input
-allocations are released before their receipt after compile returns. The importer
-checks the report status, stage, target, revision and retained program size
-before requesting code. It bounds the checked sum of the entry and code
-export lengths against both caps before narrowing it. It validates the collection
-bounds, stages, directions, qualifiers, unique locations and slots, and GL names,
-then shrinks C to actual code payload P.
-
-`ShaderHeader.program_bytes` is the checked sum of decoded row sizes for
-the nine selected program tables. It excludes allocator overhead, scratch
-and wire conversion buffers. Reports without a retained program return zero.
-The importer rejects values above 64 MiB. Devices require a retained
-program and reserve those bytes once against the device budget before
-admitting the receiving copy. The four MiB artifact ceiling still measures
-only the entry and code.
-
-Receiving P is charged before copying. The importer checks the entry bytes
-against the requested name and decodes according to the admitted header.
-Text must be valid UTF-8. SPIR-V must contain at least five complete
-little-endian words and have the correct magic. The importer compares the
-header, reflection and retained lengths again. On failure, provider objects
-release before their reservations. After releasing temporary exports the
-device discards any recording abandoned by a callback before returning.
-
-A shader retains the compilation report and pays `2P + program_bytes`.
-Dependent pipelines share that version. The last version owner releases the
-report while both provider reservations are still live. A native executable
-can keep the receiving charge until GPU completion without keeping the writer
-or program alive.
+The shader retains the provider report for later specialization. Pipelines
+can keep the report alive after the public shader drops. Temporary export
+handles are released after import. Queued native commands retain the
+storage they use through completion.
 
 ### Linked raster stages
 
@@ -1310,11 +1282,10 @@ argument, excluding the entry point. The compiler passes the smaller of
 this amount and its original code ceiling to the writer. The caller can
 reduce this limit for a single emission without changing the report.
 
-The device budget pays for the actual incoming bytes and an independent receiving
-allocation before copying. If a stage matches the standalone bytes, both
-temporary charges are released. Otherwise the native pipeline uses the replacement
-and keeps its receiving charge through retirement. Both code paths retain
-the original entry point and resource bindings.
+Import the selected bytes using the same bounded copy checks. A stage
+identical to the standalone code can share that code. Otherwise the
+native pipeline uses the replacement. Both paths retain the original
+entry point and resource bindings.
 
 ### Vertex outputs for transform feedback
 

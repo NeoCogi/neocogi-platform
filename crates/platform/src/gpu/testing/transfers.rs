@@ -53,8 +53,7 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
         depth: 2,
     };
     let layout = GpuImageLayout { offset: 1, row_bytes: 2, slice_bytes: 4 };
-    // Include the initial revision. Three unretired overwrites would
-    // require a fourth slot when no fence has signalled yet.
+    // Retain the original and both subsequent revisions until all reads are queued.
     [None, Some(21), Some(41)].map(|first| {
         let mut expected = [0; 8];
         let copy = first.map(|x| {

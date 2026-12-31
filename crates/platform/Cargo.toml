@@ -84,7 +84,7 @@ serde_json = "1"
 name = "audio"
 
 [[test]]
-name = "gpu_shader_budget"
+name = "gpu_allocations"
 required-features = ["test-support", "glow"]
 
 [[test]]

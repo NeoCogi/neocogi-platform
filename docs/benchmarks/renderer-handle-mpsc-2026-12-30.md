@@ -26,7 +26,7 @@ reservation failure injection and inspection helpers as tests.
 
 ## Allocation and shutdown
 
-On each of two cycles the [sampler regression](../../crates/platform/tests/gpu_shader_budget.rs#L245)
+On each of two cycles the [sampler regression](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/tests/gpu_shader_budget.rs#L245)
 dropped 512 public owners and collected their slots. The old preallocated
 queue required no allocation requests during release. Standard sends made
 17 requests totaling 8,568 bytes each cycle, matching a bare channel on this
@@ -71,7 +71,7 @@ These timings cover whole CPU operations and do not predict GPU frame rate.
 use `typed` for the preallocated baseline and `mpsc` for fixed slots.
 Each pair alternated which executable ran first, pinned to logical CPU 2.
 Each fresh process discarded ten warmups and measured 100 samples. The 95th
-sorted sample gives p95. The [recording fixture](../../crates/platform/tests/gpu_shader_budget.rs#L166)
+sorted sample gives p95. The [recording fixture](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/tests/gpu_shader_budget.rs#L166)
 uses generated COM calls and a CPU test driver. Recording starts after
 binding and includes `end_view`. Releases start with 512 samplers, include
 collection and use `(i * 349 + trial * 37) % 512` for scattered release.

@@ -1,11 +1,9 @@
-//! Bounded import of immutable compiler exports. Callers retain their provider
-//! charge across construction, copying, errors and final destruction of this reader.
+//! Bounded import of immutable compiler exports.
 use neocogi_platform_contracts::render::abi::*;
 use crate::render::shader::{*};
 use neocogi_com_sdk::{ComArc, INcStringAbi, INcBytesAbi, ComStringExt, ComBytesExt, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE, NC_E_OUT_OF_MEMORY};
 
-/// Owned foreign exports admitted before receiving code allocation. Metadata is
-/// separately bounded and deliberately excluded from the code-payload receipt.
+/// Owned foreign exports admitted before receiving code allocation. Metadata has separate size bounds.
 pub struct PreparedShader {
     /// Retains the immutable report until all post-copy agreement checks finish.
     report: ComArc<IShaderCompilationAbi>,
@@ -17,7 +15,7 @@ pub struct PreparedShader {
     code: ComArc<INcBytesAbi>,
     /// Bounded reflection for comparison after copying, with no foreign item owners.
     metadata: Reflection,
-    /// Expected entry in fixed scratch to avoid an uncharged receiving allocation.
+    /// Expected entry in fixed scratch for the post-copy check.
     expected_entry: [u8; 128],
     /// Verified entry length and initialized scratch prefix.
     expected_len: usize,
@@ -79,7 +77,7 @@ impl PreparedShader {
             code_len,
         })
     }
-    /// Receiving code allocations may start only after the caller reserves this charge.
+    /// Total entry and code length of this artifact.
     /// The sum was checked against both caps before narrowing the lengths.
     pub fn byte_len(&self) -> usize {
         self.expected_len + self.code_len
@@ -89,17 +87,16 @@ impl PreparedShader {
         self.header
     }
     /// Size of the decoded selected rows retained by the compiler for later
-    /// specialization. The receiving code copy has its own payload charge.
+    /// specialization.
     pub fn program_bytes(&self) -> usize {
         self.header.program_bytes as usize
     }
     /// Release the temporary exports while transferring only the immutable
-    /// report. The caller keeps the provider receipt until report release.
+    /// report.
     pub fn into_compilation(self) -> ComArc<IShaderCompilationAbi> {
         self.report
     }
     /// Copies a complete plain snapshot. Foreign exports never enter native caches.
-    /// The caller must drop this reader before refunding its provider reservation.
     pub fn copy(&self) -> Result<Shader, NcStatus> {
         let entry = string(&self.entry, self.expected_len)?;
         if entry.as_bytes() != &self.expected_entry[..self.expected_len] {

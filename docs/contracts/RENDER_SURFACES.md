@@ -1,4 +1,4 @@
-# Drawing targets and device budgets
+# Drawing targets and resource lifetime
 
 `IRenderSurface` selects a window framebuffer, a convenience image or an
 explicit attachment set. Creating one acquires no frame, clears no pixels
@@ -61,7 +61,7 @@ use neocogi_platform::{platform::window, render::abi::check_outcome};
 
 // SAFETY: the source owns the dedicated physical objects on this thread
 // and keeps them valid and exclusive through the last dependent release.
-let mut report = unsafe { window::attach_graphics(&root, source.as_com_ref(), Default::default()) }?;
+let mut report = unsafe { window::attach_graphics(&root, source.as_com_ref()) }?;
 check_outcome(&report, "attach graphics")?;
 let mut device = report.take_device().into_result()?;
 let extent = device.extent().into_result()?;
@@ -85,7 +85,7 @@ After a failed selection or swap, retire the generation. Never retry an
 ambiguous presentation. A new physical generation needs its own source.
 
 For a full window, implement `IHostWindow` and call the unsafe
-`window::attach_window(&root, &host, Default::default())`. Check the report and call `take_window` once.
+`window::attach_window(&root, &host)`. Check the report and call `take_window` once.
 The host supplies the same kind of source, registers input only after
 successful graphics setup and returns a unique registration owner. Failed
 registration must leave no live route. The window drops the registration
@@ -94,7 +94,7 @@ the independent read-only extent are borrowed for the callback. Return
 only an independent text clipboard without host or graphics capabilities.
 Graphics-only attachment leaves all input and clipboard handling to the host.
 
-On Wasm call [`window::attach_canvas(&root, &canvas, Default::default())`](../../crates/platform/src/platform/window/canvas.rs)
+On Wasm call [`window::attach_canvas(&root, &canvas)`](../../crates/platform/src/platform/window/canvas.rs)
 and take the device as above. The page owns input and DOM lifetime.
 Set both CSS dimensions independently of the backing width and height.
 `device.synchronize_size()` and window submission synchronize the backing
@@ -141,10 +141,10 @@ and the issuing device of each handle.
 
 The generated COM boundary rejects unknown enum tags with `NC_E_INVALID_TAG`.
 On both image creation and resize, invalid dimensions or a size exceeding
-the portable RGBA byte budget return `NC_E_INVALID_ARG` first. An otherwise
+the signed RGBA byte extent return `NC_E_INVALID_ARG` first. An otherwise
 valid image with a side above `GpuLimits::max_2d` returns `NC_E_OUT_OF_RANGE`.
-A failed resize preserves the previous dimensions and completed image. Device
-quotas and native allocations are checked by the operations that consume them.
+A failed resize preserves the previous dimensions and completed image.
+Native allocation can still fail for a valid descriptor.
 
 | Descriptor | Dimensions | Submission | Local depth |
 | --- | --- | --- | --- |
@@ -250,64 +250,43 @@ loss and uncertain acquired-frame ownership produce terminal backend errors.
 The surface carries its creating device's identity. Matching public
 metadata alone cannot establish ownership.
 
-## Set one budget for a device
+## Application resource policy
 
-`Platform::create_window(title, size)` selects `RenderBudget::default()`.
-Use `create_window_with_budget(title, size, budget)` to override it. The raw
-`create_window_result` and linked window, graphics and canvas entry points
-require the final budget argument. An invalid budget yields a completed
-failure report with `NC_E_OUT_OF_RANGE` before input, source, context or
-mount side effects. A transport error creating the report remains separate.
-The trusted backend receives the validated value through the one-use open
-request. Two windows on one Platform can have different budgets.
+The application decides how many objects, recorded draws, queries and
+outstanding results to keep, and how much host and device memory to use.
+The renderer has no configurable quotas. Query the device's limits and
+format support before allocating. The [portable constants](../../crates/platform-contracts/src/render/abi/helpers.rs)
+describe common hardware and representation constraints. Specific adapters
+can impose tighter limits. A supported descriptor does not guarantee a
+successful native allocation.
 
-```rust
-let budget = RenderBudget {
-    live_bytes: 16 << 20,
-    transfer_bytes: 2 << 20,
-    feedback_bytes: 0,
-    query_count: 0,
-    ..RenderBudget::default()
-};
-let mut window = platform.create_window_with_budget(title, size, budget)?;
-let mut device = window.device().into_result()?;
-assert_eq!(device.render_budget().into_result()?, budget);
-let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-```
+A trusted application should bound its own queued work and account for
+CPU copies, padding, staging and old revisions retained by recorded draws.
+Reusing a page still in use can return `RENDER_E_BUSY`. Release unused
+captures and observe completion before retrying. `maintain` polls pending
+work without acquiring a frame. It provides no guarantee that work has
+finished.
 
-| Capacity | Default | Accepted range |
-|---|---|---|
-| `resources` | 1,024 | 1 to 65,536 |
-| `live_bytes` | 256 MiB | 1 byte to 1 GiB |
-| `pending_bytes` | 8 MiB | 1 byte to 64 MiB |
-| `frame_draws` | 16,384 | Positive `u32` |
-| `frame_elements` | 67,108,864 | Positive `u64` |
-| `live_views` | 256 | Positive within the wire type |
-| `stack_depth` | 64 | 1 to 64 including root |
-| `query_count` | 64 | 0 to 65,536 |
-| `transfer_bytes` | 32 MiB | 0 through `live_bytes` |
-| `feedback_bytes` | 2 MiB | 0 through `live_bytes` |
+Dropping a handle releases its ownership immediately. Recorded commands,
+geometry, in-flight submissions and readable results can keep underlying
+storage alive. The last owner [releases idle storage immediately](../architecture/RENDERER_RESOURCE_LIFETIME.md#final-native-release).
+For GLES this can call the context provider during destruction, including
+nested releases. Keep the provider and context usable through final release.
 
-Reduce both optional byte ceilings when lowering live capacity. Zero
-disables the corresponding operation. Driver capabilities still apply.
-Charges for attempts span the frame, across surfaces and views. Replay
-counts each occurrence. Clipping, zero instances, cancellation and reset
-do not return attempted work. Dropping the last handle releases its logical
-ownership immediately. Geometry, sealed blocks, in-flight work and readable
-results can keep individual versions charged longer. The last native
-owner [releases idle storage immediately](../architecture/RENDERER_RESOURCE_LIFETIME.md#final-native-release).
-Use `maintain` to poll outstanding work when no frames are submitted.
-A poll cannot guarantee completion of queued wgpu uploads.
+Rebuild providers and generated consumers together. Remove the final
+budget argument from window creation and attachment calls. Use
+`create_window(title, size)` and remove the former host budget query.
+The platform and renderer contract signatures have changed.
 
 ## Record explicit operations
 
 An encoder borrower can create resources, use handles issued by
-its device and consume the common budget. This is a trusted application API.
+its device and submit work for recording. This is a trusted application API.
 The host retains surface creation, import and submission. Use a narrower
 application interface for untrusted contributors. Resource usage, update
 mode, format support, attachment presence and export usage remain enforced.
-Private presentation and blit resources have their own bounded device
-account. They confer no application access to unexported attachments.
+Private presentation resources confer no application access to
+unexported attachments.
 
 Beginning a view records no commands. A window pass initializes its whole
 depth attachment. Explicit passes specify load and clear values. For a
@@ -333,7 +312,7 @@ After success it returns an ordinary immutable `ITexture`, with top-left UVs and
 nearest filtering. Retained outputs remain unchanged after later frames, resize
 or surface release. Failed rendering preserves the previous completed image.
 To sample an output, import it on the same device with `SAMPLED` usage.
-Reads and copies require `COPY_SRC` and available transfer capacity.
+Reads and copies require `COPY_SRC` and a compatible destination.
 An explicit attachment exports
 only the usages selected by the host. Imported images remain immutable.
 See [copying an imported image](GPU_RENDERING.md#copying-an-imported-image).
@@ -362,8 +341,7 @@ caller-selected native image keys or explicit destruction calls.
 GL/Vulkan output aggregates own their framebuffer and exact image. In-flight or
 uncertain work retains that aggregate even for a frame containing only the host's
 clear. The final owner releases the framebuffer before the attached image
-through their retained physical dependencies. Sampled images and
-per-import accounting have their own owners. A retained completed image survives
+through their retained physical dependencies. A retained completed image survives
 later surface work without retaining the device. See
 [GPU rendering](GPU_RENDERING.md) for completion and device lifetime rules.
 
@@ -396,7 +374,7 @@ native image pixels for Glow, WGPU and Vulkan.
 The [EGL callback tests](../../crates/platform/src/platform/window/egl/tests/callbacks.rs)
 exercise surface release during context selection. They cover extent
 callbacks, both block orders, frame abandonment, replay and simultaneous
-backend failure. To test the last incompatible provider, set
+backend failure. To test an earlier incompatible provider, set
 `NEOCOGI_PRE_BUDGET_DYLIB` to the trusted Vulkan library from `ef99176`
 and run the ignored `pre_budget_platform_is_rejected_before_root_acquisition`
 test in `compiler_plugin`.

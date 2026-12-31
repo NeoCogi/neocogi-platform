@@ -1,6 +1,6 @@
 //! One provisional upload plan for all occurrences in the ordered execution.
-//! Keep exact sources pinned only through initialization. The submitted ledger
-//! retains native objects and receipts, never a source slot or a public handle.
+//! Keep exact sources pinned only through initialization. Issued commands
+//! retain native objects independently of source slots and public handles.
 use super::*;
 use crate::gpu::native::{IssueState, UniformCopy};
 use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
@@ -34,7 +34,7 @@ enum Step {
     Uniform {
         /// Content revision held during the actual write.
         source: Rc<BufferVersion>,
-        /// The charged allocation, private until the copy succeeds.
+        /// The destination stays private until the copy succeeds.
         native: Rc<Buffer>,
         /// Exact logical interval, with no neighboring bytes.
         span: Range<usize>,
@@ -43,7 +43,7 @@ enum Step {
     },
     /// All expansions, level boundaries and typed views were checked up front.
     Image {
-        /// Preserves either the original bytes or their accounting owner.
+        /// Retains the source until its native copy completes.
         source: Rc<TextureVersion>,
         /// Physical image with immutable storage.
         native: Rc<Image>,
@@ -56,8 +56,7 @@ enum Step {
     },
 }
 
-/// Attach typed quota errors to the enclosing operation, through the common
-/// backend lowering hook which otherwise reports only driver diagnostics.
+/// Preserve typed preparation failures across the backend boundary.
 #[derive(Default)]
 pub(super) struct Plan {
     /// First definite failure during planning, if any.
@@ -68,14 +67,13 @@ pub(super) struct Plan {
     steps: Vec<Step>,
     /// At most one set of weak cache slots per exact source.
     spare: HashMap<*const BufferVersion, Vec<UniformCopy<Buffer>>>,
-    /// Preserve the logical capacity of blocks which require a native upload.
-    charges: Vec<PendingCharge>,
+
     /// Reserve all pending native uses up front.
     blocks: usize,
 }
 
 impl Plan {
-    /// Preserve recoverable allocation and quota statuses until the outer hook.
+    /// Preserve recoverable allocation errors until the outer hook.
     pub(super) fn reject(&mut self, status: NcStatus) -> String {
         self.status.get_or_insert(status);
         status.to_string()
@@ -90,25 +88,10 @@ impl Plan {
         Ok(())
     }
 
-    /// Retain the charge only if this occurrence introduced work.
-    pub(super) fn count_block(&mut self, block: &Block, before: usize, replay: Option<&PendingCharge>) -> Result<(), String> {
+    /// Reserve one completion owner per prepared occurrence.
+    pub(super) fn count_block(&mut self) -> Result<(), String> {
         self.blocks = self.blocks.checked_add(1).ok_or_else(|| self.reject(NC_E_OUT_OF_RANGE))?;
-        if self.steps.len() != before {
-            // An upload can fail after a real write but before the first
-            // draw retains its prepared block. Keep both reservations
-            // with that upload until its own completion is observed.
-            self.charges
-                .try_reserve(1 + usize::from(replay.is_some()))
-                .map_err(|_| self.reject(NC_E_OUT_OF_MEMORY))?;
-            self.charges.push(block.retain_capacity());
-            self.charges.extend(replay.cloned());
-        }
         Ok(())
-    }
-
-    /// Number of distinct writes, including unpublished isolated bindings.
-    pub(super) fn len(&self) -> usize {
-        self.steps.len()
     }
 
     /// Check source ownership and exclusivity once, before cloning the candidate.
@@ -129,7 +112,7 @@ impl Plan {
             Some(native) => (native, source.dirty_range()),
             None => {
                 executor.core.current()?;
-                (executor.allocate_buffer(None, target, hint, size, source.receipt())?, 0..bytes.len())
+                (executor.allocate_buffer(None, target, hint, size)?, 0..bytes.len())
             }
         };
         let padding = if span.end == bytes.len() { size as usize - bytes.len() } else { 0 };
@@ -166,7 +149,7 @@ impl Plan {
         if let Some(hit) = source.native.uniform_copy(source.key, span.clone())? {
             return Ok((hit, 0, len));
         }
-        let charge = source.uniform_charge(len as usize).map_err(|status| self.reject(status))?;
+
         if !self.spare.contains_key(&ptr) {
             self.spare.try_reserve(1).map_err(|_| self.reject(NC_E_OUT_OF_MEMORY))?;
             let mut spare = Vec::new();
@@ -174,7 +157,7 @@ impl Plan {
             self.spare.insert(ptr, spare);
         }
         executor.core.current()?;
-        let native = executor.allocate_buffer(None, glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len, charge)?;
+        let native = executor.allocate_buffer(None, glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len)?;
         self.push(
             key,
             Step::Uniform {
@@ -187,7 +170,7 @@ impl Plan {
         Ok((native, 0, len))
     }
 
-    /// Import receipts travel in the sampled row. No upload is needed for
+    /// No upload is needed for
     /// already initialized images or a pass-local output.
     pub(super) fn image(&mut self, executor: &mut Executor, source: &Rc<TextureVersion>) -> Result<Rc<Image>, String> {
         let key = Key::Image(Rc::as_ptr(source));
@@ -223,7 +206,7 @@ impl Plan {
         };
         let native = match existing {
             Some(native) => native,
-            None => executor.create_texture(desc, encoding, None, Some(source.receipt()), false)?,
+            None => executor.create_texture(desc, encoding, None, false)?,
         };
         self.push(
             key,
@@ -239,16 +222,16 @@ impl Plan {
     }
 
     /// Complete aggregate reservations before touching even the first payload.
-    fn reserve(&self, executor: &mut Executor, account: Option<&Rc<crate::gpu::budget::Account>>, passes: usize) -> Result<(), RenderError> {
+    fn reserve(&self, executor: &mut Executor, passes: usize) -> Result<(), RenderError> {
         executor.uploads.try_reserve_exact(self.steps.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        executor.upload_capacity.try_reserve_exact(self.charges.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+
         // begin_plan has already transferred all older work to fences.
         // Reserve both lists before changing the executor or touching bytes.
-        if !executor.pending.items.is_empty() || !executor.pending_targets.items.is_empty() {
+        if !executor.pending.is_empty() || !executor.pending_targets.is_empty() {
             return Err(super::super::FrameError::new("unsealed GL commands before preparation").into());
         }
-        let blocks = ChargedList::frame(account, self.blocks)?;
-        let targets = ChargedList::frame(account, passes)?;
+        let blocks = crate::gpu::resource::batch::reserve(self.blocks)?;
+        let targets = crate::gpu::resource::batch::reserve(passes)?;
         executor.submitted.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         executor.reserve_arrays(passes).map_err(super::super::FrameError::new)?;
         executor.pending = blocks;
@@ -274,7 +257,7 @@ impl Plan {
                 }
                 Step::Image { source, native, desc, encoding, expanded } => {
                     let bytes = expanded.as_deref().or_else(|| source.pixels()).ok_or("missing pinned pixels")?;
-                    executor.write_image(native, *desc, *encoding, bytes, source.receipt())?;
+                    executor.write_image(native, *desc, *encoding, bytes)?;
                     source.publish_native(native)?;
                 }
             }
@@ -303,7 +286,7 @@ impl Executor {
     /// Drop all provisional owners on rejection, including failures in the last pass.
     pub(in crate::gpu::backends::glow) fn end_plan<T>(
         &mut self,
-        account: Option<&Rc<crate::gpu::budget::Account>>,
+
         passes: usize,
         state: &mut IssueState,
         compiled: Result<T, RenderError>,
@@ -314,12 +297,11 @@ impl Executor {
                 Some(status) => RenderError::from(status),
                 None => error,
             })?;
-            plan.reserve(self, account, passes)?;
+            plan.reserve(self, passes)?;
             let before = self.uploads.len();
             let result = plan.issue(self);
             if self.upload_state.attempted() {
                 state.begin();
-                self.upload_capacity.append(&mut plan.charges);
             } else {
                 self.uploads.truncate(before);
             }
@@ -379,14 +361,7 @@ impl Executor {
     }
 
     /// Preserve the external unpack configuration across success and errors.
-    pub(super) fn write_image(
-        &mut self,
-        native: &Rc<Image>,
-        desc: GpuTextureDesc,
-        encoding: Encoding,
-        bytes: &[u8],
-        receipt: BackingCharge,
-    ) -> Result<(), String> {
+    pub(super) fn write_image(&mut self, native: &Rc<Image>, desc: GpuTextureDesc, encoding: Encoding, bytes: &[u8]) -> Result<(), String> {
         self.core.current()?;
         let restore = super::super::bindings::save_unpack(&self.core)?;
         let texture = super::super::bindings::save_texture(&self.core, native.target)?;
@@ -395,10 +370,7 @@ impl Executor {
         unsafe { self.gl.bind_texture(native.target, Some(native.raw)) };
         let result = (|| -> Result<(), String> {
             self.core.check_error("bind texture for upload")?;
-            self.uploads.push(Upload::Image {
-                _image: native.clone(),
-                _receipt: Some(receipt),
-            });
+            self.uploads.push(Upload::Image { _image: native.clone() });
             for (mip, level) in desc.levels().map_err(|e| e.to_string())?.enumerate() {
                 let data = level.bytes(bytes).map_err(|e| e.to_string())?;
                 // SAFETY: complete canonical level and tightly packed CPU bytes.

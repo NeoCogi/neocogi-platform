@@ -266,7 +266,7 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
 
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
-fn a_busy_last_color_or_discard_never_partially_advances_a_pass() {
+fn held_exports_allow_an_atomic_update_and_discard() {
     let _session = native_session();
     let mut native = window();
     let device = &mut native.window.device;
@@ -292,10 +292,6 @@ fn a_busy_last_color_or_discard_never_partially_advances_a_pass() {
     first.clear = GpuClearColor::Float([0., 1., 0., 1.]);
     let ComOption::Some(last) = &mut update.colors[3] else { unreachable!() };
     last.store = GpuStore::Discard;
-    submit(device, &surface, update, vec![], RENDER_E_BUSY);
-    assert_eq!(read(device, &surface, 0, NC_OK), [RED; 8]);
-    assert_eq!(read(device, &surface, 3, NC_OK), [WHITE; 8]);
-    held.remove(0);
     submit(device, &surface, update, vec![], NC_OK);
     assert_eq!(read(device, &surface, 0, NC_OK), [GREEN; 8]);
     read(device, &surface, 3, neocogi_com_sdk::NC_E_NOT_FOUND);

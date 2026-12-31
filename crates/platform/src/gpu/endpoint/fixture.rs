@@ -149,7 +149,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         }
         Ok(())
     }
-    fn upload_image(&mut self, _: &Rc<Account>, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, RenderError> {
+    fn upload_image(&mut self, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, RenderError> {
         Err(failure("CPU fixture".into()))
     }
     fn prepare_buffer(&mut self, state: &mut IssueState, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), RenderError> {
@@ -174,7 +174,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn issue_batch(
         &mut self,
         #[cfg(feature = "vulkan")] _delivery: crate::gpu::backends::vulkan::Delivery,
-        _passes: batch::ChargedList<Self::Prepared>,
+        _passes: Vec<Self::Prepared>,
         _outputs: &[PassImages<B::Image>],
         _capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] _pixels: &mut Vec<u8>,
@@ -218,21 +218,8 @@ impl<B: NativeResources> TestDevice<B> {
         Ok(Self::with_compiler(core, compiler))
     }
 
-    /// Separate test devices exercise pressure without changing an active budget.
-    #[cfg(test)]
-    pub(crate) fn with_budget(core: Rc<B::Core>, budget: RenderBudget) -> Result<Self, NcStatus> {
-        Account::validate(budget)?;
-        let compiler = ComArc::try_new(crate::render::compiler::CompilerObject::new(B::shader_target(&core))?)?;
-        Ok(Self::with_compiler_and_budget(core, compiler, budget))
-    }
-
     /// Fault injection is confined to test builds and this non-executing driver.
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
-        Self::with_compiler_and_budget(core, compiler, RenderBudget::default())
-    }
-
-    /// The production constructor validates these bounds before publishing a device.
-    pub(crate) fn with_compiler_and_budget(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>, budget: RenderBudget) -> Self {
         let identity = new_driver_identity();
         let source = Rc::new(execute::ExtentSource::Fixed(Size { width: 64, height: 64 }));
         let extent = source.observer(identity.clone()).unwrap();
@@ -242,12 +229,12 @@ impl<B: NativeResources> TestDevice<B> {
         let [max_cube, max_3d, max_layers] = B::texture_limits(&core);
         let bindings = B::binding_limits(&core);
         let sampled_formats = capabilities::SampledFormats::probe::<B>(&core);
+
         let device = Device::<B, Cpu<B>> {
-            account: Account::new(budget).unwrap(),
-            blit_account: Account::blits(),
             limits: GpuLimits {
                 max_samples: sampled_formats.max_samples(),
-                max_color_targets: B::color_targets(&core).min(4),
+                max_color_targets: B::color_targets(&core).min(MAX_COLOR_TARGETS),
+                max_buffer_bytes: B::max_buffer_bytes(&core),
                 max_color_attachment_bytes_per_sample: B::color_byte_limit(&core),
                 max_render_width,
                 max_render_height,
@@ -377,8 +364,7 @@ impl<B: NativeResources> TestDevice<B> {
         unsafe { Device::<B, Cpu<B>>::borrow_abi_mut(object) }
     }
 
-    /// Force the next generated buffer creation through the allocation
-    /// failure path after all data and quota checks have succeeded.
+    /// Fail allocation after validating the buffer and its source.
     #[cfg(test)]
     pub(crate) fn fail_next_buffer_registration(&mut self) {
         self.local().unwrap().resources.fail_next_reservation::<IGpuBufferAbi>();
@@ -403,25 +389,7 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn lifetime(&mut self) -> std::rc::Weak<()> {
         self.alive.clone()
     }
-    /// Observe application reservations after reclaiming dropped handles.
-    pub fn linear_backing_bytes(&mut self) -> Result<u64, NcStatus> {
-        Ok(self.account()?.linear_bytes())
-    }
-    /// Logical storage, independently limited from physical linear requests.
-    pub fn live_bytes(&mut self) -> Result<u64, NcStatus> {
-        Ok(self.account()?.live_bytes())
-    }
-    /// Query the CPU recording's retained bytes and independent view count.
-    pub fn recording_usage(&mut self) -> Result<(u64, u32), NcStatus> {
-        let account = self.account()?;
-        Ok((account.pending_bytes(), account.live_views()))
-    }
-    /// Observe the same account after the device or resources drop.
-    pub(crate) fn account(&mut self) -> Result<Rc<Account>, NcStatus> {
-        let device = self.local()?;
-        device.collect();
-        Ok(device.account.clone())
-    }
+
     /// Register a test view of this device's window.
     pub fn framebuffer(&mut self) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()
@@ -447,7 +415,7 @@ impl<B: NativeResources> TestDevice<B> {
         snapshot.seal_pages();
         // Direct native tests prepare this snapshot without passing through
         // the production stream. Do the same CPU linking before driver use.
-        snapshot.prepare_links(&self.local()?.account).map_err(|error| error.status)?;
+        snapshot.prepare_links().map_err(|error| error.status)?;
         Ok(snapshot)
     }
     /// For internal backend validation, use the physical owner of this test driver.
@@ -559,9 +527,8 @@ fn reduced_texture_limit_is_enforced_and_independent_of_device_lifetime() {
         device.resize(image.as_com_ref(), Size { width: 5, height: 0 }),
         ComResult::Err(NC_E_OUT_OF_RANGE)
     );
-    // This request exceeds both the RGBA byte budget and the smaller physical limit.
-    // Portable descriptor errors have the same precedence on creation and resize.
-    let oversized = Size { width: 8193, height: 2048 };
+    // This request exceeds both the RGBA representation and the physical limit.
+    let oversized = Size { width: 32768, height: 16384 };
     assert!(matches!(
         device.create_surface(RenderSurfaceDesc::Image(oversized)),
         ComResult::Err(NC_E_INVALID_ARG)
@@ -948,8 +915,7 @@ fn texture_capabilities_reject_malformed_storage_before_profile_checks() {
     }
 }
 
-/// The chain is one charged allocation. Validate exact constructor
-/// length even if the provided prefix covers the entire first mip.
+/// Validate exact constructor input for a complete mip chain.
 #[test]
 fn static_texture_data_covers_exactly_the_declared_levels() {
     use crate::gpu::testing;
@@ -969,7 +935,7 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
                     assert_eq!(result.err(), Some(NC_E_INVALID_ARG));
                 } else {
                     let texture = result.unwrap();
-                    assert_eq!(device.live_bytes().unwrap(), len as u64);
+
                     let image = device.texture_snapshot(texture.as_com_ref()).unwrap();
                     assert_eq!(image.pixels().unwrap(), vec![5; n]);
                 }
@@ -978,8 +944,8 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
     }
 }
 
-/// A capture shares its source's CPU payload. Matching selections use
-/// one charged native backing. Updates publish a distinct version.
+/// Captures share CPU bytes. Identical live selections share one native backing. Updates publish a distinct
+/// version.
 #[test]
 fn mip_captures_share_live_views_and_survive_replacement() {
     use crate::gpu::testing;
@@ -1013,7 +979,7 @@ fn mip_captures_share_live_views_and_survive_replacement() {
     assert_eq!(a.desc().size(), Size { width: 2, height: 1 });
     assert_eq!(a.desc().mip_count, 2);
     assert_eq!(a.pixels().unwrap().as_ptr(), original.pixels().unwrap()[60..].as_ptr());
-    assert_eq!(device.live_bytes().unwrap(), 72 + 12);
+
     testing::write_mip(&mut device, texture.as_com_mut(), 2, Rect { x: 0, y: 0, width: 1, height: 1 }, &[255; 4]).unwrap();
     let c = device.local().unwrap().resources.select_mips(&handle, view).unwrap();
     assert!(!Rc::ptr_eq(&a, &c));
@@ -1021,69 +987,14 @@ fn mip_captures_share_live_views_and_survive_replacement() {
     assert_eq!(c.key.storage, a.key.storage + 1);
     assert_eq!(&a.pixels().unwrap()[8..], &[68, 69, 70, 71]);
     assert_eq!(&c.pixels().unwrap()[8..], &[255; 4]);
-    assert_eq!(device.live_bytes().unwrap(), 2 * (72 + 12));
+
     drop((texture, original));
     assert!(matches!(
         device.local().unwrap().resources.select_mips(&handle, view),
         Err(neocogi_com_sdk::NC_E_DROPPED)
     ));
-    assert_eq!(device.live_bytes().unwrap(), 2 * (72 + 12));
-    drop((a, b, c));
-    assert_eq!(device.live_bytes().unwrap(), 0);
-}
 
-/// A failed selection consumes no storage. The cache cannot keep an
-/// expired view charged or suppress reuse of an idle source slot.
-#[test]
-fn mip_view_admission_is_bounded_by_live_bytes() {
-    use crate::gpu::testing;
-    use neocogi_com_sdk::{ComOption, NC_E_OUT_OF_RANGE};
-    let mut device = TestDevice::<testing::Backend>::with_budget(
-        testing::Core::new(),
-        RenderBudget {
-            live_bytes: 80,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let desc = GpuTextureDesc {
-        mip_count: 3,
-        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 3 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic)
-    };
-    let mut texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
-    let handle = device.resources().observe(texture.as_com_ref()).unwrap();
-    let a = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
-    let first = a.key;
-    assert!(matches!(
-        device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)),
-        Err(NC_E_OUT_OF_RANGE)
-    ));
-    assert_eq!(device.live_bytes().unwrap(), 76);
-    drop(a);
-    let b = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(1)).unwrap();
-    assert_eq!(b.key.storage, first.storage + 1);
-    assert_eq!(device.live_bytes().unwrap(), 80);
-    drop(b);
-    assert_eq!(device.live_bytes().unwrap(), 72);
-    // No room for a second 72-byte slot. An expired lookup cannot
-    // suppress in-place edits, even after selecting the same range again.
-    let (_, counts) = testing::derived::measure(|| {
-        for value in 1..=4 {
-            let view = device.local().unwrap().resources.select_mips(&handle, GpuTextureView::level(2)).unwrap();
-            assert_ne!(first, view.key);
-            assert_eq!(view.pixels().unwrap(), [value - 1; 4]);
-            let expired = Rc::downgrade(&view);
-            drop(view);
-            assert!(expired.upgrade().is_none());
-            testing::write_mip(&mut device, texture.as_com_mut(), 2, Rect { x: 0, y: 0, width: 1, height: 1 }, &[value; 4]).unwrap();
-            assert_eq!(device.live_bytes().unwrap(), 72);
-        }
-    });
-    assert_eq!((counts.mip_selections, counts.mip_hits), (4, 0));
-    drop(texture);
-    assert_eq!(device.live_bytes().unwrap(), 0);
+    drop((a, b, c));
 }
 
 /// The detached report and the allocator apply identical per-format
@@ -1431,7 +1342,6 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
     device.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop((view, block));
-    assert_eq!(device.recording_usage().unwrap(), (0, 0));
 }
 
 /// The CPU provider follows the same teardown rule as a physical drawable.
@@ -1447,12 +1357,11 @@ fn fixed_extent_expires_with_its_device() {
     assert_eq!(extent.driver_identity().into_result().unwrap().as_raw().object, id.as_raw().object);
 }
 
-/// Even malformed blits admitted with minimal pending quota cannot warm a
-/// builder with unchecked spare storage.
+/// Reject a malformed blit before initializing private rendering resources.
 #[test]
 fn bad_blit_retains_no_list_allocation() {
     use crate::gpu::testing::{Backend, Core};
-    let mut gpu = TestDevice::<Backend>::with_budget(Core::new(), RenderBudget { pending_bytes: 1, ..Default::default() }).unwrap();
+    let mut gpu = TestDevice::<Backend>::new(Core::new()).unwrap();
     let mut builder = gpu.create_batch().into_result().unwrap();
     let invalid = gpu.framebuffer().unwrap();
     let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
@@ -1473,68 +1382,5 @@ fn bad_blit_retains_no_list_allocation() {
     let batch = gpu.local().unwrap().resources.get(builder.as_com_ref()).unwrap();
     let batch = batch.read();
     let list = batch.list.as_ref().unwrap();
-    assert_eq!(list.items.capacity(), 0);
-    assert_eq!(gpu.recording_usage().unwrap().0, 0);
-}
-
-/// Private presentation may enlarge the shared scratch stack. The next
-/// application view must reapply its own depth, live view and byte limits.
-#[test]
-fn blit_scratch_keeps_private_and_public_limits_separate() {
-    use crate::gpu::{
-        blit::Blit,
-        testing::{Backend, Core, Image},
-    };
-    use neocogi_com_sdk::NC_E_OUT_OF_RANGE;
-    let mut gpu = TestDevice::<Backend>::with_budget(
-        Core::new(),
-        RenderBudget {
-            stack_depth: 1,
-            live_views: 1,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let private = gpu.local().unwrap().blit_account.clone();
-    let public = gpu.account().unwrap();
-    let surface = gpu.framebuffer().unwrap();
-    let size = Size { width: 8, height: 8 };
-    let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let root = RenderViewRoot { local: rect, target: rect };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut first = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
-    let base = public.pending_bytes();
-    gpu.cancel_view(first.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let full = public.pending(public.limits.pending_bytes as usize).unwrap();
-    let cache = gpu.local().unwrap().blit_resources(None).unwrap();
-    let region = GpuBlit {
-        src: GpuAttachmentPoint::Color(0),
-        dst: GpuAttachmentPoint::Color(0),
-        src_rect: rect,
-        dst_rect: Rect { x: 1, y: 2, width: 4, height: 4 },
-        flip_x: false,
-        flip_y: false,
-        filter: GpuFilter::Nearest,
-    };
-    let blit = Blit {
-        source: Image::ordinary(gpu.core(), size, 0),
-        region,
-    };
-    let owner = gpu.local().unwrap().blit_block(blit, &cache, size).unwrap();
-    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-    assert_eq!(block.draw_at(0).unwrap().clip, region.dst_rect);
-    assert_eq!(private.live_views(), 0);
-    assert_eq!(private.pending_bytes(), block.replay_bytes() as u64);
-    assert_eq!(gpu.recording_usage().unwrap(), (public.limits.pending_bytes, 1));
-    drop((first, full));
-    let mut next = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu.begin_view(next.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
-    assert_eq!(gpu.recording_usage().unwrap(), (base, 1));
-    assert_eq!(gpu.push_clip(view.as_com_mut(), rect), ComResult::Err(NC_E_OUT_OF_RANGE));
-    gpu.abort_frame(next.as_com_mut()).into_result().unwrap();
-    assert_eq!(private.pending_bytes(), block.replay_bytes() as u64);
-    drop((view, owner, block));
-    assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
-    assert_eq!(private.pending_bytes(), 0);
+    assert_eq!(list.capacity(), 0);
 }

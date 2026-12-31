@@ -177,7 +177,7 @@ pub struct GpuTextureLevel {
     pub row: u64,
     /// Byte distance between adjacent slices.
     pub slice: u64,
-    /// End of the complete chain, used for quota checks.
+    /// End of the complete chain in bytes.
     pub total: u64,
 }
 

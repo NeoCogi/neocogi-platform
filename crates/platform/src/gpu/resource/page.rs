@@ -10,8 +10,6 @@ pub(crate) struct Page<B: NativeResources> {
     pub(crate) version: Rc<BufferVersion<B>>,
     /// Capacity and allowed operations, inherited at registration.
     pub(crate) desc: GpuBufferDesc,
-    /// Repeated snapshots count separately against the resource limit.
-    _owner: ResourceCharge,
 }
 
 impl<B: NativeResources> LinearStorage<B> {
@@ -151,7 +149,7 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(crate) fn register_page(
         &mut self,
         identity: DriverIdentity,
-        account: &Rc<Account>,
+
         buffer: &Payload<BufferObject<B>>,
         upload: bool,
     ) -> Result<ComBox<IGpuBufferPageAbi>, NcStatus> {
@@ -160,7 +158,7 @@ impl<B: NativeResources> ResourceManager<B> {
         if upload != (desc.memory == GpuMemory::Upload) {
             return Err(RENDER_E_PERMISSION);
         }
-        let owner = account.resource()?;
+
         let pending = self.prepare::<IGpuBufferPageAbi>(identity)?;
         if upload {
             let storage = &mut buffer.storage;
@@ -170,7 +168,6 @@ impl<B: NativeResources> ResourceManager<B> {
         let value = Page {
             version: buffer.storage.capture().clone(),
             desc,
-            _owner: owner,
         };
         Ok(pending.commit(value))
     }

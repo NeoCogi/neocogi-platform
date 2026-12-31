@@ -5,44 +5,24 @@ use super::*;
 use crate::render::shader::{ShaderCode, MAX_DIAGNOSTIC_BYTES};
 use neocogi_com_sdk::{ComBytesExt, ComStringExt, NcCopyFromBufferOffset, NC_OK};
 
-/// A distinct payload and the receipt needed if a native pipeline outlives
-/// the CPU version. Identical bytes reuse the original stage and its receipt.
-struct Stage {
-    /// Owned, validated text or SPIR-V in the originally declared encoding.
-    code: ShaderCode,
-    /// Only this byte reservation may flow into a native executable.
-    charge: Rc<ByteCharge>,
-}
-
 /// There is exactly one raster mapping for an immutable pipeline. A missing
 /// stage here means the writer returned exactly its original standalone code.
 pub(crate) struct Raster {
     /// Replacement vertex program if the selected bytes changed.
-    vertex: Option<Stage>,
+    vertex: Option<ShaderCode>,
     /// Replacement fragment program if the selected bytes changed.
-    fragment: Option<Stage>,
+    fragment: Option<ShaderCode>,
 }
 
 impl Raster {
     /// Borrow the immutable vertex replacement without holding a cache borrow.
     pub(super) fn vertex(&self) -> Option<&ShaderCode> {
-        self.vertex.as_ref().map(|s| &s.code)
+        self.vertex.as_ref()
     }
 
     /// Borrow the immutable fragment replacement for module creation.
     pub(super) fn fragment(&self) -> Option<&ShaderCode> {
-        self.fragment.as_ref().map(|s| &s.code)
-    }
-
-    /// Retain exactly the two code allocations used by this native variant.
-    pub(super) fn receipts(&self, mut receipts: [BackingCharge; 3]) -> [BackingCharge; 3] {
-        if let Some(stage) = &self.vertex {
-            receipts[1] = BackingCharge::bytes(stage.charge.clone());
-        }
-        if let Some(stage) = &self.fragment {
-            receipts[2] = BackingCharge::bytes(stage.charge.clone());
-        }
-        receipts
+        self.fragment.as_ref()
     }
 }
 
@@ -55,7 +35,7 @@ impl<B: NativeResources> PipelineVersion<B> {
 
     /// Both reports are imported without a registry or native cache borrow.
     /// A rejected second stage releases the first and leaves the slot vacant.
-    pub(crate) fn prepare_link(&self, account: &Rc<Account>) -> Result<(), RenderError> {
+    pub(crate) fn prepare_link(&self) -> Result<(), RenderError> {
         if !self.needs_link() {
             return Ok(());
         }
@@ -64,7 +44,7 @@ impl<B: NativeResources> PipelineVersion<B> {
         }
         if let Some(layout) = self.feedback.layout() {
             let rows = crate::render::compiler::variant::capture_map(&self.vertex.artifact, &layout.selectors, B::interstage_components(&self.core))?;
-            let vertex = self.vertex.link_stage(account, &rows, Some(layout))?;
+            let vertex = self.vertex.link_stage(&rows, Some(layout))?;
             return self.raster.set(Raster { vertex, fragment: None }).map_err(|_| RenderError::from(RENDER_E_BUSY));
         }
         // Pipeline creation matched every active fragment input against
@@ -74,8 +54,8 @@ impl<B: NativeResources> PipelineVersion<B> {
             B::interstage_components(&self.core),
             self.info.primitive.topology == GpuPrimitiveTopology::Points,
         )?;
-        let vertex = self.vertex.link_stage(account, &rows, None)?;
-        let fragment = self.fragment.link_stage(account, &rows, None)?;
+        let vertex = self.vertex.link_stage(&rows, None)?;
+        let fragment = self.fragment.link_stage(&rows, None)?;
         self.raster.set(Raster { vertex, fragment }).map_err(|_| RenderError::from(RENDER_E_BUSY))
     }
 }
@@ -99,21 +79,16 @@ impl<B: NativeResources> ShaderVersion<B> {
     /// Link one stage using its projection of the pipeline map. The public
     /// declaration was sorted and checked at import and matched at pipeline
     /// creation. The writer checks the supplied projection independently.
-    fn link_stage(
-        &self,
-        account: &Rc<Account>,
-        rows: &[ShaderVaryingAssignment],
-        capture: Option<&crate::gpu::feedback::Layout>,
-    ) -> Result<Option<Stage>, RenderError> {
+    fn link_stage(&self, rows: &[ShaderVaryingAssignment], capture: Option<&crate::gpu::feedback::Layout>) -> Result<Option<ShaderCode>, RenderError> {
         self.check_report()?;
         let source = &self.compilation;
-        let cap = account.remaining_bytes().min(source.max_code_bytes as u64) as usize;
+        let cap = source.max_code_bytes;
         if cap == 0 {
             return Err(NC_E_OUT_OF_RANGE.into());
         }
         // Keep the incoming export covered until after the last Release.
         // The supplier's original code ceiling also applies to a later link.
-        let mut provider = account.bytes(cap)?;
+
         let result = source
             .report
             .specialize_result(
@@ -146,19 +121,21 @@ impl<B: NativeResources> ShaderVersion<B> {
         }
         let payload = result.code().into_result()?;
         let length = usize::try_from(payload.len()?).map_err(|_| NC_E_OUT_OF_RANGE)?;
-        provider.shrink(length)?;
-        let charge = account.bytes(length)?;
+        if length > cap {
+            return Err(NC_E_OUT_OF_RANGE.into());
+        }
+
         let code = ShaderCode::copy_export(&payload, source.header.target, length)?;
         if result.status().into_result()? != NC_OK.code() {
             return Err(NC_E_INVALID_ARG.into());
         }
         drop(payload);
         drop(result);
-        drop(provider);
+
         self.check_report()?;
         if code == self.artifact.code {
             return Ok(None);
         }
-        Ok(Some(Stage { code, charge: Rc::new(charge) }))
+        Ok(Some(code))
     }
 }

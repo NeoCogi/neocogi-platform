@@ -307,14 +307,7 @@ impl Drop for CreatedWindow {
 
 impl PlatformObject {
     /// Constructs the concrete native owner used by COM activation and native lifetime acceptance tests.
-    #[cfg(any(test, all(feature = "test-support", target_arch = "wasm32")))]
     pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
-        self.window_with_budget(title, size, RenderBudget::default())
-    }
-
-    /// Validate the immutable limits before acquiring a window, input or graphics context.
-    pub(super) fn window_with_budget(&self, title: &str, size: Size, budget: RenderBudget) -> Result<WindowObject, RenderError> {
-        crate::gpu::budget::Account::validate(budget)?;
         let services = self.selection.services()?;
         let mut owner = self.host.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         if owner.is_none() {
@@ -343,7 +336,7 @@ impl PlatformObject {
         #[cfg(test)]
         WindowAllocation::Device.check()?;
         // SAFETY: the private SDL adapter owns this exact window and route.
-        let public = unsafe { window::assemble(&services, owner, budget) }?;
+        let public = unsafe { window::assemble(&services, owner) }?;
         Ok(WindowObject {
             _created: Some(created),
             #[cfg(test)]
@@ -431,7 +424,7 @@ mod tests {
         let b = PlatformObject::new();
         let size = Size { width: 32, height: 24 };
         let create = |root: &PlatformObject| {
-            root.create_window_result(NcCopyFromBufferOffset::new(0, b"session"), size, Default::default())
+            root.create_window_result(NcCopyFromBufferOffset::new(0, b"session"), size)
                 .into_result()
         };
         let open = |root: &PlatformObject| create(root).unwrap().take_window().into_result();
@@ -441,7 +434,7 @@ mod tests {
             assert_eq!(check_outcome(&report, "competing root").unwrap_err().status, PLATFORM_E_BACKEND);
         };
         let invalid = a
-            .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), size, Default::default())
+            .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), size)
             .into_result()
             .unwrap();
         assert_eq!(check_outcome(&invalid, "invalid title").unwrap_err().status, NC_E_INVALID_ARG);
@@ -492,31 +485,6 @@ mod tests {
         drop(clipboard);
     }
 
-    /// Device configuration is per window even when the Platform object and input pump are shared.
-    #[test]
-    #[ignore = "requires a native display and graphics adapter"]
-    fn windows_from_one_root_have_independent_budgets() {
-        let _session = crate::platform::tests::native_session();
-        let root = PlatformObject::new();
-        let size = Size { width: 16, height: 16 };
-        let first = root.window("standard", size).unwrap();
-        let budget = RenderBudget {
-            frame_draws: 7,
-            query_count: 0,
-            transfer_bytes: 0,
-            ..Default::default()
-        };
-        let mut second = root
-            .create_window_result(NcCopyFromBufferOffset::new(0, b"custom"), size, budget)
-            .into_result()
-            .unwrap()
-            .take_window()
-            .into_result()
-            .unwrap();
-        assert_eq!(second.device().into_result().unwrap().render_budget().into_result().unwrap(), budget);
-        assert_eq!(first.device.render_budget().into_result().unwrap(), RenderBudget::default());
-    }
-
     /// Hold the same slot borrow as poll while SDL synchronously dispatches
     /// a native event watch. Releasing a peer removes only that peer's queue.
     #[test]
@@ -564,7 +532,7 @@ mod tests {
             assert_eq!(
                 check_outcome(
                     &platform
-                        .create_window_result(NcCopyFromBufferOffset::new(0, b"invalid"), size, Default::default())
+                        .create_window_result(NcCopyFromBufferOffset::new(0, b"invalid"), size)
                         .into_result()
                         .unwrap(),
                     "create window"
@@ -577,7 +545,7 @@ mod tests {
         assert_eq!(
             check_outcome(
                 &platform
-                    .create_window_result(NcCopyFromBufferOffset::new(0, &[0xff]), Size { width: 8, height: 8 }, Default::default())
+                    .create_window_result(NcCopyFromBufferOffset::new(0, &[0xff]), Size { width: 8, height: 8 })
                     .into_result()
                     .unwrap(),
                 "create window"
@@ -586,21 +554,9 @@ mod tests {
             .unwrap_err(),
             NC_E_INVALID_ARG
         );
-        // A valid title and size isolate budget rejection. No native host should be opened.
-        let invalid = RenderBudget { live_bytes: 1, ..Default::default() };
-        let mut failure = platform
-            .create_window_result(NcCopyFromBufferOffset::new(0, b"budget"), Size { width: 8, height: 8 }, invalid)
-            .into_result()
-            .unwrap();
-        assert_eq!(check_outcome(&failure, "budget").unwrap_err().status, neocogi_com_sdk::NC_E_OUT_OF_RANGE);
-        assert_eq!(failure.take_window().into_result().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
         assert!(platform.host.borrow().is_none());
         let mut failed = platform
-            .create_window_result(
-                NcCopyFromBufferOffset::new(0, b"first\0window"),
-                Size { width: 8, height: 8 },
-                Default::default(),
-            )
+            .create_window_result(NcCopyFromBufferOffset::new(0, b"first\0window"), Size { width: 8, height: 8 })
             .into_result()
             .unwrap();
         assert_eq!(failed.take_window().into_result().err(), Some(NC_E_INVALID_ARG));

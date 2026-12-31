@@ -13,8 +13,6 @@ pub(in crate::platform) struct Gate(std::rc::Rc<Cell<Option<Permit>>>);
 /// Neither key escapes the strong owners held by Services::open. This
 /// record contains no native addresses and does not retain a compiler.
 struct Permit {
-    /// Immutable software limits for this one creation, independent of other windows.
-    budget: RenderBudget,
     /// Exact profiled compiler for this request.
     compiler: usize,
     /// Trusted physical generation acquired by the host.
@@ -67,13 +65,13 @@ impl Services {
     /// # Safety
     /// Each successful acquisition must satisfy the native contract of open.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::platform) unsafe fn acquire(&self, source: ComRef<'_, IDrawableSourceAbi>, budget: RenderBudget) -> Result<Attached, OpenError> {
+    pub(in crate::platform) unsafe fn acquire(&self, source: ComRef<'_, IDrawableSourceAbi>) -> Result<Attached, OpenError> {
         let mut report = source.acquire_result(profile().drawable).into_result()?;
         OpenError::check(&report, "acquire drawable")?;
         let drawable = report.take_drawable().into_result()?;
         drop(report);
         // SAFETY: the trusted source transferred its matching generation.
-        unsafe { self.open(&drawable, budget) }
+        unsafe { self.open(&drawable) }
     }
 
     /// Authorize exactly one synchronous open. Never hold a mutable
@@ -86,11 +84,9 @@ impl Services {
     pub(in crate::platform) unsafe fn open(
         &self,
         drawable: &ComArc<IDrawableAbi>,
-        budget: RenderBudget,
         #[cfg(target_arch = "wasm32")] canvas: &web_sys::HtmlCanvasElement,
     ) -> Result<Attached, OpenError> {
         let permit = Permit {
-            budget,
             compiler: identity(&self.compiler),
             drawable: identity(drawable),
             #[cfg(target_arch = "wasm32")]
@@ -128,9 +124,9 @@ impl Gate {
         #[cfg(not(target_arch = "wasm32"))]
         // SAFETY: the one-shot permit checked both retained arguments,
         // whose live owners span the entire private call.
-        let device = unsafe { endpoint::NativeDevice::open(drawable, actual, profile(), compiler, permit.budget) };
+        let device = unsafe { endpoint::NativeDevice::open(drawable, actual, profile(), compiler) };
         #[cfg(target_arch = "wasm32")]
-        let device = endpoint::NativeDevice::open_canvas(permit.canvas, drawable, profile(), compiler, permit.budget);
+        let device = endpoint::NativeDevice::open_canvas(permit.canvas, drawable, profile(), compiler);
         render_device_result(match device {
             Ok(device) => Ok(device),
             Err(e) => Err(e.report()?),
@@ -177,7 +173,6 @@ mod tests {
         };
         let arm = |drawable: &ComArc<IDrawableAbi>| {
             services.gate.0.set(Some(Permit {
-                budget: RenderBudget::default(),
                 drawable: identity(drawable),
                 compiler: identity(&services.compiler),
             }))
@@ -223,7 +218,6 @@ mod tests {
             let drawable = window::sdl::native::drawable(&window).unwrap();
             let services = Selection::Direct.services().unwrap();
             services.gate.0.set(Some(Permit {
-                budget: RenderBudget::default(),
                 compiler: identity(&services.compiler),
                 drawable: identity(&drawable),
             }));

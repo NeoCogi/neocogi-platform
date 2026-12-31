@@ -20,20 +20,15 @@ pub(crate) fn validate(format: F, bytes: &[u8]) -> Result<(), NcStatus> {
     valid.then_some(()).ok_or(NC_E_INVALID_ARG)
 }
 
-/// Extra converted storage kept in the same receipt as the logical
-/// version. Reuse and new mip selections use this same calculation.
-pub(super) fn extra(_desc: GpuTextureDesc, _len: usize) -> Result<usize, NcStatus> {
-    #[cfg(any(feature = "glow", feature = "webgl"))]
-    if _desc.format == F::Depth24Unorm {
-        return Ok(_len);
-    }
-    #[cfg(feature = "vulkan")]
-    if matches!(_desc.format, F::Depth16Unorm | F::Depth24Stencil8 | F::Depth32FloatStencil8) {
-        let size = planes(_desc)?.last().ok_or(NC_E_INVALID_ARG)?.1.end;
+/// Byte extent of the Vulkan aspect copy, or zero if canonical bytes are directly usable.
+#[cfg(feature = "vulkan")]
+pub(super) fn split_size(desc: GpuTextureDesc, len: usize) -> Result<usize, NcStatus> {
+    if matches!(desc.format, F::Depth16Unorm | F::Depth24Stencil8 | F::Depth32FloatStencil8) {
+        let size = planes(desc)?.last().ok_or(NC_E_INVALID_ARG)?.1.end;
         if size > MAX_IMAGE_BYTES as u64 {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        if size != _len as u64 || _desc.format != F::Depth16Unorm {
+        if size != len as u64 || desc.format != F::Depth16Unorm {
             return Ok(size as usize);
         }
     }
@@ -64,9 +59,8 @@ pub(crate) struct PlaneOffsets {
     pub(crate) end: u64,
 }
 
-/// Select aligned aspect offsets from validated level footprints.
-/// An admitted chain fits 64 MiB, so the widened byte counts and
-/// at most three padding bytes per plane fit u64 without overflow.
+/// Select aligned aspect offsets from validated level footprints. Widened counts and at most three padding
+/// bytes per plane fit u64.
 #[cfg(feature = "vulkan")]
 pub(crate) fn planes(desc: GpuTextureDesc) -> Result<impl Iterator<Item = (GpuTextureLevel, PlaneOffsets)>, NcStatus> {
     let levels = desc.levels()?;
@@ -120,19 +114,19 @@ pub(super) fn split(desc: GpuTextureDesc, pixels: &[u8], len: usize) -> Result<V
 /// Each stencil plane is tightly packed even when the next level is not.
 #[cfg(all(test, feature = "vulkan"))]
 #[test]
-fn depth_planes_match_staging_receipts_for_odd_mips() {
+fn depth_planes_match_staging_layout_for_odd_mips() {
     for (format, payload, staging) in [(F::Depth16Unorm, 20, 22), (F::Depth24Stencil8, 40, 53), (F::Depth32FloatStencil8, 80, 53)] {
         let desc = GpuTextureDesc {
             mip_count: 2,
             ..GpuTextureDesc::sampled_2d(Size { width: 3, height: 3 }, format, GpuTextureUpdate::Dynamic)
         };
         let src = (0..payload as u8).collect::<Vec<_>>();
-        assert_eq!(slot_bytes(desc, payload), Ok(payload + staging));
+        assert_eq!(split_size(desc, payload), Ok(staging));
         let data = split(desc, &src, staging).unwrap();
         if format == F::Depth16Unorm {
             assert_eq!(data[..18], src[..18]);
             assert_eq!(data[18..], [0, 0, 18, 19]);
-            assert_eq!(extra(GpuTextureDesc { mip_count: 1, ..desc }, 18), Ok(0));
+            assert_eq!(split_size(GpuTextureDesc { mip_count: 1, ..desc }, 18), Ok(0));
         } else {
             let short = format == F::Depth24Stencil8;
             assert_eq!(data[0..4], if short { [1, 2, 3, 0] } else { [0, 1, 2, 3] });

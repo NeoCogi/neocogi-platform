@@ -1,5 +1,5 @@
 //! Observe compiler and recorder allocations across the generated COM resource factory.
-use neocogi_com_sdk::{com_object, ComArc, ComBox, ComOption, ComRef, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{com_object, ComArc, ComBox, ComOption, ComRef, ComResult, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform::gpu::{abi::*, source::Bytes};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -95,71 +95,6 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
-/// A tiny valid input expands to over 32 KiB when zero-initialized arrays are emitted in GLSL.
-const EXPANDING: &str = r#"(module
-  (fragment fs ((p vec4 (builtin position))) (returns vec4 (location 0))
-    (var values (array vec4 4096))
-    (set (index values (u32 (. p x))) (vec4 0.25))
-    (return (index values 0))))"#;
-
-/// The device must stop output expansion before allocating the artifact it cannot admit.
-#[test]
-fn generated_output_obeys_remaining_device_quota_before_large_allocation() {
-    let mut device = neocogi_platform::gpu::testing::device_with_target(
-        neocogi_com_sdk::ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::GlslEs300).unwrap(),
-        ),
-        neocogi_platform::render::shader::ShaderTarget::GlslEs300,
-        RenderBudget {
-            live_bytes: 8192,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let source = Bytes::source(EXPANDING.as_bytes().to_vec());
-    let (result, heap) = measured(|| {
-        device
-            .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
-            .map_err(|error| error.status)
-    });
-    let largest = heap.largest;
-    assert!(matches!(result, Err(NC_E_OUT_OF_RANGE)));
-    // Leave room for compiler scratch allocations: this measures actual early rejection,
-    // rather than merely observing the status returned after an unbounded String grows.
-    assert!(largest <= 256 * 1024, "compiler requested {largest} bytes before quota rejection");
-    assert_eq!(device.live_bytes().unwrap(), 0);
-    let root: neocogi_com_sdk::ComArc<neocogi_platform::render::abi::ShaderCompilerAbi> = neocogi_com_sdk::ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::GlslEs300).unwrap(),
-    );
-    let report = root
-        .compile(
-            neocogi_platform::render::abi::ShaderCompileRequest {
-                stage: GpuShaderStage::Fragment,
-                max_output_bytes: 4194304,
-            },
-            NcCopyFromBufferOffset::new(0, EXPANDING.as_bytes()),
-            NcCopyFromBufferOffset::new(0, b"fs"),
-        )
-        .unwrap();
-    let artifact = neocogi_platform::render::shader::PreparedShader::new(
-        report,
-        GpuShaderStage::Fragment,
-        neocogi_platform::render::shader::ShaderTarget::GlslEs300,
-        b"fs",
-        4194304,
-    )
-    .unwrap()
-    .copy()
-    .unwrap();
-    assert!(
-        artifact.code.glsl().unwrap().len() > 32 * 1024,
-        "the fixture must exercise real output amplification"
-    );
-}
-
 /// Count the complete recording and sealing path through generated COM calls.
 /// The one-time pipeline setup and tracing fixtures must stay outside the count.
 #[test]
@@ -232,14 +167,13 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
                 assert_eq!(device.block_command_count(owner.as_com_ref()).unwrap(), count);
                 drop((owner, view, frame, page));
                 device.maintain().unwrap();
-                assert_eq!(device.recording_usage().unwrap(), (0, 0));
             });
             eprintln!("take, end, drop and maintain clear={clear} commands={count} {release:?}");
         }
     }
 }
 
-/// Public drops must release their charges without allocating a notification.
+/// Dropping public samplers must not allocate.
 #[test]
 fn sampler_release_burst_needs_no_allocation() {
     use neocogi_platform::gpu::testing;
@@ -250,7 +184,6 @@ fn sampler_release_burst_needs_no_allocation() {
         for _ in 0..512 {
             owners.push(device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap());
         }
-        assert_eq!(device.live_bytes().unwrap(), 512 * size_of::<GpuSamplerDesc>() as u64);
         let (_, release) = measured(|| {
             owners.truncate(384);
             owners.reverse();
@@ -258,10 +191,7 @@ fn sampler_release_burst_needs_no_allocation() {
         });
         assert_eq!(release.requests(), 0, "{release:?}");
         assert_eq!(release.requested_bytes, 0);
-        let (remaining, cleanup) = measured(|| device.live_bytes().unwrap());
-        assert_eq!(remaining, 0);
-        assert_eq!(cleanup.requests(), 0, "{cleanup:?}");
-        eprintln!("512 samplers release={release:?} collection={cleanup:?}");
+        eprintln!("512 samplers release={release:?}");
     }
 }
 
@@ -297,7 +227,7 @@ fn warm(name: &str, mut run: impl FnMut()) -> (Heap, Heap) {
 }
 
 /// The linked CPU driver exercises the same COM registrations, callback
-/// validation and charges as production up to native preparation. This
+/// validation and storage as production up to native preparation. This
 /// measures replay admission and cancellation without claiming GPU timings.
 #[test]
 #[ignore = "opt-in CPU storage measurements, run with --release and --nocapture"]
@@ -305,15 +235,7 @@ fn warm_recording_and_repeated_block_admission() {
     use neocogi_platform::gpu::testing::{self, Backend, TestDevice};
     use neocogi_platform::render::{compiler::CompilerObject, shader::ShaderTarget};
     let target = ShaderTarget::Wgsl;
-    let mut gpu = testing::device_with_target(
-        ComArc::new(CompilerObject::new(target).unwrap()),
-        target,
-        RenderBudget {
-            pending_bytes: 64 << 20,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut gpu = testing::device_with_target(ComArc::new(CompilerObject::new(target).unwrap()), target).unwrap();
     let surface = gpu.framebuffer().unwrap();
     let size = gpu.synchronize_size().into_result().unwrap();
     let rect = Rect { x: 0, y: 0, width: 32, height: 32 };
@@ -325,11 +247,8 @@ fn warm_recording_and_repeated_block_admission() {
         gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
         drop((frame, view));
         gpu.maintain().unwrap();
-        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
     });
-    // The 64-state stack belongs to the device after the first view.
-    let stack = 64 * size_of::<neocogi_platform::gpu::scope::ViewState>();
-    assert!(cold.largest >= stack && hot.largest < stack);
+    assert!(cold.largest > hot.largest);
     assert_eq!(hot.net_bytes, 0);
 
     // An invalid end rejects the view. Abort that recording, then exercise
@@ -366,7 +285,6 @@ fn warm_recording_and_repeated_block_admission() {
             }
             drop((view, frame));
             gpu.maintain().unwrap();
-            assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
         });
         assert_eq!(steady.net_bytes, 0);
     }
@@ -382,7 +300,6 @@ fn warm_recording_and_repeated_block_admission() {
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
     drop(frame);
     assert_eq!(gpu.block_command_count(owner.as_com_ref()).unwrap(), 1);
-    let storage = gpu.recording_usage().unwrap().0;
     let calls = Rc::new(Cell::new(0));
     let stream = ComArc::<IRenderStreamAbi>::new(Repeat { owner, calls: calls.clone() });
     let add = |gpu: &mut TestDevice<Backend>, batch: &mut ComBox<IRenderBatchAbi>, count| {
@@ -399,21 +316,17 @@ fn warm_recording_and_repeated_block_admission() {
     for count in [1, 10, 100, 1_000] {
         let mut batch = gpu.create_batch().into_result().unwrap();
         let (_, heap) = measured(|| add(&mut gpu, &mut batch, count));
-        let charged = gpu.recording_usage().unwrap().0 - storage;
-        let repeated = u64::from(count) * (storage + size_of::<usize>() as u64);
-        let fixed = (heap.requests(), charged.checked_sub(repeated).unwrap());
-        assert_eq!(*reference.get_or_insert(fixed), fixed, "per-occurrence allocation or charge drift");
+        let fixed = heap.requests();
+        assert_eq!(*reference.get_or_insert(fixed), fixed, "per-occurrence allocation drift");
         drop(batch);
         gpu.maintain().unwrap();
-        assert_eq!(gpu.recording_usage().unwrap(), (storage, 0));
-        eprintln!("admit one sealed block occurrences={count} extra_pending_bytes={charged} {heap:?}");
+        eprintln!("admit one sealed block occurrences={count} {heap:?}");
     }
     warm("admit 1000 occurrences and release the builder", || {
         let mut batch = gpu.create_batch().into_result().unwrap();
         add(&mut gpu, &mut batch, 1_000);
         drop(batch);
         gpu.maintain().unwrap();
-        assert_eq!(gpu.recording_usage().unwrap(), (storage, 0));
     });
     let witness = Rc::downgrade(&calls);
     drop(calls);
@@ -423,12 +336,10 @@ fn warm_recording_and_repeated_block_admission() {
         gpu.maintain().unwrap();
         assert_eq!(witness.strong_count(), 0);
         drop(witness);
-        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
     });
     eprintln!("sealed block drops=1 {release:?}");
 
     // Keep all blocks live independently in a preallocated caller array.
-    // Use the live byte count to verify retirement after each group of drops.
     const VIEWS: usize = 100;
     let mut owners = Vec::with_capacity(VIEWS);
     warm("100 independent views and 100 block drops", || {
@@ -438,11 +349,8 @@ fn warm_recording_and_repeated_block_admission() {
         }
         gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
         drop(frame);
-        assert_eq!(gpu.recording_usage().unwrap(), (VIEWS as u64 * storage, 0));
         owners.truncate(VIEWS / 2);
-        assert_eq!(gpu.recording_usage().unwrap(), (owners.len() as u64 * storage, 0));
         owners.clear();
         gpu.maintain().unwrap();
-        assert_eq!(gpu.recording_usage().unwrap(), (0, 0));
     });
 }

@@ -6,11 +6,18 @@
 use crate::render::abi::*;
 use neocogi_com_sdk::{NC_E_INVALID_ARG, NcStatus};
 
-/// Maximum byte count accepted for one uncompressed RGBA image.
-pub const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-
-/// Maximum number of sealed generic contributions accepted in one renderer submission.
-pub const MAX_RENDER_BLOCKS: u32 = 1024 * 1024;
+/// A portable image must fit the signed GLsizei used for packed pixel transfers.
+pub const MAX_IMAGE_BYTES: usize = i32::MAX as usize;
+/// The GL buffer API takes a signed byte extent. Leave room for uniform padding.
+pub const MAX_BUFFER_BYTES: usize = (i32::MAX as usize) & !15;
+/// Number of attribute locations in the portable vertex layout.
+pub const MAX_VERTEX_ATTRIBUTES: u32 = 16;
+/// Highest portable non-restart vertex index.
+pub const MAX_ELEMENT_INDEX: u32 = (1 << 24) - 1;
+/// Maximum portable size of a single uniform block binding.
+pub const MAX_UNIFORM_BYTES: u64 = 16 * 1024;
+/// Number of independently selectable color attachments in a portable pass.
+pub const MAX_COLOR_TARGETS: u32 = 4;
 
 /// Renderer state is already borrowed by another upload, submission, or resource operation.
 pub const RENDER_E_BUSY: NcStatus = NcStatus::from_code(-1001);
@@ -82,7 +89,7 @@ impl GpuBufferDesc {
         if !self.usage.valid() || !allowed {
             return Err(NC_E_INVALID_ARG);
         }
-        if self.byte_len == 0 || self.byte_len > MAX_IMAGE_BYTES as u64 {
+        if self.byte_len == 0 || self.byte_len > MAX_BUFFER_BYTES as u64 {
             return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE);
         }
         Ok(self.byte_len as usize)
@@ -339,26 +346,6 @@ impl GpuImageLayout {
     pub fn tightly_packed(row_bytes: u64, rows: u32) -> Result<Self, NcStatus> {
         let slice_bytes = row_bytes.checked_mul(u64::from(rows)).ok_or(neocogi_com_sdk::NC_E_OUT_OF_RANGE)?;
         Ok(Self { offset: 0, row_bytes, slice_bytes })
-    }
-}
-
-impl Default for RenderBudget {
-    /// Finite per-device limits. Lower the optional transfer and feedback
-    /// ceilings too when choosing a smaller live byte budget. Zero disables each.
-    fn default() -> Self {
-        Self {
-            resources: 1024,
-            live_bytes: 256 * 1024 * 1024,
-            linear_backing_bytes: 1024 * 1024 * 1024,
-            pending_bytes: 8 * 1024 * 1024,
-            frame_draws: 16_384,
-            frame_elements: 64 * 1024 * 1024,
-            live_views: 256,
-            stack_depth: 64,
-            query_count: 64,
-            feedback_bytes: 2 << 20,
-            transfer_bytes: 32 << 20,
-        }
     }
 }
 

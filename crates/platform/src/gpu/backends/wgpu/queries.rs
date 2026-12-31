@@ -13,17 +13,10 @@ pub(crate) struct QueryPool {
     staging: wgpu::Buffer,
     /// wgpu may deliver the single mapping callback on another thread.
     mapped: ReadMap,
-    /// One native allocation charge per contributing block occurrence.
-    _storage: Vec<crate::gpu::budget::ByteCharge>,
 }
 impl QueryPool {
     /// Reserve all three objects under validation scopes before acquisition.
-    pub(crate) fn new(
-        core: Rc<Core>,
-        count: u32,
-        storage: Vec<crate::gpu::budget::ByteCharge>,
-        batch: crate::gpu::feedback::Batch,
-    ) -> Result<Rc<Self>, String> {
+    pub(crate) fn new(core: Rc<Core>, count: u32, batch: crate::gpu::feedback::Batch) -> Result<Rc<Self>, String> {
         if !batch.slots.is_empty() {
             return Err("transform feedback unavailable".into());
         }
@@ -52,7 +45,6 @@ impl QueryPool {
                 resolved,
                 staging,
                 mapped: ReadMap::default(),
-                _storage: storage,
             }))
         })
     }
@@ -77,9 +69,6 @@ impl Drop for QueryPool {
     }
 }
 impl crate::gpu::query::Reader for QueryPool {
-    fn bytes_per_slot() -> usize {
-        2 * wgpu::QUERY_SIZE as usize
-    }
     fn read(&self, words: &mut [u64]) -> Result<bool, String> {
         if !self.mapped.ready()? {
             return Ok(false);

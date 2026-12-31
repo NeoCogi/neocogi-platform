@@ -12,9 +12,6 @@ pub(super) enum Window<'a> {
     Blit(ComRef<'a, IRenderSurfaceAbi>, GpuBlit),
 }
 
-/// Bounds both unobserved GPU work and retained user results on one device.
-const MAX_SUBMISSIONS: usize = 64;
-
 #[com_object(persist = false, interfaces(IGpuSubmission), ownership = exclusive)]
 /// The unique lifetime token prevents object address reuse from authenticating old work.
 struct Receipt {
@@ -172,7 +169,7 @@ impl<F: Fence> Queue<F> {
         success: &ComArc<IRenderOutcomeAbi>,
         issue: impl FnOnce() -> Result<F, RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.issue_result(success, |_, _| issue().map(|fence| (fence, None)))
+        self.issue_result(success, |_| issue().map(|fence| (fence, None)))
     }
 
     /// All registration capacity and the success receipt exist before
@@ -180,35 +177,19 @@ impl<F: Fence> Queue<F> {
     pub(super) fn issue_result(
         &mut self,
         success: &ComArc<IRenderOutcomeAbi>,
-        issue: impl FnOnce(usize, &mut Option<Payload<F>>) -> Result<(F, Option<transfer::Readback>), RenderError>,
+        issue: impl FnOnce(&mut Option<Payload<F>>) -> Result<(F, Option<transfer::Readback>), RenderError>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let Some(reservation) = self.reserve(success)? else {
-            return rejected(RENDER_E_BUSY.into());
-        };
+        let reservation = self.reserve(success)?;
         let mut failed = None;
-        match issue(self.pixel_bytes(), &mut failed) {
+        match issue(&mut failed) {
             Err(error) if failed.is_some() => Ok(self.failed(reservation, error, failed.unwrap())),
             result => self.register(reservation, result),
         }
     }
-    /// The trusted host has no delegated resource account. Bound all
-    /// retained pixel results together, including abandoned pending copies.
-    pub(super) fn pixel_bytes(&self) -> usize {
-        self.0
-            .iter()
-            .filter_map(|entry| match &entry.result {
-                Some(transfer::Readback::Pixels(bytes)) => Some(bytes.len()),
-                _ => None,
-            })
-            .sum()
-    }
     /// Reserve both public ownership and device bookkeeping before any
     /// acquisition, swap, or other externally visible operation.
-    pub(super) fn reserve(&mut self, success: &ComArc<IRenderOutcomeAbi>) -> Result<Option<Reservation>, NcStatus> {
+    pub(super) fn reserve(&mut self, success: &ComArc<IRenderOutcomeAbi>) -> Result<Reservation, NcStatus> {
         self.maintain();
-        if self.0.len() == MAX_SUBMISSIONS {
-            return Ok(None);
-        }
         // The first reservation builds one immutable fallback per device.
         // All subsequent terminal errors can be reported without allocating
         // another COM object if the detailed report cannot be constructed.
@@ -228,11 +209,11 @@ impl<F: Fence> Queue<F> {
             _lifetime: lifetime,
             accepted: true,
         })?;
-        Ok(Some(Reservation {
+        Ok(Reservation {
             receipt,
             marker,
             queries: Default::default(),
-        }))
+        })
     }
     /// On acceptance the reserved slot needs no further allocation.
     pub(super) fn register(
@@ -357,7 +338,7 @@ impl<F: Fence> Queue<F> {
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Insert a fence after all earlier work, outside a recording scope.
     pub(super) fn insert_fence(&mut self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.work.issue_result(&self.success, |_, issued| {
+        self.work.issue_result(&self.success, |issued| {
             self.render.require_idle()?;
             let fence = transfer::issue(issued, &mut self.driver, |driver, state| driver.fence(state).map_err(failure))?;
             Ok((transfer::SubmissionFence::standalone(fence), None))
@@ -475,10 +456,7 @@ mod tests {
         let mut queue = Queue::new();
         let token = Rc::new(());
         let receipt = queue
-            .issue_result(&success, |retained, _| {
-                assert_eq!(retained, 0);
-                Ok((InvalidMap(token.clone()), Some(transfer::Readback::Pixels(vec![0; 4]))))
-            })
+            .issue_result(&success, |_| Ok((InvalidMap(token.clone()), Some(transfer::Readback::Native(vec![0; 4])))))
             .unwrap();
         let work = receipt.as_com_ref();
         assert_eq!(queue.wait(work, 0), Ok(GpuCompletion::Failed));
@@ -499,9 +477,9 @@ mod tests {
         assert!(queue.0.is_empty());
     }
 
-    /// Releasing a receipt does not grant space for new work while its proof is pending.
+    /// An abandoned receipt must keep its pending proof alive alongside newer submissions.
     #[test]
-    fn abandoned_fences_stay_charged_until_retirement() {
+    fn abandoned_fences_survive_until_retirement() {
         struct Delayed(Rc<()>);
         impl Fence for Delayed {
             fn wait(&mut self, _: u64) -> Result<bool, String> {
@@ -514,29 +492,28 @@ mod tests {
         let mut queue = Queue::new();
         let success = operation_result(Ok(()));
         let held = Rc::new(());
-        let reservation = queue.reserve(&success).unwrap().unwrap();
+        let reservation = queue.reserve(&success).unwrap();
         let failed = queue.failed(
             reservation,
             RENDER_E_WINDOW_RETRY.into(),
-            (Delayed(held.clone()), Some(transfer::Readback::Pixels(vec![0; 32]))),
+            (Delayed(held.clone()), Some(transfer::Readback::Native(vec![0; 32]))),
         );
         assert_eq!(failed.accepted().into_result(), Ok(true));
         assert_eq!(failed.status().into_result(), Ok(RENDER_E_BACKEND.code()));
         assert_eq!(queue.wait(failed.as_com_ref(), 0), Ok(GpuCompletion::Failed));
         queue.maintain();
-        assert_eq!(queue.pixel_bytes(), 32);
+        assert_eq!(Rc::strong_count(&held), 2);
         drop(held);
         queue.maintain();
-        assert_eq!(queue.pixel_bytes(), 0);
+        assert!(queue.0[0].result.is_none());
         assert_eq!(queue.wait(failed.as_com_ref(), 0), Ok(GpuCompletion::Failed));
         drop(failed);
-        let blockers: Vec<_> = (0..MAX_SUBMISSIONS).map(|_| Rc::new(())).collect();
+        let blockers: Vec<_> = (0..129).map(|_| Rc::new(())).collect();
         for item in &blockers {
             drop(queue.issue(&success, || Ok(Delayed(item.clone()))).unwrap());
         }
-        let denied = queue.issue(&success, || panic!("must reserve before issue")).unwrap();
-        assert_eq!(denied.status().into_result(), Ok(RENDER_E_BUSY.code()));
-        assert_eq!(queue.0.len(), MAX_SUBMISSIONS);
+        assert_eq!(queue.0.len(), blockers.len());
+        let denied = rejected(RENDER_E_OWNER.into()).unwrap();
         // Model a stale address collision. No provider callbacks or stale authorization.
         queue.0[0].address = denied.as_raw().object as usize;
         assert_eq!(queue.wait(denied.as_com_ref(), 0), Err(RENDER_E_OWNER));

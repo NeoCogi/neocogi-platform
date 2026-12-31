@@ -80,7 +80,7 @@ fn read_image(scene: ComRef<'_, ISceneAbi>, index: u32) -> std::result::Result<I
     let bytes = (size.width as usize)
         .checked_mul(size.height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
-        .filter(|&bytes| bytes > 0 && bytes <= neocogi_platform_contracts::render::abi::MAX_IMAGE_BYTES)
+        .filter(|&bytes| bytes > 0 && bytes <= neocogi_scene_contracts::MAX_IMAGE_BYTES)
         .ok_or(NC_E_OUT_OF_RANGE)?;
     Ok(Image {
         width: size.width,

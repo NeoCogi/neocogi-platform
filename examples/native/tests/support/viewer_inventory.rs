@@ -525,54 +525,28 @@ fn malformed_selected_dependencies_fail_before_publication() {
     }
 }
 
-/// A two-resource device admits its atlas and parameter stream, then rejects the
-/// next atlas. The same
-/// device must then admit a fresh upload and report zero retained bytes after drop.
+/// After a full atlas upload, the same device can upload a smaller selection.
 #[cfg(feature = "test-support")]
 #[test]
 #[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
-fn late_atlas_upload_failure_refunds_every_completed_owner() {
+fn atlas_uploads_can_be_repeated() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
     let dir = tempfile::tempdir().unwrap();
     let scene = Scene::load(&shared_scene(dir.path())).unwrap();
-    let native = neocogi_platform_examples::sdk::platform::testing::window_with_budget(
-        "bounded atlas upload",
-        Size { width: 64, height: 64 },
-        RenderBudget { resources: 2, ..Default::default() },
-    )
-    .unwrap();
+    let native = neocogi_platform_examples::sdk::platform::testing::window("repeat atlas upload", Size { width: 64, height: 64 }).unwrap();
     let mut window = native.window;
-    assert_eq!(
-        upload_materials(window.encoder().into_result().unwrap(), prepare_materials(&scene).unwrap()).err(),
-        Some(NC_E_OUT_OF_RANGE)
-    );
-    window.device().into_result().unwrap().maintain().unwrap();
-    assert_eq!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap(), 0);
+    let materials = upload_materials(window.encoder().into_result().unwrap(), prepare_materials(&scene).unwrap()).unwrap();
+    drop(materials);
     let mut first = prepare_materials(&scene).unwrap();
     first.truncate(1);
     let retry = upload_materials(window.encoder().into_result().unwrap(), first).unwrap();
-    assert!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap() > 0);
     drop(retry);
-    window.device().into_result().unwrap().maintain().unwrap();
-    assert_eq!(native.probe.live_bytes(window.device().into_result().unwrap()).unwrap(), 0);
-}
-
-/// No frame follows setup. Drain idle native buffers explicitly. On wgpu
-/// the immutable upload itself can still be in flight, so wait for it first.
-#[cfg(feature = "test-support")]
-fn finish_geometry_uploads(window: &mut IPlatformWindowWrapper) {
-    #[cfg(feature = "wgpu")]
-    {
-        let mut completion = window.completion().into_result().unwrap();
-        let fence = completion.fence_result().into_result().unwrap();
-        assert_eq!(completion.wait(fence.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
-    }
     window.device().into_result().unwrap().maintain().unwrap();
 }
 
 /// A truncated environment fails after the scene textures have uploaded.
-/// The entire setup must release its charges and permit a subsequent retry.
+/// A subsequent retry on the same device must succeed.
 #[cfg(feature = "test-support")]
 #[test]
 #[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
@@ -601,8 +575,6 @@ fn failed_environment_upload_releases_scene_owners() {
         } else {
             drop(result.unwrap());
         }
-        finish_geometry_uploads(&mut owner);
-        assert_eq!(native.probe.live_bytes(owner.device().into_result().unwrap()).unwrap(), 0);
     }
 }
 
@@ -611,17 +583,17 @@ fn failed_environment_upload_releases_scene_owners() {
 #[cfg(feature = "test-support")]
 #[test]
 #[ignore = "requires a native SDL display, Glow also permits SDL_VIDEODRIVER=offscreen"]
-fn visible_geometry_still_obeys_the_normal_resource_limit() {
+fn loads_more_than_1024_independent_geometries() {
     let _native = NATIVE_SESSION.lock().unwrap();
     let _runtime = neocogi_com_host::initialize_runtime();
-    let count = RenderBudget::default().resources + 1;
+    let count = 1025u32;
     let scene = triangle_scene(None, None, |_, document, _| {
         document["nodes"] = serde_json::Value::Array(vec![serde_json::json!({"mesh":0}); count as usize]);
         document["scenes"][0]["nodes"] = serde_json::json!((0..count).collect::<Vec<_>>());
     });
     assert_eq!(scene.primitives.len(), count as usize);
     assert_eq!(scene.materials.len(), 1);
-    let native = neocogi_platform_examples::sdk::platform::testing::window("bounded viewer geometry", Size { width: 64, height: 64 }).unwrap();
+    let native = neocogi_platform_examples::sdk::platform::testing::window("independent viewer geometries", Size { width: 64, height: 64 }).unwrap();
     let mut owner = native.window;
     let target = Target::new(&mut owner).unwrap();
     let (_, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
@@ -633,7 +605,7 @@ fn visible_geometry_still_obeys_the_normal_resource_limit() {
         atlas_pixels,
         &target.surface,
     );
-    assert_eq!(result.err().unwrap().status, NC_E_OUT_OF_RANGE);
-    finish_geometry_uploads(&mut owner);
-    assert_eq!(native.probe.live_bytes(owner.device().into_result().unwrap()).unwrap(), 0);
+    let graphics = result.unwrap();
+    assert_eq!(graphics.meshes.len(), count as usize);
+    drop(graphics);
 }

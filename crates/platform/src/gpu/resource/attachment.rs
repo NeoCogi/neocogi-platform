@@ -50,10 +50,6 @@ pub(crate) struct Plane<I> {
     /// Packed images can stay live for only one of their two aspects.
     /// Color images use image presence alone.
     pub(crate) stored: crate::gpu::blit::Aspects,
-    /// Queued work and old exports can pin at most three physical versions.
-    slots: [Weak<I>; 3],
-    /// Scratch count for admission, reset when staging each new batch.
-    pub(crate) planned: u8,
 }
 
 /// Canonical payload shared by all exports of a complete multi-plane revision.
@@ -76,8 +72,8 @@ pub(crate) struct Contents<B: NativeResources> {
     pub(crate) key: ContentKey,
     /// Dense metadata only. Native allocation waits until the first write.
     pub(crate) planes: Vec<Plane<B::Image>>,
-    /// Limit whole-texture copies, including older exports and sampled views.
-    pub(crate) snapshots: [Weak<Snapshot>; 3],
+    /// Repeated exports of the current revision can share the same packed pixels.
+    pub(crate) snapshot: Weak<Snapshot>,
 }
 
 /// A selected subresource can share its storage with another color.
@@ -92,14 +88,12 @@ pub(crate) struct Selection<B: NativeResources> {
 pub(crate) struct Write<'a, B: NativeResources> {
     /// Exclusive from admission to acceptance.
     contents: &'a mut Contents<B>,
-    /// Each active entry contains a plane index and a free physical slot.
-    slots: [Option<(usize, usize)>; 4],
+    /// Destination plane for each selected color location.
+    selected: [Option<usize>; 4],
     /// Checked before any native command can run.
     revision: u64,
 }
-/// Stencil-only targets use a private packed allocation with no exported
-/// depth or sample access. Account for up to eight bytes per pixel on
-/// devices whose physical depth precision is opaque.
+/// Stencil-only targets use private packed storage with no depth or sample access.
 fn layout(mut desc: GpuTextureDesc) -> GpuTextureDesc {
     if desc.format == GpuTextureFormat::Stencil8 {
         desc.format = GpuTextureFormat::Depth32FloatStencil8;
@@ -123,17 +117,10 @@ impl<B: NativeResources> Contents<B> {
                     offset: (level.offset + level.slice * u64::from(z)) as usize,
                     image: None,
                     stored: Default::default(),
-                    slots: Default::default(),
-                    planned: 0,
                 });
             }
         }
-        Ok(Self {
-            desc,
-            key,
-            planes,
-            snapshots: Default::default(),
-        })
+        Ok(Self { desc, key, planes, snapshot: Weak::new() })
     }
 
     /// A volume shrinks in all three dimensions. Cubes and arrays keep
@@ -150,31 +137,15 @@ impl<B: NativeResources> Contents<B> {
     /// every selected plane and the renderer has accepted the whole pass.
     pub(crate) fn write(&mut self, selected: [Option<usize>; 4]) -> Result<Write<'_, B>, NcStatus> {
         let revision = self.key.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-        let mut slots = [None; 4];
-        for (i, plane) in selected.into_iter().enumerate() {
-            if let Some(index) = plane {
-                let slot = self.planes[index].slots.iter().position(|v| v.strong_count() == 0).ok_or(RENDER_E_BUSY)?;
-                slots[i] = Some((index, slot));
-            }
-        }
-        Ok(Write { contents: self, slots, revision })
+        Ok(Write { contents: self, selected, revision })
     }
 }
 
 impl<B: NativeResources> Write<'_, B> {
-    /// A failed implicit-source blit has a live private write but cannot
-    /// publish its data. Only its weak occupancy is externally relevant.
-    pub(crate) fn retain_slots(self, images: &crate::gpu::blit::Images<B::Image>) {
-        for (i, slot) in self.slots.into_iter().enumerate() {
-            if let Some((index, slot)) = slot {
-                self.contents.planes[index].slots[slot] = Rc::downgrade(images[i].as_ref().expect("validated attachment set"));
-            }
-        }
-    }
     /// Advance the single depth/stencil plane once. Discarded aspects
     /// cannot be loaded even if the other aspect pins the physical image.
     pub(crate) fn accept_depth(self, image: Option<Rc<B::Image>>, stored: crate::gpu::blit::Aspects) {
-        let (index, _) = self.slots[0].expect("validated depth or stencil plane");
+        let index = self.selected[0].expect("validated depth or stencil plane");
         self.contents.planes[index].stored = stored;
         let store = if stored.any() { GpuStore::Store } else { GpuStore::Discard };
         self.accept(&[image, None, None, None], [store; 4]);
@@ -185,11 +156,11 @@ impl<B: NativeResources> Write<'_, B> {
     pub(crate) fn accept(self, images: &crate::gpu::blit::Images<B::Image>, stores: [GpuStore; 4]) -> crate::gpu::blit::Images<B::Image> {
         // The caller can defer final release until the proof is registered.
         let mut previous: crate::gpu::blit::Images<B::Image> = Default::default();
-        for (i, slot) in self.slots.into_iter().enumerate() {
-            if let Some((index, slot)) = slot {
+        for (i, slot) in self.selected.into_iter().enumerate() {
+            if let Some(index) = slot {
                 let image = images[i].as_ref().expect("validated attachment set");
                 let plane = &mut self.contents.planes[index];
-                plane.slots[slot] = Rc::downgrade(image);
+
                 previous[i] = std::mem::replace(&mut plane.image, (stores[i] == GpuStore::Store).then(|| image.clone()));
             }
         }
@@ -240,15 +211,6 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
     let color = color.ok_or(RENDER_E_UNSUPPORTED)?;
     if desc.samples != 1 {
         let info = d.format.info()?;
-        // Color storage also retains its single-sample resolve. Depth and
-        // stencil are transient and cannot be loaded or copied.
-        // GL retains a complete single-sample framebuffer alongside
-        // its renderbuffers, including a separate depth plane.
-        let planes = if info.color_renderable || cfg!(any(feature = "glow", feature = "webgl")) {
-            5
-        } else {
-            4
-        };
         if desc.samples != 4
             || limits.max_samples < 4
             || d.dimension != GpuTextureDimension::D2
@@ -257,7 +219,6 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
             || matches!(info.class, GpuTextureClass::Sint | GpuTextureClass::Uint)
             || d.width > color.multisample_extent[0]
             || d.height > color.multisample_extent[1]
-            || bytes > limits.max_texture_bytes / planes
         {
             return Err(RENDER_E_UNSUPPORTED);
         }
@@ -272,12 +233,11 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
     {
         return Err(RENDER_E_UNSUPPORTED);
     }
-    // Packed exports import through the ordinary texture uploader. RGB
-    // may fit the canonical limit yet exceed the expanded RGBA limit.
+    // Packed exports use the ordinary upload path on import.
     if (d.dimension != GpuTextureDimension::D2 || d.mip_count != 1)
         && (d.usage.contains(GpuTextureUsage::SAMPLED) || d.usage.contains(GpuTextureUsage::COPY_SRC))
     {
-        texture::slot_bytes(d, bytes as usize)?;
+        texture::validate_upload(d, bytes as usize)?;
     }
     Ok(())
 }
@@ -430,15 +390,12 @@ impl<B: NativeResources> Heads<B> for Images {
     }
 }
 
-/// One transaction-local snapshot of a committed storage. Publishing
-/// exchanges only the contents, leaving ownership and accounting here.
+/// One transaction-local snapshot of committed storage. Publication exchanges only the contents.
 struct Staged<B: NativeResources> {
     /// Keeps the authenticated storage available through issue and publication.
     pin: Attachment<B>,
     /// Private candidate, or the displaced head after a successful issue.
     contents: Contents<B>,
-    /// Refund the snapshot after its pin and last native captures drop.
-    _charge: crate::gpu::budget::PendingCharge,
 }
 
 /// Only touched storage participates. This transaction owns no release queue.
@@ -525,18 +482,11 @@ impl<B: NativeResources> StagedHeads<B> {
 
     /// Snapshot each aliased storage once. Cloning metadata does not duplicate
     /// an image or make an occupied weak slot available.
-    pub(crate) fn stage(&mut self, actual: &Images, selected: &Selection<B>, account: &Rc<Account>) -> Result<&mut Contents<B>, NcStatus> {
+    pub(crate) fn stage(&mut self, actual: &Images, selected: &Selection<B>) -> Result<&mut Contents<B>, NcStatus> {
         let old = actual.contents(&selected.storage)?;
         if let Some(i) = self.find(&selected.storage)? {
             return Ok(&mut self.rows[i].contents);
         }
-        // The quota covers the pin, head, index and planes. The receipt
-        // tracking that quota is not itself part of the logical payload.
-        let bytes = std::mem::size_of::<(Attachment<B>, Contents<B>)>()
-            .checked_add(std::mem::size_of::<(u64, usize)>())
-            .and_then(|n| n.checked_add(std::mem::size_of_val(old.planes.as_slice())))
-            .ok_or(NC_E_OUT_OF_RANGE)?;
-        let charge = account.pending(bytes)?;
         self.by_storage.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.rows.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let mut planes = Vec::new();
@@ -546,8 +496,6 @@ impl<B: NativeResources> StagedHeads<B> {
             offset: p.offset,
             image: p.image.clone(),
             stored: p.stored,
-            slots: p.slots.clone(),
-            planned: u8::from(p.image.is_some()),
         }));
         let i = self.rows.len();
         self.by_storage.insert(old.key.storage, i);
@@ -557,21 +505,10 @@ impl<B: NativeResources> StagedHeads<B> {
                 key: old.key,
                 desc: old.desc,
                 planes,
-                snapshots: old.snapshots.clone(),
+                snapshot: old.snapshot.clone(),
             },
-            _charge: charge,
         });
         Ok(&mut self.rows[i].contents)
-    }
-    /// An issued failure keeps every private allocation occupied through
-    /// retirement without changing the committed revision or readable pixels.
-    pub(crate) fn retain_slots(&mut self) {
-        for row in &mut self.rows {
-            let mut old = row.pin.contents.borrow_mut();
-            for (committed, planned) in old.planes.iter_mut().zip(&mut row.contents.planes) {
-                std::mem::swap(&mut committed.slots, &mut planned.slots);
-            }
-        }
     }
     /// No callbacks, allocations or new lookups of public handles are
     /// permitted here. The batch retains every registered storage identity.
@@ -587,8 +524,7 @@ impl<B: NativeResources> StagedHeads<B> {
 mod tests {
     use super::*;
     use crate::gpu::testing::{Backend, Core, Image};
-    /// Only a selected blit plane consumes staging quota. An aliased read
-    /// adds no charge and the transaction alone can keep the slot pinned.
+    /// A read can alias an earlier staged plane in the same transaction.
     #[test]
     fn staged_blit_pins_only_selected_storage_and_validates_before_deduplication() {
         let size = Size { width: 2, height: 2 };
@@ -610,15 +546,14 @@ mod tests {
             depth: None,
         };
         let plane = target.blit_plane(GpuAttachmentPoint::Color(2)).unwrap();
-        let account = Account::new(RenderBudget::default()).unwrap();
+
         let mut heads = StagedHeads::default();
-        heads.stage(&actual, plane, &account).unwrap();
-        let bytes = account.pending_bytes();
-        assert!(bytes > 0);
-        heads.stage(&actual, plane, &account).unwrap();
-        assert_eq!(heads.stage(&actual, &other, &account).err(), Some(RENDER_E_OWNER));
-        assert_eq!(heads.stage(&foreign, &other, &account).err(), Some(RENDER_E_OWNER));
-        assert_eq!(account.pending_bytes(), bytes);
+        heads.stage(&actual, plane).unwrap();
+
+        heads.stage(&actual, plane).unwrap();
+        assert_eq!(heads.stage(&actual, &other).err(), Some(RENDER_E_OWNER));
+        assert_eq!(heads.stage(&foreign, &other).err(), Some(RENDER_E_OWNER));
+
         assert_eq!(heads.rows.len(), 1);
         assert!(heads.contents(&target.colors[0].as_ref().unwrap().storage).is_err());
         drop(target);
@@ -627,48 +562,6 @@ mod tests {
 
         drop(heads);
         assert_eq!(witness.strong_count(), 0);
-        assert_eq!(account.pending_bytes(), 0);
-    }
-
-    /// Two blits can touch both layers of the same storage. A read and
-    /// two writes use the same snapshot, even with no room for a second row.
-    #[test]
-    fn staged_layers_share_exact_quota_and_rollback_after_a_later_failure() {
-        let size = Size { width: 4, height: 2 };
-        let mut desc = GpuAttachmentDesc::color(size);
-        desc.texture.dimension = GpuTextureDimension::D2Array;
-        desc.texture.depth_or_layers = 2;
-        let actual = Images::default();
-        let [pin, other] = [1, 2].map(|storage| actual.own::<Backend>(Contents::new(desc, ContentKey { storage, revision: 0 }).unwrap()));
-        let selected = [0, 1].map(|plane| Selection { storage: pin.clone(), plane });
-        let extra = Selection { storage: other, plane: 0 };
-        let bytes = (std::mem::size_of::<(Attachment<Backend>, Contents<Backend>)>()
-            + std::mem::size_of::<(u64, usize)>()
-            + 2 * std::mem::size_of::<Plane<Image>>()) as u64;
-        let budget = |pending_bytes| Account::new(RenderBudget { pending_bytes, ..Default::default() }).unwrap();
-        let short = budget(bytes - 1);
-        let exact = budget(bytes);
-        let mut staged = StagedHeads::default();
-        let owners = Rc::strong_count(&pin);
-        assert_eq!(staged.stage(&actual, &selected[0], &short).err(), Some(NC_E_OUT_OF_RANGE));
-        assert_eq!((short.pending_bytes(), Rc::strong_count(&pin)), (0, owners));
-        let core = Core::new();
-        for (i, dst) in selected.iter().enumerate() {
-            staged.stage(&actual, &selected[1 - i], &exact).unwrap();
-            let row = staged.stage(&actual, dst, &exact).unwrap();
-            assert_eq!(row.key.revision, i as u64);
-            let image = Image::ordinary(core.clone(), size, i);
-            staged.blit_write(dst).unwrap().accept(&[Some(image), None, None, None], [GpuStore::Store; 4]);
-            assert_eq!((exact.pending_bytes(), Rc::strong_count(&pin)), (bytes, owners + 1));
-        }
-        assert_eq!(staged.stage(&actual, &extra, &exact).err(), Some(NC_E_OUT_OF_RANGE));
-        assert_eq!(staged.contents(&pin).unwrap().key.revision, 2);
-        assert_eq!(staged.contents(&extra.storage).err(), Some(RENDER_E_OWNER));
-        drop(staged);
-        assert_eq!((exact.pending_bytes(), Rc::strong_count(&pin)), (0, owners));
-        assert_eq!(actual.contents(&pin).unwrap().key.revision, 0);
-        assert!(selected.iter().all(|plane| actual.image(plane).unwrap().is_none()));
-        assert_eq!(core.destroyed(), 2);
     }
 
     /// Releasing the first replaced image may permanently lose the context.
@@ -680,7 +573,7 @@ mod tests {
         let core = Core::new();
         let actual = Images::default();
         let mut planned = StagedHeads::default();
-        let account = Account::new(RenderBudget::default()).unwrap();
+
         let targets = [1, 2].map(|storage| {
             let id = actual.own::<Backend>(Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage, revision: 0 }).unwrap());
             let target = Target {
@@ -697,19 +590,18 @@ mod tests {
                 .write([Some(plane.plane), None, None, None])
                 .unwrap()
                 .accept(&[Some(old), None, None, None], [GpuStore::Store; 4]);
-            planned.stage(&actual, plane, &account).unwrap();
+            planned.stage(&actual, plane).unwrap();
             let new = Image::ordinary(core.clone(), size, 2);
             planned.blit_write(plane).unwrap().accept(&[Some(new), None, None, None], [GpuStore::Store; 4]);
             target
         });
-        let charged = account.pending_bytes();
-        assert!(charged > 0);
+
         planned.publish();
-        assert_eq!(account.pending_bytes(), charged);
+
         assert_eq!(core.destroyed(), 0);
         core.storage_available().unwrap();
         drop(planned);
-        assert_eq!(account.pending_bytes(), 0);
+
         assert_eq!(core.destroyed(), 2);
         assert!(core.storage_available().is_err());
         for target in targets {
@@ -718,10 +610,9 @@ mod tests {
             assert_eq!(actual.image(plane).unwrap().unwrap().origin(), Some(2));
         }
     }
-    /// A failed batch with two private writes must still fill the three
-    /// physical slots until the first of its private owners retires.
+    /// Failed private writes cannot change the current revision or prevent a later retry.
     #[test]
-    fn failed_issue_keeps_only_occupancy() {
+    fn failed_issue_preserves_the_committed_revision() {
         let size = Size { width: 2, height: 2 };
         let core = Core::new();
         let actual = Images::default();
@@ -741,8 +632,8 @@ mod tests {
             .unwrap()
             .accept(&[Some(original.clone()), None, None, None], [GpuStore::Store; 4]);
         let mut planned = StagedHeads::default();
-        let account = Account::new(RenderBudget::default()).unwrap();
-        planned.stage(&actual, plane, &account).unwrap();
+
+        planned.stage(&actual, plane).unwrap();
         // Staging pins the committed row until publication or cancellation.
 
         let mut retained = Vec::new();
@@ -754,18 +645,12 @@ mod tests {
                 .accept(&[Some(image.clone()), None, None, None], [GpuStore::Store; 4]);
             retained.push(image);
         }
-        planned.retain_slots();
-        assert!(account.pending_bytes() > 0);
+
         // Release private candidates after registering the retained work.
         drop(planned);
-        assert_eq!(account.pending_bytes(), 0);
+
         assert_eq!(actual.contents(&plane.storage).unwrap().key.revision, 1);
         assert!(Rc::ptr_eq(&actual.image(plane).unwrap().unwrap(), &original));
-        assert_eq!(
-            actual.contents_mut(&plane.storage).unwrap().write([Some(plane.plane), None, None, None]).err(),
-            Some(RENDER_E_BUSY)
-        );
-        retained.pop();
         assert_eq!(
             actual
                 .contents_mut(&plane.storage)
@@ -779,7 +664,7 @@ mod tests {
     /// A fresh candidate must never overwrite a captured version. A failed
     /// attempt keeps both readability and the previous revision number.
     #[test]
-    fn held_exports_apply_backpressure_and_rejected_writes_keep_the_head() {
+    fn retained_exports_and_rejected_writes_preserve_the_head() {
         let size = Size { width: 4, height: 2 };
         let selected = [Some(0), None, None, None];
         let mut contents = Contents::<Backend>::new(GpuAttachmentDesc::color(size), ContentKey { storage: 11, revision: 0 }).unwrap();
@@ -793,7 +678,7 @@ mod tests {
                 .accept(&[Some(image.clone()), None, None, None], [GpuStore::Store; 4]);
             images.push(image);
         }
-        assert_eq!(contents.write(selected).err(), Some(RENDER_E_BUSY));
+
         assert_eq!(contents.key.revision, 3);
         assert!(Rc::ptr_eq(contents.planes[0].image.as_ref().unwrap(), &images[2]));
         images.remove(0);
@@ -808,7 +693,7 @@ mod tests {
             .accept(&[Some(image.clone()), None, None, None], [GpuStore::Discard; 4]);
         assert_eq!(contents.key.revision, 4);
         assert!(contents.planes[0].image.is_none());
-        assert_eq!(contents.write(selected).err(), Some(RENDER_E_BUSY));
+
         drop(image);
         contents.key.revision = u64::MAX;
         assert_eq!(contents.write(selected).err(), Some(NC_E_OUT_OF_RANGE));

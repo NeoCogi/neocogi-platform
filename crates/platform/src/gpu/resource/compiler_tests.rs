@@ -10,7 +10,7 @@ const NATIVE_TARGET: ShaderTarget = if cfg!(feature = "vulkan") {
     ShaderTarget::GlslEs300
 };
 fn new_device(compiler: ComArc<ShaderCompilerAbi>) -> Fixture {
-    crate::gpu::testing::device_with_target(compiler, NATIVE_TARGET, Default::default()).unwrap()
+    crate::gpu::testing::device_with_target(compiler, NATIVE_TARGET).unwrap()
 }
 type Fixture = crate::gpu::testing::TestDevice<crate::gpu::testing::Backend>;
 use neocogi_platform::render::abi::*;
@@ -23,7 +23,7 @@ use neocogi_platform::render::shader::testing as admission;
 
 /// Matching report metadata is insufficient when the actual output belongs to another backend.
 #[test]
-fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
+fn foreign_fixed_format_is_rejected_without_publishing_a_shader() {
     use crate::render::compiler::CompilerObject;
     let compiler = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
     let mut gpu = new_device(compiler);
@@ -34,7 +34,7 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
             .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap_err();
         assert_eq!(error.status, NC_E_INVALID_ARG);
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
+
         assert_eq!(gpu.resources().occupied::<IGpuShaderAbi>(), 0);
     }
     // Rejection restores the operation gate and all input/provider reservations.
@@ -51,7 +51,6 @@ fn foreign_fixed_format_is_rejected_without_publishing_or_leaking_quota() {
         .into_result()
         .unwrap();
     drop(buffer);
-    assert_eq!(gpu.live_bytes().unwrap(), 0);
 }
 
 /// Production device composition chooses its compiler without receiving one from a caller.
@@ -66,13 +65,12 @@ fn device_owned_compilers_follow_their_immutable_backend_format() {
             .unwrap();
         let snapshot = gpu.shader_snapshot(shader.as_com_ref()).unwrap();
         assert_eq!(snapshot.artifact.code.target(), target);
-        assert!(gpu.live_bytes().unwrap() > 0);
+
         drop((snapshot, shader));
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }
 
-/// A rejected module publishes no GPU resource and leaves quota and operation admission usable.
+/// A rejected module publishes no resource and leaves the next compilation usable.
 #[test]
 fn inactive_profile_violations_reject_through_the_resource_factory() {
     let compiler = ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(NATIVE_TARGET).unwrap());
@@ -101,7 +99,6 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
             assert_eq!(status, NC_E_INVALID_ARG.code());
             assert!(!result.message().into_result().unwrap().to_string().unwrap().is_empty());
         }
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
     for case in admission::cases() {
         let source = crate::gpu::source::Bytes::source(case.source.into_bytes());
@@ -114,7 +111,6 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
                 "{} / {entry}",
                 case.name
             );
-            assert_eq!(gpu.live_bytes().unwrap(), 0);
         }
     }
     let source = crate::gpu::source::Bytes::source(admission::valid_mixed_module().into_bytes());
@@ -122,9 +118,8 @@ fn inactive_profile_violations_reject_through_the_resource_factory() {
         let shader = gpu
             .create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry.as_bytes()))
             .unwrap();
-        assert!(gpu.live_bytes().unwrap() > 0);
+
         drop(shader);
-        assert_eq!(gpu.live_bytes().unwrap(), 0);
     }
 }
 /// One observable intervention at a legitimate foreign-call boundary.
@@ -230,12 +225,11 @@ pub(crate) struct Publication {
     pub(crate) fail_copy: Cell<bool>,
 }
 
-/// Observe charges without retaining the driver through its compiler.
+/// Observe compiler calls without retaining the driver.
 struct Probe {
     /// Optional interventions while receiving or releasing a compilation.
     publication: Rc<Publication>,
-    /// Device account is installed after construction.
-    account: RefCell<Weak<Account>>,
+
     /// The provider can drop a public surface from any callback.
     released_surface: RefCell<Option<ComArc<IRenderSurfaceAbi>>>,
     /// Chosen fault, immutable for a test.
@@ -247,26 +241,23 @@ struct Probe {
     /// Shared synchronous writer callbacks can observe the retry order
     /// without changing the immutable program or compilation response.
     links: Cell<u32>,
-    /// Live charge at report destruction.
-    release_bytes: Cell<u64>,
 }
 impl Probe {
     /// Start without any owners, so callbacks remain inert until explicitly armed.
     fn new(fault: Fault) -> Rc<Self> {
         Rc::new(Self {
             publication: Rc::default(),
-            account: RefCell::new(Weak::new()),
+
             released_surface: RefCell::new(None),
             fault,
             surface: RefCell::new(None),
             calls: Cell::new(0),
             links: Cell::new(0),
-            release_bytes: Cell::new(0),
         })
     }
     /// A surface never grants access to an exclusive encoder.
     fn call(&self) {
-        if self.account.borrow().upgrade().is_some() {
+        {
             if let Some(surface) = self.surface.borrow().as_ref().and_then(|weak| weak.upgrade().unwrap()) {
                 assert_eq!(surface.query::<IRenderEncoderAbi>().unwrap_err(), neocogi_com_sdk::NC_E_NOINTERFACE);
             }
@@ -321,8 +312,7 @@ impl Drop for ReportProxy {
             action();
         }
         self.probe.call();
-        if let Some(account) = self.probe.account.borrow().upgrade() {
-            self.probe.release_bytes.set(account.live_bytes());
+        {
             if matches!(self.probe.fault, Fault::ReleaseReport) {
                 drop(self.probe.released_surface.borrow_mut().take());
             }
@@ -395,7 +385,7 @@ impl IShaderCompilation for ReportProxy {
             if matches!(self.probe.fault, Fault::MissingCode) {
                 return Err(NC_E_INVALID_ARG);
             }
-            if matches!(self.probe.fault, Fault::ReleaseGetter) && self.probe.account.borrow().upgrade().is_some() {
+            if matches!(self.probe.fault, Fault::ReleaseGetter) {
                 drop(self.probe.released_surface.borrow_mut().take());
             }
             if matches!(self.probe.fault, Fault::Binary) {
@@ -466,28 +456,18 @@ pub(crate) fn observe_publication(compiler: &mut ComArc<ShaderCompilerAbi>) -> R
     publication
 }
 
-/// The callback gets access to actual device charges after construction.
-fn fixture(target: ShaderTarget, fault: Fault, limit: u64) -> (Fixture, ComArc<IRenderSurfaceAbi>, Rc<Probe>) {
+/// Construct the device with a provider that can reenter on release.
+fn fixture(target: ShaderTarget, fault: Fault) -> (Fixture, ComArc<IRenderSurfaceAbi>, Rc<Probe>) {
     let probe = Probe::new(fault);
     let inner = ComArc::new(crate::render::compiler::CompilerObject::new(target).unwrap());
     let root = ComArc::new(CompilerProxy { inner, probe: probe.clone() });
-    let mut device = Fixture::with_compiler_and_budget(
-        crate::gpu::testing::Core::with_target(target),
-        root,
-        RenderBudget {
-            live_bytes: limit,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        },
-    );
+    let mut device = Fixture::with_compiler(crate::gpu::testing::Core::with_target(target), root);
     let surface = device.framebuffer().unwrap();
     *probe.surface.borrow_mut() = Some(surface.downgrade());
-    *probe.account.borrow_mut() = Rc::downgrade(&device.account().unwrap());
     *probe.released_surface.borrow_mut() = Some(surface.clone());
     (device, surface, probe)
 }
-/// Every failure rolls back both charges after releasing provider objects.
+/// Failed compilation must release provider objects and permit retry.
 #[test]
 fn transfer_failures_and_reentry_are_atomic() {
     for (fault, expected) in [
@@ -541,7 +521,7 @@ fn transfer_failures_and_reentry_are_atomic() {
         (Fault::DuplicateLocation, NC_E_INVALID_ARG),
         (Fault::LocationDirection, NC_E_INVALID_ARG),
     ] {
-        let (mut device, _surface, probe) = fixture(NATIVE_TARGET, fault, 8 * 1024 * 1024);
+        let (mut device, _surface, probe) = fixture(NATIVE_TARGET, fault);
         let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
         assert_eq!(
             device
@@ -550,9 +530,9 @@ fn transfer_failures_and_reentry_are_atomic() {
                 .err(),
             Some(expected)
         );
-        assert_eq!(probe.account.borrow().upgrade().unwrap().live_bytes(), 0);
+
         assert!(probe.calls.get() >= 3);
-        assert!(probe.release_bytes.get() > 0);
+
         assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
     }
 }
@@ -560,101 +540,22 @@ fn transfer_failures_and_reentry_are_atomic() {
 #[test]
 fn shader_creation_survives_surface_release() {
     for fault in [Fault::ReleaseGetter, Fault::ReleaseExport] {
-        let (mut device, surface, probe) = fixture(NATIVE_TARGET, fault, 8 * 1024 * 1024);
+        let (mut device, surface, probe) = fixture(NATIVE_TARGET, fault);
         drop(surface);
         let data = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
         let shader = device
             .create_shader(GpuShaderStage::Vertex, data.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
             .unwrap();
         assert!(probe.released_surface.borrow().is_none());
-        assert!(device.live_bytes().unwrap() > 0);
+
         drop(shader);
-        assert_eq!(device.live_bytes().unwrap(), 0);
-    }
-}
-/// A successful provider can exceed receiving-copy headroom; its foreign payload
-/// remains charged until Release and no shader is partially registered.
-#[test]
-fn receiving_copy_headroom_and_final_retention_are_exact() {
-    let large = format!(
-        "(module (vertex vs () (returns vec4 (builtin position)) (var n i32 7) {}(return (vec4 (f32 n)))))",
-        "(set n (% n 3)) ".repeat(3000)
-    );
-    for (target, input) in [(NATIVE_TARGET, SOURCE), (ShaderTarget::Wgsl, large.as_str())] {
-        let (mut device, _surface, probe) = fixture(target, Fault::None, 8 * 1024 * 1024);
-        let source = crate::gpu::source::Bytes::source(input.as_bytes().to_vec());
-        let shader = device
-            .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
-            .unwrap();
-        let account = device.account().unwrap();
-        let core = device.core();
-        let current = device.resources().shader(&core, shader.as_com_ref()).unwrap();
-        let p = current.artifact.byte_len() as u64;
-        if target == ShaderTarget::Wgsl {
-            assert!(p > 1024 * 1024);
-        }
-        let rows = {
-            let rows = u64::from(current.compilation.report.header().into_result().unwrap().program_bytes);
-            assert!(rows > 0);
-            assert_eq!(probe.release_bytes.get(), 0);
-            assert_eq!(account.live_bytes(), 2 * p + rows);
-            rows
-        };
-        drop(current);
-        drop(shader);
-        assert_eq!(device.live_bytes().unwrap(), 0);
-        assert_eq!(probe.release_bytes.get(), 2 * p + rows);
-        drop(probe);
-        let (mut device, _surface, probe) = fixture(target, Fault::None, p * 2 + rows - 1);
-        assert_eq!(
-            device
-                .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
-                .map_err(|error| error.status)
-                .err(),
-            Some(NC_E_OUT_OF_RANGE)
-        );
-        assert_eq!(probe.release_bytes.get(), p + rows);
-        assert_eq!(device.live_bytes().unwrap(), 0);
-        assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
-    }
-}
-/// A release in the report getter must refund the last bytes needed by the receiver.
-#[test]
-fn report_admission_reclaims_quota_before_copying() {
-    let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
-    let compile = |device: &mut Fixture| device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"));
-    let required = {
-        let (mut device, _surface, _) = fixture(NATIVE_TARGET, Fault::None, 8 * 1024 * 1024);
-        let _shader = compile(&mut device).unwrap();
-        device.live_bytes().unwrap()
-    };
-    for release in [false, true] {
-        let (mut device, _surface, probe) = fixture(NATIVE_TARGET, Fault::None, required);
-        let data = crate::gpu::source::Bytes::source(vec![0; 4]);
-        let buffer = device
-            .create_buffer(
-                GpuBufferDesc {
-                    byte_len: 4,
-                    usage: GpuBufferUsage::VERTEX,
-                    memory: GpuMemory::Device,
-                },
-                neocogi_com_sdk::ComOption::Some(data.as_com_ref()),
-            )
-            .into_result()
-            .unwrap();
-        if release {
-            probe.publication.code.set(Some(Box::new(move || drop(buffer))));
-        }
-        let shader = compile(&mut device);
-        assert_eq!(shader.as_ref().err().map(|error| error.status), (!release).then_some(NC_E_OUT_OF_RANGE));
-        assert_eq!(probe.account.borrow().upgrade().unwrap().live_bytes(), if release { required } else { 4 });
     }
 }
 
 /// Failure text remains owned after success, another failure, and final device destruction.
 #[test]
 fn shader_errors_outlive_success_and_device_destruction() {
-    let (mut device, surface, _probe) = fixture(NATIVE_TARGET, Fault::None, 8 * 1024 * 1024);
+    let (mut device, surface, _probe) = fixture(NATIVE_TARGET, Fault::None);
     let bad = crate::gpu::source::Bytes::source(b"invalid S-expression".to_vec());
     let error = device
         .create_shader(GpuShaderStage::Vertex, bad.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
@@ -679,7 +580,7 @@ fn shader_errors_outlive_success_and_device_destruction() {
 #[test]
 fn failed_diagnostic_exports_preserve_compilation_status() {
     for fault in [Fault::Diagnostic, Fault::LongDiagnostic] {
-        let (mut device, _surface, _probe) = fixture(NATIVE_TARGET, fault, 8 * 1024 * 1024);
+        let (mut device, _surface, _probe) = fixture(NATIVE_TARGET, fault);
         let bad = crate::gpu::source::Bytes::source(b"invalid S-expression".to_vec());
         let error = device
             .create_shader(GpuShaderStage::Vertex, bad.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
@@ -695,7 +596,7 @@ fn failed_diagnostic_exports_preserve_compilation_status() {
 struct ExportProbe {
     /// Real independently owned immutable bytes.
     inner: ComArc<INcBytesAbi>,
-    /// Destructor/reentry observations; contains a weak account and a releasable surface.
+    /// Destructor and reentry observations with a releasable surface.
     probe: Rc<Probe>,
     /// Length becomes inconsistent only after an otherwise complete copy.
     copied: Cell<bool>,
@@ -726,8 +627,7 @@ impl Drop for ExportProbe {
             action();
         }
         self.probe.call();
-        if let Some(account) = self.probe.account.borrow().upgrade() {
-            self.probe.release_bytes.set(account.live_bytes());
+        {
             if matches!(self.probe.fault, Fault::ReleaseExport) {
                 drop(self.probe.released_surface.borrow_mut().take());
             }
@@ -867,7 +767,7 @@ fn import_checks_each_location_qualifier() {
     use ShaderQualifier as Q;
     for scalar in [ShaderScalar::Float32, ShaderScalar::Uint32, ShaderScalar::Sint32] {
         for qualifier in [Q::Flat, Q::PerspectiveCenter, Q::PerspectiveCentroid] {
-            let (mut device, _surface, _) = fixture(NATIVE_TARGET, Fault::Qualifier(scalar, qualifier), 8 * 1024 * 1024);
+            let (mut device, _surface, _) = fixture(NATIVE_TARGET, Fault::Qualifier(scalar, qualifier));
             let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
             let result = device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"));
             if scalar != ShaderScalar::Float32 && qualifier != Q::Flat {
@@ -877,7 +777,6 @@ fn import_checks_each_location_qualifier() {
                 let snapshot = device.shader_snapshot(shader.as_com_ref()).unwrap();
                 assert_eq!(snapshot.artifact.inputs[0].qualifier, qualifier);
             }
-            assert_eq!(device.live_bytes().unwrap(), 0);
         }
     }
 }
@@ -885,27 +784,21 @@ fn import_checks_each_location_qualifier() {
 /// Only shader versions keep the compilation report. Final release may drop a surface.
 #[test]
 fn compilation_report_lives_until_the_last_shader_version_owner() {
-    let (mut device, _surface, probe) = fixture(NATIVE_TARGET, Fault::ReleaseReport, 8 * 1024 * 1024);
-    let account = device.account().unwrap();
+    let (mut device, _surface, probe) = fixture(NATIVE_TARGET, Fault::ReleaseReport);
+
     let core = device.core();
     let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
     let shader = device
         .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
     let version = device.resources().shader(&core, shader.as_com_ref()).unwrap();
-    let retained = account.live_bytes();
-    let code = version.artifact.byte_len() as u64;
-    let receipt = version.receipt();
+
     drop(shader);
     assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
-    assert_eq!(probe.release_bytes.get(), 0);
-    assert_eq!(account.live_bytes(), retained);
+
     assert!(probe.released_surface.borrow().is_some());
     drop(version);
-    assert_eq!(probe.release_bytes.get(), retained);
+
     assert!(probe.released_surface.borrow().is_none());
-    assert_eq!(account.live_bytes(), code);
-    drop(receipt);
-    assert_eq!(account.live_bytes(), 0);
 }
 mod link;

@@ -7,7 +7,6 @@ mod import;
 mod layout;
 pub(super) use import::Staging;
 use crate::gpu::{
-    budget::{ByteCharge, TransferCharge},
     native::Fence,
     resource::{BufferVersion, zeroed},
 };
@@ -16,34 +15,19 @@ use std::ops::Range;
 
 /// The CPU path finishes the copy before publication. An imported
 /// native image fills its result only after queue completion.
-pub(super) enum TransferBytes {
+pub(super) enum Readback {
     /// Canonical payload from immutable staging.
     Ready(Vec<u8>),
     /// Zeroed destination for native pixel resolution.
     Native(Vec<u8>),
 }
 
-/// Host result, separate from the source, driver, context and application handles.
-pub(super) enum Readback {
-    /// A transfer is charged through the lifetime of its receipt.
-    Transfer {
-        /// Exact requested interval with offset zero relative to the result.
-        bytes: TransferBytes,
-        /// The result consumes both the global storage and explicit transfer quotas.
-        _storage: ByteCharge,
-        /// Retain transfer admission through all repeated reads.
-        _transfer: TransferCharge,
-    },
-    /// Host results occupy the device pixel budget. Resolve native bytes
-    /// into this zeroed allocation only after the fence signals.
-    Pixels(Vec<u8>),
-}
 impl Readback {
     /// Resolve only transfers backed by a real native pixel copy.
     pub(super) fn staging(&mut self) -> Option<&mut [u8]> {
         match self {
-            Self::Pixels(bytes) | Self::Transfer { bytes: TransferBytes::Native(bytes), .. } => Some(bytes),
-            Self::Transfer { bytes: TransferBytes::Ready(_), .. } => None,
+            Self::Native(bytes) => Some(bytes),
+            Self::Ready(_) => None,
         }
     }
     /// Validate even empty reads at the end before writing to the caller.
@@ -51,11 +35,7 @@ impl Readback {
         let start = usize::try_from(out.offset()).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let end = start.checked_add(out.capacity()).ok_or(NC_E_OUT_OF_RANGE)?;
         let bytes = match self {
-            Self::Transfer {
-                bytes: TransferBytes::Ready(bytes) | TransferBytes::Native(bytes),
-                ..
-            }
-            | Self::Pixels(bytes) => bytes,
+            Self::Ready(bytes) | Self::Native(bytes) => bytes,
         };
         out.extend_from_slice(bytes.get(start..end).ok_or(NC_E_OUT_OF_RANGE)?)
     }
@@ -67,30 +47,27 @@ pub(super) struct SubmissionFence<B: NativeResources, F> {
     /// Drop the driver proof first on teardown. An uncertain native
     /// issue without a proof quarantines every input until shutdown.
     fence: Option<F>,
-    /// Release the exact inputs and any copy reservation after the driver proof.
+    /// Release the exact inputs after the driver proof.
     _inputs: Inputs<B>,
 }
-/// Keep impossible combinations of payload and charge out of the queue.
+/// Inputs that must remain alive through native execution.
 enum Inputs<B: NativeResources> {
-    /// Every intermediate image and replay charge survives early receipt drop.
+    /// Intermediate images survive early receipt release.
     Batch {
         /// Includes discarded outputs and resolved planes.
-        _outputs: batch::ChargedList<PassImages<B::Image>>,
-        /// The consumed entries keep the replay reservations and target
+        _outputs: Vec<PassImages<B::Image>>,
+        /// The consumed entries keep target
         /// references. Their logical block lists moved to the native compiler.
-        _operations: batch::ChargedList<crate::gpu::resource::batch::Entry<B>>,
+        _operations: Vec<crate::gpu::resource::batch::Op<B>>,
     },
     /// A pass may discard its result or lose all public owners immediately.
     Render { _images: PassImages<B::Image> },
     /// A standalone fence retains no transfer data.
     Fence,
-    /// The readback result retains its own storage and transfer charge.
+    /// The result retains its own storage.
     Read {
         /// Exact submitted revision.
         _source: Capture<B>,
-        /// Native readback storage retires with the proof, independently
-        /// of the canonical bytes retained for repeated result access.
-        _staging: Option<ByteCharge>,
     },
     /// Both sides of an accepted feedback export survive early handle release.
     Feedback {
@@ -100,8 +77,6 @@ enum Inputs<B: NativeResources> {
         _data: Rc<crate::gpu::feedback::Data>,
         /// Prior contents supplying any untouched bytes.
         _previous: Rc<BufferVersion<B>>,
-        /// Charged until the new fence retires.
-        _transfer: TransferCharge,
     },
     /// The previous destination supplies all bytes outside the edited interval.
     Copy {
@@ -111,18 +86,12 @@ enum Inputs<B: NativeResources> {
         _source: Capture<B>,
         /// Prior destination, retained independently of public handle expiry.
         _previous: Capture<B>,
-        /// Charged until retirement, including early receipt release.
-        _transfer: TransferCharge,
     },
 }
 
 impl<B: NativeResources, F> SubmissionFence<B, F> {
     /// Either an exact native proof or terminal quarantine after uncertain issue.
-    pub(super) fn batch(
-        fence: Option<F>,
-        outputs: batch::ChargedList<PassImages<B::Image>>,
-        operations: batch::ChargedList<crate::gpu::resource::batch::Entry<B>>,
-    ) -> Self {
+    pub(super) fn batch(fence: Option<F>, outputs: Vec<PassImages<B::Image>>, operations: Vec<crate::gpu::resource::batch::Op<B>>) -> Self {
         Self {
             fence,
             _inputs: Inputs::Batch {
@@ -342,8 +311,7 @@ pub(super) fn private_read<B: NativeResources, D: Driver<B>>(
     }
 }
 
-/// On either outcome the submitted allocations and quota follow the proof.
-/// A failure before issue has no fallback marker and drops its guards here.
+/// On either outcome the submitted allocations follow the proof.
 fn finish<B: NativeResources, F>(
     failed: &mut Option<completion::Payload<SubmissionFence<B, F>>>,
     proof: Result<F, RenderError>,
@@ -400,15 +368,12 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 .checked_add(data.bytes.len() as u64)
                 .filter(|v| *v <= info.byte_len)
                 .ok_or(NC_E_OUT_OF_RANGE)?;
-            // Even an empty store orders a fence, so reject disabled transfers first.
-            if self.account.limits.transfer_bytes == 0 {
-                return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE.into());
-            }
+
             self.select_resource_storage()?;
             Ok((data, offset as usize..end as usize))
         })();
         self.work
-            .issue_result(&self.success, |_, failed| {
+            .issue_result(&self.success, |failed| {
                 let (data, range) = authorization?;
 
                 self.driver.retire().map_err(failure)?;
@@ -420,7 +385,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     let proof = issue(failed, &mut self.driver, |d, state| d.fence(state).map_err(failure))?;
                     return Ok((SubmissionFence::standalone(proof), None));
                 }
-                let transfer = self.account.transfer(range.len())?;
+
                 let (slot, candidate) = target.copy_candidate(range.len(), |bytes| {
                     bytes[range].copy_from_slice(&data.bytes);
                     Ok(())
@@ -436,7 +401,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     written: candidate,
                     _data: data,
                     _previous: previous,
-                    _transfer: transfer,
                 };
                 finish(failed, fence, inputs, None)
             })
@@ -462,13 +426,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     return Err(NC_E_INVALID_ARG.into());
                 }
             }
-            if self.account.limits.transfer_bytes == 0 {
-                return Err(neocogi_com_sdk::NC_E_OUT_OF_RANGE.into());
-            }
+
             self.select_resource_storage()
         })();
         self.work
-            .issue_result(&self.success, |_, failed| {
+            .issue_result(&self.success, |failed| {
                 authorization?;
                 // An older proof may have released the last pinned version.
                 // Observe completed uploads before reserving a new allocation.
@@ -481,65 +443,53 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 }
                 let previous = to.map(|target| target.capture(&mut self.resources)).transpose()?;
                 let mut edit = op.edit(&source, previous.as_ref())?;
-                let count = edit.count(to.is_none());
                 // Native snapshots have no canonical shadow. Issue a normal
                 // asynchronous readback for a host read. For a staged device
                 // copy fetch only the selected source rectangle.
                 let staged;
-                let (bytes, transfer) = if let Capture::Texture(version) = &source
+                let bytes = if let Capture::Texture(version) = &source
                     && let Some(image) = version.imported_image()
                 {
                     let read = op.import_read(version.desc, &mut edit)?;
                     if to.is_none() {
-                        let staging = self.account.bytes(D::readback_bytes(read)?)?;
-                        let result = Readback::Transfer {
-                            _storage: self.account.bytes(count)?,
-                            _transfer: self.account.transfer(count)?,
-                            bytes: TransferBytes::Native(zeroed(count)?),
-                        };
+                        let result = Readback::Native(zeroed(edit.read_len()?)?);
                         let fence = issue(failed, &mut self.driver, |d, state| d.read_pixels(state, image, read).map_err(failure));
-                        return finish(failed, fence, Inputs::Read { _source: source, _staging: Some(staging) }, Some(result));
+                        return finish(failed, fence, Inputs::Read { _source: source }, Some(result));
                     }
                     let Handle::Texture(handle) = from else {
                         return Err(RENDER_E_PERMISSION.into());
                     };
                     let binding = self.resources.observe(handle)?;
-                    staged = Staging::copy(&mut self.staging, &mut self.driver, &self.account, version, binding, read)?;
-                    (staged.bytes.as_slice(), staged.transfer)
+                    staged = Staging::copy(&mut self.staging, &mut self.driver, version, binding, read)?;
+                    staged.bytes.as_slice()
                 } else {
-                    (source.bytes()?, self.account.transfer(count)?)
+                    source.bytes()?
                 };
                 let write = |target: &mut [u8]| edit.apply(bytes, target);
                 let fence = |driver: &mut D, state: &mut IssueState| driver.fence(state).map_err(failure);
                 let (accepted, written) = match (to, &previous) {
                     (None, None) => {
-                        let storage = self.account.bytes(count)?;
-                        let mut bytes = zeroed(count)?;
+                        let mut bytes = zeroed(edit.read_len()?)?;
                         let native = match (&op, &source) {
                             (Operation::Read(_, start, _), Capture::Buffer(page)) if matches!(page.role(), crate::gpu::resource::LinearRole::Readback) => {
                                 issue(failed, &mut self.driver, |d, state| d.read_linear(state, page, *start as usize))
                             }
                             _ => Ok(None),
                         };
-                        let (proof, bytes) = match native {
+                        let (proof, result) = match native {
                             Ok(None) => {
                                 write(&mut bytes)?;
-                                (issue(failed, &mut self.driver, fence), TransferBytes::Ready(bytes))
+                                (issue(failed, &mut self.driver, fence), Readback::Ready(bytes))
                             }
-                            Ok(Some(proof)) => (Ok(proof), TransferBytes::Native(bytes)),
-                            Err(error) => (Err(error), TransferBytes::Native(bytes)),
+                            Ok(Some(proof)) => (Ok(proof), Readback::Native(bytes)),
+                            Err(error) => (Err(error), Readback::Native(bytes)),
                         };
-                        let result = Readback::Transfer {
-                            bytes,
-                            _storage: storage,
-                            _transfer: transfer,
-                        };
-                        return finish(failed, proof, Inputs::Read { _source: source, _staging: None }, Some(result));
+                        return finish(failed, proof, Inputs::Read { _source: source }, Some(result));
                     }
                     (Some(Handle::Buffer(handle)), Some(Capture::Buffer(old))) => {
                         let target = self.resources.get(handle)?;
                         let mut target = target.edit();
-                        let (slot, candidate) = target.copy_candidate(count, write)?;
+                        let (slot, candidate) = target.copy_candidate(edit.buffer_write_len()?, write)?;
                         let proof = issue(failed, &mut self.driver, |d, state| {
                             d.prepare_buffer(state, &candidate)?;
                             fence(d, state)
@@ -549,18 +499,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         }
                         (proof, Capture::Buffer(candidate))
                     }
-                    (Some(Handle::Texture(handle)), Some(Capture::Texture(old))) => {
+                    (Some(Handle::Texture(handle)), Some(Capture::Texture(_))) => {
                         let target = self.resources.get(handle)?;
                         let mut target = target.edit();
-                        let (slot, candidate) = target.copy_candidate(write)?;
+                        let candidate = target.copy_candidate(write)?;
                         let proof = issue(failed, &mut self.driver, |d, state| {
                             d.prepare_image(state, candidate.clone())?;
                             fence(d, state)
                         });
                         if proof.is_ok() {
-                            target.install_copy(slot, old, candidate.clone());
-                        } else if failed.is_some() {
-                            target.retain_copy(slot, &candidate);
+                            target.install_copy(candidate.clone());
                         }
                         (proof, Capture::Texture(candidate))
                     }
@@ -570,7 +518,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     written,
                     _source: source,
                     _previous: previous.expect("accepted copy has a destination"),
-                    _transfer: transfer,
                 };
                 finish(failed, accepted, inputs, None)
             })

@@ -282,20 +282,10 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         source: source.clone(),
         state: state.clone(),
     });
-    let invalid = RenderBudget { resources: 0, ..Default::default() };
-    // SAFETY: Both attempts use the same trusted source. An invalid budget must fail before registration.
-    let mut failure = unsafe { attach_window(&root, &host, invalid) }.unwrap();
-    assert_eq!(failure.take_window().into_result().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
-    assert!(!state.active.get());
-    assert_eq!(state.released.get(), 0);
-    // SAFETY: The same dedicated SDL drawable is still unclaimed.
-    let mut failure = unsafe { attach_graphics(&root, source.as_com_ref(), invalid) }.unwrap();
-    assert_eq!(failure.take_device().into_result().err(), Some(neocogi_com_sdk::NC_E_OUT_OF_RANGE));
-    let budget = RenderBudget { resources: 17, ..Default::default() };
     // SAFETY: trusted SDL generation with independent route and no external use.
-    let attach = || unsafe { attach_window(&root, &host, budget) };
+    let attach = || unsafe { attach_window(&root, &host) };
     // SAFETY: the same exclusive source and owner thread as above.
-    let graphics = || unsafe { attach_graphics(&root, source.as_com_ref(), Default::default()) }.unwrap();
+    let graphics = || unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap();
     state.fail.set(true);
     assert_eq!(attach().err(), Some(NC_E_DROPPED));
     assert!(!state.active.get());
@@ -333,7 +323,6 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(state.ime.get(), Some(size));
     drop(sink);
     let mut window = Rc::try_unwrap(window).ok().unwrap();
-    assert_eq!(window.device().into_result().unwrap().render_budget().into_result().unwrap().resources, 17);
     let original = window.as_raw().object;
     let address = window.device().into_result().unwrap().as_raw().object;
     assert_ne!(address, original);
@@ -571,14 +560,12 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
 /// The fixture must satisfy attach_graphics on this thread.
 #[cfg(target_os = "linux")]
 pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSourceAbi>) -> ComBox<IRenderDeviceAbi> {
-    let budget = RenderBudget { resources: 11, ..Default::default() };
     // SAFETY: the fixture supplies a dedicated physical generation.
-    let attach = || unsafe { attach_graphics(root, source.as_com_ref(), budget) }.unwrap();
+    let attach = || unsafe { attach_graphics(root, source.as_com_ref()) }.unwrap();
     let mut result = attach();
     check_outcome(&result, "external graphics").unwrap();
     assert_eq!(attach().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
     let mut endpoint = result.take_device().into_result().unwrap();
-    assert_eq!(endpoint.render_budget().into_result().unwrap().resources, 11);
     assert_eq!(result.take_device().into_result().err(), Some(RENDER_E_STATE));
 
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);

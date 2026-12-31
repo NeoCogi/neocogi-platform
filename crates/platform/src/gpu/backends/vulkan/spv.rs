@@ -145,7 +145,7 @@ struct Writer<'a> {
     sampler: u32,
     /// Imported GLSL.std.450 instruction set ID.
     ext: u32,
-    /// Maximum selected binary bytes, excluding the already charged entry name.
+    /// Maximum selected binary bytes excluding the entry name.
     limit: usize,
 }
 /// Per-function instructions and prologue variables remain separate until assembly.

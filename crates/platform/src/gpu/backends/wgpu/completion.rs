@@ -52,8 +52,8 @@ impl ReadMap {
     }
 }
 
-/// The owner is empty while a read is in progress. After a failed map
-/// discard that buffer and replace it on the next use under the same charge.
+/// The owner is empty during a read. A failed map discards its buffer. Allocate a replacement on the next
+/// use.
 pub(super) struct ReadPage(Cell<Option<wgpu::Buffer>>);
 impl ReadPage {
     /// Called under device validation and allocation scopes.
@@ -190,12 +190,12 @@ impl super::WgpuRenderer {
         })?;
         // Standalone reads keep one fixed attachment reference and no
         // recorded blocks. Callers check their own pixel and staging limits.
-        let mut attachments = super::ChargedList::frame(None, 1).map_err(|e| e.to_string())?;
-        attachments.items.push(image.clone());
+        let mut attachments = crate::gpu::resource::batch::reserve(1).map_err(|e| e.to_string())?;
+        attachments.push(image.clone());
         self.generic.reserve_submission()?;
         self.generic.hold_read(&staging)?;
         self.generic.upload_state = IssueState::default();
-        let issued = self.generic.submit(Some(command), super::ChargedList::empty(), attachments, Vec::new());
+        let issued = self.generic.submit(Some(command), Vec::new(), attachments);
         if std::mem::take(&mut self.generic.upload_state).attempted() {
             state.begin();
         }
@@ -227,13 +227,12 @@ impl super::WgpuRenderer {
 #[derive(Clone)]
 pub(super) struct Staging(Rc<RefCell<Option<Readback>>>);
 impl PixelRead {
-    /// PixelRead bounds the active row at 64 MiB. Align every native
-    /// row, including the last, to match the mapped buffer allocation.
+    /// Align every native row, including the last, to match the mapped allocation.
     fn staging_stride(self) -> u32 {
         (self.row as u32).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
     }
 
-    /// Both quota admission and allocation use the same padded size.
+    /// Use the same padded size for the copy and the allocation.
     pub(crate) fn staging_bytes(self) -> Result<usize, neocogi_com_sdk::NcStatus> {
         (self.staging_stride() as usize)
             .checked_mul(self.rect.height as usize)
@@ -418,7 +417,7 @@ fn detached_pixel_readback_only_retires_after_its_own_proof() {
     let core = Core::new(native.clone());
     let mut executor = Executor::new(core.clone(), queue);
     let size = Size { width: 2, height: 2 };
-    let source = executor.image(size, wgpu::TextureFormat::Rgba8Unorm, Some(&[97; 16]), None, false).unwrap();
+    let source = executor.image(size, wgpu::TextureFormat::Rgba8Unorm, Some(&[97; 16]), false).unwrap();
     let read = PixelRead::window(size, Rect { x: 0, y: 0, width: 2, height: 2 }).unwrap();
     for length in [16, 15, 0] {
         let staging = Staging::new(&core, read).unwrap();
@@ -429,12 +428,7 @@ fn detached_pixel_readback_only_retires_after_its_own_proof() {
         executor.reserve_submission().unwrap();
         executor.hold_read(&staging).unwrap();
         executor.submit_failure = length == 0;
-        let result = executor.submit(
-            Some(command),
-            super::ChargedList::empty(),
-            super::ChargedList::fixture(vec![source.clone()]),
-            Vec::new(),
-        );
+        let result = executor.submit(Some(command), Vec::new(), vec![source.clone()]);
         if length != 0 {
             let mut proof = staging.map(core.clone(), result.unwrap());
             assert!(proof.wait(5_000_000_000).unwrap());

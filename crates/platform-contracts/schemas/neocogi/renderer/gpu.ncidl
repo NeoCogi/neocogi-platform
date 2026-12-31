@@ -903,32 +903,6 @@ struct RenderViewInfo {
     bounds: Rect,
 }
 
-/// Immutable limits shared by the application on one device. Feedback and transfer limits cannot exceed live_bytes.
-struct RenderBudget {
-    /// Live public resources, including buffers, page handles and geometry.
-    resources: u32,
-    /// Live immutable CPU/native version admission bytes.
-    live_bytes: u64,
-    /// Independent limit on linear backing requests including CPU, native and staging storage.
-    linear_backing_bytes: u64,
-    /// Live command and uniform payload bytes.
-    pending_bytes: u64,
-    /// Attempted draws and regional clears per CPU frame.
-    frame_draws: u32,
-    /// Attempted vertex/index work, including instance multiplication and clipped/zero-instance draws.
-    frame_elements: u64,
-    /// Maximum live view handles, including those whose sessions have expired.
-    live_views: u32,
-    /// Maximum view stack depth, including root; at most 64.
-    stack_depth: u32,
-    /// Maximum queries per recorded block and maximum live results across submissions. Zero disables queries.
-    query_count: u32,
-    /// Maximum bytes reserved for transform feedback, including pending output.
-    feedback_bytes: u64,
-    /// Maximum bytes reserved for explicit transfers and retained readback.
-    transfer_bytes: u64,
-}
-
 /// First vertex or index element and count within one geometry.
 struct GpuDrawRange {
     /// Zero-based position in elements.
@@ -1009,7 +983,7 @@ interface ITextureImportResult: IRenderOutcome {
     fn take_texture(&mut self) -> ComResult<ComBox<IGpuTexture>, Status>;
 }
 
-/// Exclusive view handle. Dropping it releases its quota without ending recording.
+/// Exclusive view handle. Dropping it does not end recording.
 interface IRenderView {}
 
 /// Host-owned sealed CPU commands; canonical identity recovers private immutable snapshots.
@@ -1136,7 +1110,7 @@ interface IRenderEncoder: IRenderDriverBound {
     fn push_clip(&mut self, view: &mut IRenderView, local: Rect) -> ComResult<(), Status>;
     /// Restore the preceding stack entry; root underflow rejects.
     fn pop(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
-    /// Restore root view/clip and stack depth; retain bindings, attachment depth and charges.
+    /// Restore the root view and clip. Keep bindings, recorded commands and attachment depth.
     fn reset(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
     /// Install a weakly observed pipeline binding.
     fn bind_pipeline(&mut self, view: &mut IRenderView, pipeline: &IGpuPipeline) -> ComResult<(), Status>;
@@ -1441,9 +1415,8 @@ interface IRenderTargets: IRenderDriverBound {
 
 /// Trusted operations on the same exclusive device, including starting a CPU frame.
 interface IRenderHost: IRenderEncoder {
-    /// Observe completed work and reclaim retired storage before quota-sensitive creation.
-    /// No target is acquired, cleared or presented. Incomplete work remains owned and charged.
-    /// Idle native allocations release on final drop without another device call.
+    /// Poll completed native work without acquiring, clearing or presenting a target. Pending work keeps its
+    /// resources alive.
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Create a framebuffer view or independent image target without acquiring a frame.
     fn create_surface(&mut self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurface>, Status>;
@@ -1456,8 +1429,6 @@ interface IRenderHost: IRenderEncoder {
     /// Render to this image target. Preserve its previous image on failure.
     fn render_image_result(&mut self, surface: &IRenderSurface, info: RenderInfo,
                            stream: &IRenderStream) -> ComResult<ComArc<IRenderOutcome>, Status>;
-    /// Software limits fixed during construction of this device.
-    fn render_budget(&self) -> ComResult<RenderBudget, Status>;
     /// Import a same-device immutable image with its published usage subset.
     fn import_texture_result(&mut self, image: &ITexture)
         -> ComResult<ComBox<ITextureImportResult>, Status>;
@@ -1525,7 +1496,7 @@ enum GpuSupport: u8 {
     Emulated,
 }
 
-/// Optional rendering operations. Support and available software budget are independent.
+/// Optional rendering operations.
 enum GpuFeature: u8 {
     /// Fixed-index restart for indexed primitives.
     PrimitiveRestart,
@@ -1680,7 +1651,7 @@ struct GpuLimits {
 }
 
 /// Per-operation support for the requested format, dimension and sample count.
-/// Pair, usage and device budget checks still apply.
+/// Pair and usage checks still apply.
 struct GpuFormatSupport {
     /// Per-sample cost for aggregated color limits, or zero without a byte budget.
     color_bytes_per_sample: u32,
@@ -1720,7 +1691,7 @@ interface IGpuCapabilities {
     fn feature(&self, feature: GpuFeature) -> ComResult<GpuSupport, Status>;
     /// Support for the selected topology and restart policy.
     fn topology(&self, topology: GpuPrimitiveTopology) -> ComResult<GpuSupport, Status>;
-    /// Validate an allocation independently of quotas and initial data.
+    /// Validate the allocation descriptor independently of initial data.
     fn buffer_support(&self, desc: GpuBufferDesc) -> ComResult<GpuSupport, Status>;
     /// Validate format, shape, combined usage and update authority.
     fn texture_support(&self, desc: GpuTextureDesc, samples: u32) -> ComResult<GpuSupport, Status>;

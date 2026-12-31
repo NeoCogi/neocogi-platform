@@ -1,12 +1,12 @@
 //! Tentative uploads. No queue writes escape when a pass fails to compile.
 use super::*;
-use crate::gpu::budget::ByteCharge;
+
 use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_RANGE};
 use std::sync::OnceLock;
 
 /// One whole-buffer mapping generation. Never share a callback across retries.
 pub(super) struct LinearCopy {
-    /// Destination owns the original backing charge and any reusable page.
+    /// Retains the destination and any reusable page until completion.
     buffer: Rc<Buffer>,
     /// Taken on a successful write remap, otherwise disposed with this use.
     staging: Option<wgpu::Buffer>,
@@ -154,8 +154,6 @@ pub(super) struct CompressedCopy {
     regions: Vec<Region>,
     /// The destination stays alive through queue completion.
     image: Rc<Image>,
-    /// Both the tight CPU storage and the queue staging allowance.
-    _charge: Option<ByteCharge>,
 }
 
 impl CompressedCopy {
@@ -186,10 +184,8 @@ impl CompressedCopy {
 pub(super) struct ImageCopy {
     /// Private staging per region, submitted in order.
     copies: Vec<(Region, wgpu::Buffer)>,
-    /// Logical image lifetime includes its existing texture charge.
+    /// The image remains alive through upload.
     image: Rc<Image>,
-    /// Aggregate temporary physical capacity, including every byte of padding.
-    _charge: Option<ByteCharge>,
 }
 
 impl ImageCopy {
@@ -242,27 +238,16 @@ impl Executor {
         })
     }
 
-    /// Calculate and charge the whole padded payload before allocating a region.
+    /// Check the entire padded payload before allocating a region.
     pub(super) fn stage_image(&mut self, image: &Rc<Image>, desc: GpuTextureDesc, pixels: &[u8]) -> Result<(), String> {
         let limit = self.core.device.limits().max_buffer_size;
         #[cfg(test)]
         let limit = limit.min(self.upload_limit);
-        let mut total = 0usize;
-        let mut count = 0usize;
-        self.admission(regions(desc, limit, |region| {
-            total = total.checked_add(region.size).ok_or(NC_E_OUT_OF_RANGE)?;
-            count = count.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
-            Ok(())
-        }))?;
         let tight = image._texture.format().is_compressed() && self.core.device.adapter_info().backend == wgpu::Backend::Gl;
-        if tight {
-            total = self.admission(total.checked_add(pixels.len()).ok_or(NC_E_OUT_OF_RANGE))?;
-        }
-        let charge = self.admission(image._charge.as_ref().map(|charge| charge.staging(total)).transpose())?;
         self.reserve_uploads(1)?;
         let mut pending = Vec::new();
-        self.admission(pending.try_reserve_exact(count).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY))?;
         self.admission(regions(desc, limit, |region| {
+            pending.try_reserve(1).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
             pending.push(region);
             Ok(())
         }))?;
@@ -285,13 +270,12 @@ impl Executor {
                 data,
                 regions: pending,
                 image: image.clone(),
-                _charge: charge,
             }));
             image.retry.set(false);
             return Ok(());
         }
         let mut copies = Vec::new();
-        self.admission(copies.try_reserve_exact(count).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY))?;
+        self.admission(copies.try_reserve_exact(pending.len()).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY))?;
         for region in pending {
             let staging = self.staging(region.size as u64)?;
             {
@@ -316,11 +300,7 @@ impl Executor {
             staging.unmap();
             copies.push((region, staging));
         }
-        self.uploads.push(Upload::Image(ImageCopy {
-            copies,
-            image: image.clone(),
-            _charge: charge,
-        }));
+        self.uploads.push(Upload::Image(ImageCopy { copies, image: image.clone() }));
         image.retry.set(false);
         Ok(())
     }
@@ -347,9 +327,9 @@ impl Executor {
 
     /// A 32-byte clear uniform is encoded with its pass. A failed plan
     /// drops both handles without relying on a later queue submission.
-    pub(super) fn clear_buffer(&mut self, block: &Block, bytes: &[u8; 32]) -> Result<wgpu::Buffer, String> {
+    pub(super) fn clear_buffer(&mut self, bytes: &[u8; 32]) -> Result<wgpu::Buffer, String> {
         self.reserve_uploads(1)?;
-        let charge = self.admission(block.retain_capacity().staging(bytes.len()))?;
+
         let raw = self.core.scoped(|| {
             Ok(self.core.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("neocogi.gpu.clear.value"),
@@ -360,11 +340,7 @@ impl Executor {
         })?;
         let staging = self.staging(32)?;
         Self::write_mapped(&staging, bytes, 0..32)?;
-        self.uploads.push(Upload::Clear {
-            raw: raw.clone(),
-            staging,
-            _charge: charge,
-        });
+        self.uploads.push(Upload::Clear { raw: raw.clone(), staging });
         Ok(raw)
     }
 
@@ -415,16 +391,16 @@ impl Executor {
             _ => false,
         });
         if self.uploads.is_empty() {
-            // There is no separately budgeted idle cache for upload records.
+            // Release the upload records with their submission.
             self.uploads = Vec::new();
             return;
         }
         self.submitted.push(Submitted {
             completion: Completion::Cancelled,
-            _blocks: super::ChargedList::empty(),
+            _blocks: Vec::new(),
             _uploads: std::mem::take(&mut self.uploads),
-            _capacity: Vec::new(),
-            _attachments: super::ChargedList::empty(),
+
+            _attachments: Vec::new(),
         });
         for upload in &self.submitted.last().expect("installed remaps")._uploads {
             upload.start();

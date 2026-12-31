@@ -4,7 +4,6 @@ use super::*;
 use crate::gpu::command::{DrawRange, IndexBinding, IndexFormat, VertexBinding};
 use buffer::LinearStorage;
 
-use super::handle::mesh_bytes as metadata;
 mod assembly;
 pub(crate) use assembly::{list as primitive_list, Ramp};
 
@@ -48,19 +47,14 @@ pub(crate) struct Geometry<B: NativeResources> {
     ranges: Vec<GpuDrawRange>,
     /// Sole writer for this geometry's optional connectivity.
     indices: Option<IndexBuffer<B>>,
-    /// One public resource, including any private index data.
-    _owner: ResourceCharge,
-    /// Mesh, shell and range allocation, independent of captured version charges.
-    _metadata: ByteCharge,
 }
 
 impl<B: NativeResources> Geometry<B> {
-    /// Validate every source before registering anything. All candidate charges
-    /// unwind together if a range, index, allocation or registration fails.
+    /// Validate every source before registering the geometry.
     pub(crate) fn new(
         resources: &mut ResourceManager<B>,
         core: &Rc<B::Core>,
-        account: &Rc<Account>,
+
         primitive: GpuPrimitiveState,
         inputs: VertexInputs<'_>,
         ranges: &[GpuDrawRange],
@@ -73,10 +67,7 @@ impl<B: NativeResources> Geometry<B> {
         if ranges.is_empty() {
             return Err(NC_E_INVALID_ARG);
         }
-        let range_bytes = std::mem::size_of_val(ranges);
-        if range_bytes > MAX_BUFFER_BYTES {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
+        u32::try_from(ranges.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let mut streams = [const { None }; MAX_VERTEX_STREAMS];
         let mut capacity: Option<u32> = None;
         for (slot, (input, span)) in inputs.buffers.into_iter().zip(inputs.spans).enumerate() {
@@ -92,8 +83,7 @@ impl<B: NativeResources> Geometry<B> {
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
             streams[slot] = Some(Stream { buffer: buffer.clone(), span });
         }
-        let owner = account.resource()?;
-        let metadata = account.backing(range_bytes + metadata::<B>(), 0)?;
+
         let limit = match &data {
             Some((_, input)) => input.capacity()?,
             None => capacity.unwrap_or(i32::MAX as u32),
@@ -109,9 +99,9 @@ impl<B: NativeResources> Geometry<B> {
             || primitive_list(primitive.topology) != primitive.topology
             || (B::first_provoking(core) && primitive.topology == GpuPrimitiveTopology::Triangles)
         {
-            Some(assembly::build(core, account, resources.content_key()?, primitive, ranges, capacity, data)?)
+            Some(assembly::build(core, resources.content_key()?, primitive, ranges, capacity, data)?)
         } else {
-            data.map(|(update, input)| IndexBuffer::new(core, account, resources.content_key()?, update, capacity, input))
+            data.map(|(update, input)| IndexBuffer::new(core, resources.content_key()?, update, capacity, input))
                 .transpose()?
         };
         saved.extend_from_slice(ranges);
@@ -121,8 +111,6 @@ impl<B: NativeResources> Geometry<B> {
             capacity,
             ranges: saved,
             indices,
-            _owner: owner,
-            _metadata: metadata,
         })
     }
 
@@ -208,7 +196,7 @@ impl<B: NativeResources> Geometry<B> {
         self.ranges.get(ordinal as usize).copied().ok_or(NC_E_OUT_OF_RANGE)
     }
 
-    /// Admission charges only a count from the immutable range table.
+    /// Read the selected count from the immutable range table.
     pub(crate) fn count(&self, ordinal: u32) -> Result<u32, NcStatus> {
         Ok(self.range(ordinal)?.count)
     }
@@ -351,7 +339,7 @@ impl IndexData<'_> {
     }
     /// Ignore only the explicitly enabled sentinel, including in unused gaps.
     fn validate_with_marker(&self, capacity: Option<u32>, marker: Option<u32>) -> Result<(), NcStatus> {
-        let limit = capacity.unwrap_or(1 << 24).min(1 << 24);
+        let limit = capacity.unwrap_or(MAX_ELEMENT_INDEX + 1).min(MAX_ELEMENT_INDEX + 1);
         let check = |index: u32| {
             #[cfg(test)]
             VALIDATED.set(VALIDATED.get() + 1);
@@ -427,24 +415,17 @@ impl<B: NativeResources> Drop for Geometry<B> {
 impl<B: NativeResources> IndexBuffer<B> {
     /// Provision the worst case for every range, even when the initial set
     /// contains restart markers that reduce its emitted count.
-    fn allocate(core: &Rc<B::Core>, account: &Rc<Account>, key: ContentKey, sets: u32, len: usize) -> Result<(LinearStorage<B>, usize), NcStatus> {
+    fn allocate(core: &Rc<B::Core>, key: ContentKey, sets: u32, len: usize) -> Result<(LinearStorage<B>, usize), NcStatus> {
         let stride = len.checked_next_multiple_of(4).ok_or(NC_E_OUT_OF_RANGE)?;
         let bytes = stride.checked_mul(sets.max(1) as usize).ok_or(NC_E_OUT_OF_RANGE)?;
-        Ok((LinearStorage::new(core, account, key, LinearRole::Index, bytes, sets != 0)?, stride))
+        Ok((LinearStorage::new(core, key, LinearRole::Index, bytes, sets != 0)?, stride))
     }
     /// A typed initial payload is mandatory.
-    fn new(
-        core: &Rc<B::Core>,
-        account: &Rc<Account>,
-        key: ContentKey,
-        sets_per_page: u32,
-        vertices: Option<u32>,
-        data: IndexData<'_>,
-    ) -> Result<Self, NcStatus> {
+    fn new(core: &Rc<B::Core>, key: ContentKey, sets_per_page: u32, vertices: Option<u32>, data: IndexData<'_>) -> Result<Self, NcStatus> {
         let capacity = data.capacity()?;
         let format = data.physical(cfg!(target_arch = "wasm32"), vertices);
         let len = (capacity as usize).checked_mul(format.width()).ok_or(NC_E_OUT_OF_RANGE)?;
-        let (mut storage, stride) = Self::allocate(core, account, key, sets_per_page, len)?;
+        let (mut storage, stride) = Self::allocate(core, key, sets_per_page, len)?;
         data.validate(vertices)?;
         data.copy_to(format, &mut storage.initial()[..len]);
         Ok(Self {

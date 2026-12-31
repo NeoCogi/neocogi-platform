@@ -218,7 +218,7 @@ pub struct Shader {
 }
 
 impl Shader {
-    /// Exact code-payload charge; bounded readers establish arithmetic safety first.
+    /// Exact code payload length after checked import.
     pub fn byte_len(&self) -> usize {
         self.entry.len() + self.code.byte_len()
     }

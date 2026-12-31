@@ -230,7 +230,7 @@ mod callbacks {
         })
         .unwrap();
         // SAFETY: This retained Xlib pair belongs only to this device on this thread.
-        let mut report = unsafe { attach_graphics(&root, source.as_com_ref(), Default::default()) }.unwrap();
+        let mut report = unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap();
         let mut device = report.take_device().into_result().unwrap();
         let size = device.extent().into_result().unwrap().size().into_result().unwrap();
         for receipt in [false, true] {

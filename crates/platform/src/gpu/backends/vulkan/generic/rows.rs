@@ -16,13 +16,11 @@ type Groups = [vk::DescriptorSet; 4];
 /// The idle cache may own only empty arrays and never a Vulkan handle.
 #[derive(Default)]
 pub(crate) struct NativeRows {
-    /// Position within a submission. This selects empty capacity only.
-    pub(crate) ordinal: usize,
     /// Clears and draws keep their original order, including query boundaries.
     pub(super) commands: Vec<PreparedCommand>,
     /// Original vertex and instance bindings with their captured byte bases.
     pub(super) vertices: Vec<Vertex>,
-    /// Sampled view owners, images, samplers and independent charges.
+    /// Sampled views with their images and samplers.
     pub(super) textures: Vec<SampledBinding>,
     /// User and private uniform buffers.
     pub(super) uniforms: Vec<Uniform>,
@@ -33,16 +31,6 @@ pub(crate) struct NativeRows {
 }
 
 impl NativeRows {
-    /// No native lifetime or resource identity may survive in parked storage.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.commands.is_empty()
-            && self.vertices.is_empty()
-            && self.textures.is_empty()
-            && self.uniforms.is_empty()
-            && self.layouts.is_empty()
-            && self.groups.is_empty()
-    }
-
     /// Derive each column independently. A clear uses no bindings or descriptors.
     pub(super) fn counts(block: &Block) -> Result<([usize; 6], PoolCapacity), NcStatus> {
         let [vertices, textures, uniforms] = block.binding_counts();
@@ -57,40 +45,10 @@ impl NativeRows {
         Ok((counts, capacity))
     }
 
-    /// Exact typed shape for cache matching and charging actual capacity.
-    pub(super) fn capacities(&self) -> [usize; 6] {
-        [
-            self.commands.capacity(),
-            self.vertices.capacity(),
-            self.textures.capacity(),
-            self.uniforms.capacity(),
-            self.layouts.capacity(),
-            self.groups.capacity(),
-        ]
-    }
-
-    /// Include all six array headers once, plus the native elements.
-    pub(super) fn bytes(counts: [usize; 6]) -> Option<usize> {
-        let units = [
-            size_of::<PreparedCommand>(),
-            size_of::<Vertex>(),
-            size_of::<SampledBinding>(),
-            size_of::<Uniform>(),
-            size_of::<Layouts>(),
-            size_of::<Groups>(),
-        ];
-        counts
-            .into_iter()
-            .zip(units)
-            .try_fold(size_of::<Self>(), |bytes, (n, unit)| bytes.checked_add(n.checked_mul(unit)?))
-    }
-
     /// Reserve the full command, owner and descriptor storage before any
     /// native allocation. A larger idle trace must not inflate a small replay.
-    pub(super) fn reserve(source: &PendingCharge, counts: [usize; 6]) -> Result<(PendingCharge, Self), NcStatus> {
-        let requested = Self::bytes(counts).ok_or(NC_E_OUT_OF_RANGE)?;
-        let (mut rows, mut charge) = source.native_rows(requested, |rows| rows.capacities() == counts)?;
-        debug_assert!(rows.is_empty());
+    pub(super) fn reserve(counts: [usize; 6]) -> Result<Self, NcStatus> {
+        let mut rows = Self::default();
         let oom = |_| NC_E_OUT_OF_MEMORY;
         rows.commands.try_reserve_exact(counts[0]).map_err(oom)?;
         rows.vertices.try_reserve_exact(counts[1]).map_err(oom)?;
@@ -98,11 +56,7 @@ impl NativeRows {
         rows.uniforms.try_reserve_exact(counts[3]).map_err(oom)?;
         rows.layouts.try_reserve_exact(counts[4]).map_err(oom)?;
         rows.groups.try_reserve_exact(counts[5]).map_err(oom)?;
-        let actual = Self::bytes(rows.capacities()).ok_or(NC_E_OUT_OF_RANGE)?;
-        if actual != requested {
-            charge.resize_unique(actual)?;
-        }
-        Ok((charge, rows))
+        Ok(rows)
     }
 
     /// Allocate all compatible and mixed layouts in one call. The initialized
@@ -165,82 +119,4 @@ impl NativeRows {
         }
         Ok(())
     }
-}
-
-impl Drop for PreparedData {
-    /// Called only after the final prepared owner releases this occurrence.
-    /// The cache never observes an occupied row, even during native deletion.
-    fn drop(&mut self) {
-        let mut rows = std::mem::take(&mut self.rows);
-        rows.commands.clear();
-        rows.vertices.clear();
-        rows.textures.clear();
-        rows.uniforms.clear();
-        rows.layouts.clear();
-        rows.groups.clear();
-        if let Some(storage) = self.storage.take() {
-            storage.park_native(rows);
-        }
-    }
-}
-
-/// Report target-specific layout and exercise real typed, empty allocations.
-/// No Vulkan device or driver handle is needed to validate these charges.
-#[cfg(test)]
-#[test]
-fn native_row_sizes_and_two_reusable_shapes_share_the_pending_ceiling() {
-    let clear = NativeRows::bytes([1000, 0, 0, 0, 0, 0]).unwrap();
-    let uniform = NativeRows::bytes([1000, 0, 0, 2000, 1000, 1000]).unwrap();
-    let sampled = NativeRows::bytes([1000, 1000, 1000, 0, 1000, 1000]).unwrap();
-    eprintln!(
-        "Vulkan native bytes per draw {}, command {}, vertex {}, sampled {}, uniform {}, layouts {}, sets {}, headers {}. For 1000 commands clear {clear}, two uniforms {uniform}, vertex and image {sampled}.",
-        size_of::<PreparedDraw>(),
-        size_of::<PreparedCommand>(),
-        size_of::<Vertex>(),
-        size_of::<SampledBinding>(),
-        size_of::<Uniform>(),
-        size_of::<Layouts>(),
-        size_of::<Groups>(),
-        size_of::<NativeRows>(),
-    );
-    assert_eq!(clear, size_of::<NativeRows>() + 1000 * size_of::<PreparedCommand>());
-    assert_eq!(uniform - clear, 1000 * (2 * size_of::<Uniform>() + size_of::<Layouts>() + size_of::<Groups>()));
-    assert_eq!(
-        sampled - clear,
-        1000 * (size_of::<Vertex>() + size_of::<SampledBinding>() + size_of::<Layouts>() + size_of::<Groups>())
-    );
-    assert_eq!(NativeRows::bytes([usize::MAX; 6]), None);
-
-    let shape = [3, 2, 1, 4, 2, 2];
-    let bytes = NativeRows::bytes(shape).unwrap();
-    let account = crate::gpu::budget::Account::new(RenderBudget {
-        pending_bytes: (1 + 3 * bytes) as u64,
-        ..Default::default()
-    })
-    .unwrap();
-    let source = account.pending(1).unwrap();
-    let live = [(); 3].map(|()| NativeRows::reserve(&source, shape).unwrap());
-    assert_eq!(NativeRows::reserve(&source, shape).err(), Some(NC_E_OUT_OF_RANGE));
-    let pointers = live.each_ref().map(|(_, rows)| rows.uniforms.as_ptr());
-    for (charge, rows) in live {
-        assert!(rows.is_empty());
-        assert_eq!(rows.capacities(), shape);
-        charge.park_native(rows);
-    }
-    assert_eq!(account.pending_bytes(), 1);
-    assert_eq!(account.idle_bytes(), (2 * bytes) as u64);
-    let reused = [(); 2].map(|()| NativeRows::reserve(&source, shape).unwrap());
-    assert_eq!(account.idle_bytes(), 0);
-    assert_eq!(reused.each_ref().map(|(_, rows)| rows.uniforms.as_ptr()), [pointers[2], pointers[1]]);
-    for (charge, rows) in reused {
-        charge.park_native(rows);
-    }
-    let pressure = account.pending(3 * bytes).unwrap();
-    assert_eq!(account.idle_bytes(), 0);
-    drop(pressure);
-    let (charge, rows) = NativeRows::reserve(&source, [1, 0, 0, 0, 0, 0]).unwrap();
-    assert_eq!(rows.capacities(), [1, 0, 0, 0, 0, 0]);
-    assert_eq!(account.pending_bytes(), 1 + NativeRows::bytes(rows.capacities()).unwrap() as u64);
-    drop((rows, charge, source));
-    assert_eq!(account.pending_bytes(), 0);
 }

@@ -1,73 +1,41 @@
 //! Contiguous storage for one lowered block. No borrowed group entries escape construction.
 use super::*;
-use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_MEMORY};
 
 /// Captured vertex stream and byte base used at pass encoding.
 type Vertex = (u32, Rc<Buffer>, u64);
 /// Slot and stage are needed only while creating groups. Keep just owners afterward.
-type Sample = (Rc<Image>, Rc<Sampler>, BackingCharge);
+type Sample = (Rc<Image>, Rc<Sampler>);
 
 /// Clear commands and their group handles before releasing the referenced resources.
-/// Only empty vectors are eligible for the account's two reusable records.
 #[derive(Default)]
 pub(crate) struct NativeRows {
-    /// Position within a submission. This selects empty capacity only.
-    pub(crate) ordinal: usize,
     /// Painter order, one record per logical command including clears.
     pub(super) commands: Vec<PreparedCommand>,
     /// The only binding range accessed again during pass encoding.
     vertices: Vec<Vertex>,
-    /// Each import keeps its own accounting receipt.
+    /// Retain the image for the lifetime of the draw.
     textures: Vec<Sample>,
     /// Offset and length were already captured by the bind group.
     uniforms: Vec<Rc<Buffer>>,
 }
 
 impl NativeRows {
-    /// The idle account must never own a resource or a charge.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.commands.is_empty() && self.vertices.is_empty() && self.textures.is_empty() && self.uniforms.is_empty()
-    }
-
-    /// Exact native types and all four array headers.
-    fn bytes(counts: [usize; 4]) -> Result<usize, NcStatus> {
-        let widths = [size_of::<PreparedCommand>(), size_of::<Vertex>(), size_of::<Sample>(), size_of::<Rc<Buffer>>()];
-        counts.into_iter().zip(widths).try_fold(size_of::<Self>(), |sum, (count, width)| {
-            count.checked_mul(width).and_then(|bytes| sum.checked_add(bytes)).ok_or(NC_E_OUT_OF_RANGE)
-        })
-    }
-
-    /// Exact layout compatibility avoids retaining an oversized sibling array.
-    fn capacities(&self) -> [usize; 4] {
-        [
-            self.commands.capacity(),
-            self.vertices.capacity(),
-            self.textures.capacity(),
-            self.uniforms.capacity(),
-        ]
-    }
-
-    /// Precharge before allocation. Reconcile unavoidable allocator excess
-    /// before capturing a single native owner or creating a bind group.
-    pub(super) fn reserve(block: &Block) -> Result<(Self, PendingCharge), NcStatus> {
+    /// Reserve every column before capturing native owners or creating bind groups.
+    pub(super) fn reserve(block: &Block) -> Result<Self, NcStatus> {
         let [vertices, textures, uniforms] = block.binding_counts();
         let counts = [block.commands().len(), vertices, textures, uniforms];
-        let (mut rows, mut charge) = block
-            .retain_capacity()
-            .native_rows(Self::bytes(counts)?, |entry| entry.capacities() == counts)?;
-        if rows.capacities() != counts {
-            rows.commands.try_reserve_exact(counts[0]).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            rows.vertices.try_reserve_exact(vertices).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            rows.textures.try_reserve_exact(textures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            rows.uniforms.try_reserve_exact(uniforms).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            charge.resize_unique(Self::bytes(rows.capacities())?)?;
-        }
-        Ok((rows, charge))
+        let mut rows = Self::default();
+        rows.commands.try_reserve_exact(counts[0]).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        rows.vertices.try_reserve_exact(vertices).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        rows.textures.try_reserve_exact(textures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        rows.uniforms.try_reserve_exact(uniforms).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        Ok(rows)
     }
 
     /// The checked vertex interval is the only dynamic binding metadata a draw needs.
     pub(super) fn vertices(&self, draw: &PreparedDraw) -> &[Vertex] {
-        &self.vertices[draw.vertices.start as usize..draw.vertices.end as usize]
+        &self.vertices[draw.vertices.clone()]
     }
 
     /// Capture fully owned columns before lending any entry to the device.
@@ -82,11 +50,8 @@ impl NativeRows {
         let pipeline = draw.pipeline.native(PipelineKey::new(signature, draw), &mut preparation)?;
         let textures = self.textures.len();
         for binding in draw.textures {
-            self.textures.push((
-                binding.texture.native(&mut preparation, outputs)?,
-                binding.sampler.native(&mut preparation)?,
-                binding.texture.receipt(),
-            ));
+            self.textures
+                .push((binding.texture.native(&mut preparation, outputs)?, binding.sampler.native(&mut preparation)?));
         }
         let uniforms = self.uniforms.len();
         for binding in draw.uniforms {
@@ -119,11 +84,9 @@ impl NativeRows {
             )
         };
         let groups = [group(0)?, group(1)?, group(2)?, group(3)?];
-        // This command account is capped at 64 MiB. Even single-byte
-        // records cannot produce an offset greater than u32::MAX.
         Ok(PreparedDraw {
             pipeline,
-            vertices: start as u32..self.vertices.len() as u32,
+            vertices: start..self.vertices.len(),
             index,
             groups,
             range: draw.range,
@@ -150,7 +113,7 @@ fn make_group(
     let layout = &pipeline.groups[ordinal];
     if group.is_multiple_of(2) {
         let pairs = draw.textures.iter().zip(textures).filter(|(binding, _)| texture_group(binding.stage) == group);
-        let entries = pairs.flat_map(|(binding, (texture, sampler, _))| {
+        let entries = pairs.flat_map(|(binding, (texture, sampler))| {
             [
                 wgpu::BindGroupEntry {
                     binding: binding.slot * 2,
@@ -198,31 +161,4 @@ fn create_group<'a, const N: usize>(
         layout,
         entries: &scratch[..used],
     }))
-}
-
-impl PreparedBlock {
-    /// An independent reader or test snapshot can still own a completed block.
-    /// Cache only a unique lowering after all queue and map proofs.
-    pub(super) fn recycle(self) {
-        if let Ok(data) = Rc::try_unwrap(self.0) {
-            let mut rows = data.rows;
-            rows.commands.clear();
-            rows.vertices.clear();
-            rows.textures.clear();
-            rows.uniforms.clear();
-            data.native.park_native(rows);
-        }
-    }
-}
-
-/// Headers and every occurrence of each column are paid exactly once.
-#[test]
-fn native_capacity_charges_the_physical_types_and_rejects_overflow() {
-    let bytes = size_of::<NativeRows>() + size_of::<PreparedCommand>() + 2 * size_of::<Vertex>() + 3 * size_of::<Sample>() + 4 * size_of::<Rc<Buffer>>();
-    assert_eq!(NativeRows::bytes([1, 2, 3, 4]), Ok(bytes));
-    for i in 0..4 {
-        let mut counts = [0; 4];
-        counts[i] = usize::MAX;
-        assert_eq!(NativeRows::bytes(counts), Err(NC_E_OUT_OF_RANGE));
-    }
 }

@@ -16,6 +16,8 @@ pub(in crate::gpu::backends::vulkan) enum Support {
     Enabled {
         /// Optional native check against the validated primitive count.
         queries: bool,
+        /// The device can limit individual output ranges independently of ordinary buffers.
+        max_bytes: u64,
     },
 }
 impl Support {
@@ -41,7 +43,6 @@ impl Support {
             instance.get_physical_device_properties2(physical, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut limits));
             if limits.max_transform_feedback_streams < 1
                 || limits.max_transform_feedback_buffers < 4
-                || limits.max_transform_feedback_buffer_size < crate::gpu::resource::MAX_BUFFER_BYTES as u64
                 || limits.max_transform_feedback_stream_data_size < 256
                 || limits.max_transform_feedback_buffer_data_size < 256
                 || limits.max_transform_feedback_buffer_data_stride < 256
@@ -50,6 +51,7 @@ impl Support {
             }
             Self::Enabled {
                 queries: limits.transform_feedback_queries == vk::TRUE,
+                max_bytes: limits.max_transform_feedback_buffer_size,
             }
         }
     }
@@ -67,7 +69,7 @@ impl Support {
     }
     /// Never expose ash's missing-command stubs as real device support.
     pub(super) fn load(self, instance: &ash::Instance, device: &ash::Device) -> Option<Dispatch> {
-        let Self::Enabled { queries } = self else {
+        let Self::Enabled { queries, max_bytes } = self else {
             return None;
         };
         let mut available = true;
@@ -81,7 +83,7 @@ impl Support {
                 }
             }
         });
-        available.then_some(Dispatch { functions, queries })
+        available.then_some(Dispatch { functions, queries, max_bytes })
     }
 }
 
@@ -89,6 +91,8 @@ impl Support {
 pub(super) struct Dispatch {
     /// All entries resolved for the same live device.
     functions: xfb::DeviceFn,
+    /// Maximum size of a single bound transform feedback range.
+    pub(super) max_bytes: u64,
     /// Native counter comparison can be omitted on devices lacking this property.
     queries: bool,
 }
@@ -101,7 +105,7 @@ pub(in crate::gpu::backends::vulkan) struct Buffers {
     slots: Vec<Allocation>,
     /// A transform feedback stream query reports written and needed counts.
     counters: Option<vk::QueryPool>,
-    /// Immutable segment layout and charged capacities.
+    /// Immutable segment layout and destination capacities.
     batch: Batch,
 }
 impl Buffers {
@@ -122,7 +126,7 @@ impl Buffers {
             if dispatch.queries {
                 let info = vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TRANSFORM_FEEDBACK_STREAM_EXT)
-                    .query_count(batch.writes.len() as u32);
+                    .query_count(u32::try_from(batch.writes.len()).map_err(|_| "too many Vulkan transform feedback queries")?);
                 // SAFETY: the enabled device advertises transformFeedbackQueries.
                 counters = Some(unsafe { core.device.create_query_pool(&info, None) }.map_err(|e| core.failure("create transform feedback queries", e))?);
             }
