@@ -281,17 +281,29 @@ fn window_suspension_differs_from_invalid_dimensions() {
     check_window_extent(live, live, "match").unwrap();
 }
 
-/// A source can die during native execution. Its command quota then belongs
-/// to the scratch list until the call returns or unwinds.
+/// Returning an error must release every snapshot even in aborting builds.
+#[test]
+fn ordered_snapshots_clear_after_a_driver_error() {
+    check_snapshot_cleanup(false);
+}
+
+/// Only unwinding runs destructors between a panic and its catcher.
+#[cfg(panic = "unwind")]
 #[test]
 fn ordered_snapshots_clear_after_a_driver_unwind() {
+    check_snapshot_cleanup(true);
+}
+
+/// A source can die during native execution. Its command quota then belongs
+/// to the scratch list until the call returns or unwinds.
+fn check_snapshot_cleanup(unwind: bool) {
     let mut device = fixture();
     let owner = device.framebuffer().unwrap();
     let r = owner.clone();
     let other = Rect { width: 4, ..ROOT };
     let (stream, calls) = source(vec![block(&mut device, &r, ROOT), block(&mut device, &r, other)], None);
     let storage = Inspection::default();
-    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let account = device.account().unwrap();
         let mut submission = Submission::new(&account, Some(&storage), 2).unwrap();
         submission.read(info(2), stream.as_com_ref(), device.resources()).unwrap();
@@ -301,9 +313,16 @@ fn ordered_snapshots_clear_after_a_driver_unwind() {
         drop(stream);
         assert_eq!(batch.blocks.items.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
         assert!(device.recording_usage().unwrap().0 > 0);
-        panic!("injected driver failure");
+        if unwind {
+            panic!("injected driver failure");
+        }
+        Err::<(), _>(RENDER_E_BACKEND)
     }));
-    assert_eq!(unwind.unwrap_err().downcast_ref::<&str>(), Some(&"injected driver failure"));
+    if unwind {
+        assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"injected driver failure"));
+    } else {
+        assert_eq!(result.unwrap(), Err(RENDER_E_BACKEND));
+    }
     assert_eq!(calls.get(), 2);
     let storage = device.account().unwrap().take_inspection(&storage);
     assert!(storage.is_empty() && storage.capacity() >= 2);
