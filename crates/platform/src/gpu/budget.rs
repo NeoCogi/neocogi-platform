@@ -255,6 +255,7 @@ impl Account {
     }
 
     /// Capacity available without retiring further private initializations.
+    #[cfg(feature = "wgpu")]
     pub(crate) fn remaining_linear(&self) -> u64 {
         self.limits.linear_backing_bytes - self.linear.get()
     }

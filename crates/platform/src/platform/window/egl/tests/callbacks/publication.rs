@@ -55,14 +55,12 @@ impl Case {
             weak.upgrade().unwrap().fail_select.set(lose);
         });
         let result = create(&mut self.device);
-        assert_eq!(result.as_ref().err().copied(), prior);
-        assert_eq!(self.pending(), before);
-        assert_eq!(charges().0, baseline.0 + u32::from(result.is_ok()));
-        check_deferred(&mut self.device, &self.counts, lose);
+        assert_eq!(self.counts.select.remaining.get(), 0);
         assert_eq!(self.pending(), if abandon { 0 } else { before });
-        if result.is_err() && !lose {
+        assert_eq!(result.as_ref().err().copied(), prior.or(lose.then_some(RENDER_E_BACKEND)));
+        if result.is_err() {
             assert_eq!(charges(), baseline);
-        } else if result.is_ok() {
+        } else {
             assert_eq!(charges().0, baseline.0 + 1);
             assert!(charges().1 > baseline.1);
         }
@@ -145,10 +143,10 @@ impl IGpuPipelineSource for Descriptor {
     }
 }
 
-/// Neither release point may select EGL while publishing a replacement.
+/// Both release points must finish deletion before returning a replacement.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn pipeline_publication_defers_native_program_deletion() {
+fn pipeline_publication_finishes_native_program_deletion() {
     let _session = native_session();
     for early in [true, false] {
         for (abandon, lose, fail) in [
@@ -192,7 +190,7 @@ fn pipeline_publication_defers_native_program_deletion() {
 enum Release {
     /// New code export after a valid copy.
     Export,
-    /// Prior report released when draining the handle dropped by the new export.
+    /// The new export releases an older shader and its report.
     OldReport,
     /// New code export after a failed copy.
     CopyError,
@@ -203,7 +201,7 @@ enum Release {
 /// Valid candidates retain their own report. Rejection refunds both copies.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn shader_publication_defers_native_deletion_from_export_and_report() {
+fn shader_publication_finishes_export_and_report_deletion() {
     let _session = native_session();
     use Release::*;
     for release in [Export, OldReport, CopyError, RegistrationError] {
@@ -220,7 +218,7 @@ fn shader_publication_defers_native_deletion_from_export_and_report() {
                     .map_err(|error| error.status)
             };
 
-            // A public mesh release queues its private indices.
+            // A public mesh release synchronously deletes its private indices.
             // The weak hook cannot retain that mesh through its own provider.
             let retained = Rc::new(Cell::new(Some(indexed_mesh(device).unwrap())));
             let weak = Rc::downgrade(&retained);

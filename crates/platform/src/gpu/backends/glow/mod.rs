@@ -57,9 +57,7 @@ static ZERO_BYTES: [u8; 64 * 1024] = [0; 64 * 1024];
 
 /// Last native owner of initialized pixels. Completion records and targets
 /// retain this same allocation independently of the renderer.
-pub type Image = crate::gpu::backends::retirement::Deferred<ImageData>;
-/// Native state and receipts moved together into the deletion batch.
-pub struct ImageData {
+pub struct Image {
     /// Actual compatible physical context lifetime.
     core: Rc<Core>,
     /// Keep the host's canonical format with the immutable native storage.
@@ -73,9 +71,9 @@ pub struct ImageData {
     /// Generic storage charge; ordinary images/import-use receipts have distinct owners.
     _charge: Option<BackingCharge>,
 }
-impl crate::gpu::backends::retirement::Release for ImageData {
-    fn release(self, selected: bool) {
-        if selected || self.core.for_drop() {
+impl Drop for Image {
+    fn drop(&mut self) {
+        if self.core.for_drop() {
             // SAFETY: The actual owning physical context was selected before native destruction.
             unsafe { self.core.dispatch().delete_texture(self.raw) };
         }
@@ -404,11 +402,6 @@ impl GLRenderer {
     pub(crate) fn shutdown(&mut self) {
         self.generic.shutdown();
         self.target = DrawTarget::Window;
-    }
-    /// Service only already idle allocations. Never re-poll submitted work
-    /// when publication has committed the caller's outcome.
-    pub(crate) fn drain_deletions(&mut self) -> std::result::Result<bool, String> {
-        self.generic.drain_deletions()
     }
 
     /// Reserve capacity before publishing a new buffer or geometry.

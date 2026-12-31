@@ -395,23 +395,16 @@ impl Driver<Backend> for Renderer {
     #[cfg(feature = "wgpu")]
     const IMMEDIATE_CREATION: bool = true;
     #[cfg(feature = "wgpu")]
-    fn admit_creation(&mut self, _: &mut super::RenderState<Backend>, account: &Rc<Account>, logical: usize, physical: usize, issue: bool) -> Result<(), NcStatus> {
+    fn admit_creation(&mut self, account: &Rc<Account>, logical: usize, physical: usize, issue: bool) -> Result<(), NcStatus> {
         self.admit_linear(account, logical, physical, issue)
     }
     #[cfg(feature = "wgpu")]
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.initialize_linear(buffer)
     }
-    #[cfg(any(feature = "glow", feature = "webgl"))]
-    fn drain_deletions(&mut self) -> Result<bool, String> {
-        Renderer::drain_deletions(self)
-    }
+    // GL already observes completion in end_batch.
+    #[cfg(any(feature = "wgpu", feature = "vulkan"))]
     fn finish_batch(&mut self) {
-        // Immediate GL execution already polled in end_batch. Only the
-        // displaced heads could have become ready since that poll.
-        #[cfg(any(feature = "glow", feature = "webgl"))]
-        let _ = self.drain_deletions();
-        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
         let _ = self.maintain();
     }
     fn shutdown(&mut self) {

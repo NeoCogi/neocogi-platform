@@ -105,6 +105,31 @@ Use one Platform root for concurrent SDL windows. Closing its last window
 or dropping its last untaken success releases the SDL input pump. An idle
 root and retained clipboard can coexist with the next input owner.
 
+## Releasing GPU resources
+
+The application controls handle lifetime on the device's owner thread.
+Release a scene by dropping its handles, shared clones and replayable
+blocks. Keep a bound resource alive through the draw that needs it.
+The draw captures its inputs, so dropping a handle later does not invalidate
+recorded work. A mesh can still own a vertex buffer after its public
+handle is gone.
+
+The last owner of an idle native allocation releases it immediately.
+No further frame or cleanup call is required. Dropping or replacing a large
+scene can synchronously make many driver calls. Schedule that work between
+frames or spread it out if latency matters. On GLES each final release
+can make its own context current, even inside a provider callback. A host
+supplying EGL must allow nested selection and keep the original binding
+alive for all its dependents.
+
+Pending uploads, draws and readbacks retain what they use until completion.
+Even a buffer never drawn may have an outstanding initialization copy.
+If rendering pauses, use `maintain()` on the host to poll for completed
+work. A single call can leave work pending. Drop does not wait for that
+work or guarantee that the driver has returned memory to the system.
+Closing the device settles outstanding work according to the backend and
+revokes surviving public resources.
+
 ## Feature selection
 
 | Feature | Provides |

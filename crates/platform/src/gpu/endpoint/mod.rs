@@ -119,30 +119,10 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
     /// An immutable creation can issue a copy before returning its handle.
     const IMMEDIATE_CREATION: bool = false;
-    /// Drain one prefix without waiting or touching in-flight submissions.
-    /// True means a batch was consumed, so another may have become ready.
-    fn drain_deletions(&mut self) -> Result<bool, String> {
-        Ok(false)
-    }
-    /// Only allocation paths may select the context under pressure. Each
-    /// pass consumes at least one ready allocation. A callback can release
-    /// further owners but cannot issue new work through this exclusive device.
-    fn make_room(&mut self, render: &mut RenderState<B>, account: &Account, logical: usize, physical: usize) -> Result<(), NcStatus> {
-        while logical as u64 > account.remaining_bytes() || physical as u64 > account.remaining_linear() {
-            let drained = self.drain_deletions();
-            // Selection may release the frame holding the last capture.
-            // Discard it before computing the next batch or available bytes.
-            render.discard_dropped_frame();
-            if !drained.map_err(|_| RENDER_E_BACKEND)? {
-                break;
-            }
-        }
+    /// Only native wgpu queues separate initialization copies. Other
+    /// drivers reserve native storage directly, without a submission.
+    fn admit_creation(&mut self, _account: &Rc<Account>, _logical: usize, _physical: usize, _issue: bool) -> Result<(), NcStatus> {
         Ok(())
-    }
-    /// Make room before external source reads. Only the native wgpu driver
-    /// owns a separate queue of immutable creation submissions.
-    fn admit_creation(&mut self, render: &mut RenderState<B>, account: &Rc<Account>, logical: usize, physical: usize, _issue: bool) -> Result<(), NcStatus> {
-        self.make_room(render, account, logical, physical)
     }
     /// All registration and storage reservations precede this call.
     fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
@@ -245,27 +225,18 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         // Retain all resources and standalone proofs through final synchronization.
         self.driver.shutdown();
         // Field order now revokes every public payload and drops private
-        // work before the executor closes its native deletion queues.
+        // work before releasing the driver. Each native owner retains its core.
     }
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Reserve byte headroom before reading or publishing a candidate.
-    /// Discard a frame abandoned by any nested provider, even on loss.
-    fn admit_bytes(&mut self, account: &Account, logical: usize) -> Result<(), NcStatus> {
-        // A header callback may already have abandoned the only frame
-        // retaining enough storage. Make those backings visible to the drain.
-        self.render.discard_dropped_frame();
-        let result = self.driver.make_room(&mut self.render, account, logical, 0);
-        self.finish_local(result)
-    }
-
-    /// Dispose of abandoned CPU state. Final native references only enqueue.
+    /// Release abandoned recordings, staging and exports, including their native owners.
     fn collect_result(&mut self) -> Result<(), RenderError> {
         self.render.discard_dropped_frame();
         transfer::Staging::collect(&mut self.staging);
         targets::Export::collect(&mut self.export, &self.resources);
-        self.check_health()
+        // A final native release during either collection can abandon the frame.
+        self.finish_resource(Ok(()))
     }
 
     /// Encoder operations expose only the status of a failed selection.
@@ -520,7 +491,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         let result = (|| -> Result<_, RenderError> {
             let len = rgba_bytes(size)?;
             self.check_texture_size(size)?;
-            // Release dead exports before allocating another physical image.
 
             // Use the same bounded reader as device allocations.
             let bytes = match pixels {
@@ -660,9 +630,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             let image = self
                 .submit(SubmissionTarget::Exact(&target), self.account.clone(), info, stream)?
                 .ok_or(RENDER_E_BACKEND)?;
-            owner.edit().completed = Some(image);
-            // The previous output could only retire after replacement.
-            let _ = self.driver.drain_deletions();
+            // Commit before dropping the displaced image. Its destructor may
+            // select GL. Late loss stays latched for the next operation.
+            let previous = owner.edit().completed.replace(image);
+            drop(previous);
             Ok(())
         })();
         ComResult::Ok(self.complete(result, "render image"))
@@ -679,7 +650,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             self.select_resource_storage()?;
             self.collect_storage()?;
-            self.admit_bytes(&self.account.clone(), record.reservation()?)?;
             Ok(self
                 .resources
                 .import_texture(self.identity.clone(), self.driver.core_ref(), &self.account, &record)?)

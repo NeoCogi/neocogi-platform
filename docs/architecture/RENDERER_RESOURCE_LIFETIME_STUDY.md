@@ -2,6 +2,10 @@
 
 30 December 2026 · [Ownership contract](RENDERER_RESOURCE_LIFETIME.md) · Historical baseline `6b2c079`
 
+**Historical proposal.** The implemented [final release contract](RENDERER_RESOURCE_LIFETIME.md#final-native-release)
+keeps the completion ownership described here and supersedes the proposal
+to batch deletions. The EGL measurements below explain the cost of that choice.
+
 **Keep the existing backend ownership model.** Recording a draw already
 increments local strong counts. Preparing it gives the backend its own
 references to the native allocations. The submitted work owns those references
@@ -179,7 +183,7 @@ of process medians. Combined time was summed per sample before aggregation.
   their users retire. Keep queue callbacks and map completion unchanged.
   Avoid explicit destruction of resources that still have aliases.
 
-In all cases, keep the [frame-end batch](RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion)
+In all cases, keep the proposed frame-end batch
 separate from work awaiting completion. An idle resource has no reason to
 wait for an unrelated fence. After the last drain, independent native
 owners release directly through their retained physical device or context.

@@ -1659,7 +1659,7 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         let layout = GpuImageLayout { offset: 1, row_bytes: 7, slice_bytes: 15 };
         let input = (0..27u8).collect::<Vec<_>>();
         let (data, reads, _) = source(input.clone(), ReadMode::Exact);
-        let patch = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), |_| Ok(())).unwrap();
+        let patch = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
         texture.upload(patch).unwrap();
         assert_eq!(reads.get(), 1);
         let mut expected = vec![if update == GpuTextureUpdate::Dynamic { 55 } else { 0 }; len];
@@ -1825,7 +1825,7 @@ fn expanded_spare_counts_native_bytes_before_replacement() {
             depth: 1,
         };
         let layout = GpuImageLayout::tightly_packed(3, 1).unwrap();
-        let upload = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), |_| Ok(())).unwrap();
+        let upload = TextureUpload::read(&account, desc, region, layout, data.as_com_ref(), || Ok(())).unwrap();
         let result = texture.upload(upload);
         let head = texture.texture().unwrap();
         if live_bytes == 16 {

@@ -45,6 +45,8 @@ struct GlProcAddress {
 /// Trusted owner-thread projection of a GLES drawable, including supplied EGL bindings.
 interface IGlesContext {
     /// Select the original context and its exact read and draw surfaces.
+    /// Final native release can call this synchronously inside another provider
+    /// call. Allow nested selection and leave the requested binding current on success.
     fn make_current_result(&self) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Look up an ASCII GL symbol without a terminator. The pointer expires with this drawable.
     fn resolve(&self, symbol: &[u8]) -> ComResult<GlProcAddress, Status>;

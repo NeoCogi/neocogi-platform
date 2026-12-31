@@ -99,7 +99,7 @@ pub(crate) enum TextureRecord<B: NativeResources> {
 
 impl<B: NativeResources> TextureRecord<B> {
     /// Imported snapshots reserve their encoded and expanded byte extent.
-    pub(crate) fn reservation(&self) -> Result<usize, NcStatus> {
+    fn reservation(&self) -> Result<usize, NcStatus> {
         let desc = self.desc();
         if !desc.usage.valid() {
             return Err(RENDER_E_PERMISSION);
@@ -393,7 +393,7 @@ pub struct BufferVersion<B: NativeResources> {
     /// GL retains private padded ranges on this same native slot.
     #[cfg(any(feature = "glow", feature = "webgl"))]
     pub(crate) native: NativeSlot<B::Buffer, Vec<crate::gpu::native::UniformCopy<B::Buffer>>>,
-    /// Shared opaque bytes remain charged through native use and queued disposal.
+    /// Shared opaque bytes remain charged until the last native owner drops.
     pub(crate) _charge: Rc<ByteCharge>,
 }
 /// Immutable sampled version owns either initialized pixels or a directly shared native image.

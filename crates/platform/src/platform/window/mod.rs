@@ -45,7 +45,10 @@ pub fn requirements(root: &PlatformObject) -> Result<DrawableRequest, NcStatus> 
 /// dedicated ES3 context with a complete dispatch using the native ABI and
 /// a valid default framebuffer. Selection must bind its original read and
 /// draw surfaces. Callbacks including resolution, outcome inspection and
-/// release must leave the selected context current. Never destroy, migrate
+/// release must leave the selected context current. Dropping the last owner
+/// of a native allocation may synchronously select its context, including
+/// inside a callback. Support nested selection and restore the required
+/// binding before returning. Never reenter a borrowed device. Never destroy, migrate
 /// or independently use these objects while attached. After terminal loss
 /// use a fresh generation. Keep input and render authority out of the drawable.
 /// A provider and its callbacks must never retain allocations belonging to

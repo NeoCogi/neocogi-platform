@@ -272,10 +272,8 @@ fn feedback_buffer_reserves_before_return_and_retries() {
         inject(native.probe.local(device.as_com_mut()).unwrap());
         assert_eq!(register(device, 1).err(), Some(status));
         assert_eq!(calls::take().vertex_stores_48(), stores);
-        // Publication failure revokes the owner immediately. A successfully
-        // allocated native store remains charged until maintenance.
-        assert_eq!(charges(), (baseline.0, baseline.1 + 48 * stores as u64));
-        device.maintain().unwrap();
+        // Even an allocated store has no submitted use. Failure must
+        // release it before returning, without any maintenance call.
         assert_eq!(charges(), baseline);
         assert_eq!(info(device), Ok(positions));
     }

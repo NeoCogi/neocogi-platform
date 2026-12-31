@@ -4,8 +4,8 @@ use crate::gpu::vertex::Input;
 use neocogi_com_sdk::{ComRef, NcOutputBuffer, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use std::rc::Rc;
 
-/// Exact logical cost used both for pressure relief and admission.
-pub(crate) fn byte_len(info: &GpuPipelineInfo) -> usize {
+/// Logical cost of the validated layout and its copied arrays.
+fn byte_len(info: &GpuPipelineInfo) -> usize {
     std::mem::size_of::<GpuPipelineInfo>()
         + info.vertex_buffer_count as usize * std::mem::size_of::<GpuVertexBufferLayout>()
         + info.attribute_count as usize * std::mem::size_of::<GpuVertexAttribute>()

@@ -783,10 +783,7 @@ fn owned_outputs_retire_attachments_without_rewriting_shared_images() {
     let raw = image.raw;
     drop(image);
     // SAFETY: the remaining renderer still owns the selected context.
-    // The final release queued the idle texture without selecting GL.
-    unsafe { assert!(gl.is_texture(raw)) };
-    renderer.maintain().unwrap();
-    // SAFETY: maintenance selected this generation and drained the texture.
+    // Last release selected the issuing context and deleted the idle image.
     unsafe {
         assert!(!gl.is_texture(raw));
         assert_eq!(gl.get_error(), glow::NO_ERROR);

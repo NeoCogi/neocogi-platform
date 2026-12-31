@@ -146,16 +146,21 @@ Read passive resource and byte counters immediately
 after release, before any call that collects resources or seals pages. Verify
 that recorded draws retain their bytes, two views can share a private index
 page until submission preparation, and an old geometry handle cannot delay
-EGL reacquisition. Drop twelve idle indexed meshes and require a single
-extra context selection for the deletion batch. Release another mesh during
-that selection and check that its native storage stays charged until the
-next batch. Retarget an occupied stream with frame abandonment, context
-loss and both.
+EGL reacquisition. Drop twelve idle indexed meshes without another
+device call. Require one selection per physical index buffer and all
+charges returned. Release another mesh during selection. Verify nested
+release completes immediately and an inner selection failure remains
+terminal even if the outer call succeeds. Test loss when discarding the
+last captured uniform after a successful reservation. Retarget an occupied
+stream with frame abandonment, context loss and both.
 
-Drop an old block and inject an allocation failure into the next block
-transfer. Require `NC_E_OUT_OF_MEMORY` with the committed view intact.
-Inject context loss during `maintain` and verify that retrying the transfer
-returns `RENDER_E_BACKEND`. A healthy maintenance pass permits the retry.
+Drop an old block before transferring a committed view. If selecting
+the context during release fails, require `RENDER_E_BACKEND` on transfer
+and retry. Separately inject a registration failure with a healthy context.
+Require `NC_E_OUT_OF_MEMORY`, the committed view intact and a successful
+retry. A rejected feedback buffer must refund even a successfully reserved
+native store before the next device call.
+
 In optimized builds run `interface_round_trips_recover_the_same_payload`
 and `every_family_expires_immediately_without_collection` to exercise
 the private COM projections and direct release.

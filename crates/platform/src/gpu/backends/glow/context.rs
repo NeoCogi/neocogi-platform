@@ -609,8 +609,9 @@ impl Core {
         reason
     }
 
-    /// Late allocation destruction uses the same physical selection and terminal-loss policy.
-    /// False means storage ended with its own context; never issue glDelete against the other one.
+    /// Final release can synchronously enter the provider, even during another
+    /// selection. Recheck terminal loss on return. Drop cannot report failure,
+    /// so leave it latched and skip deletion on any unverified context.
     pub(in crate::gpu::backends::glow) fn for_drop(&self) -> bool {
         self.current().is_ok()
     }

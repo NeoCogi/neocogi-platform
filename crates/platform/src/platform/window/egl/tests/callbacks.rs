@@ -72,10 +72,11 @@ fn indexed_mesh(device: &mut ComBox<IRenderDeviceAbi>) -> Result<ComBox<IGpuGeom
     )
 }
 
-/// A queued deletion cannot inject a callback into unrelated mesh publication.
+/// Deleting the first unused allocation calls the application. A terminal
+/// selection failure takes priority even when that callback drops the surface.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn creation_leaves_unused_buffers_for_maintenance() {
+fn creation_propagates_context_loss_during_buffer_deletion() {
     let _session = native_session();
     for release in [false, true] {
         let (mut device, _probe, counts) = fixture();
@@ -85,14 +86,15 @@ fn creation_leaves_unused_buffers_for_maintenance() {
             usage: GpuBufferUsage::VERTEX,
             memory: GpuMemory::Upload,
         };
-        drop(device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap());
+        let old = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
         let selected = counts.clone();
         let mut surviving = Some(owner);
         let last_surface = if release { surviving.take() } else { None };
-        counts.select.arm(2, move || {
+        counts.select.arm(1, move || {
             selected.fail_select.set(true);
             drop(last_surface);
         });
+        drop(old);
         let result = create_geometry(
             &mut device.query_mut().unwrap(),
             GpuGeometryDesc {
@@ -102,12 +104,12 @@ fn creation_leaves_unused_buffers_for_maintenance() {
                 ranges: &[GpuDrawRange { first: 0, count: 3 }],
             },
         );
-        result.unwrap();
-        check_deferred(&mut device, &counts, true);
+        assert!(matches!(result, Err(RENDER_E_BACKEND)));
+        assert_eq!(counts.select.remaining.get(), 0);
     }
 }
 
-/// Retiring the first buffer drops another during context selection.
+/// The first buffer destructor triggers a nested release during selection.
 /// Neither may block admission of the replacement at the exact byte limit.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
@@ -129,8 +131,8 @@ fn deletion_reclaims_another_buffer_released_by_the_provider() {
     };
     let first = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     let second = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    counts.select.arm(1, move || drop(second));
     drop(first);
-    counts.select.arm(2, move || drop(second));
     let _new = device
         .create_buffer(GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None)
         .into_result()
@@ -143,7 +145,7 @@ fn deletion_reclaims_another_buffer_released_by_the_provider() {
 /// recorder notices that the deletion callback abandoned its frame.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn pressure_discards_recording_before_rechecking_the_budget() {
+fn creation_discards_frames_abandoned_by_a_previous_drop() {
     let _session = native_session();
     let (mut device, probe, counts) = fixture();
     let owner = surface(&mut device);
@@ -152,15 +154,14 @@ fn pressure_discards_recording_before_rechecking_the_budget() {
     let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Upload };
     let old = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     let _fill = probe.local(device.as_com_mut()).unwrap().fill_application_budget();
+    counts.select.arm(1, move || drop(frame));
     drop(old);
-    counts.select.arm(2, move || drop(frame));
     let _new = device.create_buffer(GpuBufferDesc { byte_len: 8, ..desc }, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     assert_eq!(counts.select.remaining.get(), 0);
     assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
 }
 
-/// A header can abandon the sole user of storage even if no native
-/// deletion was queued before the upload.
+/// A header can abandon the sole user of storage immediately before a scratch allocation.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn upload_header_abandonment_provides_scratch_headroom() {
@@ -184,7 +185,7 @@ fn upload_header_abandonment_provides_scratch_headroom() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn texture_scratch_reclaims_unused_native_buffer_during_header() {
     let _session = native_session();
-    // With a capture, scratch already fits. Only the spare needs a drain.
+    // With a capture, scratch already fits. The spare needs the released bytes.
     for capture in [false, true] {
         let (mut device, probe, _counts) = fixture_with_budget(RenderBudget {
             live_bytes: if capture { 12 } else { 8 },
@@ -383,7 +384,7 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
     }
 }
 
-/// Only the first selection belongs to the query. Maintenance owns the next one.
+/// A query or a buffer released during its selection can abandon the frame.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn buffer_info_discards_frames_abandoned_during_selection_or_reclamation() {
@@ -398,30 +399,29 @@ fn buffer_info_discards_frames_abandoned_during_selection_or_reclamation() {
             memory: GpuMemory::Upload,
         };
         let survivor = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
-        let temporary = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        let temporary = (at == 2).then(|| device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap());
         let mut frame = device.begin_frame().into_result().unwrap();
         let root = RenderViewRoot { local: ROOT, target: ROOT };
         let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
         device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
         assert!(probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()) > 0);
-        drop(temporary);
         let selected = counts.clone();
-        counts.select.arm(at, move || {
-            selected.fail_select.set(fail);
-            drop(frame);
+        counts.select.arm(1, move || {
+            if let Some(temporary) = temporary {
+                selected.select.arm(1, move || drop(frame));
+                selected.fail_select.set(fail);
+                drop(temporary);
+            } else {
+                drop(frame);
+                selected.fail_select.set(fail);
+            }
         });
         let status = device.buffer_info(survivor.as_com_ref()).into_result().map(drop);
         // Another encoder call would discard the frame and hide a late refund.
         let pending = probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref());
-        assert_eq!(status.err(), (at == 1 && fail).then_some(RENDER_E_BACKEND));
-        if at == 1 {
-            assert_eq!(pending, 0);
-            check_retirement(&mut device, &counts, fail);
-        } else {
-            assert!(pending > 0);
-            check_deferred(&mut device, &counts, fail);
-            assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()), 0);
-        }
+        assert_eq!(counts.select.remaining.get(), 0);
+        assert_eq!(status, if fail { Err(RENDER_E_BACKEND) } else { Ok(()) });
+        assert_eq!(pending, 0, "selection {at}, failure {fail}");
     }
 }
 
@@ -624,25 +624,47 @@ fn buffer_publication_observes_abandonment_during_late_deletion() {
         let selected = counts.clone();
         // Storage selection followed by three physical upload slots.
         counts.select.arm(4, move || {
-            drop(old);
             let nested = selected.clone();
             selected.select.arm(1, move || {
                 nested.fail_select.set(fail);
                 drop(frame);
             });
+            drop(old);
         });
         let result = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result();
-        result.unwrap();
-        assert!(probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()) > 0);
-        check_deferred(&mut device, &counts, fail);
+        assert_eq!(counts.select.remaining.get(), 0);
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()), 0);
+        assert_eq!(result.err(), fail.then_some(RENDER_E_BACKEND));
     }
 }
 
-/// Releasing the last captured uniform must not reenter the provider.
+/// The last reservation succeeds, then discarding a frame releases its
+/// uniform. Selection failure at that point must still cancel publication.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn frame_discard_defers_the_last_captured_uniform() {
+fn final_reservation_checks_loss_during_frame_discard() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let owner = surface(&mut device);
+    let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
+    let (frame, _view) = charged_view(&mut device, &owner, Some(pipeline.as_com_ref()));
+    let selected = counts.clone();
+    counts.select.arm(4, move || {
+        drop(frame);
+        next_selection(&selected, true);
+    });
+    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Upload };
+    let result = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result();
+    assert_eq!(result.err(), Some(RENDER_E_BACKEND));
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
+}
+
+/// Discarding a draw can release the last native allocation, whose destructor
+/// selects the context again. The operation must observe that final loss.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn frame_discard_propagates_loss_from_the_last_captured_uniform() {
     let _session = native_session();
     let (mut device, _, counts) = fixture();
     let owner = surface(&mut device);
@@ -651,14 +673,13 @@ fn frame_discard_defers_the_last_captured_uniform() {
     let data = Bytes::source(vec![0; 4]);
     let source = neocogi_com_sdk::ComOption::Some(data.as_com_ref());
     let survivor = device.create_buffer(desc, source).into_result().unwrap();
-    let old = device.create_buffer(desc, source).into_result().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
     let root = RenderViewRoot { local: ROOT, target: ROOT };
     let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let page = crate::gpu::testing::bind_uniform(&mut device, &mut view, GpuShaderStage::Fragment, 0, &[0; 16]).unwrap();
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    drop((page, old));
+    drop(page);
     let selected = counts.clone();
     counts.select.arm(1, move || {
         drop(frame);
@@ -666,8 +687,8 @@ fn frame_discard_defers_the_last_captured_uniform() {
         selected.select.arm(1, move || nested.fail_select.set(true));
     });
     let result = device.buffer_info(survivor.as_com_ref()).into_result();
-    result.unwrap();
-    check_deferred(&mut device, &counts, true);
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(result.err(), Some(RENDER_E_BACKEND));
 }
 
 /// Sealed commands affect an interior region so the EGL fixture can verify
@@ -846,7 +867,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn failed_selection_preserves_the_first_draw_error() {
     let _session = native_session();
-    for queued in [false, true] {
+    for nested in [false, true] {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
         let mesh = indexed_mesh(&mut device).unwrap();
@@ -855,18 +876,19 @@ fn failed_selection_preserves_the_first_draw_error() {
             .begin_view(f.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
             .into_result()
             .unwrap();
-        if queued {
+        let extra = nested.then(|| {
             let desc = GpuBufferDesc {
                 byte_len: 4,
                 usage: GpuBufferUsage::VERTEX,
                 memory: GpuMemory::Upload,
             };
-            drop(device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap());
-        }
+            device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap()
+        });
         let before = probe.local(device.as_com_mut()).unwrap().audit_attempts();
         let selected = counts.clone();
         counts.select.arm(1, move || {
             selected.fail_select.set(true);
+            drop(extra);
             drop(owner);
         });
         assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 2), ComResult::Err(RENDER_E_BACKEND));
@@ -879,7 +901,7 @@ fn failed_selection_preserves_the_first_draw_error() {
     }
 }
 
-/// A loss observed at maintenance rejects subsequent submissions.
+/// A failed selection on drop rejects the next submission.
 /// The outer transport result still carries a valid diagnostic object.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
@@ -893,9 +915,9 @@ fn deletion_failure_returns_rejected_target_submissions() {
             usage: GpuBufferUsage::VERTEX,
             memory: GpuMemory::Upload,
         };
-        drop(device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap());
+        let released = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
         counts.fail_select.set(true);
-        assert_eq!(device.maintain().unwrap_err().status, RENDER_E_BACKEND);
+        drop(released);
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
         let point = GpuAttachmentPoint::Color(0);
         let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
@@ -991,10 +1013,10 @@ fn surface_release_during_fence_selection_preserves_transfers() {
     }
 }
 
-/// Blocks and builders refund logical storage without selecting EGL.
+/// A block destructor can release another builder during uniform deletion.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn block_and_builder_refund_before_the_next_command() {
+fn block_destruction_reclaims_a_builder_before_the_next_command() {
     let _session = native_session();
     let (mut device, probe, counts) = fixture();
     let owner = surface(&mut device);
@@ -1027,15 +1049,15 @@ fn block_and_builder_refund_before_the_next_command() {
     }
 
     // Even after dropping the block, the exact 129-element replacement
-    // needs one more byte. Only the released builder can provide it.
+    // needs one more byte. Only the callback's builder can provide it.
     let available = needed - released - 1;
     let _pressure = account
         .pending((account.limits.pending_bytes - account.pending_bytes() - available) as usize)
         .unwrap();
-    let before = counts.selections.get();
-    drop((old, builder));
+    counts.select.arm(1, move || drop(builder));
+    drop(old);
     device.clear_color(view.as_com_mut(), 128).into_result().unwrap();
-    assert_eq!(counts.selections.get(), before);
+    assert_eq!(counts.select.remaining.get(), 0);
     device.abort_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
@@ -1138,7 +1160,7 @@ fn window_extent_can_release_the_previous_query_receipt() {
 }
 
 /// Charge a real view. With a pipeline the draw becomes the only owner of
-/// a native uniform, so discarding the frame can enqueue a deletion.
+/// a native uniform, so discarding the frame can itself invoke the provider.
 fn charged_view(
     device: &mut IRenderDeviceWrapper,
     owner: &ComArc<IRenderSurfaceAbi>,
@@ -1164,15 +1186,7 @@ fn next_selection(counts: &Rc<Counts>, fail: bool) {
     counts.select.arm(1, move || weak.upgrade().unwrap().fail_select.set(fail));
 }
 
-/// No driver call should have consumed the armed selection on the local path.
-/// Exercise the next maintenance boundary and verify that any loss stays latched.
-fn check_deferred(device: &mut IRenderDeviceWrapper, counts: &Counts, lost: bool) {
-    assert_eq!(counts.select.remaining.get(), 1);
-    assert_eq!(device.maintain().err().map(|e| e.status), lost.then_some(RENDER_E_BACKEND));
-    check_retirement(device, counts, lost);
-}
-
-/// Check the outcome again after the original hook has run.
+/// Check passive counters first, then exercise the latched device state.
 fn check_retirement(device: &mut IRenderDeviceWrapper, counts: &Counts, lost: bool) {
     assert_eq!((counts.select.remaining.get(), counts.extent.remaining.get()), (0, 0));
     assert_eq!(device.maintain().err().map(|e| e.status), lost.then_some(RENDER_E_BACKEND));
@@ -1228,7 +1242,7 @@ fn framebuffer_queries_finish_abandoned_recordings() {
                 result,
                 if fail_extent {
                     Err(PLATFORM_E_BACKEND)
-                } else if lose_gl && info {
+                } else if lose_gl {
                     Err(RENDER_E_BACKEND)
                 } else {
                     Ok(SIZE)
@@ -1243,7 +1257,7 @@ fn framebuffer_queries_finish_abandoned_recordings() {
 /// selections cannot silently move the release ahead of retirement.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn final_capture_released_after_maintenance_waits_for_next_batch() {
+fn maintenance_observes_loss_while_discarding_the_final_capture() {
     let _session = native_session();
     for fail in [false, true] {
         let (mut device, probe, counts) = fixture();
@@ -1258,9 +1272,9 @@ fn final_capture_released_after_maintenance_waits_for_next_batch() {
             drop(frame);
             next_selection(&weak.upgrade().unwrap(), fail);
         });
-        device.maintain().unwrap();
+        assert_eq!(device.maintain().err().map(|e| e.status), fail.then_some(RENDER_E_BACKEND));
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (0, 0, 0));
-        check_deferred(&mut device, &counts, fail);
+        check_retirement(&mut device, &counts, fail);
     }
 }
 
@@ -1280,8 +1294,8 @@ fn native_image_publication_observes_early_and_late_deletion() {
             let selection = if late { counts.selections.get() - start } else { 1 };
             let weak = Rc::downgrade(&counts);
             counts.select.arm(selection, move || {
-                drop(old);
                 next_selection(&weak.upgrade().unwrap(), fail);
+                drop(old);
             });
             let result = device.create_image(SIZE, InitialGpuData::None);
             assert_eq!(result.as_ref().err().map(|e| e.status), fail.then_some(RENDER_E_BACKEND));
@@ -1318,19 +1332,16 @@ fn failed_image_registration_finishes_native_cleanup() {
         });
         let error = device.create_image(SIZE, InitialGpuData::None).err().unwrap();
         assert_eq!(error.status, neocogi_com_sdk::NC_E_OUT_OF_MEMORY);
-        let (pending, images, blocks) = probe.local(device.as_com_mut()).unwrap().audit_publications();
-        assert!(pending > 0);
-        assert_eq!((images, blocks), (0, 0));
-        check_deferred(&mut device, &counts, fail);
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (0, 0, 0));
+        check_retirement(&mut device, &counts, fail);
         if !fail {
             device.create_image(SIZE, InitialGpuData::None).unwrap();
         }
     }
 }
 
-/// A single-level attachment exports the stored image directly. Pruning a
-/// previously released texture can still abandon the frame and lose GL.
+/// A prior texture destructor can abandon the frame and lose GL before
+/// export of a single-level attachment. Check both before publication.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn direct_attachment_exports_check_the_last_texture_release() {
@@ -1357,18 +1368,17 @@ fn direct_attachment_exports_check_the_last_texture_release() {
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
         let (frame, _view) = charged_view(&mut device, &target, None);
         assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0 > 0);
-        drop(old);
         counts.select.arm(1, move || drop(frame));
         counts.fail_select.set(fail);
+        drop(old);
         let result = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
             .completed_attachment(attachment.as_com_ref())
             .into_result();
-        let _image = result.unwrap();
-        assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0 > 0);
-        check_deferred(&mut device, &counts, fail);
-        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (0, 1, 0));
+        assert_eq!(result.as_ref().err().copied(), fail.then_some(RENDER_E_BACKEND));
+        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (0, usize::from(!fail), 0));
+        check_retirement(&mut device, &counts, fail);
     }
 }
 
@@ -1376,7 +1386,7 @@ fn direct_attachment_exports_check_the_last_texture_release() {
 /// context. Cancellation and expiration preserve the frame's work debits.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn destructive_recording_operations_refund_before_native_deletion() {
+fn destructive_recording_operations_report_loss_after_refund() {
     let _session = native_session();
     for expected in [Some(RenderViewState::Cancelled), Some(RenderViewState::Expired), None] {
         for fail in [false, true] {
@@ -1393,20 +1403,20 @@ fn destructive_recording_operations_refund_before_native_deletion() {
                 Some(_) => device.expire_view(frame.as_com_mut()),
                 None => device.abort_frame(frame.as_com_mut()),
             };
-            result.into_result().unwrap();
+            assert_eq!(result.into_result().err(), fail.then_some(RENDER_E_BACKEND));
             let local = probe.local(device.as_com_mut()).unwrap();
             assert_eq!(local.audit_publications(), (0, 0, 0));
             if expected.is_some() {
                 assert_eq!(local.audit_attempts(), (2, 6));
             }
             assert_eq!(device.view_state(frame.as_com_mut()).into_result(), expected.ok_or(NC_E_DROPPED));
-            check_deferred(&mut device, &counts, fail);
+            check_retirement(&mut device, &counts, fail);
         }
     }
 }
 
-/// Failed publication keeps the committed view intact. A later native failure
-/// during maintenance must be visible to the retry.
+/// Dropping block A can delete the last native uniform. Never publish B
+/// or expire its committed view until that selection and allocation succeed.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn block_transfer_checks_health_before_expiring_the_committed_view() {
@@ -1422,14 +1432,17 @@ fn block_transfer_checks_health_before_expiring_the_committed_view() {
         let local = probe.local(device.as_com_mut()).unwrap();
         let kept = local.audit_publications().0 - old_bytes;
         assert!(kept > 0 && old_bytes > 0);
-        local.fail_block_registration();
-        drop(old);
+        if !fail {
+            local.fail_block_registration();
+        }
         next_selection(&counts, fail);
+        drop(old);
         let result = device.take_block(frame.as_com_mut()).into_result();
-        assert_eq!(result.err(), Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY));
+        let error = if fail { RENDER_E_BACKEND } else { neocogi_com_sdk::NC_E_OUT_OF_MEMORY };
+        assert_eq!(result.err(), Some(error));
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (kept, 0, 0));
         assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Committed));
-        check_deferred(&mut device, &counts, fail);
+        check_retirement(&mut device, &counts, fail);
         let transfer = device.take_block(frame.as_com_mut()).into_result();
         assert_eq!(transfer.as_ref().err().copied(), fail.then_some(RENDER_E_BACKEND));
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (kept, 0, usize::from(!fail)));

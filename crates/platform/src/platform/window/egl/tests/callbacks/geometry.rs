@@ -1,47 +1,44 @@
-//! Mesh destruction releases its indices without entering the GL provider.
+//! Immediate mesh destruction can select GL inside any provider callback.
 use super::*;
 
-/// A batch of idle private index buffers requires just one extra selection.
-/// An indexed mesh dropped by that selection belongs to the next batch.
+/// Idle allocations need no later device entry, even when a scene is unloaded at once.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn idle_index_buffers_share_one_selection_and_nested_release_waits() {
+fn dropping_idle_meshes_selects_each_allocation_and_refunds_immediately() {
+    let _session = native_session();
+    let (mut device, probe, counts) = fixture();
+    let charges = probe.local(device.as_com_mut()).unwrap().observe_charges();
+    let before = charges();
+    let meshes: Vec<_> = (0..12).map(|_| indexed_mesh(&mut device).unwrap()).collect();
+    let selections = counts.selections.get();
+    drop(meshes);
+    // Each private index buffer reserves three physical pages.
+    assert_eq!(counts.selections.get(), selections + 12 * 3);
+    assert_eq!(charges(), before);
+}
+
+/// Each mesh releases its own index allocation. A failed inner selection
+/// stays latched even after a successful outer provider call.
+#[test]
+#[ignore = "requires Mesa surfaceless EGL with ES3"]
+fn nested_geometry_release_is_immediate_and_loss_is_sticky() {
     let _session = native_session();
     for fail in [false, true] {
         let (mut device, probe, counts) = fixture();
         let charges = probe.local(device.as_com_mut()).unwrap().observe_charges();
         let before = charges();
-        let start = counts.selections.get();
-        device.maintain().unwrap();
-        let idle = counts.selections.get() - start;
-        let nested = indexed_mesh(&mut device).unwrap();
-        let one = charges();
-        assert_eq!(one.0, before.0 + 1);
-        assert!(one.1 > before.1);
-        let meshes: Vec<_> = (0..12).map(|_| indexed_mesh(&mut device).unwrap()).collect();
-        let all = charges();
+        let a = indexed_mesh(&mut device).unwrap();
+        let b = Rc::new(Cell::new(Some(indexed_mesh(&mut device).unwrap())));
+        let weak = Rc::downgrade(&b);
         let selected = Rc::downgrade(&counts);
-        counts.select.arm(idle + 1, move || {
-            drop(nested);
-            selected.upgrade().unwrap().fail_select.set(fail);
+        counts.select.arm(1, move || {
+            next_selection(&selected.upgrade().unwrap(), fail);
+            drop(weak.upgrade().unwrap().take());
         });
-        let start = counts.selections.get();
-        drop(meshes);
-        assert_eq!(counts.selections.get(), start);
-        let queued = charges();
-        assert_eq!(queued.0, one.0);
-        assert!(one.1 < queued.1 && queued.1 < all.1);
-        assert_eq!(device.maintain().err().map(|e| e.status), fail.then_some(RENDER_E_BACKEND));
-        assert_eq!(counts.selections.get() - start, idle + 1);
-        let (owners, bytes) = charges();
-        assert_eq!(owners, before.0);
-        assert_eq!(queued.1 - one.1, 12 * (bytes - before.1));
-        check_retirement(&mut device, &counts, fail);
-        if !fail {
-            assert_eq!(charges(), before);
-        }
-        drop(device);
+        drop(a);
+        assert!(b.take().is_none());
         assert_eq!(charges(), before);
+        check_retirement(&mut device, &counts, fail);
     }
 }
 
@@ -113,12 +110,11 @@ fn retarget_settles_the_displaced_stream_after_installation() {
         });
         let span = GpuVertexStreamInfo { offset: 4, stride: 12, element_count: 3 };
         let result = device.set_geometry_stream(mesh.as_com_mut(), 0, new.as_com_ref(), span);
-        result.into_result().unwrap();
-        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, pending);
-        check_deferred(&mut device, &counts, fail);
+        assert_eq!(result.into_result().err(), fail.then_some(RENDER_E_BACKEND));
         let local = probe.local(device.as_com_mut()).unwrap();
         assert_eq!(local.audit_publications().0, if abandon { 0 } else { pending });
         assert_eq!(local.audit_stream(mesh.as_com_ref()), span);
         drop(survivor);
+        check_retirement(&mut device, &counts, fail);
     }
 }

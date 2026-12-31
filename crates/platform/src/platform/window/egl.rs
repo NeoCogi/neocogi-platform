@@ -12,6 +12,10 @@ pub trait Binding: 'static {
     /// Observe physical draw surface pixels, including zero during suspension.
     fn pixel_size(&self) -> Result<Size, NcStatus>;
     /// Select this exact EGL display, draw and read surface, and GLES context.
+    /// A final resource release can call this synchronously on the owner
+    /// thread, even inside another provider call. Allow nested selection and
+    /// leave this binding current on success. Do not hold an exclusive borrow
+    /// across such releases or call back into the borrowed render device.
     fn make_current(&self) -> Result<(), RenderError>;
     /// Return a GLES entry point for this ASCII name without a terminator.
     /// Resolve required core calls and return null for missing optional ones.

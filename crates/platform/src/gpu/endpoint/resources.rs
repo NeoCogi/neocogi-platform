@@ -15,8 +15,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Finish provider work before publishing an immutable image.
     pub(super) fn finish_export(&mut self, result: Result<TextureRecord<B>, RenderError>) -> Result<ComArc<ITextureAbi>, RenderError> {
         let record = self.finish_resource(result)?;
-        let pending = self.resources.prepare::<ITextureAbi>((self.identity.clone(), record.desc().size()))?;
-        Ok(pending.commit(Rc::new(record)))
+        match self.resources.prepare::<ITextureAbi>((self.identity.clone(), record.desc().size())) {
+            Ok(pending) => Ok(pending.commit(Rc::new(record))),
+            Err(error) => {
+                // A rejected image can own the last GL reference. Finish any
+                // recording abandoned during deletion and keep the first error.
+                drop(record);
+                self.render.discard_dropped_frame();
+                Err(error.into())
+            }
+        }
     }
 }
 

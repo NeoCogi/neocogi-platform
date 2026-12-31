@@ -20,23 +20,20 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Reserve all physical backings before publishing the handle.
     fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>], initialize: bool) -> Result<(), NcStatus> {
         for slot in slots {
-            let mut reserve = || {
-                if initialize {
-                    self.driver.initialize_immutable(slot)
-                } else {
-                    self.driver.reserve_buffer(slot)
-                }
-            };
+            if initialize {
+                // wgpu issues a copy. Keep successful submission irrevocable.
+                self.driver.initialize_immutable(slot).map_err(|_| RENDER_E_BACKEND)?;
+                continue;
+            }
             #[cfg(not(all(test, feature = "glow", target_os = "linux")))]
-            let result = reserve();
+            let result = self.driver.reserve_buffer(slot);
             #[cfg(all(test, feature = "glow", target_os = "linux"))]
             let result = match self.next_reservation.take() {
-                None => reserve(),
+                None => self.driver.reserve_buffer(slot),
                 Some(ReservationTest::Fail) => Err("injected buffer reservation failure".into()),
             };
             // A context provider can abandon the current recording during selection.
-            self.render.discard_dropped_frame();
-            result.map_err(|_| RENDER_E_BACKEND)?;
+            self.finish_local(result.map_err(|_| RENDER_E_BACKEND))?;
         }
         Ok(())
     }
@@ -64,9 +61,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     if issue {
                         pending = Some(self.resources.prepare::<IGpuBufferAbi>(self.identity.clone())?);
                     }
-                    self.driver.admit_creation(&mut self.render, account, logical, physical, issue)
+                    self.driver.admit_creation(account, logical, physical, issue)
                 } else {
-                    self.driver.make_room(&mut self.render, account, logical, physical)
+                    Ok(())
                 }
             },
         };
@@ -162,7 +159,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let core = self.driver.core_ref().clone();
         let mut creation = Creation {
             account: &self.account,
-            admit: &mut |logical, physical, issue| self.driver.admit_creation(&mut self.render, &self.account, logical, physical, issue),
+            admit: &mut |logical, physical, issue| self.driver.admit_creation(&self.account, logical, physical, issue),
         };
         let geometry = Geometry::new(
             &mut self.resources,
@@ -235,7 +232,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
             sampler_desc(desc)?;
-            self.admit_bytes(account, std::mem::size_of::<GpuSamplerDesc>())?;
             let owner = account.resource()?;
             let current = Rc::new(SamplerVersion {
                 core: self.driver.core_ref().clone(),
@@ -278,12 +274,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     return Err(NC_E_OUT_OF_RANGE.into());
                 }
                 let owner = account.resource()?;
-                self.admit_bytes(account, len)?;
                 let input_charge = account.bytes(len)?;
                 let mut bytes = zeroed(len)?;
                 read_bytes(source, &mut bytes)?;
                 self.collect_storage()?;
-                self.admit_bytes(account, shader::MAX_SHADER_ARTIFACT_BYTES)?;
                 let cap = (account.remaining_bytes().min(shader::MAX_SHADER_ARTIFACT_BYTES as u64)) as usize;
                 let mut provider_charge = account.bytes(cap)?;
                 // Declare both reservations before the report so failed
@@ -307,7 +301,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     if bytes == 0 {
                         return Err(RENDER_E_UNSUPPORTED.into());
                     }
-                    self.admit_bytes(account, bytes.saturating_add(prepared.byte_len()))?;
                     program_charge = account.bytes(bytes)?;
                 }
                 let charge = account.bytes(prepared.byte_len())?;
@@ -364,7 +357,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.collect_storage()?;
             let pipeline = desc.info().into_result().and_then(|info| {
                 self.collect_storage()?;
-                self.admit_bytes(account, crate::gpu::pipeline::byte_len(&info))?;
                 crate::gpu::pipeline::create(
                     &self.resources,
                     self.driver.core_ref(),
@@ -458,7 +450,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             }
             self.select_storage()?;
             self.collect_storage()?;
-            self.admit_bytes(&self.account.clone(), TextureObject::<B>::initial_cost(desc, len)?)?;
             let value = TextureObject::create(self.driver.core_ref(), &self.account, self.resources.content_key()?, desc, len, source).inspect_err(|_| {
                 self.render.discard_dropped_frame();
             })?;
@@ -488,17 +479,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let account = self.account.clone();
             let desc = entry.read().texture()?.desc();
             self.select_storage()?;
-            let upload = TextureUpload::read(&account, desc, region, layout, data, |bytes| self.admit_bytes(&account, bytes)).inspect_err(|_| {
+            let upload = TextureUpload::read(&account, desc, region, layout, data, || self.finish_local(Ok(()))).inspect_err(|_| {
                 self.render.discard_dropped_frame();
             })?;
             self.select_storage()?;
             self.collect_storage()?;
-            // The source may have released native storage. A captured
-            // dynamic texture needs a second backing in addition to scratch.
-            let spare = entry.read().spare_bytes()?;
-            if spare != 0 {
-                self.admit_bytes(&account, spare)?;
-            }
             entry.edit().upload(upload)
         })
     }

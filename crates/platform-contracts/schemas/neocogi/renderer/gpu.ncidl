@@ -1442,7 +1442,8 @@ interface IRenderTargets: IRenderDriverBound {
 /// Trusted operations on the same exclusive device, including starting a CPU frame.
 interface IRenderHost: IRenderEncoder {
     /// Observe completed work and reclaim retired storage before quota-sensitive creation.
-    /// No target is acquired, cleared or presented; incomplete work remains owned and charged.
+    /// No target is acquired, cleared or presented. Incomplete work remains owned and charged.
+    /// Idle native allocations release on final drop without another device call.
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Create a framebuffer view or independent image target without acquiring a frame.
     fn create_surface(&mut self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurface>, Status>;

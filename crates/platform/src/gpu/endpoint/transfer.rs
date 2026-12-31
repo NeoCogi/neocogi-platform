@@ -471,8 +471,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             .issue_result(&self.success, |_, failed| {
                 authorization?;
                 // An older proof may have released the last pinned version.
-                // Drain native retirement before reserving a new allocation.
-
+                // Observe completed uploads before reserving a new allocation.
                 self.driver.retire().map_err(failure)?;
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
                 Staging::collect(&mut self.staging);

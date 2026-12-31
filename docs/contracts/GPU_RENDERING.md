@@ -64,21 +64,25 @@ recorded operation keeps its own references.
 Dropping an exclusive [mesh](#geometry-ranges-and-instances) seals its
 private index page and releases the mesh metadata and stream references.
 A recorded indexed draw still owns the exact vertex and index versions.
-Vulkan and wgpu release idle native storage on final drop.
-GL queues idle storage for [batched deletion](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
-Native frame finish and explicit maintenance poll completed work and
-drain ready allocations without waiting. Closing a CPU recording does
-neither. Storage stays charged until its users retire and deletion runs.
-Resource creation and texture uploads can drain ready batches on pressure.
-When recording close to a limit, call `maintain` first. Allocations for
-derived mip views, metadata or procedural indices during a draw can fail
-if outstanding native charges leave insufficient space. The draw itself
-does no deletion work.
+All built-in backends [release idle native storage](../architecture/RENDERER_RESOURCE_LIFETIME.md#final-native-release)
+on final native drop, even if the application never makes another renderer
+call. A drop can synchronously invoke the driver on the owner thread.
+A native GLES destructor can select its original context through the
+provider. The application chooses when to release its handles and should
+schedule large releases outside latency-sensitive work. One mesh, block
+or scene can release many allocations.
+
+Work awaiting completion keeps its own storage charged. This includes
+initialization uploads for resources that never appear in a draw.
+Native frame processing and explicit maintenance observe completed work.
+Closing a CPU recording supplies no GPU completion evidence.
+Allocations for derived mip views, metadata or procedural indices during
+a draw can fail if outstanding charges leave insufficient space.
 
 [Destroying the device](../architecture/COMPONENTS.md#device-destruction)
 ends execution and destroys all resources it owns. The driver settles
 pending work and the device revokes the payload of every surviving
-public handle before closing its deletion queues. A surviving image
+public handle before releasing the driver. A surviving image
 can report its size and driver identity. Only independent private owners
 can prolong the life of a native allocation. They cannot reopen execution.
 
@@ -106,17 +110,14 @@ core or renderer authority and are process-local metadata, not persistent IDs.
 Only the issuing device may access a handle’s payload. Portable byte sources and compiler artifacts
 remain independent of a driver.
 
-Call `IRenderHost::maintain` before allocating frame geometry.
-It observes completion and reclaims safe storage without acquiring, clearing or
-presenting a target. This entry remains reachable when quota pressure would reject
-lowering before the normal renderer call. Actual in-flight owners remain charged;
-public release does not promise immediate refunds. Native transaction exits also
-maintain completed work on success and failure, including preparation without a
-target. This changes neither CPU-frame abort nor actual GPU-completion rules.
-Frame teardown may already observe a signaled fence and release its receipts;
-frame return does not guarantee a nonzero pending balance. Retention assertions
-must precede that observation, while refund assertions follow completion and
-maintenance.
+Use `IRenderHost::maintain` to poll pending work when the application stops
+submitting frames or needs space before allocating frame geometry. It
+acquires, clears and presents no target. One poll may leave incomplete
+work charged. Idle releases need no poll. Native transaction exits also
+service completed work on success and failure, including preparation
+without a target. Frame teardown may already observe a signaled fence and
+release its receipts. Check retention before observing completion and
+refunds after retiring the last use and releasing any remaining owners.
 
 Create resources directly through the device's exclusive `IRenderEncoder`.
 Each creation returns an exclusive owner. `create_buffer`
@@ -154,8 +155,8 @@ vertex storage and sealed draws preserve the versions they captured.
 An expired binding cannot be reused to record another draw.
 If a storage or data provider drops the recording frame, the device discards
 its pending commands before returning, including on provider failure.
-Draining idle native storage can select a context and invoke that provider
-again. The device checks for abandonment after cleanup and observes
+Dropping a final GL owner can select its context and invoke the provider
+recursively. The device checks for abandonment after cleanup and observes
 any loss caused during selection. Draws
 recheck the frame and bindings after selection and preserve the first error.
 An earlier rejection or selection error takes precedence. Otherwise context
@@ -173,7 +174,7 @@ frame. Framebuffer size and target queries settle callbacks before returning.
 
 Completion waits and polls preserve the queue result, including pending and
 failed proofs. They release abandoned recording after the observation and
-before returning. Loss while draining native storage stays latched for later
+before returning. Loss during final native release stays latched for later
 device work. It never changes an accepted receipt or causes another wait.
 
 Static creation reserves count and byte quotas before any bulk read.
@@ -683,7 +684,7 @@ The device pays for every retained version and readback under `live_bytes`.
 It also pays for the requested interval under `transfer_bytes` until copy
 completion or release of a retired readback. A device buffer reserves
 three slots. Captured versions and native owners prevent reuse.
-The driver drains retired storage before admission and checks the
+The driver polls earlier work before admission and checks the
 destination again for installation. Each copy
 retains the old revision and prepares a complete replacement with untouched
 bytes preserved. Pinned slots return `RENDER_E_BUSY` when the ring is
@@ -1336,9 +1337,9 @@ before invoking the stream. Each occurrence reserves the replay cost
 of its used commands and bindings. A failed add discards its candidate
 and preserves earlier ordinals, storage and charges. Dropping a builder
 immediately releases its list and charges, including during a stream
-callback before replay admission. Releasing a block can enqueue native
-deletions. It does not select a GL context. A later deletion batch can
-invoke the context provider, which may in turn release another builder.
+callback before replay admission. Releasing a block can drop its last
+native dependencies and synchronously invoke the GLES context provider,
+which may in turn release another builder.
 
 An ordered pass moves its block list and the corresponding reservation
 from the builder into preparation. Once the renderer has lowered the
@@ -2833,19 +2834,18 @@ issues its own token once. A matching backend type or metadata token alone
 cannot establish compatibility. Terminal
 native loss invalidates previously Ready slots and rejects future native realization.
 
-On GL the last native owner transfers ready storage and its
-charges to the executor's [deletion batch](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
-Frame-end processing polls for completion without blocking and drains
-ready deletions. In-flight owners keep their allocations until completion.
-Explicit maintenance, allocation pressure and shutdown also drain batches.
+[Final native release](../architecture/RENDERER_RESOURCE_LIFETIME.md#final-native-release)
+runs on the last owner's thread without a renderer deletion pass. Each
+allocation owns the physical dependencies needed to release it. A drop
+does not poll or wait for pending GPU work. Issued work retains its own
+references through completion or terminal teardown.
 
 On wgpu the executor alone owns the submission queue. Shutdown stops
 submission and services outstanding work before releasing device state.
 A late private owner can release its own physical dependencies after the
 executor closes. It cannot submit commands or present.
 
-GLES and WebGL select the owning context once per uninterrupted deletion
-batch. Reestablish the owning context after provider callbacks before
+GLES and WebGL verify the owning generation for each native deletion. Reestablish the owning context after provider callbacks before
 issuing more native commands. Observe and delete all signalled syncs
 before releasing their resources. A selection failure
 latches loss for that generation. Stop dispatch and never delete those
@@ -2863,9 +2863,8 @@ the execution owner holds the queues. Queue work retains every allocation
 it uses.
 Each deletion destroys the handle before releasing memory and refunding
 the reservation. Clients cannot rely on a particular destructor order.
-The executor processes releases nested during a drain in a subsequent
-batch. A detached private allocation retains its physical dependencies
-until final release.
+A detached private allocation retains its physical dependencies until
+final release.
 
 A failed attempt to issue a Vulkan marker or standalone read keeps its
 native dependencies. A proven later marker covering all commands on the

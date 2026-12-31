@@ -47,7 +47,7 @@ pub(super) struct VersionedStorage<T> {
 }
 
 /// Two queued frames and one writer. A streamed resource pays for all three up front.
-pub(super) const STREAM_SLOTS: usize = 3;
+const STREAM_SLOTS: usize = 3;
 
 /// Charge the complete streamed ring before invoking a data provider. Each
 /// spare needs its own receipt so that pins can retire independently.
@@ -136,16 +136,6 @@ impl<T: Version> VersionedStorage<T> {
             let slot = &self.slots[i];
             Rc::strong_count(slot) == 1 && Rc::weak_count(slot) == 0 && slot.native_idle()
         })
-    }
-
-    /// Admission may have to retire native storage before this allocation.
-    /// Recheck availability in select after the last provider callback.
-    pub(super) fn spare_bytes(&self) -> Result<usize, NcStatus> {
-        if self.update == GpuTextureUpdate::Dynamic && self.slots.len() == 1 && self.idle_slot().is_none() {
-            self.capture().slot_bytes()
-        } else {
-            Ok(0)
-        }
     }
 
     /// Keep the fallible slot selection independent of the operation that writes the bytes.

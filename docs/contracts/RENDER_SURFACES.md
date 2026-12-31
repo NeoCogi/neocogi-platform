@@ -294,11 +294,10 @@ Charges for attempts span the frame, across surfaces and views. Replay
 counts each occurrence. Clipping, zero instances, cancellation and reset
 do not return attempted work. Dropping the last handle releases its logical
 ownership immediately. Geometry, sealed blocks, in-flight work and readable
-results can keep individual versions charged longer. Vulkan and wgpu drop idle allocations immediately. GL batches final
-native deletions at [frame completion](../architecture/RENDERER_RESOURCE_LIFETIME.md#frame-end-deletion).
-Call `maintain` to poll pending work and drain ready deletions when no
-frames are submitted. Resource creation can reclaim ready allocations under
-pressure. It does not guarantee completion of queued wgpu uploads.
+results can keep individual versions charged longer. The last native
+owner [releases idle storage immediately](../architecture/RENDERER_RESOURCE_LIFETIME.md#final-native-release).
+Use `maintain` to poll outstanding work when no frames are submitted.
+A poll cannot guarantee completion of queued wgpu uploads.
 
 ## Record explicit operations
 
@@ -457,7 +456,15 @@ context and all required native entry points. The provider must keep the
 selected generation current throughout resolution. Failed calls abort
 construction. A missing optional symbol returns zero.
 
-Execution, presentation and late deletion reselect the retained context.
+Execution, presentation and each native deletion reselect the retained
+context. Dropping a handle or replacing a scene can synchronously call
+`make_current_result` on the owner thread. This can happen while another
+provider call is active. Allow nested selection. Avoid holding a lock
+or exclusive borrow across resource releases and never reenter the
+borrowed device. A nested release may select another context. Restore
+the required context and surfaces before returning success. Do not keep
+a resource alive through a callback retained by its own generation.
+That cycle prevents final release.
 The core never holds a state borrow across a native provider call.
 A selection failure permanently disables dispatch for that generation.
 The frame executor requests exactly one swap after a successful window

@@ -1,34 +1,31 @@
 //! Last-owner deletion during recording and completion, through the public ABI.
 use super::*;
 
-/// Frame expiry outranks a newly stale binding. Later deletion cannot change it.
+/// Frame expiry outranks a newly stale binding. A failed nested selection
+/// while dropping the recording instead makes the device loss observable.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn draw_observes_abandonment_without_deleting_queued_buffers() {
+fn draw_checks_frame_and_health_after_the_final_destructor() {
     let _session = native_session();
     for fail in [false, true] {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
         let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-        let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX, memory: GpuMemory::Upload };
-        let old = device.create_buffer(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
         let (frame, mut view) = charged_view(&mut device, &owner, Some(pipeline.as_com_ref()));
-        drop(old);
-        // Only draw selection may enter the provider. The abandoned
-        // recording owns the final reference to the drawn uniform.
+        // Draw selection abandons the recording that owns the last uniform.
         let weak = Rc::downgrade(&counts);
         counts.select.arm(1, move || {
             drop(frame);
             next_selection(&weak.upgrade().unwrap(), fail);
         });
         let result = device.draw(view.as_com_mut(), 3, 1, 0);
-        assert_eq!(result, ComResult::Err(NC_E_DROPPED));
+        assert_eq!(result, ComResult::Err(if fail { RENDER_E_BACKEND } else { NC_E_DROPPED }));
         assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
-        check_deferred(&mut device, &counts, fail);
+        check_retirement(&mut device, &counts, fail);
     }
 }
 
-/// CPU-only operations leave queued native storage alone.
+/// A CPU-only command must observe loss from an earlier block destructor.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn begin_and_clear_check_health_after_reclaiming_an_old_block() {
@@ -42,17 +39,19 @@ fn begin_and_clear_check_health_after_reclaiming_an_old_block() {
             let mut frame = device.begin_frame().into_result().unwrap();
             let root = RenderViewRoot { local: ROOT, target: ROOT };
             let mut view = (!begin).then(|| device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap());
-            drop(old);
             next_selection(&counts, fail);
+            drop(old);
             let error = if let Some(view) = &mut view {
                 device.clear_color(view.as_com_mut(), INFO.clear).into_result().err()
             } else {
                 device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().err()
             };
-            assert_eq!(error, None);
+            assert_eq!(error, fail.then_some(RENDER_E_BACKEND));
+            if fail {
+                assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
+            }
             drop(frame);
-            check_deferred(&mut device, &counts, fail);
-            assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
+            check_retirement(&mut device, &counts, fail);
         }
     }
 }
@@ -103,10 +102,10 @@ fn completion_settles_recording_and_preserves_the_queue_result() {
 }
 
 /// An operation can implicitly retire a previously abandoned recording.
-/// This alone cannot inject a context selection into a local operation.
+/// Do not publish an owner or mutate the extent if that loses the context.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn entry_reclaims_abandoned_commands_without_native_deletion() {
+fn entry_checks_loss_while_retiring_abandoned_commands() {
     let _session = native_session();
     for op in ["frame", "sync", "size", "resize", "image"] {
         for fail in [false, true] {
@@ -115,7 +114,7 @@ fn entry_reclaims_abandoned_commands_without_native_deletion() {
             let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
             let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
             {
-                // Retire the setup image's pending target before measuring the abandoned recording.
+                // Settle setup before isolating the abandoned recording.
                 let _wait = crate::gpu::backends::glow::WaitOverride::complete();
                 device.query_mut::<IRenderHostAbi>().unwrap().render_image(image.as_com_ref(), INFO, empty.as_com_ref()).unwrap();
             }
@@ -132,11 +131,11 @@ fn entry_reclaims_abandoned_commands_without_native_deletion() {
                 "image" => device.query_mut::<IRenderHostAbi>().unwrap().completed_image(image.as_com_ref()).into_result().err(),
                 _ => unreachable!(),
             };
-            assert_eq!(error, None, "{op}");
+            assert_eq!(error, fail.then_some(RENDER_E_BACKEND), "{op}");
             assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications().0, 0);
             let info = device.query_mut::<IRenderTargetsAbi>().unwrap().target_info(image.as_com_ref()).into_result().unwrap();
-            assert_eq!(info.size, if op == "resize" { resized } else { SIZE });
-            check_deferred(&mut device, &counts, fail);
+            assert_eq!(info.size, if op == "resize" && !fail { resized } else { SIZE });
+            check_retirement(&mut device, &counts, fail);
         }
     }
 }

@@ -524,7 +524,10 @@ impl IRenderHostWrapper {
         check_outcome(&report, "render image")
     }
 
-    /// Reclaims retired native resources, returning its own status and explanation.
+    /// Poll outstanding work without presenting. Use this when frames stop
+    /// and pending operations, including uploads, may still hold storage.
+    /// One call can leave work pending. Idle native allocations are released
+    /// on final drop without this call. Both paths may select the GL context.
     pub fn maintain(&mut self) -> Result<(), RenderError> {
         let report = self
             .maintain_result()
