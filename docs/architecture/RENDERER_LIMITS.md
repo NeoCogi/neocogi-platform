@@ -156,7 +156,7 @@ Keep the [current defaults](https://github.com/NeoCogi/neocogi-platform/blob/73b
 
 | `RenderBudget` field | Set default | Allowed configuration | Charge lifetime |
 | --- | ---: | --- | --- |
-| `resources` | 1024 | 1–65,536 | Pages and builders count until collection. Standalone geometry counts until final release. Captures can keep backing bytes charged separately |
+| `resources` | 1024 | 1–65,536 | Pages, builders and geometry count until final public release or device teardown. Captures can keep backing bytes charged separately |
 | `live_bytes` | 256 MiB | 1 byte–1 GiB | Charged versions, metadata, inputs and results until corresponding owners release them |
 | `linear_backing_bytes` | 1 GiB | Positive u64 | Separate cumulative linear backing requests including CPU, native and staging allocations |
 | `pending_bytes` | 8 MiB | 1 byte–64 MiB | Live command, replay, uniform and temporary payload charges. Can span frames |

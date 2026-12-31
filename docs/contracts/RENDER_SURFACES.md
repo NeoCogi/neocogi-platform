@@ -361,8 +361,8 @@ caller-selected native image keys or explicit destruction calls.
 
 GL/Vulkan output aggregates own their framebuffer and exact image. In-flight or
 uncertain work retains that aggregate even for a frame containing only the host's
-clear. Final release transfers an owned retirement packet to the driver; its
-framebuffer retains its image until attachment destruction. Sampled images and
+clear. The final owner releases the framebuffer before the attached image
+through their retained physical dependencies. Sampled images and
 per-import accounting have their own owners. A retained completed image survives
 later surface work without retaining the device. See
 [GPU rendering](GPU_RENDERING.md) for completion and device lifetime rules.

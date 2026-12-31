@@ -76,8 +76,9 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 
 ## GPU handle release
 
-Run `gpu::record::tests::release::` and `gpu::backends::retirement::tests::`
-on each native feature set. Check the generated interfaces for all 14
+Run `gpu::record::tests::release::` on each native feature set. Run the
+ignored `gpu::backends::` tests on a graphics adapter, one test at a time.
+Check the generated interfaces for all 14
 handle families, including exclusive and shared interface round trips.
 Final release must expire observers without any device call. An indexed
 draw retains one reference to each captured backing. Dropping the last
@@ -96,10 +97,10 @@ separate count on final drop. See [device destruction](../architecture/COMPONENT
 
 On Linux, run `platform::window::egl::tests::callbacks::` with Glow and
 `--include-ignored --test-threads=1`. Check weak expiry inside selection,
-abandonment, exact-budget admission and terminal context loss. Dropping
-12 idle indexed meshes must cause zero context selections. A single
-maintenance batch costs one extra selection. Nested drops belong to
-the next batch. Test shutdown separately with live public shells.
+abandonment, exact-budget admission and terminal context loss. Require
+idle destruction and nested releases to finish during drop. Exercise
+`observe_all_syncs_before_destructor_selection` on SDL GLES. Test shutdown
+separately with live public shells.
 On wgpu, check immutable uploads, rejected and uncertain submissions
 and the distinction between public release and actual queue completion.
 
@@ -214,12 +215,17 @@ no corresponding native queue count.
 
 ## Unified Vulkan provider
 
+Record both Linux x86-64 GNU Vulkan `min-size` library sizes. CI and the
+shader performance tool warn above 768 KiB (786,432 bytes) with either
+frontend selection. Prefer simpler ownership when it costs a few more
+bytes. Loader compatibility, plugin identity and compiler behavior remain
+required checks for both builds.
+
 The [30 December follow-up](../benchmarks/renderer-lifetime-2026-12-30.md)
 checks the final implementation through `07852e3`. It includes per-revision
 measurements, callback release, ordered batch ownership, recovery after
-viewer failures and the native close sequence. Recheck the Python-enabled
-provider on every toolchain change. The measured file is only 96 bytes
-below the exclusive 768 KiB limit.
+viewer failures and the native close sequence. The Python-enabled
+provider measured 96 bytes below the target in that run.
 
 The [lifetime and storage comparison](../benchmarks/renderer-lifetime-2026-12-29.md)
 records the follow-up against `73b7f06`. It includes raw paired FPS and
@@ -255,7 +261,7 @@ queue counts, and paired application timings with clock observations.
 ### Earlier baseline
 
 On 26 December 2026, Linux x86-64 GNU, nightly `0d885462f`, the complete
-`min-size` provider passed the exclusive 768 KiB (786,432 byte) limit.
+`min-size` provider passed the then-required 768 KiB size check.
 The loaded plugin probe checked the optional Python syntax in both builds.
 
 | Provider features | Bytes | Python source |
@@ -297,8 +303,8 @@ Repeat baseline and candidate in alternating order for a release comparison. Kee
 ## Historical Linux comparison before renderer unification
 
 The following tables measured the former compact and extended configurations.
-Current builds include the full renderer. The Linux x86-64 GNU Vulkan min-size
-library must stay below 768 KiB (786,432 bytes) with either frontend selection.
+Current builds include the full renderer and use the
+[advisory Vulkan size target](#unified-vulkan-provider).
 
 On 26 December 2026 the same Intel Arc MTL host reported Mesa 26.2.4,
 OpenGL ES 3.2 and Vulkan vendor `0x8086`, device `0x7d55`, driver `0x6802004`.

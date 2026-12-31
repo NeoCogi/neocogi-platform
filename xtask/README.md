@@ -99,9 +99,10 @@ variant for zero spills/fills and at most 4096 native instructions. Report versi
 record. Each `SIMD… shader:` summary must give unsigned 32-bit width,
 instruction count and `spills:fills` values. Incomplete summaries fail with
 application, stage, raw log path and line, even alongside valid records. These are qualification gates for the shipped
-workloads, not universal limits on accepted user shaders. The complete Vulkan
-library must remain below 768 KiB (786,432 bytes) with or without
-`shader-python`. Other vendors should use their native
+workloads, not universal limits on accepted user shaders. A complete Vulkan
+library over 768 KiB (786,432 bytes) produces a warning and remains
+eligible for profiling. The target applies with or without `shader-python`.
+Other vendors should use their native
 shader profiler and retain equivalent evidence.
 
 Package inspection rejects paths outside the versioned root, links, duplicate

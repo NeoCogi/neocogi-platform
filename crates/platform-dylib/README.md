@@ -68,9 +68,11 @@ were measured on Linux x86-64 GNU with nightly `0d885462f` and COM/IDL
 | Vulkan | 474,200 | 511,744 |
 | WGPU | 2,367,392 | 2,404,328 |
 
-The Vulkan min-size library must stay below 768 KiB (786,432 bytes)
-with or without the optional `shader-python` frontend. Glow and WGPU are measured separately. Source-archive screenshots do not
-enter the native library.
+The Vulkan min-size library has an advisory target of 768 KiB (786,432
+bytes) with or without the optional `shader-python` frontend. CI reports
+both sizes and warns on an overage. The loader and plugin checks still
+apply. Glow and WGPU are measured separately. Source-archive screenshots
+do not enter the native library.
 
 ## Build as a dependency
 

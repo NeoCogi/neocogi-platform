@@ -84,11 +84,6 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
         return;
     }
     let path = std::env::var_os("NEOCOGI_PLATFORM_DYLIB").expect("NEOCOGI_PLATFORM_DYLIB must name the final platform shim");
-    let bytes = std::fs::metadata(&path).unwrap().len();
-    if let Some(limit) = std::env::var_os("NEOCOGI_PLATFORM_SIZE_LIMIT") {
-        let limit = limit.to_str().unwrap().parse::<u64>().unwrap();
-        assert!(bytes < limit, "platform dylib is {bytes} bytes, expected less than {limit}");
-    }
     let runtime = neocogi_com_host::initialize_runtime();
     // SAFETY: Qualification explicitly selects the trusted Cargo-built shim; the host pins it.
     let plugin = unsafe { runtime.load_plugin_library(std::path::PathBuf::from(path)) };

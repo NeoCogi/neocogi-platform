@@ -1204,9 +1204,10 @@ the provider. Build and qualify this single library with the repository's
 ```sh
 cargo build --locked -p neocogi-platform-dylib --no-default-features \
   --features vulkan --profile min-size
-NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/lib/libnc_platform.so" \
-NEOCOGI_TEST_BACKEND=vulkan NEOCOGI_PLATFORM_SIZE_LIMIT=786432 \
-  cargo test --locked -p neocogi-platform --features test-support,glow \
+stat -c %s target/min-size/libnc_platform.so
+NEOCOGI_PLATFORM_DYLIB="$PWD/target/min-size/libnc_platform.so" \
+NEOCOGI_TEST_BACKEND=vulkan \
+  cargo test --locked -p neocogi-platform --no-default-features --features vulkan,test-support \
   --test compiler_plugin -- --ignored --exact dynamic_platform_plugin_exposes_its_builtin_compiler
 NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform \
   --features test-support,glow --test sexp_compiler
@@ -1214,11 +1215,12 @@ NEOCOGI_SHADER_VALIDATORS=1 cargo test --locked -p neocogi-platform \
 
 For a Vulkan provider built with `--features vulkan,shader-python`,
 also set `NEOCOGI_TEST_SHADER_PYTHON=1` when running the probe.
-Both configurations must stay strictly below 768 KiB (786,432 bytes).
-The renderer is the same in both. Python syntax is opt-in.
+Both configurations share an advisory size target of 768 KiB (786,432 bytes).
+CI reports the size of each library and warns above the target. The
+renderer is the same in both. Python syntax is opt-in.
 
-The dynamic probe loads the actual platform library, checks its requested size
-limit, queries the built-in COM factory and checks revision 3, exact
+The dynamic probe loads the actual platform library, queries the built-in
+COM factory and checks revision 3, exact
 `Snorm8x4` input reflection and code/diagnostic ownership after root release.
 Set `NEOCOGI_PRE_DIRECT_DYLIB` to a trusted Vulkan provider from `0736dd9`
 and run the ignored `compiler_plugin` test
@@ -1401,9 +1403,9 @@ WGSL, and native tests and Clippy for Glow, Vulkan, and WGPU. Triangle, Damaged
 Helmet, and BrainStem ran with each backend through static builds and relocated
 dynamic bundles. Real Chromium DOM/WebGL/audio regressions and independent COM
 consumers of extracted package archives passed, including nightly and stable
-package checks. CI enforces the direct validators, native WGSL validation, and
-the complete Vulkan library's COM lifetime and byte limit; other backend and
-target sizes require their own qualification.
+package checks. At the time, CI enforced the direct validators, native WGSL
+validation, the complete Vulkan library's COM lifetime and a byte limit.
+Other backend and target sizes require their own qualification.
 
 The same day's normal-library packaging qualification retained the 399,720-byte
 Vulkan result as `libnc_platform.so`, with the same sole COM discovery export.
@@ -1828,7 +1830,7 @@ Check for `DT_RELR` and the `GLIBC_ABI_DT_RELR` version dependency before
 shipping. Use the regular release profile for older glibc deployments.
 The workspace sets neither flag for normal builds or static applications.
 After toolchain changes, check both min-size Vulkan builds against the
-exclusive 768 KiB limit, including the optional `shader-python` frontend.
+advisory 768 KiB target, including the optional `shader-python` frontend.
 
 ### Arena allocation sample
 
