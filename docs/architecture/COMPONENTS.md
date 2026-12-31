@@ -211,6 +211,10 @@ is a separate input and works on a color-only output.
 
 #### Table handle release
 
+The [target architecture](RENDERER_RESOURCE_LIFETIME.md) extends geometry's
+direct ownership to the remaining resource families. The following describes
+the current implementation.
+
 In [`Table<I, T>`](../../crates/platform/src/gpu/resource/table.rs), `I`
 identifies the resource family and `T` is the device-owned payload.
 The zero-sized marker in `Handle<I>` keeps keys distinct even when the
