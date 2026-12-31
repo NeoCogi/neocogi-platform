@@ -193,6 +193,13 @@ three positions through two images and a writable vertex buffer before
 drawing a full-screen triangle. Check the actual eight blue pixels and
 run both tests under `VK_LAYER_KHRONOS_validation`.
 
+On GLES and WebGL 2 the same operations use copy buffers, pixel
+unpack, a private read framebuffer and pixel pack. A padded uniform
+destination keeps the exact initialization path. The browser fixture
+observes all four WebGL calls, checks the physical pack bytes after the
+fence and verifies foreign bindings and pixel store state. The GLES
+fixture verifies the texture-to-vertex draw on the native adapter.
+
 Only tightly packed, whole replacements with a canonical mirror are
 eligible. Uploads precede dependent copies on the same queue. No CPU
 readback or synchronous GPU wait is required between the three image

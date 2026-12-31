@@ -1599,6 +1599,7 @@ pub async fn run_platform_input_tests() {
     canonical_browser_derivatives().await;
     browser_surface_targets();
     browser_pixel_readback().await;
+    browser_direct_copies().await;
     feedback_tests::run().await;
     geometry_tests::canvas_content_coordinates_through_com();
     clamped_drawing_buffer_uses_physical_coordinates();
@@ -1761,4 +1762,101 @@ async fn supplied_canvas() {
     drop(fresh);
     assert!(canvas.is_connected());
     canvas.remove();
+}
+
+#[wasm_bindgen(inline_js = r#"
+export function observe_transfers(gl) {
+    const names = ["copyBufferSubData", "texSubImage2D", "copyTexSubImage2D", "readPixels"];
+    const calls = [];
+    let result;
+    for (const name of names) {
+        const call = gl[name];
+        gl[name] = function(...args) {
+            calls.push(name);
+            if (name === "readPixels") result = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+            return call.apply(this, args);
+        };
+    }
+    return () => {
+        for (const name of names) delete gl[name];
+        if (calls.join() !== names.join() || !result) throw new Error("unexpected copies " + calls);
+        const bytes = new Uint8Array(16);
+        const saved = gl.getParameter(gl.PIXEL_PACK_BUFFER_BINDING);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, result);
+        gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, bytes);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, saved);
+        return bytes;
+    };
+}
+"#)]
+extern "C" {
+    /// Read the actual pack allocation after the asynchronous fence signals.
+    fn observe_transfers(gl: &web_sys::WebGl2RenderingContext) -> js_sys::Function;
+}
+
+/// Check actual WebGL copies with foreign bindings and non-default row lengths.
+async fn browser_direct_copies() {
+    use neocogi_com_sdk::{ComOption, NcCopyFromBufferOffset};
+    use web_sys::WebGl2RenderingContext as Gl;
+    let size = Size { width: 2, height: 2 };
+    let mut object = PlatformObject::new().window("WebGL transfers", size).unwrap();
+    let gl = object.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
+    let device = &mut object.device;
+    let data: [u8; 16] = std::array::from_fn(|i| (i * 13 + 7) as u8);
+    let input = device.append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &data)).into_result().unwrap();
+    let buffer = GpuBufferDesc { usage: GpuBufferUsage::NONE, byte_len: 16 };
+    let mut src = device.create_writable_buffer(buffer).into_result().unwrap();
+    let mut dst = device.create_writable_buffer(buffer).into_result().unwrap();
+    let image = GpuTextureDesc {
+        usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
+        ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
+    };
+    let mut a = device.create_texture(image, ComOption::None).into_result().unwrap();
+    let mut b = device.create_texture(image, ComOption::None).into_result().unwrap();
+    let region = GpuTextureRegion { x: 0, y: 0, z: 0, mip: 0, width: 2, height: 2, depth: 1 };
+    let layout = GpuImageLayout::tightly_packed(8, 2).unwrap();
+    let foreign = gl.create_buffer().unwrap();
+    let framebuffer = gl.create_framebuffer().unwrap();
+    let texture = gl.create_texture().unwrap();
+    gl.bind_framebuffer(Gl::READ_FRAMEBUFFER, Some(&framebuffer));
+    gl.bind_texture(Gl::TEXTURE_2D, Some(&texture));
+    for target in [Gl::PIXEL_UNPACK_BUFFER, Gl::PIXEL_PACK_BUFFER, Gl::COPY_READ_BUFFER, Gl::COPY_WRITE_BUFFER] {
+        gl.bind_buffer(target, Some(&foreign));
+    }
+    gl.pixel_storei(Gl::PACK_ROW_LENGTH, 7);
+    gl.pixel_storei(Gl::UNPACK_ROW_LENGTH, 9);
+    assert_eq!(gl.get_error(), Gl::NO_ERROR);
+    let finish = observe_transfers(&gl);
+    for linear in [true, false] {
+        let mut queue = device.query_mut::<IRenderTransferAbi>().unwrap();
+        let proof = if linear {
+            queue.copy_buffer_result(input.query_ref::<IGpuBufferAbi>().unwrap(), src.as_com_mut(), GpuBufferCopy { src_offset: 0, dst_offset: 0, byte_len: 16 }).into_result().unwrap()
+        } else {
+            let unpack = queue.copy_buffer_to_texture_result(src.query_ref::<IGpuBufferAbi>().unwrap(), layout, a.as_com_mut(), region).into_result().unwrap();
+            let copy = queue.copy_texture_result(a.as_com_ref(), b.as_com_mut(), GpuTextureCopy { src: region, dst: region }).into_result().unwrap();
+            assert!(unpack.accepted().into_result().unwrap() && copy.accepted().into_result().unwrap());
+            queue.copy_texture_to_buffer_result(b.as_com_ref(), region, dst.as_com_mut(), layout).into_result().unwrap()
+        };
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        for attempt in 0..200 {
+            match completion.poll(proof.as_com_ref()).into_result().unwrap() {
+                GpuCompletion::Complete => break,
+                GpuCompletion::Pending if attempt < 199 => wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap(),
+                state => panic!("WebGL transfer did not complete: {state:?}"),
+            };
+        }
+    }
+    for name in [Gl::PIXEL_UNPACK_BUFFER_BINDING, Gl::PIXEL_PACK_BUFFER_BINDING, Gl::COPY_READ_BUFFER_BINDING, Gl::COPY_WRITE_BUFFER_BINDING] {
+        assert_eq!(gl.get_parameter(name).unwrap(), JsValue::from(foreign.clone()));
+    }
+    assert_eq!(gl.get_parameter(Gl::READ_FRAMEBUFFER_BINDING).unwrap(), JsValue::from(framebuffer.clone()));
+    assert_eq!(gl.get_parameter(Gl::TEXTURE_BINDING_2D).unwrap(), JsValue::from(texture.clone()));
+    assert_eq!(gl.get_parameter(Gl::PACK_ROW_LENGTH).unwrap(), JsValue::from(7));
+    assert_eq!(gl.get_parameter(Gl::UNPACK_ROW_LENGTH).unwrap(), JsValue::from(9));
+    let bytes = finish.call0(&JsValue::NULL).unwrap();
+    assert_eq!(js_sys::Uint8Array::new(&bytes).to_vec(), data);
+    gl.delete_framebuffer(Some(&framebuffer));
+    gl.delete_texture(Some(&texture));
+    gl.delete_buffer(Some(&foreign));
+    assert_eq!(gl.get_error(), Gl::NO_ERROR);
 }

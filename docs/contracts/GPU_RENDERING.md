@@ -654,8 +654,9 @@ through a native readback path or reject this transfer.
 ## Ordered texture transfers
 
 The same host interfaces and usage checks apply to textures. Device texture
-writes allocate independent versions. Providers report `Emulated` for `GpuFeature::TextureCopy`. Read the
-`GpuFeature::TextureCopy`. Read the per-format `copy_src`, `copy_dst`,
+writes allocate independent versions. Providers report `Emulated` for
+`GpuFeature::TextureCopy` because only [eligible whole replacements](RENDERER_QUALIFICATION.md#ordered-device-copies)
+use native commands. Read the per-format `copy_src`, `copy_dst`,
 `readback` and `mip_generation` results and check `texture_support` for
 the actual usage combination. Copy-only textures cannot be bound to a
 shader. A `Device` texture created by `create_texture` must have `COPY_DST`, starts fully zeroed and

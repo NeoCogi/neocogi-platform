@@ -6,6 +6,7 @@ use crate::gpu::{abi::*, command::DrawRange, native::NativeResources, scope::phy
 use std::rc::Rc;
 use super::{Core, Image, OutputState};
 mod plan;
+mod copy;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
 type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
