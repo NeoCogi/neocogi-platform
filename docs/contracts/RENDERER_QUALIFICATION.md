@@ -78,7 +78,8 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 
 Run `gpu::resource::table::` and `gpu::record::tests::release::` on each
 native feature set. The table tests exercise address and slot reuse,
-reservation failure, reentrant destruction and a partly full FIFO.
+reservation failure, cancelled construction, repeated pending checks,
+reentrant destruction and ordered bursts on the release channel.
 The generated interface tests perform two cycles across all 15 families.
 Geometry drops directly. Of the 14 typed tables, the 12 storage tables
 trigger draw-time reclamation. Frames and views use their own recording
@@ -86,9 +87,18 @@ checks. A successful draw keeps its 64 uniform bytes after release before
 sealing. A later draw that requires the expired page must fail.
 
 The Glow `gpu_shader_budget` test
-`sampler_release_burst_needs_no_allocator_requests` drops 512 public
-samplers in two groups, collects, and repeats with the same device.
-The allocator must see zero requests during both release and collection.
+`sampler_release_burst_allocates_only_for_channel_messages` drops 512 public
+samplers in two groups, collects, and repeats on the same device. The
+allocation count and requested bytes during release must match 512 plain
+`mpsc::Sender<u32>` sends on the same toolchain. Collection must make zero
+allocation requests and return the sampler charge to zero.
+
+`device_drop_reclaims_resources_before_surviving_handles_are_released`
+destroys a device with an unfinished view, a queued sampler and live
+geometry, page and surface handles. The physical core must expire and
+resource, byte, linear and recording charges must reach zero. The surviving
+view must return its separate count on final drop. See
+[device destruction](../architecture/COMPONENTS.md#device-destruction).
 
 On Linux, run `platform::window::egl::tests::callbacks::` with Glow and
 `--include-ignored --test-threads=1`. Check weak expiry inside selection,
@@ -100,9 +110,8 @@ read. The separate uncertain-submission test must retain its physical
 charge until teardown.
 
 The [direct fetch measurements](../benchmarks/renderer-direct-fetch-2026-12-30.md)
-compare this design with the [original handle migration](../benchmarks/renderer-handle-release-2026-12-30.md).
-Both Vulkan providers load, but the 795,416-byte Python-enabled build
-fails the unchanged 768 KiB size check. The other build is 752,080 bytes.
+compare the earlier preallocated release queue with the [original handle migration](../benchmarks/renderer-handle-release-2026-12-30.md).
+Those measurements predate the switch to standard channels.
 
 ### Linux verification at `64621d4`
 

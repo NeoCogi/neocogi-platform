@@ -71,10 +71,10 @@ stores a weak reference to that generation. Its lookup briefly reads the
 slot and checks the exact owner in the issuing table. A provider callback
 can drop the owner. No lookup holds it alive across a callback.
 
-Final release of a table handle invalidates the binding and queues the slot for
-the device. The queue has room for every assigned slot, including releases
-that are still pending. The device unlinks a queued row before running its
-cleanup. A reused COM address can already identify a new object in another
+Final release of a table handle invalidates the binding and sends its fixed
+slot number to the device through that table's unbounded channel. Sending
+can allocate message storage. The device unlinks a queued row before running
+its cleanup. A reused COM address can already identify a new object in another
 row. A vacant slot can be reused only after the previous release was consumed.
 Neither form of reuse can revive an old binding.
 
@@ -88,8 +88,16 @@ This rule covers completed images and sealed blocks. The device stores
 the payload under a weak registration. Releasing a stream permits reclamation
 of its blocks before another view is charged. Admitted work has independent
 snapshot references through completion. Closing the device retires its
-storage even when an application retains a block or image. An expired
-image still reports its original size and driver identity.
+storage even when an application retains a block or image.
+
+[Device destruction](../architecture/COMPONENTS.md#device-destruction)
+destroys all device-owned resources. The device shuts down the driver,
+revokes surviving geometry and drops all table payloads, including those
+awaiting collection. Every table disconnects its receiver before dropping
+its rows. Late handle destruction can safely ignore a disconnected sender.
+A surviving image can report its original size and driver identity. No
+surviving handle can recover execution authority. Backend completion and
+independently retained physical allocations follow their own lifetimes.
 
 Pipeline, instance, uniform, texture and sampler bindings weakly observe
 public resources. Each draw checks current liveness and
@@ -187,12 +195,15 @@ before returning. Loss while releasing a capture stays latched for subsequent
 device work. It never changes an accepted receipt or causes another wait.
 
 Static creation reserves count and byte quotas before any bulk read.
-A pending handle reserves publication capacity without taking a slot.
-The device reads the exact source length into the candidate's storage
-and rechecks the length and storage availability before registration.
-If a successful source read releases an older handle, reselection can
-reclaim its slot before publication. A failed read skips reselection.
-The old release remains queued and cancellation sends no new release.
+Preparing a handle claims a slot before constructing its public object.
+Only commit makes the registration visible. The device reads the exact
+source length into the candidate's storage and rechecks the length and
+storage availability before registration. If a successful source read
+releases an older handle, reselection can reclaim its slot without changing
+the candidate's slot. A failed read skips reselection. If the read released
+the old handle and a candidate was already prepared, two notifications
+remain queued. One releases the old payload and the other returns the
+cancelled reservation without publishing any resource.
 A failed read, changed length,
 driver error or registration failure releases the candidate and its charges.
 Before registration, the native driver reserves the complete physical storage

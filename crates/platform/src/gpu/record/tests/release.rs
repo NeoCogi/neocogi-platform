@@ -24,14 +24,14 @@ fn every_family_expires_once_and_reuses_its_slots() {
             drop($owner);
             assert_eq!(observer.strong_count(), 0);
             assert_eq!(tables.$field.resolve(&observer).err(), Some(NC_E_DROPPED));
-            assert_eq!(tables.$field.release_stats().0, 1);
+            assert!(tables.$field.has_releases());
             assert_eq!(tables.has_resource_releases(), $storage, "{}", stringify!($field));
             tables.drain_releases();
             assert!(!tables.$field.has_releases());
             assert_eq!(tables.$field.occupied(), before - 1);
             tables.drain_releases();
             assert_eq!(tables.$field.occupied(), before - 1);
-            tables.$field.release_stats().1
+            tables.$field.slot_count()
         }};
         ($field:ident, $owner:ident) => {
             release!($field, $owner, true)
@@ -116,19 +116,49 @@ fn every_family_expires_once_and_reuses_its_slots() {
                 let observer = Rc::downgrade(&pin);
                 drop(pin);
                 assert_eq!(observer.strong_count(), 0);
-                assert_eq!(tables.images.release_stats(), (1, 1));
+                assert_eq!(tables.images.slot_count(), 1);
+                assert!(tables.images.has_releases());
                 assert!(tables.has_resource_releases());
                 tables.drain_releases();
                 tables.drain_releases();
                 assert_eq!(tables.images.occupied(), 0);
                 assert!(!tables.has_resource_releases());
-                tables.images.release_stats().1
+                tables.images.slot_count()
             },
         ];
         if let Some(old) = previous.replace(high_water) {
             assert_eq!(old, high_water);
         }
     }
+}
+
+/// Device destruction must release storage and recorded work even while
+/// application handles survive. The view shell retains only its own count.
+#[test]
+fn device_drop_reclaims_resources_before_surviving_handles_are_released() {
+    let mut gpu = new_device(ComArc::new(
+        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let core = Rc::downgrade(&gpu.core());
+    let account = gpu.account().unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let page = positions(&mut gpu, vec![0; 36]);
+    let geometry = triangle(&mut gpu, &page);
+    let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
+    let mut frame = gpu.begin_frame().into_result().unwrap();
+    let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    gpu.clear_color(view.as_com_mut(), 0).into_result().unwrap();
+    assert!(account.live_resources() > 0 && account.live_bytes() > 0 && account.pending_bytes() > 0);
+    drop(sampler); // Leave one release in flight alongside the live handles.
+    drop(gpu);
+    assert!(core.upgrade().is_none());
+    assert_eq!(
+        (account.live_resources(), account.live_bytes(), account.linear_bytes(), account.pending_bytes()),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(account.live_views(), 1);
+    drop((view, frame, geometry, page, surface));
+    assert_eq!(account.live_views(), 0);
 }
 
 /// An unused instance does not participate in capture. A required uniform

@@ -738,7 +738,7 @@ impl NativeDevice {
         self.account.clone()
     }
     /// Inspect publication without a maintenance call masking delayed cleanup.
-    pub(crate) fn buffer_registrations(&self) -> (usize, bool) {
+    pub(crate) fn buffer_registrations(&mut self) -> (usize, bool) {
         (self.resources.buffers.occupied(), self.resources.buffers.has_releases())
     }
     /// Adapter-dependent lowering of direct triangle ranges.

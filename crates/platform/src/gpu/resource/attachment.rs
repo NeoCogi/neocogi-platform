@@ -636,7 +636,8 @@ mod tests {
         drop(heads);
         assert_eq!(witness.strong_count(), 0);
         assert_eq!(account.pending_bytes(), 0);
-        assert_eq!(actual.release_stats(), (1, 2));
+        assert_eq!(actual.slot_count(), 2);
+        assert!(actual.has_releases());
         actual.drain();
         assert_eq!(actual.occupied(), 0);
     }

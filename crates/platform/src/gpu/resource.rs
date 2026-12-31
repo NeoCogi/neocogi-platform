@@ -248,7 +248,7 @@ impl<B: NativeResources> ResourceManager<B> {
         next_content_key(&mut self.last_storage)
     }
     /// A draw may need to reclaim released storage before selecting mip images.
-    pub(crate) fn has_resource_releases(&self) -> bool {
+    pub(crate) fn has_resource_releases(&mut self) -> bool {
         self.blocks.has_releases()
             || self.textures.has_releases()
             || self.buffers.has_releases()

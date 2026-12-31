@@ -1,7 +1,7 @@
 //! Device-local handles. Final release sends just a slot number. Only the
 //! exclusive device may unlink the slot and destroy its payload.
 use super::{attachment::ImageStorage, *};
-use std::{cell::OnceCell, collections::VecDeque, marker::PhantomData, num::NonZeroUsize};
+use std::{marker::PhantomData, num::NonZeroUsize, sync::mpsc};
 
 #[cfg(test)]
 mod tests;
@@ -14,72 +14,31 @@ enum Reservation {
     Address,
     /// Space for a stable row.
     Slot,
-    /// Release capacity corresponding to the new row.
-    Queue,
-}
-
-/// A destructor can run inside a provider callback with the device already
-/// borrowed. Only the FIFO needs shared mutation, never the table or values.
-#[derive(Default)]
-struct Releases(RefCell<VecDeque<u32>>);
-
-impl Releases {
-    /// One outstanding message per assigned slot fits even if every remaining
-    /// shell dies together. Vacant slots keep their reservation indefinitely.
-    fn reserve(&self, needed: usize) -> Result<(), NcStatus> {
-        let mut queue = self.0.borrow_mut();
-        let additional = needed - queue.len();
-        queue.try_reserve(additional).map_err(|_| NC_E_OUT_OF_MEMORY)
-    }
-
-    /// Final release cannot wait for a receiver or grow the allocation.
-    fn send(&self, slot: u32) {
-        let mut queue = self.0.borrow_mut();
-        assert!(queue.len() < queue.capacity());
-        queue.push_back(slot);
-    }
-
-    /// End the borrow here, before cleanup can send another message.
-    fn pop(&self) -> Option<u32> {
-        self.0.borrow_mut().pop_front()
-    }
-
-    /// A publication can never require growth during final release.
-    fn covers(&self, slots: usize) -> bool {
-        self.0.borrow().capacity() >= slots
-    }
-
-    /// Check the fast path without consuming a release.
-    #[inline]
-    fn pending(&self) -> bool {
-        !self.0.borrow().is_empty()
-    }
 }
 
 /// One generation owned by the concrete shell or by private storage pins.
 /// Saved observers may compare identity and liveness. Only this module
 /// promotes an observer, just long enough to read the committed slot.
 pub(crate) struct Handle<I> {
-    /// Armed once at publication, after any intervening collection.
-    slot: OnceCell<u32>,
-    /// Late destruction cannot keep the queue or the device alive.
-    sender: Weak<Releases>,
+    /// Claimed before construction and never reused until this drop is received.
+    slot: u32,
+    /// The channel can outlive its receiver without retaining device resources.
+    sender: mpsc::Sender<u32>,
     /// Separate families even when their payloads have identical types.
     interface: PhantomData<I>,
 }
 
 impl<I> Drop for Handle<I> {
     fn drop(&mut self) {
-        if let Some(&slot) = self.slot.get()
-            && let Some(queue) = self.sender.upgrade()
-        {
-            queue.send(slot);
-        }
+        // A disconnected table destroys all its rows directly during teardown.
+        let _ = self.sender.send(self.slot);
     }
 }
 
-/// A live or queued generation keeps its slot until detachment.
+/// A slot stays out of the free list from preparation through receipt of its release.
 enum Slot<I, T> {
+    /// Construction may fail or be cancelled. No address or payload exists yet.
+    Reserved,
     /// Intrusive free list. Reclaiming a row requires no allocation.
     Vacant {
         /// Previous head when this row was detached.
@@ -101,7 +60,7 @@ enum Slot<I, T> {
 pub(crate) struct Pending<I, O = ComBox<I>> {
     /// Unpublished public shell or private storage pin.
     object: O,
-    /// Temporary second owner allows arming after the last fallible step.
+    /// Authenticates the reserved row at commit even across intervening collection.
     handle: Rc<Handle<I>>,
     /// Taken from the locally constructed shell, without a virtual call.
     address: Option<NonZeroUsize>,
@@ -116,8 +75,12 @@ impl<I, O> Pending<I, O> {
 
 /// Slot numbers are stable within one family on one device only.
 pub(crate) struct Table<I, T> {
-    /// Disconnect senders before any payload destructor can call a provider.
-    releases: Rc<Releases>,
+    /// Drop the receiver before rows so late sends cannot reach a dying table.
+    receiver: mpsc::Receiver<u32>,
+    /// Cloned into each new generation. The channel carries only slot numbers.
+    sender: mpsc::Sender<u32>,
+    /// First message consumed by a pending check, ahead of all unread messages.
+    first: Option<u32>,
     /// Direct arguments authenticate by canonical address in this table.
     by_object: HashMap<NonZeroUsize, u32>,
     /// Stable indices, including queued rows and linked vacancies.
@@ -137,8 +100,11 @@ pub(crate) struct Table<I, T> {
 
 impl<I, T> Default for Table<I, T> {
     fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
         Self {
-            releases: Rc::default(),
+            receiver,
+            sender,
+            first: None,
             by_object: HashMap::new(),
             slots: Vec::new(),
             free: None,
@@ -167,67 +133,57 @@ impl<I, T> Table<I, T> {
         Ok(())
     }
 
-    /// Reserve at the prospective high water mark. Collection may free
-    /// more slots. A second preparation in this table would spend the same
-    /// reservation, so reject it before allocation or owner construction.
-    fn unarmed(&mut self, public: bool) -> Result<Rc<Handle<I>>, NcStatus> {
+    /// Claim a row before constructing the shell. Only one candidate may
+    /// spend the reserved address capacity. Collection can free other rows
+    /// during a callback, but this row stays reserved until commit or release.
+    fn reserve(&mut self, public: bool) -> Result<Rc<Handle<I>>, NcStatus> {
         assert!(self.preparing.strong_count() == 0, "overlapping publications");
         if public {
             #[cfg(test)]
             self.reserving(Reservation::Address)?;
             self.by_object.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         }
-        if self.free.is_none() {
-            u32::try_from(self.slots.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;
-            let needed = self.slots.len().checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?;
+        let slot = if let Some(index) = self.free {
+            let row = &mut self.slots[index as usize];
+            let Slot::Vacant { next } = *row else { unreachable!() };
+            self.free = next;
+            *row = Slot::Reserved;
+            index
+        } else {
+            let index = u32::try_from(self.slots.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;
             #[cfg(test)]
             self.reserving(Reservation::Slot)?;
             self.slots.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            #[cfg(test)]
-            self.reserving(Reservation::Queue)?;
-            self.releases.reserve(needed)?;
-        }
+            self.slots.push(Slot::Reserved);
+            index
+        };
         let handle = Rc::new(Handle {
-            slot: OnceCell::new(),
-            sender: Rc::downgrade(&self.releases),
+            slot,
+            sender: self.sender.clone(),
             interface: PhantomData,
         });
         self.preparing = Rc::downgrade(&handle);
         Ok(handle)
     }
 
-    /// Infallible publication. Choose today's free head, since a source
-    /// callback may have released an older row while the shell was pending.
+    /// Publish in the claimed row after the last fallible operation.
     pub(crate) fn commit<O>(&mut self, pending: Pending<I, O>, value: T) -> O {
         let Pending { object, handle, address } = pending;
-        // Only this table can have prepared this generation. Transfer its
-        // weak identity into the row without acquiring another reference.
         assert!(self.preparing.as_ptr() == Rc::as_ptr(&handle));
-        debug_assert!(address.is_none() || self.by_object.len() < self.by_object.capacity());
-        debug_assert!(self.releases.covers(self.slots.len() + usize::from(self.free.is_none())));
-        let row = Slot::Occupied {
+        let index = handle.slot;
+        let row = &mut self.slots[index as usize];
+        assert!(matches!(row, Slot::Reserved));
+        *row = Slot::Occupied {
             object: address,
             owner: std::mem::take(&mut self.preparing),
             value,
         };
-        let index = if let Some(i) = self.free {
-            let slot = &mut self.slots[i as usize];
-            let Slot::Vacant { next } = *slot else { unreachable!() };
-            self.free = next;
-            *slot = row;
-            i
-        } else {
-            assert!(self.slots.len() < self.slots.capacity());
-            let i = self.slots.len() as u32;
-            self.slots.push(row);
-            i
-        };
         if let Some(key) = address {
+            debug_assert!(self.by_object.len() < self.by_object.capacity());
             // An expired predecessor remains in its own row until dequeued.
             self.by_object.insert(key, index);
             self.recent = index;
         }
-        handle.slot.set(index).expect("pending handle was already published");
         object
     }
 
@@ -250,7 +206,7 @@ impl<I, T> Table<I, T> {
     /// Drop the temporary strong reference before returning even a borrowed
     /// payload. An equal index on another device conveys no authority.
     fn observed(&self, key: &Weak<Handle<I>>) -> Result<u32, NcStatus> {
-        let index = key.upgrade().and_then(|h| h.slot.get().copied()).ok_or(NC_E_DROPPED)?;
+        let index = key.upgrade().ok_or(NC_E_DROPPED)?.slot;
         match self.slots.get(index as usize) {
             Some(Slot::Occupied { owner, .. }) if owner.ptr_eq(key) => Ok(index),
             _ => Err(NC_E_DROPPED),
@@ -283,9 +239,12 @@ impl<I, T> Table<I, T> {
         Ok(self.value_mut(self.observed(key)?))
     }
 
-    /// Queued releases can affect admission even with a pending creation.
-    pub(crate) fn has_releases(&self) -> bool {
-        self.releases.pending()
+    /// Check for queued work without losing or reordering the first message.
+    pub(crate) fn has_releases(&mut self) -> bool {
+        if self.first.is_none() {
+            self.first = self.receiver.try_recv().ok();
+        }
+        self.first.is_some()
     }
 
     /// Drain through any reentrant final releases in the same family.
@@ -296,16 +255,18 @@ impl<I, T> Table<I, T> {
     /// Detach before hooks, writer sealing or native destruction. An old
     /// object's address may already map to a different live generation.
     pub(super) fn drain_with(&mut self, mut before_drop: impl FnMut(&T)) {
-        while let Some(index) = self.releases.pop() {
+        while let Some(index) = self.first.take().or_else(|| self.receiver.try_recv().ok()) {
             let slot = &mut self.slots[index as usize];
-            assert!(
-                matches!(slot, Slot::Occupied { owner, .. } if owner.strong_count() == 0),
-                "unexpected slot release"
-            );
-            let Slot::Occupied { object, value, .. } = std::mem::replace(slot, Slot::Vacant { next: self.free }) else {
-                unreachable!("a slot sends once before reuse");
-            };
+            match slot {
+                Slot::Reserved => {} // Cancelled before publication.
+                Slot::Occupied { owner, .. } if owner.strong_count() == 0 => {}
+                _ => panic!("unexpected slot release"),
+            }
+            let released = std::mem::replace(slot, Slot::Vacant { next: self.free });
             self.free = Some(index);
+            let Slot::Occupied { object, value, .. } = released else {
+                continue;
+            };
             if let Some(address) = object
                 && self.by_object.get(&address) == Some(&index)
             {
@@ -322,10 +283,10 @@ impl<I, T> Table<I, T> {
         self.lookup(key).is_ok()
     }
 
-    /// Pending messages and stable slot high water without performing cleanup.
+    /// High water mark including cancelled, queued and reusable rows.
     #[cfg(test)]
-    pub(crate) fn release_stats(&self) -> (usize, usize) {
-        (self.releases.0.borrow().len(), self.slots.len())
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// Count occupied slots, including any still queued for cleanup.
@@ -353,9 +314,9 @@ impl<I: ComInterface, T> Table<I, T> {
         Ok(self.commit(pending, value))
     }
 
-    /// Prepare an exclusive shell, leaving the slot unassigned on error.
+    /// Failed construction releases the reserved slot through the same channel.
     pub(crate) fn prepare(&mut self, make: impl FnOnce(Rc<Handle<I>>) -> Result<ComBox<I>, NcStatus>) -> Result<Pending<I>, NcStatus> {
-        let handle = self.unarmed(true)?;
+        let handle = self.reserve(true)?;
         let object = make(handle.clone())?;
         let address = object.as_com_ref().as_raw().object as usize;
         self.candidate(handle, object, address)
@@ -363,7 +324,7 @@ impl<I: ComInterface, T> Table<I, T> {
 
     /// Shared COM clones together own one private handle.
     pub(crate) fn prepare_shared(&mut self, make: impl FnOnce(Rc<Handle<I>>) -> Result<ComArc<I>, NcStatus>) -> Result<Pending<I, ComArc<I>>, NcStatus> {
-        let handle = self.unarmed(true)?;
+        let handle = self.reserve(true)?;
         let object = make(handle.clone())?;
         let address = object.as_raw().object as usize;
         self.candidate(handle, object, address)
@@ -399,16 +360,16 @@ impl<I: ComInterface, T> Table<I, T> {
 }
 
 impl Handle<ImageStorage> {
-    /// Private pins are never exposed until their slot has been armed.
+    /// Private pins can address their row directly after publication.
     pub(super) fn index(&self) -> u32 {
-        *self.slot.get().expect("unpublished storage")
+        self.slot
     }
 }
 
 impl<T> Table<ImageStorage, T> {
     /// Private storage has no public address or COM object.
     pub(super) fn prepare_storage(&mut self) -> Result<Pending<ImageStorage, Rc<Handle<ImageStorage>>>, NcStatus> {
-        let handle = self.unarmed(false)?;
+        let handle = self.reserve(false)?;
         Ok(Pending {
             object: handle.clone(),
             handle,

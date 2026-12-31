@@ -220,56 +220,76 @@ passed to `views.resolve`. Within one family, the receiving table still
 checks that the slot belongs to the exact generation named by the key.
 Two devices can both have a live view in slot zero.
 
-`PhantomData<I>` is sufficient here. The handle already contains a
-single-threaded `std::rc::Weak`, so inheriting the interface's `Send` and
-`Sync` constraints leaves its threading guarantees unchanged.
+A table owns both ends of one `std::sync::mpsc::channel::<u32>()`. Every
+`Handle<I>` stores its slot number, a clone of the sender and a zero-sized
+`PhantomData<I>` marker. The COM object or private image pin owns the handle
+through `Rc`. Reference counting and table access remain local to the device
+thread. A release can happen inside a provider callback while that same
+thread has already borrowed the device.
 
-**Publication.** The table reserves capacity for one candidate at a time.
-It can create the public object before a fallible read or provider call.
-That call can release another owner, and collection can change which slot
-is free. On success, `commit` chooses the current free slot or appends a
-row, installs the registration and sets `slot: OnceCell<u32>` once.
-Dropping an unpublished candidate leaves the cell empty and sends nothing.
-Using a plain `u32` at construction would require assigning a slot early
-and returning it on every failure, or deferring construction until commit.
+**Reservation and publication.** Preparation reserves room for the public
+address, if any, and claims a vacant slot or appends a row. The row is
+`Reserved` before shell construction. It has no payload or address mapping.
+One candidate per table can hold publication capacity at a time. The table
+checks its weak identity at commit. For example, a candidate in slot 1 stays
+there even if collection frees slot 0 during a source read. Commit installs
+the payload, weak identity and optional address in slot 1 without allocating.
 
-**Final release.** A callback can drop the last owner while the device is
-already borrowed. The destructor only needs to append the slot number to
-the table's `RefCell<VecDeque<u32>>`. Each occupied row can send once and
-stays occupied until the device consumes that message. Reserving room for
-every slot when the table grows therefore covers even a burst that releases
-all remaining owners. Reservation failure can return `NC_E_OUT_OF_MEMORY`
-during creation. Destruction never needs to grow the queue or wait for
-the same thread to drain it.
+**Release and cancellation.** The last owner sends the slot once. This also
+applies to a failed constructor or a cancelled preparation after slot
+assignment. Failure before assignment sends nothing. A callback can release
+an older owner, and the new object can even reuse its COM address. Until
+collection, each generation still has its own row.
 
-**Collection.** The device pops a slot and ends the queue borrow before
-running cleanup. It returns the slot to the free list and removes the
-address mapping only if it still points to that slot. A newer object may
-already use the address. Dropping the detached payload can enqueue more
-releases. Collection runs during device operations and maintenance, so
-an idle device has no fixed frame deadline for reclamation. Submitted
-work keeps its own references until [GPU completion](../contracts/GPU_RENDERING.md#one-device-owns-execution-and-resources).
+| Row when the device receives the slot | Action |
+| --- | --- |
+| `Reserved` | Return the cancelled reservation to the free list. There is no cleanup hook to run. |
+| `Occupied` with an expired owner | Detach the payload. Remove the address only if it still points to this row. Return the row to the free list before running cleanup. |
+| `Vacant` or occupied with a live owner | Reject the invalid release as an internal invariant violation. |
 
-**Shutdown.** `SingleWindow` drops the app before the window. A host can
-still keep an owned texture returned from a tick through
-`Update::Continue(texture)` and `Step::Running(texture)`. The window loan
-ends when the update returns. The texture can outlive the runner and still
-report its size. During [device teardown](../../crates/platform/src/gpu/endpoint/mod.rs)
-each table drops its queue before its rows. The handle's `Weak<Releases>`
-keeps neither the queue buffer nor the device alive. A late destructor
-finds the queue gone and has nothing left to reclaim.
+**Collection.** A pending check uses `try_recv` and saves the first slot
+until the next drain. Repeated checks leave it in place. The drain takes
+that slot first, then receives until empty, including messages sent by
+payload destructors. The device revisits earlier tables when necessary.
+Collection happens at explicit operation boundaries and during maintenance.
+Inserting a resource cannot run unrelated destructors after the last health
+check. An idle device has no fixed frame deadline for reclamation.
 
-**Why a local queue?** A standard `mpsc::Sender<u32>` would also handle
-shutdown correctly. Once the receiver is gone, the sender can discard the
-disconnection error. The choice concerns delivery while the table is live.
-`mpsc::channel` can allocate during `send` and has no capacity reservation
-API. A `sync_channel` has fixed capacity. A full channel could block its
-own consumer, and ignoring `try_send`'s `Full` error would strand a live
-table's slot. A bounded channel would need a proven capacity up front.
-The local queue grows with the table and needs no cross-thread coordination.
-The [release tests](../contracts/RENDERER_QUALIFICATION.md#gpu-handle-release)
-cover reentrant cleanup and check for zero allocator requests during
-sampler release and collection.
+The unbounded channel allows a destructor to send without waiting for
+the same thread to receive. The standard library can allocate message
+storage during a send. The [allocation regression](../contracts/RENDERER_QUALIFICATION.md#gpu-handle-release)
+measures this cost against the same number of sends on a bare channel.
+The device can reclaim a cancelled slot without allocating a payload.
+
+#### Device destruction
+
+**Destroying the device destroys all resources it owns, even when application
+handles still exist.** Closing the owning window or dropping a graphics-only
+device ends execution. No final release, maintenance call or extra frame is
+needed to reclaim the device's registrations.
+
+1. [Device teardown](../../crates/platform/src/gpu/endpoint/mod.rs) revokes
+   the extent and shuts down submission while resources are still alive.
+   Native backends service outstanding work according to their
+   [completion rules](../contracts/GPU_RENDERING.md#one-device-owns-execution-and-resources).
+   WebGL leaves completion to the browser.
+2. The device detaches the [geometry index](../../crates/platform/src/gpu/resource/geometry/registry.rs)
+   and takes the remaining meshes from their handles. It then drops recording
+   state and the resource tables. Each table disconnects its receiver before
+   dropping its rows. This releases every stored payload, including those
+   with pending notifications. Unpublished reservations hold no payload.
+3. The device drops its remaining submission and transfer state before the
+   driver. Physical allocations follow their last independent owner. A
+   surviving reference to an allocation cannot submit or present.
+
+The normal application runner drops the application before the window.
+A host can still retain a texture returned through `Update::Continue(texture)`
+and `Step::Running(texture)`. Its size and identity remain readable after
+shutdown. A retained view keeps its separate view count in a detached
+account, which can retain cleared CPU capacity. These shells cannot recover
+the device or keep its registrations alive. A late `send` returns a
+disconnection error that the destructor can safely ignore. The last sender
+releases the remaining channel storage.
 
 ### SDL input ownership
 

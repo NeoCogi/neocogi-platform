@@ -239,14 +239,15 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
     }
 }
 
-/// Exercise real COM destructors with a partly full release queue. Neither
-/// final release nor the subsequent CPU cleanup may allocate under pressure.
+/// Compare real COM destructors with identical bare channel traffic. The
+/// standard library chooses the message block size. Collection must not allocate.
 #[test]
-fn sampler_release_burst_needs_no_allocator_requests() {
+fn sampler_release_burst_allocates_only_for_channel_messages() {
     use neocogi_platform::gpu::testing;
     use neocogi_platform::render::{compiler::CompilerObject, shader::ShaderTarget};
     let mut device = testing::device(ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
     let mut owners = Vec::with_capacity(512);
+    let (sender, receiver) = std::sync::mpsc::channel::<u32>();
     for _ in 0..2 {
         for _ in 0..512 {
             owners.push(device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap());
@@ -257,10 +258,18 @@ fn sampler_release_burst_needs_no_allocator_requests() {
             owners.reverse();
             owners.clear();
         });
-        assert_eq!(release.requests(), 0, "{release:?}");
+        let (_, channel) = measured(|| {
+            for slot in 0..512 {
+                sender.send(slot).unwrap();
+            }
+        });
+        assert_eq!(receiver.try_iter().count(), 512);
+        assert_eq!(release.requests(), channel.requests(), "{release:?}");
+        assert_eq!(release.requested_bytes, channel.requested_bytes, "{release:?}");
         let (remaining, cleanup) = measured(|| device.live_bytes().unwrap());
         assert_eq!(remaining, 0);
         assert_eq!(cleanup.requests(), 0, "{cleanup:?}");
+        eprintln!("512 samplers release={release:?} collection={cleanup:?}");
     }
 }
 

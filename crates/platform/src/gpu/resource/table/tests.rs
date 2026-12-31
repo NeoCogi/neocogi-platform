@@ -6,9 +6,9 @@ use std::collections::HashSet;
 /// Use a typed pin as the owner so tests can choose the public key explicitly.
 type Pin = Rc<Handle<IGpuBufferAbi>>;
 
-/// Reserve exactly one generation without committing a slot.
+/// Claim one slot without publishing a payload.
 fn pending<T>(table: &mut Table<IGpuBufferAbi, T>, address: usize) -> Pending<IGpuBufferAbi, Pin> {
-    let h = table.unarmed(true).unwrap();
+    let h = table.reserve(true).unwrap();
     table.candidate(h.clone(), h, address).unwrap()
 }
 
@@ -19,7 +19,7 @@ fn issue<T>(table: &mut Table<IGpuBufferAbi, T>, address: usize, value: T) -> Pi
 }
 
 /// Check the free list, queued generations and address map in both directions.
-fn check(table: &Table<IGpuBufferAbi, usize>) {
+fn check(table: &mut Table<IGpuBufferAbi, usize>) {
     let mut vacant = HashSet::new();
     let mut free = table.free;
     while let Some(index) = free {
@@ -29,21 +29,18 @@ fn check(table: &Table<IGpuBufferAbi, usize>) {
         };
         free = next;
     }
-    let queue = table.releases.0.borrow();
-    assert!(queue.capacity() >= table.slots.len());
-    let queued: HashSet<_> = queue.iter().copied().collect();
-    assert_eq!(queued.len(), queue.len());
-    assert_eq!(vacant.len() + table.occupied(), table.slots.len());
+    // Called with no pending candidates. All remaining reservations were cancelled.
+    let mut queued = false;
     for (i, row) in table.slots.iter().enumerate() {
         let i = i as u32;
+        assert_eq!(vacant.contains(&i), matches!(row, Slot::Vacant { .. }));
         match row {
-            Slot::Vacant { .. } => {
-                assert!(vacant.contains(&i));
-                assert!(!queued.contains(&i));
-            }
+            Slot::Vacant { .. } => {}
+            Slot::Reserved => queued = true,
             Slot::Occupied { object, owner, value } => {
-                assert_eq!(queued.contains(&i), owner.strong_count() == 0);
-                if !queued.contains(&i) {
+                if owner.strong_count() == 0 {
+                    queued = true;
+                } else {
                     assert_eq!(table.by_object.get(&object.unwrap()), Some(&i));
                     assert_eq!(table.lookup(object.unwrap().get()), Ok(i));
                     assert_eq!(table.resolve(owner), Ok(value));
@@ -51,6 +48,7 @@ fn check(table: &Table<IGpuBufferAbi, usize>) {
             }
         }
     }
+    assert_eq!(table.has_releases(), queued);
     for (key, &i) in &table.by_object {
         assert!(matches!(table.slots[i as usize], Slot::Occupied { object: Some(k), .. } if k == *key));
     }
@@ -71,7 +69,7 @@ fn address_and_slot_reuse_cannot_revive_observers_or_unlink_a_successor() {
     assert_eq!(a.lookup(9), Err(RENDER_E_OWNER));
     let second = issue(&mut a, 9, 3);
     assert_eq!(a.lookup(9), Ok(1));
-    check(&a);
+    check(&mut a);
     a.drain();
     assert_eq!(a.lookup(9), Ok(1));
     let third = issue(&mut a, 8, 4);
@@ -88,12 +86,12 @@ fn address_and_slot_reuse_cannot_revive_observers_or_unlink_a_successor() {
     assert_eq!(a.resolve(&stale), Err(NC_E_DROPPED));
     assert_eq!(a.resolve(&Rc::downgrade(&last)), Ok(&5));
     assert_eq!(a.resolve(&Rc::downgrade(&third)), Ok(&4));
-    check(&a);
+    check(&mut a);
     drop(last);
     a.drain();
     assert_eq!(a.lookup(9), Err(RENDER_E_OWNER));
     assert_eq!(a.lookup(8), Ok(0));
-    check(&a);
+    check(&mut a);
 }
 
 #[test]
@@ -102,40 +100,59 @@ fn callbacks_can_free_a_slot_between_preparation_and_publication() {
     let old = issue(&mut table, 7, 1);
     let candidate = pending(&mut table, 8);
     let observer = candidate.observer();
-    assert!(table.resolve(&observer).is_err());
+    assert_eq!(candidate.handle.slot, 1);
+    assert_eq!(table.resolve(&observer), Err(NC_E_DROPPED));
     drop(old);
     assert!(table.has_releases());
     table.drain();
     let live = table.commit(candidate, 2);
-    assert_eq!(table.lookup(8), Ok(0));
+    assert_eq!(table.lookup(8), Ok(1));
     assert_eq!(table.resolve(&observer), Ok(&2));
+
     let cancelled = pending(&mut table, 10);
-    drop(live);
+    assert_eq!(cancelled.handle.slot, 0);
     drop(cancelled);
-    assert_eq!(table.releases.0.borrow().len(), 1);
-    check(&table);
-    table.drain();
-    check(&table);
+    assert!(table.has_releases());
+    drop(live);
+    assert!(table.has_releases());
+    assert_eq!(table.first, Some(0));
+    check(&mut table);
+    let mut seen = Vec::new();
+    table.drain_with(|&value| seen.push(value));
+    assert_eq!(seen, [2]);
+    assert_eq!(table.free, Some(1));
+    check(&mut table);
     assert!(table.by_object.is_empty());
 }
 
 #[test]
-fn failed_reservations_and_unpublished_shells_never_enqueue() {
-    for point in [Reservation::Address, Reservation::Slot, Reservation::Queue] {
+fn failed_growth_claims_nothing_and_failed_shells_return_only_their_own_row() {
+    for point in [Reservation::Address, Reservation::Slot] {
         let mut table = Table::<IGpuBufferAbi, usize> { fail: Some(point), ..Default::default() };
         assert_eq!(table.prepare(|_| unreachable!()).err(), Some(NC_E_OUT_OF_MEMORY));
-        assert_eq!(table.prepare(|_| Err(NC_E_OUT_OF_MEMORY)).err(), Some(NC_E_OUT_OF_MEMORY));
         assert!(!table.has_releases());
-        assert!(table.slots.is_empty() && table.by_object.is_empty());
-        drop(issue(&mut table, 1, 1));
-        check(&table);
-        table.drain();
-        assert_eq!(table.free, Some(0));
+        assert!(table.slots.is_empty());
+
+        for _ in 0..128 {
+            assert_eq!(table.prepare(|_| Err(NC_E_OUT_OF_MEMORY)).err(), Some(NC_E_OUT_OF_MEMORY));
+            assert!(table.has_releases());
+            assert!(table.by_object.is_empty());
+            assert_eq!(table.occupied(), 0);
+            table.drain_with(|_| panic!("cancelled row acquired a payload"));
+            assert_eq!(table.slots.len(), 1);
+            assert_eq!(table.free, Some(0));
+        }
+        let live = issue(&mut table, 1, 42);
+        let duplicate = table.reserve(true).unwrap();
+        assert_eq!(table.candidate(duplicate.clone(), duplicate, 1).err(), Some(RENDER_E_OWNER));
+        table.drain_with(|_| panic!("duplicate removed live payload"));
+        assert_eq!(table.resolve(&Rc::downgrade(&live)), Ok(&42));
+        check(&mut table);
     }
 }
 
 #[test]
-fn partial_and_full_bursts_reuse_the_reserved_fifo_in_release_order() {
+fn partial_and_full_bursts_reclaim_slots_in_release_order() {
     let mut table = Table::default();
     let mut owners = Vec::new();
     for key in 1..=1024 {
@@ -149,30 +166,28 @@ fn partial_and_full_bursts_reuse_the_reserved_fifo_in_release_order() {
         drop(owners[i].take());
     }
     let extra = issue(&mut table, 1025, 1025);
-    let capacity = table.releases.0.borrow().capacity();
+    assert!(table.has_releases());
     for &i in &order[400..] {
         drop(owners[i].take());
     }
     drop(extra);
-    assert_eq!(table.releases.0.borrow().capacity(), capacity);
-    check(&table);
+    check(&mut table);
     let mut visits = Vec::new();
     table.drain_with(|&i| visits.push(i - 1));
     order.push(1024);
     assert_eq!(visits, order);
     table.drain_with(|_| panic!("duplicate removal"));
-    check(&table);
+    check(&mut table);
     for key in 1..=1025 {
         drop(issue(&mut table, key, key));
     }
     assert_eq!(table.slots.len(), 1025);
-    assert_eq!(table.releases.0.borrow().capacity(), capacity);
     table.drain();
-    check(&table);
+    check(&mut table);
 }
 
 #[test]
-fn destruction_can_enqueue_during_a_drain_and_after_disconnection() {
+fn destruction_can_enqueue_in_the_same_and_previously_drained_tables() {
     for reverse in [false, true] {
         let mut table = Table::default();
         let mut other = Table::default();
@@ -197,13 +212,43 @@ fn destruction_can_enqueue_during_a_drain_and_after_disconnection() {
         other.drain();
         assert_eq!(other.occupied(), 0);
     }
+}
+
+/// Shutdown destroys queued and live payloads without needing the receiver
+/// to run again. A remaining shell can only send to a disconnected channel.
+#[test]
+fn teardown_drops_all_payloads_even_with_outstanding_handles() {
     let mut table = Table::default();
-    let live = issue(&mut table, 1, ());
-    drop(issue(&mut table, 2, ()));
-    let receiver = Rc::downgrade(&table.releases);
+    let payload = Rc::new(());
+    let live = issue(&mut table, 1, payload.clone());
+    drop(issue(&mut table, 2, payload.clone()));
+    assert!(table.has_releases());
+    drop(issue(&mut table, 3, payload.clone()));
+    let pending = pending(&mut table, 4);
+    assert_eq!(Rc::strong_count(&payload), 4);
     drop(table);
-    assert!(receiver.upgrade().is_none());
-    drop(live);
+    assert_eq!(Rc::strong_count(&payload), 1);
+    assert!(live.sender.send(live.slot).is_err());
+    drop((live, pending));
+}
+
+/// A cancelled private pin has no public mapping or payload to remove.
+#[test]
+fn cancelled_storage_is_reusable_only_after_collection() {
+    let mut table = Table::<ImageStorage, usize>::default();
+    let cancelled = table.prepare_storage().unwrap();
+    let old = cancelled.observer();
+    drop(cancelled);
+    let pending = table.prepare_storage().unwrap();
+    assert_eq!(pending.handle.slot, 1);
+    table.drain_with(|_| panic!("unpublished storage"));
+    let pin = table.commit(pending, 1);
+    assert_eq!(table.storage(&pin), Ok(&1));
+    let replacement = table.prepare_storage().unwrap();
+    let replacement = table.commit(replacement, 2);
+    assert_eq!(replacement.index(), 0);
+    assert_eq!(table.resolve(&old), Err(NC_E_DROPPED));
+    assert_eq!(table.storage(&replacement), Ok(&2));
 }
 
 /// Unwind builds also inspect the surviving row. In abort builds libtest
@@ -213,21 +258,21 @@ fn destruction_can_enqueue_during_a_drain_and_after_disconnection() {
 fn invalid_release_is_detected_before_a_live_row_can_be_removed() {
     let mut table = Table::default();
     let owner = issue(&mut table, 1, 42);
-    table.releases.send(0);
+    table.sender.send(0).unwrap();
     if cfg!(panic = "abort") {
         table.drain();
     } else {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| table.drain()));
         assert!(result.is_err());
         assert_eq!(table.resolve(&Rc::downgrade(&owner)), Ok(&42));
-        check(&table);
+        check(&mut table);
     }
 }
 
 /// Private pins and public registrations prepare independently. Cancellation
-/// leaves capacity for retry and never arms an extra release.
+/// queues only the unpublished reservation. Retry is safe before collection.
 #[test]
-fn independent_reservations_allow_retry_without_growing_on_commit_or_release() {
+fn independent_reservations_allow_retry_without_growing_on_commit() {
     let mut public = Table::<IGpuBufferAbi, usize>::default();
     let mut storage = Table::<ImageStorage, usize>::default();
     let cancelled = pending(&mut public, 17);
@@ -235,21 +280,20 @@ fn independent_reservations_allow_retry_without_growing_on_commit_or_release() {
     let pin = storage.prepare_storage().unwrap();
     drop(cancelled);
     assert_eq!(expired.strong_count(), 0);
-    assert!(!public.has_releases());
+    assert!(public.has_releases());
     let candidate = pending(&mut public, 17);
     let saved = candidate.observer();
-    let reserved = (public.slots.capacity(), public.by_object.capacity(), public.releases.0.borrow().capacity());
+    let reserved = (public.slots.capacity(), public.by_object.capacity());
     let retained = storage.commit(pin, 31);
     let handle = public.commit(candidate, 29);
     assert_eq!(storage.storage(&retained), Ok(&31));
     assert_eq!(public.resolve(&saved), Ok(&29));
     assert_eq!(public.resolve(&expired), Err(NC_E_DROPPED));
     assert_eq!(Rc::weak_count(&handle), 2); // One observer and the transferred witness.
+    public.drain_with(|_| panic!("cancelled candidate removed its replacement"));
+    assert_eq!(public.resolve(&saved), Ok(&29));
     drop((handle, retained));
-    assert_eq!(
-        (public.slots.capacity(), public.by_object.capacity(), public.releases.0.borrow().capacity()),
-        reserved
-    );
+    assert_eq!((public.slots.capacity(), public.by_object.capacity()), reserved);
     assert!(public.has_releases() && storage.has_releases());
     public.drain();
     storage.drain();
