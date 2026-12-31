@@ -45,6 +45,8 @@ pub(super) struct Independent {
     dependency: vk::Semaphore,
     pixels: Option<Rc<Readback>>,
     source: Option<Rc<Image>>,
+    /// A standalone GPU copy keeps both allocations even after an uncertain submit.
+    copy: Option<super::generic::copy::DeviceCopy>,
     /// Set after the driver and its error observer both accepted the submit.
     issued: Cell<bool>,
 }
@@ -158,6 +160,7 @@ impl ReservedFence {
                 dependency: vk::Semaphore::null(),
                 pixels: None,
                 source: None,
+                copy: None,
                 issued: Cell::new(false),
             };
             proof.dependency = core
@@ -166,6 +169,12 @@ impl ReservedFence {
                 .map_err(|e| core.failure("create completion semaphore", e))?;
             Ok(Self(Rc::new(proof)))
         }
+    }
+
+    /// Arm the command and both resources before the first possible queue call.
+    pub(super) fn copy(mut self, executor: &mut Executor, copy: super::generic::copy::DeviceCopy, state: &mut IssueState) -> Result<CompletionFence, String> {
+        Rc::get_mut(&mut self.0).expect("private unissued proof").copy = Some(copy);
+        self.issue(executor, None, state, Ok)
     }
 
     /// A standalone read supplies a command. A window copy was recorded
@@ -185,7 +194,7 @@ impl ReservedFence {
         let core = &proof.core;
         let semaphore = [proof.dependency];
         let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-        let command = proof.pixels.as_ref().and_then(|p| p.command());
+        let command = proof.pixels.as_ref().and_then(|p| p.command()).or_else(|| proof.copy.as_ref().map(|copy| copy.command()));
         let batches = [
             vk::SubmitInfo::default().command_buffers(command.as_slice()).signal_semaphores(&semaphore),
             vk::SubmitInfo::default().wait_semaphores(&semaphore).wait_dst_stage_mask(&stages),

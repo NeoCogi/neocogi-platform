@@ -176,7 +176,7 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             .feedback_buffer(work.as_com_ref(), index, slot)
             .into_result()
             .unwrap();
-        let replay = replay_positions(device, &resources, buffer, separate, 9);
+        let replay = replay_positions(device, &resources, buffer.upcast::<IGpuBufferAbi>(), separate, 9);
         submit(device, &target, pass(1, 0), vec![replay], NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
         drop((resources, stream));
@@ -271,7 +271,7 @@ fn feedback_buffer_reserves_before_return_and_retries() {
 
     let buffer = register(device, 1).unwrap();
     assert_eq!(calls::take().vertex_stores_48(), 1);
-    let replay = replay_positions(device, &resources, buffer, true, positions.element_count);
+    let replay = replay_positions(device, &resources, buffer.upcast::<IGpuBufferAbi>(), true, positions.element_count);
     submit(device, &target, pass(1, 0), vec![replay], NC_OK);
     assert_eq!(calls::take().vertex_stores_48(), 0);
     assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
@@ -349,12 +349,46 @@ fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32
     assert_eq!(result_bytes(device, &read, len), padded);
 }
 
+/// Floating-point positions encoded as raw RGBA8 bytes must survive image
+/// copies and native vertex fetch. A CPU mirror alone cannot satisfy this draw.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn texture_bytes_become_vertex_positions_without_conversion() {
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let target = color_target(device, F::Rgba8Unorm);
+    let mut data: Vec<_> = [-1., -1., 0.5, 1., 3., -1., 0.5, 1., -1., 3., 0.5, 1.].into_iter().flat_map(f32::to_le_bytes).collect();
+    data.resize(256, 0x7d);
+    let input = device.append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &data)).into_result().unwrap();
+    let desc = GpuTextureDesc {
+        usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
+        ..GpuTextureDesc::sampled_2d(Size { width: 64, height: 1 }, F::Rgba8Unorm, GpuTextureUpdate::Device)
+    };
+    let mut a = device.create_texture(desc, ComOption::None).into_result().unwrap();
+    let mut b = device.create_texture(desc, ComOption::None).into_result().unwrap();
+    let mut vertices = device.create_writable_buffer(GpuBufferDesc { usage: GpuBufferUsage::VERTEX, byte_len: 256 }).into_result().unwrap();
+    let region = GpuTextureRegion { x: 0, y: 0, z: 0, mip: 0, width: 64, height: 1, depth: 1 };
+    let layout = GpuImageLayout::tightly_packed(256, 1).unwrap();
+    let mut queue = device.query_mut::<IRenderTransferAbi>().unwrap();
+    let unpack = queue.copy_buffer_to_texture_result(input.query_ref::<IGpuBufferAbi>().unwrap(), layout, a.as_com_mut(), region).into_result().unwrap();
+    let copy = queue.copy_texture_result(a.as_com_ref(), b.as_com_mut(), GpuTextureCopy { src: region, dst: region }).into_result().unwrap();
+    let pack = queue.copy_texture_to_buffer_result(b.as_com_ref(), region, vertices.as_com_mut(), layout).into_result().unwrap();
+    drop((input, a, b));
+    for work in [unpack, copy, pack] {
+        wait(device, &work, NC_OK);
+    }
+    let block = replay_positions(device, &target, vertices.upcast::<IGpuBufferAbi>(), true, 3);
+    submit(device, &target, pass(1, 0), vec![block], NC_OK);
+    assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
+}
+
 /// Rebind a captured prefix as geometry, then release the public buffer
 /// and draw through the geometry's retained vertex registration.
 fn replay_positions(
     device: &mut Device,
     resources: &Resources,
-    buffer: ComBox<IImmutableGpuBufferAbi>,
+    buffer: ComBox<IGpuBufferAbi>,
     separate: bool,
     element_count: u32,
 ) -> ComBox<IRenderViewBlockAbi> {
@@ -365,7 +399,7 @@ fn replay_positions(
         GpuGeometryDesc {
             primitive: Default::default(),
             streams: &[Some(GpuVertexStream {
-                buffer: buffer.query_ref::<IGpuBufferAbi>().unwrap(),
+                buffer: buffer.as_com_ref(),
                 offset: 0,
                 stride,
                 element_count,

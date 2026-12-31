@@ -184,6 +184,15 @@ row uses the canonical path for pack and unpack. The test counts direct
 submissions and verifies a mapped read of the final native allocation.
 The source begins after a separate append in the same backing.
 
+Vulkan accepts both widths on the tested Intel Arc adapter. A source
+image must already be resident, clean and created with transfer source
+usage. A private command pool and both resources follow the standalone
+completion fence. The copy restores the sampled layout. The
+`texture_bytes_become_vertex_positions_without_conversion` test moves
+three positions through two images and a writable vertex buffer before
+drawing a full-screen triangle. Check the actual eight blue pixels and
+run both tests under `VK_LAYER_KHRONOS_validation`.
+
 Only tightly packed, whole replacements with a canonical mirror are
 eligible. Uploads precede dependent copies on the same queue. No CPU
 readback or synchronous GPU wait is required between the three image

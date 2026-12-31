@@ -200,7 +200,7 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         drop(packed);
         wait_transfer(window, &linear, "direct buffer transfer");
         let count = crate::gpu::endpoint::DIRECT_COPIES.get() - before;
-        assert_eq!(count, if cfg!(feature = "wgpu") { if width == 64 { 4 } else { 2 } } else { 0 });
+        assert_eq!(count, if cfg!(feature = "vulkan") || (cfg!(feature = "wgpu") && width == 64) { 4 } else if cfg!(feature = "wgpu") { 2 } else { 0 });
         let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
             out.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len as u64 },
         ).into_result().unwrap();

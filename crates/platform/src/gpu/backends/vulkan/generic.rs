@@ -4,6 +4,7 @@ use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use ash::{Entry, vk};
 pub(super) mod feedback;
 pub(super) mod readback;
+pub(super) mod copy;
 mod rows;
 mod stencil;
 pub(crate) use rows::NativeRows;
@@ -926,6 +927,8 @@ pub(in crate::gpu::backends::vulkan) struct Image {
     memory: Memory,
     /// Fixed image allocation containing every selected mip.
     pub(in crate::gpu::backends::vulkan) raw: vk::Image,
+    /// True only if the actual allocation permits a direct GPU read.
+    transfer_src: bool,
     /// Native storage encoding, including imported host images.
     format: vk::Format,
     /// Read-only sampling or host-owned attachment view.
@@ -975,6 +978,16 @@ impl Image {
         let device = &core.device;
         let ImageShape { dimension, extent, layers, mips, samples } = shape;
         let (kind, view_type, flags) = ImageShape::layout(dimension);
+        // Optional copy acceleration must preserve the original allocation contract.
+        let extended = usage | vk::ImageUsageFlags::TRANSFER_SRC;
+        let usage = if format == vk::Format::R8G8B8A8_UNORM && mips == 1 && dimension == GpuTextureDimension::D2
+            && usage == (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            && core.copy_source(format) && core.image_levels(format, shape, extended).is_ok_and(|levels| levels > 0)
+        {
+            extended
+        } else {
+            usage
+        };
         if mips == 0 || mips > core.image_levels(format, shape, usage)? {
             return Err("unsupported Vulkan mip count".into());
         }
@@ -1023,6 +1036,7 @@ impl Image {
         Ok(Rc::new(Self {
             memory,
             raw: image.into_inner(),
+            transfer_src: usage.contains(vk::ImageUsageFlags::TRANSFER_SRC),
             format,
             view: view.into_inner(),
         }))

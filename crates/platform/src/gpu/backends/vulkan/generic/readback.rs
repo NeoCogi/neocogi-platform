@@ -12,7 +12,7 @@ pub(in crate::gpu::backends::vulkan) struct Readback {
     buffer: Allocation,
     /// Only an offscreen copy owns its command pool. Window copies are
     /// recorded inline in the context's existing graphics command buffer.
-    recording: Option<(vk::CommandPool, vk::CommandBuffer)>,
+    recording: Option<Recording>,
 }
 impl Readback {
     /// Called before the window is acquired or any command is recorded.
@@ -25,7 +25,7 @@ impl Readback {
 
     /// The standalone transfer proof submits this command exactly once.
     pub(in crate::gpu::backends::vulkan) fn command(&self) -> Option<vk::CommandBuffer> {
-        self.recording.map(|(_, command)| command)
+        self.recording.as_ref().map(|r| r.command)
     }
 
     /// Append the copy and restore the image layout expected by the
@@ -104,41 +104,8 @@ impl Readback {
     /// Record a copy without altering the image layout observed by future draws.
     pub(in crate::gpu::backends::vulkan) fn record(core: &Rc<Core>, image: &Texture, read: PixelRead) -> Result<Self, String> {
         let mut pixels = Self::new(core, read)?;
-        let device = &core.device;
-        // SAFETY: the authenticated image is a stored RGBA8 color subresource
-        // on this queue. Its validated area exactly fits the tight destination.
-        // The construction guard can only destroy unsubmitted commands here.
-        unsafe {
-            let pool = ResourceGuard::new(
-                device
-                    .create_command_pool(
-                        &vk::CommandPoolCreateInfo::default()
-                            .queue_family_index(core.family)
-                            .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-                        None,
-                    )
-                    .map_err(|e| core.failure("create pixel copy pool", e))?,
-                |p| device.destroy_command_pool(p, None),
-            );
-            let command = device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(*pool.get())
-                        .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(1),
-                )
-                .map_err(|e| core.failure("allocate pixel copy command", e))?[0];
-            device
-                .begin_command_buffer(
-                    command,
-                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(|e| core.failure("begin pixel copy", e))?;
-            pixels.encode(command, image.native.raw, false);
-            device.end_command_buffer(command).map_err(|e| core.failure("end pixel copy", e))?;
-            pixels.recording = Some((pool.into_inner(), command));
-            Ok(pixels)
-        }
+        pixels.recording = Some(Recording::new(core, |command| pixels.encode(command, image.native.raw, false))?);
+        Ok(pixels)
     }
 
     /// Copy only initialized pixels after host visibility and completion.
@@ -154,11 +121,60 @@ impl Readback {
         }
     }
 }
-impl Drop for Readback {
+
+/// Private pool for one standalone transfer, owned by its completion proof.
+pub(in crate::gpu::backends::vulkan) struct Recording {
+    /// Physical owner outlives the pool.
+    core: Rc<Core>,
+    /// Destroying this pool also frees its command.
+    pool: vk::CommandPool,
+    /// Ended one-time primary command, submitted at most once.
+    pub(super) command: vk::CommandBuffer,
+}
+
+impl Recording {
+    /// Record before queue access so any error can release the private pool.
+    pub(super) fn new(core: &Rc<Core>, encode: impl FnOnce(vk::CommandBuffer)) -> Result<Self, String> {
+        let device = &core.device;
+        // SAFETY: exactly one primary command, recorded on its owning queue.
+        // The construction guard can only destroy unsubmitted commands here.
+        unsafe {
+            let pool = ResourceGuard::new(
+                device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(core.family)
+                            .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                        None,
+                    )
+                    .map_err(|e| core.failure("create transfer pool", e))?,
+                |p| device.destroy_command_pool(p, None),
+            );
+            let command = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(*pool.get())
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(|e| core.failure("allocate transfer command", e))?[0];
+            device
+                .begin_command_buffer(
+                    command,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| core.failure("begin transfer", e))?;
+            encode(command);
+            device.end_command_buffer(command).map_err(|e| core.failure("end transfer", e))?;
+            Ok(Self { core: core.clone(), pool: pool.into_inner(), command })
+        }
+    }
+
+}
+
+impl Drop for Recording {
     fn drop(&mut self) {
         // SAFETY: unsubmitted, signalled or drained by the owning completion fence.
-        if let Some((pool, _)) = self.recording {
-            unsafe { self.buffer.core().device.destroy_command_pool(pool, None) };
-        }
+        unsafe { self.core.device.destroy_command_pool(self.pool, None) };
     }
 }

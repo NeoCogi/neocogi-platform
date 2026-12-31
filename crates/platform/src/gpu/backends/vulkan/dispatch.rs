@@ -134,6 +134,7 @@ device_commands! {
     cmd_bind_vertex_buffers: PFN_vkCmdBindVertexBuffers,
     cmd_draw: PFN_vkCmdDraw,
     cmd_draw_indexed: PFN_vkCmdDrawIndexed,
+    cmd_copy_buffer: PFN_vkCmdCopyBuffer,
     cmd_copy_buffer_to_image: PFN_vkCmdCopyBufferToImage,
     cmd_fill_buffer: PFN_vkCmdFillBuffer,
     cmd_copy_image: PFN_vkCmdCopyImage,
