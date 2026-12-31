@@ -126,13 +126,12 @@ and both external consumers. These results cover the local Linux setup.
 
 ## Resource creation and conversion
 
-Run the wgpu library tests with the `creation_` filter and
-`--include-ignored --test-threads=1` on a native adapter. The window
-tests keep 72 public buffers, limit logical or physical storage to
-one five-byte input and exercise 68 private index uploads without
-rendering. Require no source callback on a failed reservation or
-wait. Check submission counts, padding and a late callback after an
-uncertain submission. A ready native alias requires no queue call.
+Run the native wgpu `creation` tests with `test-support` and
+`--include-ignored --test-threads=1`. Create 128 immutable buffers
+without drawing or polling. Verify zero queue submissions and one read
+per input. Check immediate native release, registration failure during
+replacement, first-use padding and alias reuse. Verify uncertain work
+separately on submissions that actually reach the queue.
 
 ### Direct vertex fetch and geometry release checks
 

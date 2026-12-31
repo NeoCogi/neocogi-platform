@@ -329,7 +329,7 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
     };
     #[cfg(feature = "wgpu")]
     {
-        native.probe.local(device.as_com_mut()).unwrap().creation_probe().hold_graphics = true;
+        native.probe.local(device.as_com_mut()).unwrap().hold_graphics(true);
     }
     #[cfg(feature = "glow")]
     let pending = crate::gpu::backends::glow::WaitOverride::pending();
@@ -345,7 +345,7 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
     drop(pending);
     #[cfg(feature = "wgpu")]
     {
-        native.probe.local(device.as_com_mut()).unwrap().creation_probe().hold_graphics = false;
+        native.probe.local(device.as_com_mut()).unwrap().hold_graphics(false);
     }
     #[cfg(feature = "glow")]
     {
@@ -362,11 +362,11 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
 }
 
 /// A window can close with native queries, a pending capture and a
-/// private upload even while all their public handles remain live.
+/// reserved immutable buffer even while all their public handles remain live.
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "requires an SDL window and a native wgpu adapter"]
-fn shutdown_with_unobserved_queries_capture_and_private_copy() {
+fn shutdown_with_unobserved_queries_capture_and_idle_buffer() {
     let _session = native_session();
     let mut fixture = window();
     let device = &mut fixture.window.device;
@@ -389,7 +389,6 @@ fn shutdown_with_unobserved_queries_capture_and_private_copy() {
     let commands = stream(vec![record(device, &surface, kind)]);
     let local = fixture.probe.local(device.as_com_mut()).unwrap();
     let account = local.creation_account();
-    local.creation_probe().hold_until_wait = true;
     let bytes = Bytes::source(vec![1; 5]);
     let buffer = device
         .create_buffer(
@@ -416,8 +415,6 @@ fn shutdown_with_unobserved_queries_capture_and_private_copy() {
         .unwrap();
     let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
-    let creation = fixture.probe.local(device.as_com_mut()).unwrap().creation_probe();
-    assert_eq!((creation.submissions, creation.waits), (1, 0));
     assert!(account.linear_bytes() >= 21 && account.pending_bytes() > 0);
     let probe = fixture.probe.clone();
     drop(fixture);

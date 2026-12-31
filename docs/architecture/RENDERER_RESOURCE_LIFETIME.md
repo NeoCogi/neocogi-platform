@@ -111,9 +111,9 @@ after the other two have been freed. A replayable block can keep it
 alive even after every submission using it has completed. Release the
 block as well when unloading the scene.
 
-A submission, transfer or initialization can be the last owner. Even
-a wgpu buffer that was never drawn can have a pending initialization
-copy. Keep its storage until the backend observes completion. Native
+A submission, transfer or image upload can be the last owner. Keep
+its storage until the backend observes completion. An unused immutable
+wgpu buffer has no pending copy. It uploads on first use. Native
 frame processing and explicit `maintain` calls service pending work.
 [Closing a recording](../../crates/platform/src/gpu/record.rs) only
 settles CPU recording. Dropping an idle object needs no further device

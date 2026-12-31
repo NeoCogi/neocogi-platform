@@ -46,8 +46,6 @@ mod queries;
 pub(crate) use queries::QueryPool;
 mod generic;
 pub(crate) use generic::{NativeRows, PreparedBlock};
-#[cfg(test)]
-pub(crate) use generic::CreationProbe;
 pub use generic::Backend;
 use crate::gpu::direct::{self, Replay};
 /// One fixed native depth format is an executor detail, never drawing authority.
@@ -597,24 +595,10 @@ impl WgpuRenderer {
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.generic.reserve_buffer(source)
     }
-    /// Admit a single resource call before any caller-owned bytes are read.
-    pub(crate) fn admit_linear(
-        &mut self,
-        account: &Rc<crate::gpu::budget::Account>,
-        logical: usize,
-        physical: usize,
-        issue: bool,
-    ) -> std::result::Result<(), neocogi_com_sdk::NcStatus> {
-        self.generic.admit_creation(account, logical, physical, issue)
-    }
-    /// Initialize exactly one newly allocated immutable primary.
-    pub(crate) fn initialize_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
-        self.generic.initialize_immutable(source)
-    }
-    /// Observe the private completion queue in native window tests.
+    /// Test only. Defer collection of completed graphics submissions.
     #[cfg(test)]
-    pub(crate) fn creation_probe(&mut self) -> &mut CreationProbe {
-        &mut self.generic.creation_probe
+    pub(crate) fn hold_graphics(&mut self, hold: bool) {
+        self.generic.hold_graphics = hold;
     }
     /// The COM endpoint has checked RGBA size and input length. Its account
     /// covers staging through completion, including ordinary host images.

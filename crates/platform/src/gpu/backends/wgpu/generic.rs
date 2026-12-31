@@ -16,12 +16,9 @@ use super::{
     Core, Image,
     completion::{ReadPage, Staging},
 };
-mod creation;
 mod rows;
 pub(crate) use rows::NativeRows;
 mod upload;
-#[cfg(test)]
-pub(crate) use creation::CreationProbe;
 /// The DX12 backend of wgpu-hal 30 converts all four clear values to f32
 /// for ClearRenderTargetView. It cannot preserve a 32-bit integer ID.
 /// wgpu GL reads back using the texture's external upload pair. On ES
@@ -515,11 +512,9 @@ pub(in crate::gpu::backends::wgpu) struct Executor {
     pub(super) queue: wgpu::Queue,
     /// Small host clear variants have no application resource/source keys.
     clears: HashMap<(Signature, ClearKind), Rc<ClearPipeline>>,
-    /// Private creation work has its own bounded capacity and completion proof.
-    initializations: Vec<creation::Initialization>,
-    /// Count initialization copies separately from render submissions.
+    /// Keep completed graphics live in tests regardless of adapter speed.
     #[cfg(test)]
-    pub(super) creation_probe: CreationProbe,
+    pub(super) hold_graphics: bool,
     /// Actual native owners follow their real queue completion signals.
     submitted: Vec<Submitted>,
     /// During render preparation the blocks already retain their original
@@ -676,9 +671,8 @@ impl Executor {
             upload_limit: u64::MAX,
             queue,
             clears: HashMap::new(),
-            initializations: Vec::new(),
             #[cfg(test)]
-            creation_probe: CreationProbe::default(),
+            hold_graphics: false,
             submitted: Vec::new(),
             uploads: Vec::new(),
             batch: false,
@@ -691,7 +685,7 @@ impl Executor {
         let result = self.core.device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string());
         self.submitted.retain_mut(|entry| {
             #[cfg(test)]
-            if self.creation_probe.hold_graphics {
+            if self.hold_graphics {
                 return true;
             }
             let pending = match &entry.completion {
@@ -710,7 +704,6 @@ impl Executor {
             }
             pending
         });
-        self.collect_initializations();
         result?;
         self.core.check()
     }
@@ -1010,16 +1003,8 @@ impl Executor {
 
     /// Reserve the same physical usage for both eager and internal allocations.
     fn allocate_buffer(&mut self, source: &BufferVersion, bytes: Option<&[u8]>) -> Result<Rc<Buffer>, String> {
-        let (value, _) = self.storage(source, false)?;
-        if let Some(bytes) = bytes {
-            self.fill_buffer(&value, bytes, 0..bytes.len())?;
-        }
-        Ok(value)
-    }
-
-    /// An immutable creation has a separate one-use staging owner. A
-    /// reusable page instead keeps its staging allocation across epochs.
-    fn storage(&self, source: &BufferVersion, initialize: bool) -> Result<(Rc<Buffer>, Option<wgpu::Buffer>), String> {
+        // Immutable buffers use the same first-use copy as internal inputs.
+        // Only reusable pages keep a mapped staging allocation between edits.
         let usage = match source.role() {
             LinearRole::Index => wgpu::BufferUsages::INDEX,
             // Internal COPY_SRC only. Public readback never grants a copy capability.
@@ -1043,12 +1028,14 @@ impl Executor {
         };
         let size = source.bytes().len().checked_next_multiple_of(4).ok_or("linear size overflow")? as u64;
         let reusable = source.reusable();
-        let staged = initialize || reusable;
+        if size > self.core.device.limits().max_buffer_size {
+            return Err("allocation exceeds the maximum buffer size".into());
+        }
         // Resolve validation/OOM scopes before touching mapped memory.
         // A failed create_buffer may return a placeholder handle.
-        let (raw, mut staging, readback) = self.core.scoped(|| {
+        let (raw, staging, readback) = self.core.scoped(|| {
             let readback = matches!(source.role(), LinearRole::Readback).then(|| ReadPage::new(&self.core, size));
-            let staging = staged.then(|| {
+            let staging = reusable.then(|| {
                 self.core.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("neocogi.staging"),
                     size,
@@ -1064,7 +1051,6 @@ impl Executor {
             });
             Ok((raw, staging, readback))
         })?;
-        let one_use = if initialize { staging.take() } else { None };
         let value = Rc::new(Buffer {
             _core: self.core.clone(),
             raw,
@@ -1073,7 +1059,10 @@ impl Executor {
             readback,
             _charge: source.receipt(),
         });
-        Ok((value, one_use))
+        if let Some(bytes) = bytes {
+            self.fill_buffer(&value, bytes, 0..bytes.len())?;
+        }
+        Ok(value)
     }
 
     /// Map from zero to satisfy native alignment. Only the word-aligned
@@ -1639,7 +1628,6 @@ impl Executor {
         let _ = self.core.device.poll(wgpu::PollType::wait_indefinitely());
         self.uploads.clear();
         self.submitted.clear();
-        self.initializations.clear();
         self.clears.clear();
         self.batch = false;
     }

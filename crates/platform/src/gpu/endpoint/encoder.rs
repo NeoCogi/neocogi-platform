@@ -18,13 +18,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 
     /// Reserve all physical backings before publishing the handle.
-    fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>], initialize: bool) -> Result<(), NcStatus> {
+    fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>]) -> Result<(), NcStatus> {
         for slot in slots {
-            if initialize {
-                // wgpu issues a copy. Keep successful submission irrevocable.
-                self.driver.initialize_immutable(slot).map_err(|_| RENDER_E_BACKEND)?;
-                continue;
-            }
             #[cfg(not(all(test, feature = "glow", target_os = "linux")))]
             let result = self.driver.reserve_buffer(slot);
             #[cfg(all(test, feature = "glow", target_os = "linux"))]
@@ -51,24 +46,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.select_storage()?;
         self.collect_storage()?;
         let key = self.resources.content_key()?;
-        let mut pending = None;
-        let immediate = D::IMMEDIATE_CREATION && Rc::ptr_eq(account, &self.account);
         let core = self.driver.core_ref().clone();
-        let mut creation = Creation {
-            account,
-            admit: &mut |logical, physical, issue| {
-                if immediate {
-                    if issue {
-                        pending = Some(self.resources.prepare::<IGpuBufferAbi>(self.identity.clone())?);
-                    }
-                    self.driver.admit_creation(account, logical, physical, issue)
-                } else {
-                    Ok(())
-                }
-            },
-        };
         // A failed source read skips the second storage selection.
-        let buffer = BufferObject::create(&core, &mut creation, key, desc, source).inspect_err(|_| {
+        let buffer = BufferObject::create(&core, account, key, desc, source).inspect_err(|_| {
             self.render.discard_dropped_frame();
         })?;
         if matches!(source, Some(BufferSource::Data(_))) {
@@ -80,7 +60,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             bytes: desc.byte_len as usize,
             slots: buffer.slots().len(),
         });
-        let registered = self.reserve_and_register_buffer(pending, buffer);
+        let registered = self.reserve_and_register_buffer(buffer);
         #[cfg(any(test, feature = "test-support"))]
         if let (Ok(_), Some(event)) = (&registered, event) {
             crate::gpu::testing::vertex_event(event);
@@ -91,17 +71,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Ordinary buffers and completed feedback both need native storage
     /// before the caller can receive a handle. The closure owns the candidate
     /// so failure releases it before the next storage admission.
-    fn reserve_and_register_buffer(
-        &mut self,
-        pending: Option<Pending<BufferObject<B>, ComBox<IGpuBufferAbi>>>,
-        buffer: BufferObject<B>,
-    ) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
+    fn reserve_and_register_buffer(&mut self, buffer: BufferObject<B>) -> Result<ComBox<IGpuBufferAbi>, NcStatus> {
         (|| {
-            self.reserve_slots(buffer.slots(), pending.is_some())?;
-            let pending = match pending {
-                Some(reserved) => reserved,
-                None => self.resources.prepare::<IGpuBufferAbi>(self.identity.clone())?,
-            };
+            self.reserve_slots(buffer.slots())?;
+            let pending = self.resources.prepare::<IGpuBufferAbi>(self.identity.clone())?;
             Ok(pending.commit(buffer))
         })()
         .inspect_err(|_| self.collect())
@@ -161,14 +134,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             return Err(NC_E_OUT_OF_RANGE);
         }
         let core = self.driver.core_ref().clone();
-        let mut creation = Creation {
-            account: &self.account,
-            admit: &mut |logical, physical, issue| self.driver.admit_creation(&self.account, logical, physical, issue),
-        };
         let geometry = Geometry::new(
             &mut self.resources,
             &core,
-            &mut creation,
+            &self.account,
             primitive,
             VertexInputs { buffers: inputs, spans: streams },
             ranges.as_slice(),
@@ -176,11 +145,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         );
         let mut geometry = self.finish_local(geometry)?;
         (|| {
-            let immediate = D::IMMEDIATE_CREATION && geometry.index_slots().first().is_some_and(|slot| !slot.reusable());
             // The provisional shell is empty until all storage is ready.
             // Cancellation drops it without issuing work.
             let pending = self.resources.prepare::<IGpuGeometryAbi>(self.identity.clone())?;
-            self.reserve_slots(geometry.index_slots(), immediate)?;
+            self.reserve_slots(geometry.index_slots())?;
             geometry.open_indices();
             let registered = pending.commit(geometry);
             #[cfg(any(test, feature = "test-support"))]

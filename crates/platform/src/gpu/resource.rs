@@ -23,7 +23,7 @@ pub(crate) use geometry::{primitive_list, Ramp};
 pub(crate) mod attachment;
 pub(crate) mod batch;
 pub(crate) use page::Page;
-pub(crate) use buffer::{BufferObject, BufferSource, Creation};
+pub(crate) use buffer::{BufferObject, BufferSource};
 
 use crate::gpu::{
     abi::*,
@@ -51,7 +51,7 @@ use crate::gpu::{target::SurfaceTarget, record::Block};
 use crate::render::source::DriverIdentity;
 
 pub(crate) mod handle;
-pub(crate) use handle::{Payload, Pending};
+pub(crate) use handle::Payload;
 
 /// Mutable storage for one target. Existing returned images outlive this entry.
 pub(crate) struct SurfaceRecord<B: NativeResources> {
@@ -320,14 +320,6 @@ impl BackingCharge {
     #[cfg(feature = "wgpu")]
     pub(crate) fn staging(&self, physical: usize) -> Result<ByteCharge, NcStatus> {
         self._receipt.staging(physical)
-    }
-    /// Waiting on a native initialization can only refund a unique receipt.
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn releasable(&self, account: &Rc<Account>) -> Option<(u64, u64)> {
-        if Rc::strong_count(&self._receipt) != 1 {
-            return None;
-        }
-        self._receipt.bytes_for(account)
     }
     /// Only admitted resource storage can create a native receipt.
     pub(crate) fn bytes(receipt: Rc<ByteCharge>) -> Self {

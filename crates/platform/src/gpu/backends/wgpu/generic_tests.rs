@@ -884,19 +884,11 @@ fn initialization_submission_is_scoped_and_invalidates_all_compatible_facades_on
 fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
     let (native, queue) = device();
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
-    let mut gpu = Fixture::with_budget(
-        executor.core.clone(),
-        RenderBudget {
-            linear_backing_bytes: 12_288,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let source = Bytes::source(vec![7; 4096]);
     let account = gpu.account().unwrap();
     let before = native.generate_allocator_report();
     for _ in 0..20 {
-        executor.admit_creation(&account, 4096, 12_288, true).unwrap();
         let buffer = gpu
             .create_buffer(
                 GpuBufferDesc {
@@ -909,40 +901,15 @@ fn unused_immutable_creation_reclaims_native_bytes_without_a_draw() {
             .into_result()
             .unwrap();
         let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
-        executor.initialize_immutable(&version).unwrap();
+        executor.reserve_buffer(&version).unwrap();
+        let weak = Rc::downgrade(&version);
         drop((buffer, version));
-        assert_eq!(account.linear_bytes(), 12_288);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(account.linear_bytes(), 0);
     }
-    assert_eq!(executor.creation_probe.submissions, 20);
-    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    executor.collect().unwrap();
-    assert_eq!((account.live_bytes(), account.linear_bytes()), (0, 0));
     if let (Some(before), Some(after)) = (before, native.generate_allocator_report()) {
         assert!(after.total_allocated_bytes <= before.total_allocated_bytes + 12_288);
     }
-
-    // Deliver a real queue callback after losing the submit outcome.
-    executor.admit_creation(&account, 4096, 12_288, true).unwrap();
-    let buffer = gpu
-        .create_buffer(
-            GpuBufferDesc {
-                byte_len: 4096,
-                usage: GpuBufferUsage::VERTEX,
-                memory: GpuMemory::Device,
-            },
-            neocogi_com_sdk::ComOption::Some(source.as_com_ref()),
-        )
-        .into_result()
-        .unwrap();
-    let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
-    executor.creation_probe.fail_after_submit = true;
-    assert!(executor.initialize_immutable(&version).is_err());
-    drop((buffer, version));
-    native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert!(executor.collect().is_err());
-    assert_eq!(account.linear_bytes(), 12_288);
-    drop(executor);
-    assert_eq!(account.linear_bytes(), 0);
 }
 
 /// Verify the actual queue copy and its last word before any render pass.
@@ -955,7 +922,6 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let source = Bytes::source(vec![1, 2, 3, 4, 5]);
     let account = gpu.account().unwrap();
-    executor.admit_creation(&account, 5, 21, true).unwrap();
     let buffer = gpu
         .create_buffer(
             GpuBufferDesc {
@@ -968,10 +934,11 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
         .into_result()
         .unwrap();
     let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
-    executor.initialize_immutable(&version).unwrap();
-    executor.initialize_immutable(&version).unwrap();
+    executor.reserve_buffer(&version).unwrap();
     let backing = version.native(&mut executor.test_preparation()).unwrap();
-    assert_eq!(executor.creation_probe.submissions, 1);
+    let alias = version.native(&mut executor.test_preparation()).unwrap();
+    assert!(Rc::ptr_eq(&backing, &alias));
+    drop(alias);
     let readback = native.create_buffer(&wgpu::BufferDescriptor {
         label: Some("check immutable upload"),
         size: 8,

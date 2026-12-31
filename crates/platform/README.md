@@ -123,7 +123,7 @@ supplying EGL must allow nested selection and keep the original binding
 alive for all its dependents.
 
 Pending uploads, draws and readbacks retain what they use until completion.
-Even a buffer never drawn may have an outstanding initialization copy.
+An unused immutable wgpu buffer has no pending copy. Its first use uploads the bytes.
 If rendering pauses, use `maintain()` on the host to poll for completed
 work. A single call can leave work pending. Drop does not wait for that
 work or guarantee that the driver has returned memory to the system.

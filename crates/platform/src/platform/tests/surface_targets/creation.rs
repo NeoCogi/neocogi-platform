@@ -1,4 +1,4 @@
-//! Native private initialization proof through the ordinary COM constructor.
+//! Idle wgpu buffers reserve storage without submitting private copies.
 use super::*;
 use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuIndexData, GpuIndexDesc};
 use neocogi_com_sdk::{ComOption, NcOutputWriter, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
@@ -52,68 +52,24 @@ fn immutable(fixture: &mut Fixture, source: &ComArc<IGpuDataSourceAbi>, len: u64
 
 #[test]
 #[ignore = "requires a native wgpu window"]
-fn creation_count_pressure_progresses_before_source_access_without_draws() {
+fn immutable_creation_needs_no_draw_or_maintenance() {
     let _session = native_session();
     let mut fixture = window();
-    let account = local(&mut fixture).creation_account();
     let calls = Rc::new(Calls::default());
     let source = ComArc::new(Source { calls: calls.clone() });
-    local(&mut fixture).creation_probe().hold_until_wait = true;
-    let mut live = Vec::new();
-    for _ in 0..64 {
-        live.push(immutable(&mut fixture, &source, 5).unwrap());
-    }
-    assert_eq!(local(&mut fixture).creation_probe().waits, 0);
-    local(&mut fixture).creation_probe().fail_wait = true;
-    assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(RENDER_E_BACKEND));
-    assert_eq!((calls.sizes.get(), calls.reads.get()), (128, 64));
-    assert_eq!(local(&mut fixture).creation_probe().submissions, 64);
-    local(&mut fixture).creation_probe().fail_wait = false;
-    for _ in 0..8 {
-        live.push(immutable(&mut fixture, &source, 5).unwrap());
-    }
-    assert_eq!((calls.sizes.get(), calls.reads.get()), (144, 72));
-    assert_eq!(local(&mut fixture).creation_probe().submissions, 72);
-    assert!(local(&mut fixture).creation_probe().waits >= 2);
-    assert_eq!(account.linear_bytes(), 72 * 21);
-    drop((live, fixture));
-    assert_eq!((account.live_bytes(), account.linear_bytes()), (0, 0));
-}
-
-#[test]
-#[ignore = "requires a native wgpu window"]
-fn creation_byte_pressure_observes_both_limits_and_never_repeats_a_read() {
-    let _session = native_session();
-    for (live_bytes, linear_backing_bytes) in [(5, 4096), (4096, 21)] {
-        let mut fixture = window_with_budget(RenderBudget {
-            live_bytes,
-            linear_backing_bytes,
-            transfer_bytes: 0,
-            feedback_bytes: 0,
-            ..Default::default()
-        });
-        let account = local(&mut fixture).creation_account();
-        let calls = Rc::new(Calls::default());
-        let source = ComArc::new(Source { calls: calls.clone() });
-        local(&mut fixture).creation_probe().hold_until_wait = true;
-        let owner = immutable(&mut fixture, &source, 5).unwrap();
-        assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(NC_E_OUT_OF_RANGE));
-        assert_eq!(local(&mut fixture).creation_probe().waits, 0);
-        drop(owner);
-        assert_eq!(immutable(&mut fixture, &source, 9).err(), Some(NC_E_OUT_OF_RANGE));
-        assert_eq!((calls.sizes.get(), calls.reads.get()), (2, 1));
-        assert_eq!((account.live_bytes(), account.linear_bytes()), (5, 21));
-        for _ in 1..70 {
-            drop(immutable(&mut fixture, &source, 5).unwrap());
-            assert_eq!(account.linear_bytes(), 21);
-        }
-        calls.fail.set(true);
-        assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(NC_E_OUT_OF_RANGE));
-        assert_eq!((calls.sizes.get(), calls.reads.get()), (141, 71));
-        assert_eq!(local(&mut fixture).creation_probe().submissions, 70);
-        assert_eq!(local(&mut fixture).creation_probe().waits, 70);
-        assert_eq!((account.live_bytes(), account.linear_bytes()), (0, 0));
-    }
+    let create = |fixture: &mut Fixture| (0..128).map(|_| immutable(fixture, &source, 5).unwrap()).collect::<Vec<_>>();
+    #[cfg(feature = "test-support")]
+    let live = {
+        let (live, submissions) = crate::gpu::testing::count_submissions(|| create(&mut fixture));
+        assert_eq!(submissions, 0);
+        live
+    };
+    #[cfg(not(feature = "test-support"))]
+    let live = create(&mut fixture);
+    assert_eq!((calls.sizes.get(), calls.reads.get()), (256, 128));
+    assert_eq!(local(&mut fixture).buffer_registrations(), live.len());
+    drop(live);
+    assert_eq!(local(&mut fixture).buffer_registrations(), 0);
 }
 
 /// Unpublished buffers cannot conceal a final release during a source read.
@@ -128,7 +84,9 @@ fn pending_creation_cannot_hide_release_from_the_source_read() {
         let first = immutable(&mut fixture, &source, 5).unwrap();
         calls.release.set(Some(first));
         calls.fail.set(fail_read);
-        local(&mut fixture).creation_probe().fail_before_submit = reject;
+        if reject {
+            local(&mut fixture).fail_creation_registration(false);
+        }
         let next = immutable(&mut fixture, &source, 5);
         let registered = local(&mut fixture).buffer_registrations();
         if fail_read {
@@ -136,7 +94,7 @@ fn pending_creation_cannot_hide_release_from_the_source_read() {
             assert_eq!(next.err(), Some(NC_E_OUT_OF_RANGE));
             assert_eq!(registered, 0);
         } else if reject {
-            assert_eq!(next.err(), Some(RENDER_E_BACKEND));
+            assert_eq!(next.err(), Some(NC_E_OUT_OF_MEMORY));
             assert_eq!(registered, 0);
         } else {
             assert_eq!(registered, 1);
@@ -147,35 +105,6 @@ fn pending_creation_cannot_hide_release_from_the_source_read() {
         fixture.window.device.maintain().unwrap();
         assert_eq!(local(&mut fixture).buffer_registrations(), 0);
     }
-}
-
-#[test]
-#[ignore = "requires a native wgpu window"]
-fn creation_rejection_and_uncertain_submission_have_distinct_lifetimes() {
-    let _session = native_session();
-    let mut fixture = window();
-    let account = local(&mut fixture).creation_account();
-    let calls = Rc::new(Calls::default());
-    let source = ComArc::new(Source { calls: calls.clone() });
-    local(&mut fixture).fail_creation_registration(false);
-    assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(NC_E_OUT_OF_MEMORY));
-    assert_eq!((calls.sizes.get(), calls.reads.get()), (0, 0));
-    local(&mut fixture).creation_probe().fail_before_submit = true;
-    assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(RENDER_E_BACKEND));
-    assert_eq!(local(&mut fixture).creation_probe().submissions, 0);
-    // Nothing reached the queue. Drop the rejected native candidate immediately.
-    assert_eq!(account.linear_bytes(), 0);
-    local(&mut fixture).creation_probe().fail_before_submit = false;
-    local(&mut fixture).creation_probe().fail_after_submit = true;
-    assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(RENDER_E_BACKEND));
-    assert_eq!(account.linear_bytes(), 21);
-    assert!(fixture.window.device.maintain().is_err());
-    assert_eq!(immutable(&mut fixture, &source, 5).err(), Some(RENDER_E_BACKEND));
-    assert_eq!((calls.sizes.get(), calls.reads.get()), (4, 2));
-    assert_eq!(local(&mut fixture).creation_probe().submissions, 1);
-    assert_eq!(account.linear_bytes(), 21);
-    drop(fixture);
-    assert_eq!(account.linear_bytes(), 0);
 }
 
 fn geometry(fixture: &mut Fixture, topology: GpuPrimitiveTopology, sets: Option<u32>, count: u32) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
@@ -195,34 +124,18 @@ fn geometry(fixture: &mut Fixture, topology: GpuPrimitiveTopology, sets: Option<
 
 #[test]
 #[ignore = "requires a native wgpu window"]
-fn creation_submits_only_for_actual_immutable_indices() {
+fn geometry_registration_failure_preserves_following_allocations() {
     use GpuPrimitiveTopology as T;
     let _session = native_session();
     let mut fixture = window();
-    let triangles = usize::from(local(&mut fixture).first_provoking());
     local(&mut fixture).fail_creation_registration(true);
     assert_eq!(geometry(&mut fixture, T::Points, Some(0), 3).err(), Some(NC_E_OUT_OF_MEMORY));
     drop(geometry(&mut fixture, T::Points, Some(1), 3).unwrap());
     drop(geometry(&mut fixture, T::Points, None, 3).unwrap());
-    assert_eq!(local(&mut fixture).creation_probe().submissions, 0);
     drop(geometry(&mut fixture, T::Points, Some(0), 3).unwrap());
     drop(geometry(&mut fixture, T::LineLoop, None, 3).unwrap());
     drop(geometry(&mut fixture, T::LineLoop, None, 0).unwrap());
     drop(geometry(&mut fixture, T::Triangles, None, 3).unwrap());
-    assert_eq!(local(&mut fixture).creation_probe().submissions, 3 + triangles);
-    drop(fixture);
-
-    // Three u16 indices occupy one aligned eight-byte slot.
-    let mut fixture = window_with_budget(RenderBudget {
-        linear_backing_bytes: 24,
-        ..Default::default()
-    });
-    local(&mut fixture).creation_probe().hold_until_wait = true;
-    for _ in 0..68 {
-        drop(geometry(&mut fixture, T::Points, Some(0), 3).unwrap());
-    }
-    assert_eq!(local(&mut fixture).creation_probe().submissions, 68);
-    assert_eq!(local(&mut fixture).creation_probe().waits, 67);
 }
 
 /// The high-level host image path uses the same padded staging ceiling as

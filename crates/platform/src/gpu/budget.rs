@@ -254,12 +254,6 @@ impl Account {
         Ok(Rc::new(self.backing(len, Self::linear_size(len, uniform, readback)?)?))
     }
 
-    /// Capacity available without retiring further private initializations.
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn remaining_linear(&self) -> u64 {
-        self.limits.linear_backing_bytes - self.linear.get()
-    }
-
     /// Physical charges remain live through native retirement.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn linear_bytes(&self) -> u64 {
@@ -464,12 +458,6 @@ impl ByteCharge {
     #[cfg(feature = "wgpu")]
     pub(crate) fn staging(&self, physical: usize) -> Result<Self, NcStatus> {
         self.account.backing(0, physical)
-    }
-    /// Logical and physical bytes held in the selected account. A private native owner may
-    /// use this to decide whether waiting for it can free enough space.
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn bytes_for(&self, account: &Rc<Account>) -> Option<(u64, u64)> {
-        Rc::ptr_eq(account, &self.account).then_some((self.count, self.linear))
     }
     /// Charge an independent derived allocation to the original account.
     #[cfg(any(feature = "glow", feature = "webgl"))]

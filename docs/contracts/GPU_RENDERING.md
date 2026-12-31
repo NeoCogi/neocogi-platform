@@ -73,7 +73,7 @@ schedule large releases outside latency-sensitive work. One mesh, block
 or scene can release many allocations.
 
 Work awaiting completion keeps its own storage charged. This includes
-initialization uploads for resources that never appear in a draw.
+image uploads for resources that never appear in a draw.
 Native frame processing and explicit maintenance observe completed work.
 Closing a CPU recording supplies no GPU completion evidence.
 Allocations for derived mip views, metadata or procedural indices during
@@ -178,8 +178,7 @@ before returning. Loss during final native release stays latched for later
 device work. It never changes an accepted receipt or causes another wait.
 
 Static creation reserves count and byte quotas before any bulk read.
-If issue is required, allocate the COM handle and prepare its shutdown
-observer before issuing. The device reads the exact source length into
+The device reads the exact source length into
 candidate storage and rechecks the length and storage availability before
 publication. A read can release an older owner without affecting the
 candidate. A failed read skips reselection and drops the unpublished
@@ -212,7 +211,7 @@ storage including padding and staging. This is a reservation model.
 Driver-private allocation overhead and actual residency can differ.
 Vulkan reserves a 16-byte rounded native allocation. GL rounds uniform
 buffers to 16 bytes. wgpu rounds to four and budgets an additional
-padded staging allocation even for immutable creation mappings.
+padded staging allocation for the first upload.
 Vertex fetch reads these versions directly. Geometry metadata covers its
 mesh allocation, reference counters, shell fields, one shutdown observer and
 the authored range table. Unused vector capacity and allocator overhead
@@ -591,24 +590,14 @@ Native GLES3 maps idle linear ranges and checks unmap success. WebGL2
 uses `bufferSubData`. Vulkan writes persistently mapped storage and flushes
 noncoherent intervals.
 
-Native wgpu submits one initialization copy during creation of an
-immutable public buffer, a completed feedback buffer or a geometry's
-immutable index allocation. Geometry without an index allocation and
-aliases of a ready backing need no such copy. A temporary internal
-draw input belongs to rendering. For a logical length L, the primary
-and one-use mapped staging each occupy N bytes rounded up to four.
-Zero the padding. Reserve L logical bytes and L + 2N physical bytes
-before reading the source, along with the handle and a private
-completion record. The buffer can be used in order on the same queue
-immediately. The staging allocation retires on confirmed completion.
-
-The 64 private creation records are independent of submission reports.
-Maintenance and subsequent creation under pressure reclaim them even
-without a frame. Only when pending initializations alone can free
-enough room may creation wait for an earlier eligible copy. The wait
-can include earlier queue work. Each wait must retire a record. A
-validation failure or an inconclusive wait cannot justify another
-source read or release an uncertain allocation.
+Native wgpu reserves an unmapped destination for each immutable buffer
+and private index store. Creation issues no copy and needs no submission,
+wait or later maintenance. The first native consumer stages the source
+bytes with the existing upload path. It rounds the copy up to four bytes
+and zeroes the padding. The consuming submission retains the staging
+allocation and destination until completion. A cancelled preparation
+leaves the bytes available for retry. A ready alias reuses the same
+destination without recording another copy.
 
 wgpu uses separate MAP_WRITE staging for reusable slots. A reusable slot stays
 busy until the copy retires and staging remaps successfully. CPU append

@@ -60,7 +60,7 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn new(
         resources: &mut ResourceManager<B>,
         core: &Rc<B::Core>,
-        creation: &mut Creation<'_>,
+        account: &Rc<Account>,
         primitive: GpuPrimitiveState,
         inputs: VertexInputs<'_>,
         ranges: &[GpuDrawRange],
@@ -92,8 +92,8 @@ impl<B: NativeResources> Geometry<B> {
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
             streams[slot] = Some(Stream { buffer: buffer.clone(), span });
         }
-        let owner = creation.account.resource()?;
-        let metadata = creation.metadata(range_bytes + metadata::<B>(), 0)?;
+        let owner = account.resource()?;
+        let metadata = account.backing(range_bytes + metadata::<B>(), 0)?;
         let limit = match &data {
             Some((_, input)) => input.capacity()?,
             None => capacity.unwrap_or(i32::MAX as u32),
@@ -109,9 +109,9 @@ impl<B: NativeResources> Geometry<B> {
             || primitive_list(primitive.topology) != primitive.topology
             || (B::first_provoking(core) && primitive.topology == GpuPrimitiveTopology::Triangles)
         {
-            Some(assembly::build(core, creation, resources.content_key()?, primitive, ranges, capacity, data)?)
+            Some(assembly::build(core, account, resources.content_key()?, primitive, ranges, capacity, data)?)
         } else {
-            data.map(|(update, input)| IndexBuffer::new(core, creation, resources.content_key()?, update, capacity, input))
+            data.map(|(update, input)| IndexBuffer::new(core, account, resources.content_key()?, update, capacity, input))
                 .transpose()?
         };
         saved.extend_from_slice(ranges);
@@ -427,15 +427,15 @@ impl<B: NativeResources> Drop for Geometry<B> {
 impl<B: NativeResources> IndexBuffer<B> {
     /// Provision the worst case for every range, even when the initial set
     /// contains restart markers that reduce its emitted count.
-    fn allocate(core: &Rc<B::Core>, creation: &mut Creation<'_>, key: ContentKey, sets: u32, len: usize) -> Result<(LinearStorage<B>, usize), NcStatus> {
+    fn allocate(core: &Rc<B::Core>, account: &Rc<Account>, key: ContentKey, sets: u32, len: usize) -> Result<(LinearStorage<B>, usize), NcStatus> {
         let stride = len.checked_next_multiple_of(4).ok_or(NC_E_OUT_OF_RANGE)?;
         let bytes = stride.checked_mul(sets.max(1) as usize).ok_or(NC_E_OUT_OF_RANGE)?;
-        Ok((LinearStorage::new(core, creation, key, LinearRole::Index, bytes, sets != 0)?, stride))
+        Ok((LinearStorage::new(core, account, key, LinearRole::Index, bytes, sets != 0)?, stride))
     }
     /// A typed initial payload is mandatory.
     fn new(
         core: &Rc<B::Core>,
-        creation: &mut Creation<'_>,
+        account: &Rc<Account>,
         key: ContentKey,
         sets_per_page: u32,
         vertices: Option<u32>,
@@ -444,7 +444,7 @@ impl<B: NativeResources> IndexBuffer<B> {
         let capacity = data.capacity()?;
         let format = data.physical(cfg!(target_arch = "wasm32"), vertices);
         let len = (capacity as usize).checked_mul(format.width()).ok_or(NC_E_OUT_OF_RANGE)?;
-        let (mut storage, stride) = Self::allocate(core, creation, key, sets_per_page, len)?;
+        let (mut storage, stride) = Self::allocate(core, account, key, sets_per_page, len)?;
         data.validate(vertices)?;
         data.copy_to(format, &mut storage.initial()[..len]);
         Ok(Self {

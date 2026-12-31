@@ -117,17 +117,6 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Reserve a fresh, fixed native allocation without pinning its first
     /// writer behind a pending queue upload. No handle has been published.
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
-    /// An immutable creation can issue a copy before returning its handle.
-    const IMMEDIATE_CREATION: bool = false;
-    /// Only native wgpu queues separate initialization copies. Other
-    /// drivers reserve native storage directly, without a submission.
-    fn admit_creation(&mut self, _account: &Rc<Account>, _logical: usize, _physical: usize, _issue: bool) -> Result<(), NcStatus> {
-        Ok(())
-    }
-    /// All registration and storage reservations precede this call.
-    fn initialize_immutable(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String> {
-        self.reserve_buffer(buffer)
-    }
     /// Reclaim work only when completion is proven.
     fn retire(&mut self) -> Result<(), String>;
     /// Allocate and initialize an immutable native image.
@@ -682,9 +671,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
 
 #[cfg(all(test, feature = "wgpu"))]
 impl NativeDevice {
-    /// Test-only interference with the private copy, independent of app receipts.
-    pub(crate) fn creation_probe(&mut self) -> &mut crate::gpu::backends::wgpu::CreationProbe {
-        self.driver.creation_probe()
+    /// Hold graphics retirement to exercise lifetime independently of driver timing.
+    pub(crate) fn hold_graphics(&mut self, hold: bool) {
+        self.driver.hold_graphics(hold);
     }
     /// Passive accounting can outlive destruction of the device.
     pub(crate) fn creation_account(&self) -> Rc<Account> {
@@ -694,11 +683,7 @@ impl NativeDevice {
     pub(crate) fn buffer_registrations(&self) -> usize {
         self.resources.occupied::<IGpuBufferAbi>()
     }
-    /// Adapter-dependent lowering of direct triangle ranges.
-    pub(crate) fn first_provoking(&self) -> bool {
-        execute::Backend::first_provoking(self.driver.core_ref())
-    }
-    /// Registration rejection must precede a queue call.
+    /// Inject registration failure before publishing a resource.
     pub(crate) fn fail_creation_registration(&mut self, geometry: bool) {
         if geometry {
             self.resources.fail_next_reservation::<IGpuGeometryAbi>();
