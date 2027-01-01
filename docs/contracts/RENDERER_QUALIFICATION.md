@@ -185,6 +185,14 @@ single-row commands when the pitch is unaligned. The source begins after
 a separate append in the same backing. Verify the actual final allocation
 through a native read, including a destination with private uniform padding.
 
+Measure a three-byte update at offset 8 MiB + 1 in a 16 MiB buffer.
+A single odd-length preservation command can make the driver process
+the entire prefix slowly. Vulkan, GLES and WebGL split matching byte
+offsets into an aligned interior and at most two short edges. Check that
+the original bytes outside the edit survive, with a single submission
+and no host reconstruction. Different source and destination offsets
+modulo four still need a byte copy on these backends.
+
 Vulkan checks combined transfer usage before selecting physical storage.
 A cold image upload shares the transfer command. A private command pool,
 native owners and any initial staging follow the standalone completion

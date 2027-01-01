@@ -68,7 +68,9 @@ impl Executor {
             gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(dst.raw));
             let result = core.check_error("bind buffer copy").map(|()| {
                 self.upload_state.begin();
-                gl.copy_buffer_sub_data(glow::COPY_READ_BUFFER, glow::COPY_WRITE_BUFFER, offset as i32, target as i32, len as i32);
+                for (from, to, count) in crate::gpu::backends::copy_spans(offset, target, len) {
+                    gl.copy_buffer_sub_data(glow::COPY_READ_BUFFER, glow::COPY_WRITE_BUFFER, from as i32, to as i32, count as i32);
+                }
                 if padding != 0 {
                     gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, (target + len) as i32, &[0; 15][..padding]);
                 }

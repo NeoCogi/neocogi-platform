@@ -138,9 +138,9 @@ impl Readback {
                 }
             };
             barrier(Stage::ALL_COMMANDS, Stage::TRANSFER, Access::MEMORY_WRITE, Access::TRANSFER_READ);
-            let span = vk::BufferCopy::default().src_offset(offset as u64).size(len as u64);
-            // SAFETY: separate transfer allocations cover the checked byte interval.
-            unsafe { device.cmd_copy_buffer(command, source.allocation.raw, buffer.raw, &[span]) };
+            // SAFETY: separate pinned transfer allocations cover the checked byte
+            // interval. Both barriers surround all parts of this one snapshot.
+            unsafe { copy::copy_bytes(device, command, &source.allocation, &buffer, offset, 0, len) };
             barrier(Stage::TRANSFER, Stage::HOST, Access::TRANSFER_WRITE, Access::HOST_READ);
         })?;
         Ok(Self { payload: Payload::Linear { _source: source, len }, buffer, recording: Some(recording) })

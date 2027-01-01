@@ -134,10 +134,9 @@ impl VulkanRenderer {
                 let size = copy.previous.expect("preserved revision").byte_len();
                 for range in [0..copy.target, end..size] {
                     if !range.is_empty() {
-                        let span = vk::BufferCopy::default().src_offset(range.start as u64).dst_offset(range.start as u64).size(range.len() as u64);
                         // SAFETY: distinct pinned allocations, disjoint writes.
-                        // The final transfer barrier covers all three regions.
-                        unsafe { core.device.cmd_copy_buffer(command, old.allocation.raw, new.allocation.raw, &[span]) };
+                        // The final transfer barrier covers every region.
+                        unsafe { copy_bytes(&core.device, command, &old.allocation, &new.allocation, range.start, range.start, range.len()) };
                     }
                 }
             }
@@ -155,6 +154,21 @@ impl VulkanRenderer {
             version.commit_planned(&image);
         }
         result
+    }
+}
+
+/// Record one checked copy without expanding any logical interval.
+/// SAFETY: the command buffer must be recording on the owning device,
+/// both spans must fit distinct live transfer stores, and the caller
+/// must order all dependencies and keep both owners through completion.
+pub(super) unsafe fn copy_bytes(
+    device: &ash::Device, cmd: vk::CommandBuffer, src: &Allocation, dst: &Allocation,
+    offset: usize, target: usize, len: usize,
+) {
+    for (from, to, count) in crate::gpu::backends::copy_spans(offset, target, len) {
+        let span = vk::BufferCopy::default().src_offset(from as u64).dst_offset(to as u64).size(count as u64);
+        // SAFETY: splitting preserves the bounds and disjointness above.
+        unsafe { device.cmd_copy_buffer(cmd, src.raw, dst.raw, &[span]) };
     }
 }
 
@@ -225,7 +239,7 @@ fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Sto
             match (old, dst) {
                 (Storage::Buffer(a), Storage::Buffer(b)) => {
                     let len = copy.previous.expect("linear extent").byte_len();
-                    device.cmd_copy_buffer(cmd, a.allocation.raw, b.allocation.raw, &[vk::BufferCopy::default().size(len as u64)]);
+                    copy_bytes(device, cmd, &a.allocation, &b.allocation, 0, 0, len);
                 }
                 (Storage::Image(a), Storage::Image(b)) => {
                     let whole = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(extent(a.size));
@@ -245,12 +259,7 @@ fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Sto
     // has already established visibility to subsequent device reads.
     unsafe {
         match (src, dst) {
-            (Storage::Buffer(a), Storage::Buffer(b)) => device.cmd_copy_buffer(
-                cmd,
-                a.allocation.raw,
-                b.allocation.raw,
-                &[vk::BufferCopy::default().src_offset(copy.offset as u64).dst_offset(copy.target as u64).size(copy.len as u64)],
-            ),
+            (Storage::Buffer(a), Storage::Buffer(b)) => copy_bytes(device, cmd, &a.allocation, &b.allocation, copy.offset, copy.target, copy.len),
             (Storage::Buffer(a), Storage::Image(b)) => device.cmd_copy_buffer_to_image(cmd, a.allocation.raw, b.native.raw, write, &[buffer_image(true)]),
             (Storage::Image(a), Storage::Buffer(b)) => device.cmd_copy_image_to_buffer(cmd, a.native.raw, read, b.allocation.raw, &[buffer_image(false)]),
             (Storage::Image(a), Storage::Image(b)) => device.cmd_copy_image(

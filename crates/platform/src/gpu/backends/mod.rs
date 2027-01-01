@@ -13,6 +13,52 @@ pub(crate) enum Delivery {
     Synchronous,
 }
 
+/// Divide a validated byte copy into at most three disjoint commands.
+/// Some native drivers lower an entire unaligned range as byte operations.
+/// Matching word offsets let the interior use a single aligned command.
+/// Each item holds the source offset, destination offset and byte count.
+/// Incompatible offsets or a sub-word copy retain the original command.
+#[cfg(not(feature = "wgpu"))]
+fn copy_spans(src: usize, dst: usize, len: usize) -> impl Iterator<Item = (usize, usize, usize)> {
+    let head = src.wrapping_neg() & 3;
+    let (start, end) = if src % 4 == dst % 4 && len >= head + 4 {
+        (head, head + ((len - head) & !3))
+    } else {
+        (0, 0)
+    };
+    [0..start, start..end, end..len]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .map(move |part| (src + part.start, dst + part.start, part.len()))
+}
+
+/// Cover every pair of byte lanes, both short edges and the exact large
+/// prefix that used to send eight MiB through a driver's unaligned path.
+#[cfg(all(test, not(feature = "wgpu")))]
+#[test]
+fn native_copy_spans_are_exact_and_keep_whole_words_together() {
+    for src in 0..8 {
+        for dst in 0..8 {
+            for len in 0..33 {
+                let mut copied = 0;
+                for (from, to, count) in copy_spans(src, dst, len) {
+                    assert_eq!((from, to), (src + copied, dst + copied));
+                    assert_ne!(count, 0);
+                    if src % 4 == dst % 4 && count >= 4 && len >= (src.wrapping_neg() & 3) + 4 {
+                        assert_eq!((from | to | count) & 3, 0);
+                    }
+                    copied += count;
+                }
+                assert_eq!(copied, len);
+            }
+        }
+    }
+    let mid = 8 << 20;
+    assert!(copy_spans(0, 0, mid + 1).eq([(0, 0, mid), (mid, mid, 1)]));
+    assert!(copy_spans(1, 5, mid + 4).eq([(1, 5, 3), (4, 8, mid), (mid + 4, mid + 8, 1)]));
+    assert!(copy_spans(1, 2, mid).eq([(1, 2, mid)]));
+}
+
 /// Shared OpenGL ES/WebGL executor, including resource-owned physical context lifetime.
 #[cfg(any(feature = "glow", feature = "webgl"))]
 pub mod glow;

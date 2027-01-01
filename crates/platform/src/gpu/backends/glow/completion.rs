@@ -168,7 +168,9 @@ impl CompletionFence {
     /// Copy a checked span into an independent staging store. Restore foreign
     /// buffer bindings before inserting the marker, even on a failed bind.
     pub(super) fn read_linear(core: Rc<Core>, source: glow::Buffer, offset: usize, len: usize, state: &mut IssueState) -> Result<Self, String> {
-        let offset = i32::try_from(offset).map_err(|_| "GL read offset overflow")?;
+        if offset.checked_add(len).is_none_or(|end| end > i32::MAX as usize) {
+            return Err("GL read extent overflow".into());
+        }
         let staging = Self::allocate(&core, Payload::Linear(len))?;
         let read = bindings::TransferBuffer::CopyRead.save(&core)?;
         let write = bindings::TransferBuffer::CopyWrite.save(&core)?;
@@ -180,7 +182,9 @@ impl CompletionFence {
             gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(staging.pack));
             let result = core.check_error("bind linear readback").map(|()| {
                 state.begin();
-                gl.copy_buffer_sub_data(glow::COPY_READ_BUFFER, glow::COPY_WRITE_BUFFER, offset, 0, len as i32);
+                for (from, to, count) in crate::gpu::backends::copy_spans(offset, 0, len) {
+                    gl.copy_buffer_sub_data(glow::COPY_READ_BUFFER, glow::COPY_WRITE_BUFFER, from as i32, to as i32, count as i32);
+                }
             });
             write();
             read();
