@@ -160,7 +160,7 @@ impl NativeDevice {
             #[cfg(all(test, feature = "glow", target_os = "linux"))]
             next_reservation: None,
             render: RenderState::new(),
-            resources: ResourceManager::new(),
+            resources: ResourceManager::new(driver.core_ref())?,
             driver,
             identity,
             compiler,
@@ -209,7 +209,7 @@ impl NativeDevice {
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
-            resources: ResourceManager::new(),
+            resources: ResourceManager::new(driver.core_ref())?,
             driver,
             identity,
             compiler,
@@ -246,6 +246,11 @@ impl NativeDevice {
         self.limits.total_bindings = 2 * bindings.total();
         (self.limits.vertex_output_components, self.limits.fragment_input_components) =
             crate::render::compiler::variant::component_limits(target, Backend::interstage_components(core));
+        // The device cannot escape with a partial set of physical stores.
+        // Device drop unwinds earlier reservations on any failure.
+        for slot in &self.resources.appends {
+            self.driver.reserve_buffer(slot)?;
+        }
         Ok(ComBox::try_new(self)?)
     }
 }

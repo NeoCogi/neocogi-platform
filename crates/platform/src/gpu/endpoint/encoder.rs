@@ -369,8 +369,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let desc = GpuBufferDesc { usage, byte_len: bytes.len() as u64 };
             desc.checked_len()?;
             let pending = self.resources.prepare::<ITransientGpuBufferAbi>((self.identity.clone(), desc))?;
-            // Replacing the last idle GL store can select a context and run a provider.
-            let input = self.resources.append(self.driver.core_ref(), desc, bytes);
+            // Growth reserves the replacement before releasing the old store.
+            // Either operation can select a GL context and run a provider.
+            let input = self.resources.append(desc, bytes, |slot| self.driver.reserve_buffer(slot).map_err(|_| RENDER_E_BACKEND));
             let input = self.finish_local(input)?;
             #[cfg(any(test, feature = "test-support"))]
             if usage.contains(GpuBufferUsage::UNIFORM) {

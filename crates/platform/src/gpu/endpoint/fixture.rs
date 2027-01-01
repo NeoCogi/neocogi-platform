@@ -257,6 +257,7 @@ impl<B: NativeResources> TestDevice<B> {
             #[cfg(all(test, feature = "glow", target_os = "linux"))]
             next_reservation: None,
             sampled_formats,
+            resources: ResourceManager::new(&core).expect("fixture append buffers"),
             driver: Cpu {
                 core,
                 #[cfg(test)]
@@ -278,7 +279,6 @@ impl<B: NativeResources> TestDevice<B> {
             extent,
             extent_source: Some(source),
             identity,
-            resources: ResourceManager::new(),
             render: RenderState::new(),
             success: operation_result(Ok(())),
             #[cfg(feature = "glow")]

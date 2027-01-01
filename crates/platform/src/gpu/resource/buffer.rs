@@ -228,87 +228,81 @@ fn append_limit<B: NativeResources>(core: &B::Core) -> usize {
     B::max_buffer_bytes(core).min(MAX_BUFFER_BYTES as u64) as usize & !3
 }
 
-impl<B: NativeResources> ResourceManager<B> {
-    /// Collect overlapping streams after submission retirement or before a
-    /// restart. Prefer a realized store over a cancelled, CPU-only successor.
-    pub(crate) fn retire_appends(&mut self) {
-        if self.in_flight.is_empty() {
-            return;
-        }
-        let mut spare = None;
-        self.in_flight.retain_mut(|slot| {
-            if !Rc::get_mut(slot).is_some_and(|v| v.native.idle()) {
-                return true;
-            }
-            if spare.is_none() || slot.native.has_idle_store() {
-                spare = Some(slot.clone());
-            }
-            false
-        });
-        let Some(spare) = spare else { return };
-        let current = self.append.as_mut().expect("overlapping streams require a cursor");
-        if Rc::get_mut(current).is_some_and(|v| v.native.idle()) {
-            if !current.native.has_idle_store() && spare.native.has_idle_store() {
-                *current = spare;
-            }
-        } else if matches!(*current.upload.borrow(), UploadState::Open(_)) {
-            // Preserve the open prefix. Removing the spare above guaranteed room.
-            self.in_flight.push(spare);
-        } else {
-            self.in_flight.push(std::mem::replace(current, spare));
-        }
-    }
+/// Initial byte capacity of each CPU vector and its matching native buffer.
+pub(super) const INITIAL_CAPACITY: usize = 4096;
 
-    /// Append after shell reservation. A failed allocation cannot move the cursor.
-    /// Growth leaves every preceding interval on its original backing.
-    pub(crate) fn append(&mut self, core: &Rc<B::Core>, desc: GpuBufferDesc, data: &[u8]) -> Result<BufferObject<B>, NcStatus> {
-        let limit = append_limit::<B>(core);
-        let minimum = data.len().checked_next_multiple_of(4).filter(|n| *n <= limit).ok_or(NC_E_OUT_OF_RANGE)?;
-        let mut hint = 4096;
-        if let Some(current) = &mut self.append {
-            let capacity = current.capacity();
-            hint = capacity.saturating_mul(2);
-            // Extending a live prefix never needs to inspect earlier streams.
-            if Rc::get_mut(current).is_none() && let UploadState::Open(upload) = &mut *current.upload.borrow_mut() {
-                let bytes = &mut upload.bytes;
-                let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
-                let base = bytes.len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
-                let end = base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)?;
-                if end <= capacity {
-                    bytes.resize(base, 0);
-                    bytes.extend_from_slice(data);
-                    return Ok(BufferObject { desc, base: base as u64, current: current.clone() });
-                }
-            } else if minimum <= capacity {
-                self.retire_appends();
-                let current = self.append.as_mut().unwrap();
-                if let Some(version) = Rc::get_mut(current).filter(|v| v.native.idle()) {
-                    version.restart(next_content_key(&mut self.last_storage)?, data);
-                    return Ok(BufferObject { desc, base: 0, current: current.clone() });
-                }
-                hint = capacity;
-            }
+impl<B: NativeResources> BufferVersion<B> {
+    /// Reserve empty storage. The empty published slice lets each backend
+    /// allocate its native peer without uploading any uninitialized bytes.
+    pub(super) fn scratch(core: &Rc<B::Core>, key: ContentKey, capacity: usize) -> Result<Rc<Self>, NcStatus> {
+        if capacity > append_limit::<B>(core) {
+            return Err(NC_E_OUT_OF_RANGE);
         }
         let mut bytes = Vec::new();
-        bytes.try_reserve_exact(hint.max(minimum).min(limit))
-            .or_else(|_| bytes.try_reserve_exact(minimum)).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        bytes.extend_from_slice(data);
+        bytes.try_reserve_exact(capacity).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let role = LinearRole::Buffer(GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM);
-        let mut version = BufferVersion::linear(core, self.content_key()?, role, VersionBytes::Transient(Default::default()));
-        *version.upload.get_mut() = UploadState::Open(UploadBytes { bytes });
-        if let Some(old) = &self.append && old.capacity() == version.capacity() {
-            // Retaining a busy predecessor is optional. Real users already own
-            // it if reservation fails. Weak observers preclude exclusive reuse.
-            if Rc::weak_count(old) == 0 && self.in_flight.try_reserve(1).is_ok() {
-                self.in_flight.push(old.clone());
+        let empty = VersionBytes::Transient(std::cell::OnceCell::from(UploadBytes { bytes }));
+        Ok(Rc::new(Self::linear(core, key, role, empty)))
+    }
+}
+
+impl<B: NativeResources> ResourceManager<B> {
+    /// Extend the current open prefix or start another one at offset zero.
+    /// Only the latter path inspects the other two slots. No reservation
+    /// failure can change the current cursor or invalidate an older slice.
+    pub(crate) fn append(
+        &mut self,
+        desc: GpuBufferDesc,
+        data: &[u8],
+        reserve: impl FnOnce(&BufferVersion<B>) -> Result<(), NcStatus>,
+    ) -> Result<BufferObject<B>, NcStatus> {
+        let current = &mut self.appends[0];
+        let limit = append_limit::<B>(&current.core);
+        let minimum = data.len().checked_next_multiple_of(4).filter(|n| *n <= limit).ok_or(NC_E_OUT_OF_RANGE)?;
+        let capacity = current.capacity();
+        let mut grow = false;
+        if Rc::get_mut(current).is_none() && let UploadState::Open(upload) = &mut *current.upload.borrow_mut() {
+            let bytes = &mut upload.bytes;
+            let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
+            let base = bytes.len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
+            let end = base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)?;
+            if end <= capacity {
+                bytes.resize(base, 0);
+                bytes.extend_from_slice(data);
+                return Ok(BufferObject { desc, base: base as u64, current: current.clone() });
             }
-        } else {
-            // Intermediate sizes have no place in the next stream, even if still in use.
-            self.in_flight.clear();
+            // Grow this slot as many times as needed within one recording.
+            // Each prior prefix remains on the allocation its users captured.
+            grow = true;
         }
-        let current = Rc::new(version);
-        self.append = Some(current.clone());
-        Ok(BufferObject { desc, base: 0, current })
+
+        // A sealed buffer may be pinned by a replayable block even when the
+        // queue is empty. In that case replace the least recent slot if all
+        // three are busy. No pending operation ever sees overwritten storage.
+        let idle = if grow {
+            None
+        } else {
+            self.appends.iter_mut().position(|slot| Rc::get_mut(slot).is_some_and(|v| v.native.idle()))
+        };
+        let index = if grow { 0 } else { idle.unwrap_or(APPEND_BUFFER_COUNT - 1) };
+        // Slot zero always holds the largest capacity. Catching up to
+        // that size must not double it again when rotating to a peer.
+        let size = self.appends[index].capacity();
+        let target = if grow || minimum > capacity {
+            capacity.saturating_mul(2).max(minimum).min(limit)
+        } else {
+            capacity
+        };
+        let key = self.content_key()?;
+        if idle.is_none() || size < target {
+            let replacement = BufferVersion::scratch(&self.appends[index].core, key, target)?;
+            reserve(&replacement)?;
+            self.appends[index] = replacement;
+        }
+        self.appends[..=index].rotate_right(1);
+        let current = &mut self.appends[0];
+        Rc::get_mut(current).expect("exclusive append slot").restart(key, data);
+        Ok(BufferObject { desc, base: 0, current: current.clone() })
     }
 }
 

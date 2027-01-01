@@ -67,11 +67,9 @@ fn next_content_key(last: &mut u64) -> Result<ContentKey, NcStatus> {
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
-    /// Only the last append backing survives idle periods. Handles own their slices separately.
-    append: Option<Rc<BufferVersion<B>>>,
-    /// Overlapping streams of the current capacity. A slice can outlive the
-    /// next append, and its native store can be realized after that append.
-    in_flight: Vec<Rc<BufferVersion<B>>>,
+    /// Most recently used first. Slot zero owns the only append cursor.
+    /// An older allocation displaced by growth lives with its remaining users.
+    pub(crate) appends: [Rc<BufferVersion<B>>; APPEND_BUFFER_COUNT],
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
     pub(crate) blits: Vec<Rc<BlitResources<B>>>,
@@ -149,16 +147,18 @@ macro_rules! register {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Create a new ownership domain without retaining a device.
-    pub(crate) fn new() -> Self {
-        Self {
-            last_storage: 0,
-            append: None,
-            in_flight: Vec::new(),
+    /// Reserve all three CPU buffers before the device reserves their native peers.
+    pub(crate) fn new(core: &Rc<B::Core>) -> Result<Self, NcStatus> {
+        let mut last_storage = 0;
+        let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, buffer::INITIAL_CAPACITY);
+        let appends = [slot()?, slot()?, slot()?];
+        Ok(Self {
+            last_storage,
+            appends,
             blits: Vec::new(),
             lifetime: Default::default(),
             images: Default::default(),
-        }
+        })
     }
     /// Consume an identity before constructing storage. A failed admission leaves a gap.
     pub(crate) fn content_key(&mut self) -> Result<ContentKey, NcStatus> {
@@ -507,6 +507,11 @@ impl<B: NativeResources> BufferVersion<B> {
     /// Merge edits to the same slot until native preparation succeeds.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
     pub(super) fn mark_dirty(&self, range: std::ops::Range<usize>) {
+        // An empty scratch reservation has no initial payload. Sealing a
+        // subsequent append will publish the first nonempty dirty interval.
+        if range.is_empty() {
+            return;
+        }
         let span = match self.pending_upload() {
             Some((start, end)) => UploadState::Dirty(start.min(range.start), end.max(range.end)),
             None => UploadState::Dirty(range.start, range.end),

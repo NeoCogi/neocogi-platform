@@ -189,40 +189,41 @@ Later index replacements and transient uploads can fail at native preparation.
 
 ### Shared upload storage
 
-Each device keeps one growable append cursor across encoder borrows.
-A successful append takes a nonempty input at offset zero. The physical
-base is aligned to 256 bytes for uniforms or four bytes otherwise. Gaps
-are zeroed. The logical length excludes all gaps and native padding.
-Bounds checks use the logical length. The renderer adds the private
-base once when recording the physical address.
+Opening a device reserves three pairs of CPU vectors and native buffers
+on GLES, WebGL, Vulkan and wgpu. Each starts at 4 KiB, for a total of
+12 KiB on each side before driver overhead and staging. A failed reservation
+fails device creation. No application payload is uploaded at this point.
 
-When an append cannot fit, the device tries a geometrically larger backing
-and can retry at the minimum required capacity. Earlier data stays in
-its original backing. This can happen repeatedly within one frame.
-Failed validation and allocation leave the previous cursor unchanged.
+One cursor serves all vertex and uniform appends across encoder borrows.
+Each append takes a nonempty input at offset zero. The physical base is
+aligned to 256 bytes for uniforms or four bytes otherwise. Gaps are zeroed.
+The logical length excludes gaps and padding. Bounds checks use that length.
+The renderer adds the private base once when recording the physical address.
+
+An open prefix can grow several times during one recording. When the next
+append cannot fit, the device replaces that slot with a pair large enough
+for the new input, normally doubling capacity up to the device limit. Earlier
+slices stay on their original allocations until their last consumers finish.
+The device reserves both replacements before changing the cursor. Failed
+reservation leaves the prior prefix usable.
+
 Capturing a pass pins its slices. Later passes can append disjoint ranges
-to the same prefix until submission validation freezes it. An explicit
-copy can freeze it earlier. Cancelling preparation keeps the frozen data
-available for replay.
+until submission validation freezes the prefix. An explicit copy can
+freeze it earlier. Cancelling preparation preserves the data for replay.
+Only the initialized prefix and required padding are uploaded.
 
-When the last slice, recording and native use have ended, the next append
-can clear the final vector, keep its capacity and assign a fresh content
-identity. Vulkan, GLES, WebGL and wgpu each reserve the full capacity
-and write only the initialized prefix and required alignment padding.
+The next stream reuses an idle pair, clears its vector and assigns a fresh
+content identity. A smaller pair grows to match the largest when selected.
+All three keep their capacity through idle periods. Each must be free of
+both logical and native users before reuse. Neither presentation nor the
+start of a recording invalidates a slice.
 
-Replacing a handle can temporarily keep two versions alive. For example,
-`current = append(...)` keeps the old handle until the new one is ready.
-Overlapping versions of the same capacity can take turns without waiting.
-Each retains its CPU vector alongside its native storage until it can be
-reused or discarded. Maintenance and subsequent restarts discard surplus
-idle versions. Growth releases the device's references to every earlier
-size, including those still held by pending work.
-
-Neither presenting nor starting a frame invalidates a slice. A retained
-handle, geometry, pending transfer or replayable block can keep its entire
-backing alive. A new stream can start independently with the previous
-capacity. Use immutable buffers for long-lived assets. The device releases
-its final scratch storage at shutdown.
+A handle, geometry, pending transfer or replayable block can keep a whole
+allocation alive. If all three pairs are pinned, the renderer replaces
+the least recently selected pair. Its previous users keep the displaced
+allocation. The three slots bound reusable storage. Live older allocations
+can raise memory use beyond those slots. Use immutable buffers for long-lived
+assets. The device releases its scratch storage at shutdown.
 
 ### Texture sizes and transfer layout
 

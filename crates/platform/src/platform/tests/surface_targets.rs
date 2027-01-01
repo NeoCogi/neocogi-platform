@@ -34,6 +34,16 @@ fn window() -> Fixture {
     Fixture { window, probe }
 }
 
+/// Even a device with no recorded work owns three idle native stores.
+#[test]
+#[ignore = "requires a native graphics window"]
+fn append_buffers_are_reserved_at_device_creation() {
+    let _session = native_session();
+    let mut fixture = window();
+    let device = fixture.probe.local(fixture.window.device.as_com_mut()).unwrap();
+    assert_eq!(device.reserved_appends(), 3);
+}
+
 #[cfg(feature = "glow")]
 /// Acceptance coordinates are top-left; the GL readback rows are bottom-up.
 fn pixel(device: &mut ComBox<IRenderDeviceAbi>, probe: &crate::platform::testing::NativeProbe, x: usize, y: usize) -> [u8; 4] {

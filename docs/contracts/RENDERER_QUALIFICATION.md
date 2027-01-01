@@ -231,9 +231,12 @@ through separate streams. Their uniforms share the same backing until the
 first pass is validated. A later append must leave both recorded ranges
 intact. `replacing_a_live_handle_reuses_both_overlapping_streams` exercises
 the viewer's replacement order. Twelve uploads alternate between two CPU
-and native allocations. After the last handle drops, maintenance keeps
-one idle backing. Growth must release the device's references to every
-smaller capacity even when work still owns one of them.
+and native allocations. `append_buffers_are_reserved_at_device_creation`
+checks the three native reservations before any recording.
+`three_buffers_catch_up_independently_and_survive_idle_maintenance`
+checks independent growth and reuse through four idle intervals. Growth
+must release the device's reference to each displaced allocation, even
+when a pending operation still owns it.
 
 The [Gallery integration test](../../examples/native/tests/gallery.rs)
 rejects six consecutive windows in each multipass scene. No render

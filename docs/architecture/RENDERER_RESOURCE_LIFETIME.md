@@ -79,14 +79,13 @@ and its native backing must be available. Completion evidence tells the
 backend when it can drop its references. A strong count alone cannot tell
 the backend when the GPU has finished.
 
-The last [append backing](../contracts/GPU_RENDERING.md#shared-upload-storage)
-is device scratch. The cursor retains no public handle or recording.
-Only versions of the current capacity are eligible for reuse. Overlapping
-recordings and submissions can temporarily keep several CPU vectors and
-their native stores alive. A restart requires exclusive access to both.
-Maintenance retains at most one idle version and prefers an existing native
-store if a later append was cancelled before preparation. The backend's
-ordinary completion owners protect earlier allocations through last use.
+The [three append buffers](../contracts/GPU_RENDERING.md#shared-upload-storage)
+belong to the device. Each keeps a CPU vector and a native allocation from
+startup through idle periods. The current slot holds the largest capacity.
+A smaller slot catches up when selected. Restart requires exclusive access
+to both the version and its native store. Growth or replacement releases
+the device's reference to the displaced pair. Other users keep that exact
+allocation through last use.
 
 | Boundary | Required behavior |
 | --- | --- |

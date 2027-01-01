@@ -33,6 +33,9 @@ fn growth_keeps_exact_extents_and_does_not_copy_older_appends() {
     let after = testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1]).unwrap();
     assert_eq!(gpu.resources().input(after.as_com_ref()).unwrap().read().base, 0);
     drop(owners);
+    // The last size remains in the rotation. Intermediate sizes have
+    // no device owner, even though each still has a weak test observer.
+    assert_eq!(versions.pop().unwrap().strong_count(), 1);
     assert!(versions.iter().all(|v| v.upgrade().is_none()));
 }
 
@@ -231,47 +234,71 @@ fn only_the_last_growth_survives_and_restarts_with_a_fresh_identity() {
     assert_eq!(core.destroyed(), 4);
 }
 
-/// A held native buffer simulates submission ownership after CPU recording has
-/// ended. Alternate stores without waiting, then release every surplus store.
+/// Simulate two submitted users plus one recording. Repeated bursts must
+/// keep all three native allocations, even after a fully idle interval.
 #[test]
-fn native_rotation_keeps_only_busy_stores_of_the_current_capacity() {
+fn three_buffers_catch_up_independently_and_survive_idle_maintenance() {
     let mut gpu = setup();
     let core = gpu.core();
     let mut prep = Preparation::new(&core);
+    let sizes = |gpu: &mut testing::TestDevice<Backend>| gpu.resources().appends.each_ref().map(|v| v.capacity());
+    assert_eq!(sizes(&mut gpu), [4096; 3]);
     let mut write = |gpu: &mut testing::TestDevice<Backend>, len: usize| {
         let owner = testing::upload(gpu, GpuBufferUsage::UNIFORM, &vec![8; len]).unwrap();
         let source = gpu.input_snapshot(owner.as_com_ref()).unwrap();
         source.native(&mut prep).unwrap()
     };
-    let first = write(&mut gpu, 4);
-    let first_id = Rc::as_ptr(&first);
-    // An unprepared successor can be cancelled while its predecessor retires.
-    // Maintenance must preserve that one completed allocation for the next reset.
-    let cancelled = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[1]).unwrap();
-    drop(first);
-    gpu.maintain().unwrap();
-    drop(cancelled);
-    let first = write(&mut gpu, 17);
-    assert_eq!(Rc::as_ptr(&first), first_id);
-    assert_eq!(core.created(), 1);
-    let second = write(&mut gpu, 32);
-    assert!(!Rc::ptr_eq(&first, &second));
-    drop(first);
-    let third = write(&mut gpu, 4096);
-    assert_eq!(Rc::as_ptr(&third), first_id);
-    assert_eq!(core.created(), 2);
-    drop((second, third));
-    gpu.maintain().unwrap();
-    assert_eq!(core.destroyed(), 1, "maintenance drops the extra idle store");
-    let fourth = write(&mut gpu, 3);
-    assert_eq!((core.created(), core.destroyed()), (2, 1));
-    let fifth = write(&mut gpu, 7);
-    let grown = write(&mut gpu, 8192);
-    assert!(gpu.resources().in_flight.is_empty());
-    drop((fourth, fifth));
-    assert_eq!((core.created(), core.destroyed()), (4, 3));
-    drop((grown, gpu));
-    assert_eq!(core.destroyed(), 4);
+    let a = write(&mut gpu, 5000);
+    assert_eq!(sizes(&mut gpu), [8192, 4096, 4096]);
+    let b = write(&mut gpu, 16);
+    assert_eq!(sizes(&mut gpu), [8192, 8192, 4096]);
+    let c = write(&mut gpu, 32);
+    assert_eq!(sizes(&mut gpu), [8192; 3]);
+    let mut ids = [&a, &b, &c].map(Rc::as_ptr);
+    ids.sort();
+    assert!(ids.windows(2).all(|pair| pair[0] != pair[1]));
+    drop((a, b, c));
+    for _ in 0..4 {
+        gpu.maintain().unwrap();
+        let held = [write(&mut gpu, 4), write(&mut gpu, 5), write(&mut gpu, 6)];
+        let mut next = held.each_ref().map(Rc::as_ptr);
+        next.sort();
+        assert_eq!(next, ids);
+        assert_eq!((core.created(), core.destroyed()), (3, 0));
+    }
+    drop(gpu);
+    assert_eq!(core.destroyed(), 3);
+}
+
+/// A replayable recording can own every slot indefinitely. Replacement
+/// must preserve each retained prefix, including the one evicted first.
+#[test]
+fn retained_slices_do_not_limit_new_recordings_or_extend_the_pool() {
+    let mut gpu = setup();
+    let mut held = Vec::new();
+    for i in 0..9u8 {
+        let owner = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[i; 64]).unwrap();
+        held.push(gpu.input_snapshot(owner.as_com_ref()).unwrap());
+    }
+    for (i, source) in held.iter().enumerate() {
+        assert_eq!(source.bytes.as_slice(), &[i as u8; 64]);
+        assert_eq!(Rc::strong_count(source), if i < 6 { 1 } else { 2 });
+    }
+}
+
+/// A failed native reservation cannot consume a prefix or evict its owner.
+#[test]
+fn failed_growth_preserves_the_cursor_and_all_three_reservations() {
+    let mut gpu = setup();
+    let a = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[1; 4]).unwrap();
+    let before = gpu.resources().appends.each_ref().map(Rc::as_ptr);
+    gpu.fail_buffer_reservation_after(0);
+    assert_eq!(testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[2; 4096]).err(), Some(RENDER_E_BACKEND));
+    assert_eq!(gpu.resources().appends.each_ref().map(Rc::as_ptr), before);
+    let b = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[3; 4]).unwrap();
+    let source = gpu.input_snapshot(a.as_com_ref()).unwrap();
+    assert!(Rc::ptr_eq(&source, &gpu.input_snapshot(b.as_com_ref()).unwrap()));
+    assert_eq!(source.bytes.as_slice(), &[1, 1, 1, 1, 3, 3, 3, 3]);
 }
 
 /// Assigning a new uniform to a field keeps the previous handle alive through
@@ -300,7 +327,7 @@ fn replacing_a_live_handle_reuses_both_overlapping_streams() {
     assert_eq!((core.created(), core.destroyed()), (2, 0));
     drop(previous);
     gpu.maintain().unwrap();
-    assert_eq!(core.destroyed(), 1);
+    assert_eq!(core.destroyed(), 0);
     drop(gpu);
     assert_eq!(core.destroyed(), 2);
 }

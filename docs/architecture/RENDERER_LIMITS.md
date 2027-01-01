@@ -129,6 +129,7 @@ The following constraints come from the operation shape, storage lifetime or bac
 | View | One root | The stack grows fallibly. Reset restores the root and clip |
 | Geometry | 8 stream positions, 1 optional private index store | Geometry owns vertex references and private indices. Instance data comes from the view and shares the eight-slot limit. Final release drops mesh ownership immediately. Device shutdown revokes surviving meshes. Draws retain the versions they captured |
 | Immutable buffer | One version | Exact initialization at creation |
+| Device append storage | `APPEND_BUFFER_COUNT` = 3 | Reserve three 4 KiB CPU and GPU pairs at startup. Each grows to the largest capacity on reuse. [Pinned older allocations](../contracts/GPU_RENDERING.md#shared-upload-storage) live through their last use |
 | Transient buffer | One logical interval | Appends share an open backing. Growth starts a fresh allocation as often as needed |
 | Writable buffer | One current version | Initially zero. Successful writes publish a new version while consumers retain older versions |
 | Private geometry indices | One current set | Full replacements validate the original width and count, including any physical expansion |

@@ -262,11 +262,6 @@ impl<T, C> Default for NativeSlot<T, C> {
     }
 }
 impl<T, C: Default> NativeSlot<T, C> {
-    /// An unprepared slot permits a write but has no store to retain at maintenance.
-    pub(crate) fn has_idle_store(&self) -> bool {
-        matches!(&*self.state.borrow(), State::Ready(value, _) if Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0)
-    }
-
     /// Last-owner physical proof is separate from the logical slot's Rc ownership.
     pub(crate) fn idle(&self) -> bool {
         match self.state.try_borrow() {

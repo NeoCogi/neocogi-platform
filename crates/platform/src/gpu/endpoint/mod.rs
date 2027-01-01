@@ -299,7 +299,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let collected = self.collect_result();
         self.work.maintain();
         let retired = self.driver.retire().map_err(failure);
-        self.resources.retire_appends();
         // Retirement can abandon the frame. Its final capture can then
         // fail native deletion, even if retirement itself succeeded.
         let cleanup = self.finish_resource(collected.and(retired));
@@ -656,6 +655,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             self.render.begin_frame(frame)?;
             Ok(handle)
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+impl NativeDevice {
+    /// Inspect physical reservations without causing any native realization.
+    pub(crate) fn reserved_appends(&self) -> usize {
+        self.resources.appends.iter().filter(|slot| slot.native.inspect(true).unwrap().is_some()).count()
     }
 }
 
