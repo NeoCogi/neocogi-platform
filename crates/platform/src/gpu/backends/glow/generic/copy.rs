@@ -8,13 +8,34 @@ use bindings::TransferBuffer;
 /// Prepare both resources before saving GL state. Texture allocation can
 /// reselect the context through its provider.
 enum Destination {
-    /// Complete public buffer, no private uniform tail.
-    Buffer(Rc<Buffer>),
+    /// Complete public buffer and any private std140 tail.
+    Buffer(Rc<Buffer>, usize),
     /// Private same-size RGBA8 texture.
     Image(Rc<Image>),
 }
 
 impl GLRenderer {
+    /// Browser-only CPU conversions must complete in this JavaScript turn.
+    /// The source has already been issued, so no upload or retry is possible.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn extract_buffer(&self, source: &BufferVersion, offset: usize, dst: &mut [u8]) -> Result<(), String> {
+        let core = &self.generic.core;
+        core.current()?;
+        let (Some(native), false) = source.plan_native()? else { return Err("buffer is not resident".into()) };
+        let restore = TransferBuffer::CopyRead.save(core)?;
+        let gl = core.dispatch();
+        // SAFETY: the validated interval fits this exact non-index store.
+        unsafe {
+            gl.bind_buffer(glow::COPY_READ_BUFFER, Some(native.raw));
+            let result = core.check_error("bind conversion source").map(|()| {
+                gl.get_buffer_sub_data(glow::COPY_READ_BUFFER, offset as i32, dst);
+            });
+            restore();
+            result?;
+        }
+        core.check_error("extract conversion source")
+    }
+
     /// Count a lazy source upload and its ordered snapshot as one issue attempt.
     pub(crate) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<CompletionFence, String> {
         self.generic.standalone_upload(|executor| {
@@ -26,18 +47,39 @@ impl GLRenderer {
     /// The submission pins both native slots. GL retains command references
     /// to the temporary read framebuffer after its name is released.
     pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<Option<CompletionFence>, String> {
-        if let CopyStorage::Buffer(buffer) = &copy.dst
-            && buffer_layout(buffer)?.2 as usize != copy.len
-        {
-            // A native uniform tail must be zeroed, independently of nearby bytes.
-            return Ok(None);
-        }
         self.generic.standalone_upload(|executor| executor.copy(copy))?;
         CompletionFence::insert(self.generic.core.clone(), &mut self.generic.upload_state).map(Some)
     }
 }
 
 impl Executor {
+    /// Copy between distinct non-index stores. No call can observe a
+    /// temporary binding. A private uniform tail contains explicit zeros.
+    pub(super) fn copy_span(&mut self, src: &Buffer, dst: &Buffer, offset: usize, target: usize, len: usize, padding: usize) -> Result<(), String> {
+        let core = self.core.clone();
+        core.current()?;
+        let gl = core.dispatch();
+        let read = TransferBuffer::CopyRead.save(&core)?;
+        let write = TransferBuffer::CopyWrite.save(&core)?;
+        // SAFETY: both spans fit pre-validated signed GL allocation sizes.
+        // Padding is at most 15 bytes and belongs to the destination.
+        unsafe {
+            gl.bind_buffer(glow::COPY_READ_BUFFER, Some(src.raw));
+            gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(dst.raw));
+            let result = core.check_error("bind buffer copy").map(|()| {
+                self.upload_state.begin();
+                gl.copy_buffer_sub_data(glow::COPY_READ_BUFFER, glow::COPY_WRITE_BUFFER, offset as i32, target as i32, len as i32);
+                if padding != 0 {
+                    gl.buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, (target + len) as i32, &[0; 15][..padding]);
+                }
+            });
+            write();
+            read();
+            result?;
+        }
+        core.check_error("copy and restore buffer bindings")
+    }
+
     /// Allocate empty storage only on the new, private candidate.
     fn copy_buffer(&mut self, output: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let (target, hint, size) = buffer_layout(output)?;
@@ -51,25 +93,24 @@ impl Executor {
         let core = self.core.clone();
         let gl = core.dispatch();
         let offset = i32::try_from(copy.offset).map_err(|_| "GL copy offset overflow")?;
-        let len = i32::try_from(copy.len).map_err(|_| "GL copy size overflow")?;
+
         match (copy.src, copy.dst) {
             (Buffer(input), Buffer(output)) => {
                 let src = input.native(&mut Preparation { executor: self })?;
                 let dst = self.copy_buffer(output)?;
-                let read = TransferBuffer::CopyRead.save(&core)?;
-                let write = TransferBuffer::CopyWrite.save(&core)?;
-                // SAFETY: distinct public non-index stores with checked byte intervals.
-                unsafe {
-                    gl.bind_buffer(glow::COPY_READ_BUFFER, Some(src.raw));
-                    gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(dst.raw));
-                    let result = core.check_error("bind buffer copy").map(|()| {
-                        self.upload_state.begin();
-                        gl.copy_buffer_sub_data(glow::COPY_READ_BUFFER, glow::COPY_WRITE_BUFFER, offset, 0, len);
-                    });
-                    write();
-                    read();
-                    result?;
+                let end = copy.target + copy.len;
+                let size = output.byte_len();
+                let padding = buffer_layout(output)?.2 as usize - size;
+                if let Some(old) = copy.previous {
+                    let previous = old.native(&mut Preparation { executor: self })?;
+                    if copy.target != 0 {
+                        self.copy_span(&previous, &dst, 0, 0, copy.target, 0)?;
+                    }
+                    if end < size {
+                        self.copy_span(&previous, &dst, end, end, size - end, padding)?;
+                    }
                 }
+                self.copy_span(&src, &dst, copy.offset, copy.target, copy.len, if end == size { padding } else { 0 })?;
             }
             (Buffer(input), Image(output)) => {
                 let src = input.native(&mut Preparation { executor: self })?;
@@ -104,7 +145,7 @@ impl Executor {
             (Image(input), output) => {
                 let src = input.native(&mut Preparation { executor: self })?;
                 let output = match output {
-                    Buffer(buffer) => Destination::Buffer(self.copy_buffer(buffer)?),
+                    Buffer(buffer) => Destination::Buffer(self.copy_buffer(buffer)?, buffer_layout(buffer)?.2 as usize - buffer.byte_len()),
                     Image(image) => Destination::Image(image.native.realize(|| self.color_image(src.size, image.desc.format))?),
                 };
                 // SAFETY: the selected context owns the framebuffer and the
@@ -142,7 +183,7 @@ impl Executor {
         let core = self.core.clone();
         let gl = core.dispatch();
         match output {
-            Destination::Buffer(dst) => {
+            Destination::Buffer(dst, padding) => {
                 let pack = TransferBuffer::Pack.save(&core)?;
                 let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
                 // SAFETY: restoring these fields on the same generation is
@@ -165,6 +206,9 @@ impl Executor {
                             glow::UNSIGNED_BYTE,
                             glow::PixelPackData::BufferOffset(0),
                         );
+                        if padding != 0 {
+                            gl.buffer_sub_data_u8_slice(glow::PIXEL_PACK_BUFFER, size.width * size.height * 4, &[0; 15][..padding]);
+                        }
                     });
                     if core.ensure_live().is_ok() {
                         for (name, value) in names.into_iter().zip(saved) {

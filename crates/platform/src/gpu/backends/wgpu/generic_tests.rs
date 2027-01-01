@@ -853,15 +853,20 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let source = Bytes::source(vec![1, 2, 3, 4, 5]);
 
-    let buffer = gpu
-        .create_immutable_buffer(GpuBufferDesc {
-                byte_len: 5,
-                usage: GpuBufferUsage::VERTEX,
-            }, source.as_com_ref())
-        .into_result()
-        .unwrap();
-    let version = gpu.input_snapshot(buffer.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
+    // Use the physical initialization policy even though this test
+    // drives the executor separately from the COM reference device.
+    let buffer = crate::gpu::resource::BufferObject::<Backend>::create(
+        &executor.core, gpu.resources().content_key().unwrap(),
+        GpuBufferDesc { byte_len: 5, usage: GpuBufferUsage::VERTEX },
+        Some(crate::gpu::resource::BufferSource::Data(source.as_com_ref())), true,
+    ).unwrap();
+    let version = buffer.current.clone();
     executor.reserve_buffer(&version).unwrap();
+    let backing = version.native(&mut executor.test_preparation()).unwrap();
+    assert_eq!(version.upload_bytes().unwrap().as_ref(), &[1, 2, 3, 4, 5]);
+    drop(backing);
+    executor.cancel_batch();
+    assert_eq!(version.upload_bytes().unwrap().as_ref(), &[1, 2, 3, 4, 5]);
     let backing = version.native(&mut executor.test_preparation()).unwrap();
     let alias = version.native(&mut executor.test_preparation()).unwrap();
     assert!(Rc::ptr_eq(&backing, &alias));
@@ -875,6 +880,8 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     let mut encoder = native.create_command_encoder(&Default::default());
     backing.read_into(&mut encoder, &readback);
     executor.submit(Some(encoder.finish()), Vec::new(), Vec::new()).unwrap();
+    assert!(version.input().is_none());
+    assert_eq!(version.byte_len(), 5);
     readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[1, 2, 3, 4, 5, 0, 0, 0]);

@@ -252,8 +252,9 @@ pub enum Command<B: crate::gpu::native::NativeResources> {
 }
 
 impl<B: crate::gpu::native::NativeResources> UniformData<B> {
-    /// Reads the validated CPU authoring range used for shader admission/testing.
-    pub fn bytes(&self) -> &[u8] {
+    /// Inspect the CPU fixture's authoring range.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &[u8] {
         &self.buffer.bytes().as_slice()[self.offset..self.offset + self.len]
     }
     /// Actual native binding offset; shader data begins at this byte base.

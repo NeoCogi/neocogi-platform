@@ -339,6 +339,7 @@ impl Renderer {
     }
 }
 impl Driver<Backend> for Renderer {
+    const DEVICE_STORAGE: bool = true;
     type Prepared = Prepared;
 
     type Fence = CompletionFence;
@@ -415,6 +416,10 @@ impl Driver<Backend> for Renderer {
         #[cfg(not(feature = "wgpu"))]
         self.create_texture(size, pixels).map_err(|e| failure(e.to_string()))
     }
+    #[cfg(target_arch = "wasm32")]
+    fn extract(&self, source: &crate::gpu::resource::BufferVersion<Backend>, offset: usize, dst: &mut [u8]) -> Result<(), RenderError> {
+        self.extract_buffer(source, offset, dst).map_err(failure)
+    }
     fn read_linear(
         &mut self,
         state: &mut IssueState,
@@ -424,6 +429,8 @@ impl Driver<Backend> for Renderer {
     ) -> Result<Option<Self::Fence>, RenderError> {
         self.track_upload(state, |renderer| renderer.read_linear(source, offset, len)).map(Some)
     }
+    #[cfg(feature = "wgpu")]
+    const LINEAR_ALIGNMENT: usize = 4;
     fn direct_copy(&mut self, state: &mut IssueState, copy: DirectCopy<'_, Backend>) -> Result<Option<Self::Fence>, RenderError> {
         let proof = self.track_upload(state, |renderer| renderer.direct_copy(copy))?;
         #[cfg(test)]

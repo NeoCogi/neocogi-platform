@@ -82,6 +82,10 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     type Prepared = ();
     type Fence = CpuFence;
     const COPY_WAIT_NS: u64 = 0;
+    #[cfg(target_arch = "wasm32")]
+    fn extract(&self, _: &crate::gpu::resource::BufferVersion<B>, _: usize, _: &mut [u8]) -> Result<(), RenderError> {
+        Err(RENDER_E_UNSUPPORTED.into())
+    }
     fn read_pixels(&mut self, state: &mut IssueState, _: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
         #[cfg(test)]
         if let Some((remaining, attempted)) = &mut self.read_error {

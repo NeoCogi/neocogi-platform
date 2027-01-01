@@ -19,6 +19,8 @@ pub(in crate::gpu::backends::vulkan) struct DeviceCopy {
     recording: readback::Recording,
     /// Exact source allocation, including an earlier append backing.
     _src: Storage,
+    /// Only preserved ranges need a dependency on the old destination.
+    _previous: Option<Rc<Buffer>>,
     /// Private replacement, never the previous live version.
     _dst: Storage,
 }
@@ -59,14 +61,16 @@ impl VulkanRenderer {
                 Storage::Image(image)
             }
         };
+        let previous = copy.previous.map(|old| old.native(&mut Preparation { executor, pass: vk::RenderPass::null() })).transpose()?;
         let reservation = ReservedFence::new(executor)?;
         let core = &executor.core;
         let dst = match copy.dst {
             CopyStorage::Buffer(buffer) => Storage::Buffer(buffer.native.realize(|| {
                 // Initialize native tail padding independently of the GPU write.
-                let allocation = Allocation::reserve(core, copy.len, Executor::buffer_usage(buffer))?;
-                if copy.len as u64 != allocation.size {
-                    allocation.patch(copy.len, &[], copy.len)?;
+                let size = buffer.byte_len();
+                let allocation = Allocation::reserve(core, size, Executor::buffer_usage(buffer))?;
+                if size as u64 != allocation.size {
+                    allocation.patch(size, &[], size)?;
                 }
                 Ok(Rc::new(Buffer { allocation }))
             })?),
@@ -82,9 +86,21 @@ impl VulkanRenderer {
             })?),
         };
         let recording = readback::Recording::new(core, |command| {
-            encode(&core.device, command, &src, &dst, copy.offset as u64, copy.len as u64);
+            if let (Some(old), Storage::Buffer(new)) = (&previous, &dst) {
+                let end = copy.target + copy.len;
+                let size = copy.previous.expect("preserved revision").byte_len();
+                for range in [0..copy.target, end..size] {
+                    if !range.is_empty() {
+                        let span = vk::BufferCopy::default().src_offset(range.start as u64).dst_offset(range.start as u64).size(range.len() as u64);
+                        // SAFETY: distinct pinned allocations, disjoint writes.
+                        // The final transfer barrier covers all three regions.
+                        unsafe { core.device.cmd_copy_buffer(command, old.allocation.raw, new.allocation.raw, &[span]) };
+                    }
+                }
+            }
+            encode(&core.device, command, &src, &dst, copy.offset as u64, copy.target as u64, copy.len as u64);
         })?;
-        let command = DeviceCopy { recording, _src: src, _dst: dst };
+        let command = DeviceCopy { recording, _src: src, _dst: dst, _previous: previous };
         let mut state = crate::gpu::native::IssueState::default();
         let result = reservation.copy(executor, command, &mut state);
         executor.upload_state = state;
@@ -94,7 +110,7 @@ impl VulkanRenderer {
 
 /// Order preceding writes before the copy, then expose the replacement to
 /// vertex, uniform, sampling and further transfer reads on this same queue.
-fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Storage, offset: u64, len: u64) {
+fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Storage, offset: u64, target: u64, len: u64) {
     let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
     let extent = |texture: &Texture| vk::Extent3D {
         width: texture.size.width as u32,
@@ -152,7 +168,7 @@ fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Sto
                 cmd,
                 a.allocation.raw,
                 b.allocation.raw,
-                &[vk::BufferCopy::default().src_offset(offset).size(len)],
+                &[vk::BufferCopy::default().src_offset(offset).dst_offset(target).size(len)],
             ),
             (Storage::Buffer(a), Storage::Image(b)) => device.cmd_copy_buffer_to_image(cmd, a.allocation.raw, b.native.raw, write, &[buffer_image(b)]),
             (Storage::Image(a), Storage::Buffer(b)) => device.cmd_copy_image_to_buffer(cmd, a.native.raw, read, b.allocation.raw, &[buffer_image(a)]),

@@ -172,7 +172,7 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         let mut encoder = window.encoder().into_result().unwrap();
         let _prefix = encoder.append_buffer(GpuBufferUsage::VERTEX, NcCopyFromBufferOffset::new(0, &[99; 12])).into_result().unwrap();
         let input = encoder.append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &data)).into_result().unwrap();
-        let buffer = GpuBufferDesc { usage: GpuBufferUsage::VERTEX, byte_len: len as u64 };
+        let buffer = GpuBufferDesc { usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM, byte_len: len as u64 };
         let desc = GpuTextureDesc {
             usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST | GpuTextureUsage::SAMPLED,
             ..GpuTextureDesc::sampled_2d(Size { width: width as i32, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
@@ -209,6 +209,46 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         let mut bytes = NcOutputBuffer::new();
         window.completion().into_result().unwrap().readback(read.as_com_ref(), bytes.output(0, len)).into_result().unwrap();
         assert_eq!(bytes.as_slice(), data);
+    }
+}
+
+/// Differentially check preservation, cold zero storage and byte alignment.
+/// Odd extents exercise physical tail isolation across all public usage sets.
+fn linear_revisions(window: &mut ComBox<IPlatformWindowAbi>) {
+    use crate::render::abi::*;
+    use neocogi_com_sdk::NcOutputBuffer;
+    let mut random = 12345u32;
+    let mut next = |max: usize| {
+        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+        (random >> 8) as usize % max
+    };
+    for usage in [GpuBufferUsage::NONE, GpuBufferUsage::VERTEX, GpuBufferUsage::UNIFORM, GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM] {
+        let desc = GpuBufferDesc { byte_len: 37, usage };
+        let data = (1..=37u8).collect::<Vec<_>>();
+        let source = crate::render::source::Bytes::source(data.clone());
+        let input = window.encoder().into_result().unwrap().create_immutable_buffer(desc, source.as_com_ref()).into_result().unwrap();
+        let mut dst = window.device().into_result().unwrap().create_writable_buffer(desc).into_result().unwrap();
+        let mut expected = [0u8; 37];
+        for iteration in 0..18 {
+            if iteration > 0 {
+                let len = match iteration { 1 => 37, 2 => 1, _ => 1 + next(36) };
+                let from = next(38 - len);
+                let at = if iteration == 2 { 36 } else { next(38 - len) };
+                let work = window.transfer().into_result().unwrap().copy_buffer_result(
+                    input.query_ref::<IGpuBufferAbi>().unwrap(), dst.as_com_mut(),
+                    GpuBufferCopy { src_offset: from as u64, dst_offset: at as u64, byte_len: len as u64 },
+                ).into_result().unwrap();
+                wait_transfer(window, &work, "linear patch");
+                expected[at..at + len].copy_from_slice(&data[from..from + len]);
+            }
+            let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
+                dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 37 },
+            ).into_result().unwrap();
+            wait_transfer(window, &read, "linear revision");
+            let mut bytes = NcOutputBuffer::new();
+            window.completion().into_result().unwrap().readback(read.as_com_ref(), bytes.output(0, 37)).into_result().unwrap();
+            assert_eq!(bytes.as_slice(), expected, "iteration {iteration}");
+        }
     }
 }
 
@@ -448,6 +488,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         let buffer = inputs.pop().unwrap().upcast::<IGpuBufferAbi>();
         texture_transfers(&mut window);
         direct_transfers(&mut window);
+        linear_revisions(&mut window);
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::GpuBufferCopy;

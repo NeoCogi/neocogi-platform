@@ -40,8 +40,8 @@ pub(super) struct Source {
 pub(in crate::gpu::endpoint) struct Staging<B: NativeResources, F> {
     /// Release the proof before its physical source and staging memory.
     fence: Option<F>,
-    /// Retain the native image until the read completes.
-    version: Rc<TextureVersion<B>>,
+    /// Pin the exact native storage through completion or uncertain failure.
+    version: Capture<B>,
     /// Recording a draw can pin the same version independently. Only the
     /// actual public import can authorize a retry or keep the result wanted.
     /// A failed wait clears this binding. Only retirement is then legal.
@@ -72,6 +72,68 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         }
     }
 
+    /// An exceptional conversion may need resident bytes. Ordinary GPU
+    /// copies and public snapshots never use this single prerequisite slot.
+    pub(super) fn linear<D: Driver<B, Fence = F>>(
+        _slot: &mut Option<Self>, driver: &mut D, version: &Rc<BufferVersion<B>>, range: Range<usize>,
+    ) -> Result<Vec<u8>, RenderError> {
+        let mut bytes = zeroed(range.len())?;
+        if version.copy_input(range.clone(), &mut bytes) {
+            return Ok(bytes);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // There is no event-loop turn to poll here. Only the ordered
+            // extraction can stall, and an unrelated import stays retryable.
+            driver.extract(version, range.start, &mut bytes)?;
+            Ok(bytes)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let at = range.start;
+            Self::temporary(_slot, driver, Capture::Buffer(version.clone(), range), bytes, |d, state, len| {
+                d.read_linear(state, version, at, len)?.ok_or_else(|| RENDER_E_BACKEND.into())
+            })
+        }
+    }
+
+    /// Preinstall all owners. A timeout or failed wait leaves the proof
+    /// available for retirement only. A retry always recaptures its inputs.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn temporary<D: Driver<B, Fence = F>>(
+        slot: &mut Option<Self>, driver: &mut D, version: Capture<B>, bytes: Vec<u8>,
+        read: impl FnOnce(&mut D, &mut IssueState, usize) -> Result<F, RenderError>,
+    ) -> Result<Vec<u8>, RenderError> {
+        if let Some(old) = slot {
+            old.source = None;
+            if !old.wait(0)? {
+                return Err(RENDER_E_BUSY.into());
+            }
+        }
+        let len = bytes.len();
+        let pending = slot.insert(Self {
+            fence: None, version, source: None, rect: Rect { x: 0, y: 0, width: 0, height: 0 }, data: Source { bytes },
+        });
+        let mut state = IssueState::default();
+        match read(driver, &mut state, len) {
+            Ok(proof) => pending.fence = Some(proof),
+            Err(error) => {
+                if state.attempted() {
+                    pending.fence = driver.fence(&mut state).ok();
+                } else {
+                    *slot = None;
+                }
+                return Err(error);
+            }
+        }
+        if !pending.wait(D::COPY_WAIT_NS)? {
+            return Err(RENDER_E_BUSY.into());
+        }
+        let mut done = slot.take().expect("observed completion");
+        done.fence.as_mut().expect("observed proof").resolve_pixels(&mut done.data.bytes).map_err(failure)?;
+        Ok(done.data.bytes)
+    }
+
     /// Retry only the source read. Revalidate the requested destination on each call.
     pub(super) fn copy<D: Driver<B, Fence = F>>(
         slot: &mut Option<Self>,
@@ -82,7 +144,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         read: PixelRead,
     ) -> Result<Source, RenderError> {
         if let Some(old) = slot
-            && (old.source.as_ref().is_none_or(|s| s.strong_count() == 0 || !s.ptr_eq(&source)) || !Rc::ptr_eq(&old.version, version) || old.rect != read.rect)
+            && (old.source.as_ref().is_none_or(|s| s.strong_count() == 0 || !s.ptr_eq(&source)) || !matches!(&old.version, Capture::Texture(v) if Rc::ptr_eq(v, version)) || old.rect != read.rect)
         {
             // Distinct requests never receive the earlier bytes. Do not
             // accumulate outstanding private readbacks under repeated retries.
@@ -99,7 +161,7 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
             let image = version.imported_image().ok_or(RENDER_E_PERMISSION)?;
             let pending = slot.insert(Self {
                 fence: None,
-                version: version.clone(),
+                version: Capture::Texture(version.clone()),
                 source: Some(source),
 
                 rect: read.rect,

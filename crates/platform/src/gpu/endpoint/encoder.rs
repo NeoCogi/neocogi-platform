@@ -44,7 +44,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let key = self.resources.content_key()?;
         let core = self.driver.core_ref().clone();
         // A failed source read skips the second storage selection.
-        let buffer = BufferObject::create(&core, key, desc, source).inspect_err(|_| {
+        let buffer = BufferObject::create(&core, key, desc, source, D::DEVICE_STORAGE).inspect_err(|_| {
             self.render.discard_dropped_frame();
         })?;
         if matches!(source, Some(BufferSource::Data(_))) {

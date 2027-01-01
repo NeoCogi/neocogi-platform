@@ -105,7 +105,7 @@ impl StageMetadata {
         last: &mut Weak<BufferVersion<B>>,
     ) -> Result<UniformBinding<B>, NcStatus> {
         let bytes = self.bytes();
-        let buffer = if let Some(buffer) = last.upgrade().filter(|old| old.bytes().as_slice() == bytes) {
+        let buffer = if let Some(buffer) = last.upgrade().filter(|old| old.input().is_some_and(|input| *input == bytes)) {
             #[cfg(any(test, feature = "test-support"))]
             crate::gpu::testing::derived::record(|work| work.metadata_hits += 1);
             buffer

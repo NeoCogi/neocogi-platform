@@ -369,7 +369,7 @@ impl NativeResources for Backend {
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         let executor = &mut preparation.executor;
         let core = executor.core.clone();
-        core.scoped(|| executor.fill_buffer(native, source.bytes().as_slice(), source.dirty_range()))
+        core.scoped(|| executor.fill_buffer(native, source, &source.upload_bytes()?, source.dirty_range()))
     }
     /// A cancelled upload may include the original compressed prefix.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -905,14 +905,20 @@ impl Executor {
             });
             Ok(submission)
         });
-        if result.is_err() {
-            if issued {
-                self.submitted[index].completion = Completion::Uncertain;
-                core.fail_submission();
-            } else {
-                self.uploads = self.submitted.pop().expect("installed owners")._uploads;
-                self.cancel_batch();
+        if result.is_ok() {
+            // The scoped submit accepted every tentative upload. Release
+            // authoring data now, retaining staging until its own retirement.
+            for upload in &mut self.submitted[index]._uploads {
+                if let Upload::Copy(copy) = upload && let Some(input) = copy.input.take() {
+                    input.commit();
+                }
             }
+        } else if issued {
+            self.submitted[index].completion = Completion::Uncertain;
+            core.fail_submission();
+        } else {
+            self.uploads = self.submitted.pop().expect("installed owners")._uploads;
+            self.cancel_batch();
         }
         result
     }
@@ -977,13 +983,16 @@ impl Executor {
     pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         let core = self.core.clone();
         source.native.realize(|| core.scoped(|| self.allocate_buffer(source, None)))?;
-        source.mark_dirty(0..source.bytes().len());
+        // WebGPU guarantees zero initialization for a fresh buffer.
+        if !source.zero_initial() {
+            source.mark_dirty(0..source.byte_len());
+        }
         Ok(())
     }
 
     /// Ordered transfer candidates arrive initialized.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
-        self.allocate_buffer(source, Some(source.bytes().as_slice()))
+        self.allocate_buffer(source, Some(&source.upload_bytes()?))
     }
 
     /// Reserve the same physical usage for both eager and internal allocations.
@@ -1024,7 +1033,7 @@ impl Executor {
             staging: source.transient().then(Default::default),
         });
         if let Some(bytes) = bytes {
-            self.fill_buffer(&value, bytes, 0..bytes.len())?;
+            self.fill_buffer(&value, source, bytes, 0..bytes.len())?;
         }
         Ok(value)
     }
@@ -1841,7 +1850,29 @@ impl super::WgpuRenderer {
                     (Buffer(input), Buffer(output)) => {
                         let src = input.native(&mut Preparation { executor })?;
                         let dst = output.native.realize(|| executor.allocate_buffer(output, None))?;
-                        encoder.copy_buffer_to_buffer(&src.raw, offset, &dst.raw, 0, copy.len as u64);
+                        if let Some(old) = copy.previous {
+                            let previous = old.native(&mut Preparation { executor })?;
+                            let end = copy.target + copy.len;
+                            for range in [0..copy.target, end..dst.raw.size() as usize] {
+                                if !range.is_empty() {
+                                    let at = range.start as u64;
+                                    encoder.copy_buffer_to_buffer(&previous.raw, at, &dst.raw, at, range.len() as u64);
+                                }
+                            }
+                        }
+                        if let Some((original, from, span)) = copy.middle {
+                            let middle = original.native(&mut Preparation { executor })?;
+                            let prefix = (span.start - copy.target) as u64;
+                            if prefix != 0 {
+                                encoder.copy_buffer_to_buffer(&src.raw, 0, &dst.raw, copy.target as u64, prefix);
+                            }
+                            encoder.copy_buffer_to_buffer(&middle.raw, from as u64, &dst.raw, span.start as u64, span.len() as u64);
+                            if span.end != copy.target + copy.len {
+                                encoder.copy_buffer_to_buffer(&src.raw, prefix, &dst.raw, span.end as u64, 4);
+                            }
+                        } else {
+                            encoder.copy_buffer_to_buffer(&src.raw, offset, &dst.raw, copy.target as u64, copy.len as u64);
+                        }
                     }
                     (Buffer(input), Image(output)) => {
                         let src = input.native(&mut Preparation { executor })?;

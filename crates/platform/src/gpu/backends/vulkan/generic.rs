@@ -430,7 +430,7 @@ impl NativeResources for Backend {
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)?;
         let range = source.dirty_range();
-        native.allocation.patch(range.start, &source.bytes().as_slice()[range], source.bytes().len())
+        native.allocation.patch(range.start, &source.upload_bytes()?[range], source.byte_len())
     }
     /// Images retain their actual handle and reusable upload allocation.
     fn update_image(source: &TextureVersion, native: &Rc<Texture>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -1690,7 +1690,9 @@ impl Executor {
 
     /// Vulkan initializes each mapped slot synchronously with no queue pins.
     pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        source.native.realize(|| self.buffer(source)).map(drop)
+        source.native.realize(|| self.buffer(source))?;
+        source.commit_input();
+        Ok(())
     }
 
     /// Preserve copy, capture and vertex roles when reserving uninitialized storage.
@@ -1713,8 +1715,12 @@ impl Executor {
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
         let usage = Self::buffer_usage(source);
         let allocation = Allocation::reserve(&self.core, source.capacity(), usage)?;
-        let bytes = source.bytes().as_slice();
-        allocation.patch(0, bytes, bytes.len())?;
+        if source.zero_initial() {
+            allocation.overwrite(source.byte_len(), None)?;
+        } else {
+            let bytes = source.upload_bytes()?;
+            allocation.patch(0, &bytes, bytes.len())?;
+        }
         Ok(Rc::new(Buffer { allocation }))
     }
     /// Create the sampler for the requested filtering and mip range.

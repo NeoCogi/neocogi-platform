@@ -116,6 +116,12 @@ it recorded, even after an edit or release of the mesh. A replayable block can k
 alive even after every submission using it has completed. Release the
 block as well when unloading the scene.
 
+An initialization payload and a native buffer have separate lifetimes.
+A successful initialization consumes the original bytes. Only a cancelled
+first upload can retry them. GPU copies retain the exact source, the new
+destination and any preserved prior generation through their queue proof.
+A host snapshot has its own staging and independent completion.
+
 A submission, transfer or image upload can be the last owner. Keep
 its storage until the backend observes completion. An unused immutable
 wgpu buffer has no pending copy. It uploads on first use. Native

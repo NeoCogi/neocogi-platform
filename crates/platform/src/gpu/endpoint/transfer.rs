@@ -1,10 +1,10 @@
-//! Ordered, byte-exact buffer and image transfers. All current writers can construct
-//! the complete destination before issue. Keep that immutable staging image
-//! for unaligned copies and GL padding. The native upload and
-//! queue fence must both succeed before changing the logical destination.
+//! Ordered, byte-exact buffer and image transfers. Physical buffer writes
+//! preserve untouched intervals on the GPU. The native command and queue
+//! proof must both succeed before changing the logical destination.
 use super::*;
 mod import;
 mod layout;
+mod linear;
 pub(super) use import::Staging;
 use crate::gpu::{
     native::Fence,
@@ -190,8 +190,15 @@ pub(crate) struct DirectCopy<'a, B: NativeResources> {
     pub(crate) dst: CopyStorage<'a, B>,
     /// Physical source byte offset including the logical slice origin.
     pub(crate) offset: usize,
-    /// Complete destination size in bytes, excluding native padding.
+    /// Physical start of the new bytes in the private destination.
+    pub(crate) target: usize,
+    /// Active byte count. wgpu includes a final, explicitly zeroed partial word.
     pub(crate) len: usize,
+    /// Matching wgpu residues can bypass staging for all interior words.
+    #[cfg(feature = "wgpu")]
+    pub(crate) middle: Option<(&'a BufferVersion<B>, usize, Range<usize>)>,
+    /// A partial linear update preserves every byte outside the patch.
+    pub(crate) previous: Option<&'a BufferVersion<B>>,
 }
 
 #[cfg(test)]
@@ -298,6 +305,18 @@ impl Handle<'_> {
         };
         if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) }
     }
+    /// Reauthorize after external work. A private read conveys no right
+    /// to apply its stale contents to a newer public revision.
+    fn verify<B: NativeResources>(self, resources: &mut ResourceManager<B>, expected: &Capture<B>, access: Access) -> Result<(), NcStatus> {
+        self.check(resources, access)?;
+        let unchanged = match (expected, self.capture(resources)?) {
+            (Capture::Buffer(a, left), Capture::Buffer(b, right)) => Rc::ptr_eq(a, &b) && *left == right,
+            (Capture::Texture(a), Capture::Texture(b)) => Rc::ptr_eq(a, &b),
+            _ => false,
+        };
+        if unchanged { Ok(()) } else { Err(RENDER_E_BUSY) }
+    }
+
     /// Lookup occurs after storage selection and retirement callbacks.
     fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
         Ok(match self {
@@ -417,14 +436,27 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     return Ok((SubmissionFence::standalone(proof), None));
                 }
 
-                let candidate = target.copy_candidate(range.len(), |bytes| {
-                    bytes[range].copy_from_slice(&data.bytes);
-                    Ok(())
-                })?;
-                let fence = issue(failed, &mut self.driver, |d, state| {
-                    d.prepare_buffer(state, &candidate)?;
-                    d.fence(state).map_err(failure)
-                });
+                let (candidate, fence) = if D::DEVICE_STORAGE {
+                    let candidate = target.replacement(range.len())?;
+                    // Feedback is already on the host and consists of complete
+                    // words. Only the completed output needs to be staged.
+                    let mut patch = zeroed(range.len())?;
+                    patch.copy_from_slice(&data.bytes);
+                    let input = target.patch(patch);
+                    let copy = linear::request(&input, 0, &previous, &candidate, range);
+                    let proof = issue(failed, &mut self.driver, |d, state| linear::submit(d, state, copy));
+                    (candidate, proof)
+                } else {
+                    let candidate = target.copy_candidate(range.len(), None, |bytes| {
+                        bytes[range].copy_from_slice(&data.bytes);
+                        Ok(())
+                    })?;
+                    let proof = issue(failed, &mut self.driver, |d, state| {
+                        d.prepare_buffer(state, &candidate)?;
+                        d.fence(state).map_err(failure)
+                    });
+                    (candidate, proof)
+                };
                 if fence.is_ok() {
                     target.install_copy(candidate.clone());
                 }
@@ -491,10 +523,74 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     let binding = self.resources.observe(handle)?;
                     staged = Some(Staging::copy(&mut self.staging, &mut self.driver, version, binding, read)?);
                 }
+                // Native linear writes never allocate a host destination.
+                // Materialize only an unrepresentable patch and its edge bytes.
+                if D::DEVICE_STORAGE && let (
+                    Operation::Copy(_, _, region), Capture::Buffer(input, span),
+                    Some(Handle::Writable(handle)), Some(Capture::Buffer(old, _)),
+                ) = (&op, &source, to, &previous) {
+                    let offset = span.start + region.src_offset as usize;
+                    let first = region.dst_offset as usize;
+                    let range = first..first + region.byte_len as usize;
+                    let candidate = self.resources.get(handle)?.read().replacement(range.len())?;
+                    let patch = linear::patch(&mut self.staging, &mut self.driver, input, offset, old, range.clone())?;
+                    from.verify(&mut self.resources, &source, Access::Read)?;
+                    let target = self.resources.get(handle)?;
+                    let mut target = target.edit();
+                    if !Rc::ptr_eq(old, &target.current) {
+                        return Err(RENDER_E_BUSY.into());
+                    }
+                    #[cfg(feature = "wgpu")]
+                    let middle = patch.as_ref().and_then(|p| p.middle.clone());
+                    let patch = patch.map(|p| (p.span, target.patch(p.bytes)));
+                    let copy = match &patch {
+                        Some((range, bytes)) => linear::request(bytes, 0, old, &candidate, range.clone()),
+                        None => linear::request(input, offset, old, &candidate, range),
+                    };
+                    #[cfg(feature = "wgpu")]
+                    let copy = DirectCopy { middle: middle.map(|(at, span)| (input.as_ref(), at, span)), ..copy };
+                    input.seal();
+                    let proof = issue(failed, &mut self.driver, |d, state| linear::submit(d, state, copy));
+                    if proof.is_ok() {
+                        target.install_copy(candidate.clone());
+                    }
+                    let inputs = Inputs::Copy {
+                        written: Capture::Buffer(candidate, 0..old.byte_len()),
+                        _source: source,
+                        _previous: previous.expect("captured previous version"),
+                    };
+                    return finish(failed, proof, inputs, None);
+                }
+                // A legacy texture conversion consumes just the selected source
+                // interval. Validate depth before freezing an open append.
+                let mut converted = None;
+                let mut conversion = edit;
+                if D::DEVICE_STORAGE && matches!(op, Operation::Unpack(..))
+                    && let Capture::Buffer(buffer, span) = &source
+                {
+                    let interval = conversion.rebase_linear(span.start)?;
+                    converted = Some(Staging::linear(&mut self.staging, &mut self.driver, buffer, interval)?);
+                }
+                let mut preserve = None;
+                if D::DEVICE_STORAGE && let Some(Capture::Buffer(old, span)) = &previous
+                    && edit.buffer_write_len()? != span.len()
+                {
+                    old.ready()?;
+                    preserve = Some(Staging::linear(&mut self.staging, &mut self.driver, old, span.clone())?);
+                }
+                if converted.is_some() || preserve.is_some() || staged.is_some() {
+                    from.verify(&mut self.resources, &source, Access::Read)?;
+                    if let (Some(handle), Some(capture)) = (to, &previous) {
+                        handle.verify(&mut self.resources, capture, Access::Write)?;
+                    }
+                }
                 // Depth validation may still reject the copy. Read open bytes
                 // in a scoped borrow and freeze only once preparation begins.
                 let write = |target: &mut [u8]| match &source {
-                    Capture::Buffer(version, range) => version.with_prefix(|bytes| edit.apply(&bytes[range.clone()], target)),
+                    Capture::Buffer(version, range) => match &converted {
+                        Some(bytes) => conversion.apply(bytes, target),
+                        None => version.with_prefix(|bytes| edit.apply(&bytes[range.clone()], target)),
+                    },
                     Capture::Texture(version) => {
                         let bytes = staged.as_ref().map(|s| s.bytes.as_slice()).or_else(|| version.pixels()).ok_or(RENDER_E_UNSUPPORTED)?;
                         edit.apply(bytes, target)
@@ -523,7 +619,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     (Some(Handle::Writable(handle)), Some(Capture::Buffer(..))) => {
                         let target = self.resources.get(handle)?;
                         let mut target = target.edit();
-                        let candidate = target.copy_candidate(edit.buffer_write_len()?, write)?;
+                        let candidate = target.copy_candidate(edit.buffer_write_len()?, preserve, write)?;
                         if let Capture::Buffer(input, _) = &source {
                             input.seal();
                         }

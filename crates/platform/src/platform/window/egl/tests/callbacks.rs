@@ -887,7 +887,7 @@ fn surface_release_during_fence_selection_preserves_transfers() {
         // assume how many context selections preparation performs.
         let mut selections = 0;
         for release_surface in [false, true] {
-            let (mut device, probe, counts) = fixture();
+            let (mut device, _probe, counts) = fixture();
             let owner = surface(&mut device);
             let desc = GpuBufferDesc {
                 byte_len: 4,
@@ -932,7 +932,15 @@ fn surface_release_during_fence_selection_preserves_transfers() {
             selections = counts.selections.get() - start;
             assert!(selections >= 2);
             if copy {
-                assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_buffer(dst.as_com_ref()), vec![1, 2, 3, 4]);
+                let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+                assert_eq!(queue.wait(result.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+                let read = device.query_mut::<IRenderTransferAbi>().unwrap()
+                    .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 }).into_result().unwrap();
+                let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+                assert_eq!(queue.wait(read.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+                let mut out = neocogi_com_sdk::NcOutputBuffer::new();
+                queue.readback(read.as_com_ref(), out.output(0, 4)).into_result().unwrap();
+                assert_eq!(out.as_slice(), &[1, 2, 3, 4]);
             }
         }
     }

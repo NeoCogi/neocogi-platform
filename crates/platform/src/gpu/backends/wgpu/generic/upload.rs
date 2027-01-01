@@ -5,6 +5,8 @@ use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_RANGE};
 
 /// One mapping generation retained through submission and optional write remap.
 pub(super) struct LinearCopy {
+    /// Discarded on cancellation without consuming the original data.
+    pub(super) input: Option<crate::gpu::resource::InitialData>,
     /// Destination associated with the exact revision.
     buffer: Rc<Buffer>,
     /// Unmapped before encoding. Only a completed transient copy may recycle it.
@@ -289,7 +291,7 @@ impl Executor {
 
     /// A transient store lends its last successful mapping without polling.
     /// A new mapping spans its capacity, but the copy includes only the initialized words.
-    pub(super) fn fill_buffer(&mut self, buffer: &Rc<Buffer>, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
+    pub(super) fn fill_buffer(&mut self, buffer: &Rc<Buffer>, source: &BufferVersion, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
         self.reserve_uploads(1)?;
         let staging = match buffer.staging.as_ref().and_then(std::cell::Cell::take) {
             Some(mapped) => mapped,
@@ -297,6 +299,7 @@ impl Executor {
         };
         let span = Self::write_mapped(&staging, bytes, dirty)?;
         self.uploads.push(Upload::Copy(LinearCopy {
+            input: source.initial().cloned(),
             buffer: buffer.clone(),
             staging,
             span,

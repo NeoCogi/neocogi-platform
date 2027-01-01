@@ -2,6 +2,9 @@
 use std::{cell::Cell, ffi::c_void};
 /// Exact system ABI supplied by SDL for glBufferData.
 type BufferData = unsafe extern "system" fn(u32, isize, *const c_void, u32);
+/// Exact GL byte-copy ABI, including pointer-sized signed offsets.
+#[cfg(test)]
+type CopyBuffer = unsafe extern "system" fn(u32, u32, isize, isize, isize);
 /// Actual map of an upload interval, distinct from allocation or readback.
 #[cfg(test)]
 type MapBufferRange = unsafe extern "system" fn(u32, isize, isize, u32) -> *mut c_void;
@@ -16,6 +19,9 @@ pub(crate) struct Calls {
     /// Count actual native write maps and direct buffer payloads.
     #[cfg(test)]
     pub(crate) writes: u64,
+    /// Copies between native stores, independent of host uploads.
+    #[cfg(test)]
+    pub(crate) copies: u64,
     /// Actual immutable buffer initialization calls.
     buffers: u64,
     /// Full stores matching the three captured vec4 positions in the reservation test.
@@ -35,6 +41,8 @@ impl Calls {
 }
 thread_local! {
     /// Typed dispatch pointers follow SDL's current-thread context affinity.
+    #[cfg(test)]
+    static COPY: Cell<Option<CopyBuffer>> = const { Cell::new(None) };
     #[cfg(test)]
     static MAP:Cell<Option<MapBufferRange>>=const {Cell::new(None)};
     static BUFFER: Cell<Option<BufferData>> = const { Cell::new(None) };
@@ -64,6 +72,16 @@ unsafe extern "system" fn buffer(target: u32, size: isize, data: *const c_void, 
     });
     // SAFETY: The loader installs the exact typed function for the live owning context.
     unsafe { BUFFER.with(|function| function.get().unwrap()(target, size, data, usage)) };
+}
+/// Count actual copy commands even if they later report an error.
+#[cfg(test)]
+unsafe extern "system" fn copy(src: u32, dst: u32, offset: isize, target: isize, len: isize) {
+    COUNTS.update(|mut value| {
+        value.copies += 1;
+        value
+    });
+    // SAFETY: forward every argument unchanged to this context's GL procedure.
+    unsafe { COPY.with(|f| f.get().unwrap()(src, dst, offset, target, len)) }
 }
 /// The first attempted map counts even if the driver refuses it.
 #[cfg(test)]
@@ -106,6 +124,11 @@ pub(crate) fn load(name: &str, pointer: *const c_void) -> *const c_void {
     // SAFETY: Each matched name specifies exactly the function ABI represented by its alias.
     unsafe {
         match name {
+            #[cfg(test)]
+            "glCopyBufferSubData" => {
+                COPY.with(|value| value.set(Some(std::mem::transmute::<*const c_void, CopyBuffer>(pointer))));
+                copy as *const c_void
+            }
             #[cfg(test)]
             "glMapBufferRange" => {
                 MAP.with(|value| value.set(Some(std::mem::transmute::<*const c_void, MapBufferRange>(pointer))));

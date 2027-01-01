@@ -108,7 +108,13 @@ pub use neocogi_platform::render::source;
 /// use neocogi_platform::gpu::{command::UniformData, native::NativeResources};
 /// fn inspect_range<B: NativeResources>(data: &UniformData<B>) {
 ///     assert_eq!(data.offset() % 256, 0);
-///     assert_eq!(data.bytes().len() as u64, data.byte_len());
+///     assert!(data.byte_len() > 0);
+/// }
+/// ```
+/// ```compile_fail
+/// use neocogi_platform::gpu::{resource::BufferVersion, native::NativeResources};
+/// fn inspect<B: NativeResources>(data: &BufferVersion<B>) {
+///     let _ = data.bytes();
 /// }
 /// ```
 /// ```

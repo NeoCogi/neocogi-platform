@@ -354,7 +354,7 @@ impl NativeResources for Backend {
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
         let (target, _, _) = buffer_layout(source)?;
         let span = source.dirty_range();
-        let bytes = source.bytes().as_slice();
+        let bytes = source.upload_bytes()?;
         let tail = if span.end == bytes.len() { buffer_padding(target, bytes.len()) } else { 0 };
         // GL_FALSE from unmap can invalidate even bytes outside this range.
         executor
@@ -507,6 +507,8 @@ struct Submitted {
 enum Upload {
     /// Vertex/index/uniform creation share native storage ownership.
     Buffer { _resource: Rc<Buffer> },
+    /// A padded binding pins the exact source even on late failure.
+    Uniform { _source: Rc<Buffer>, _copy: Rc<Buffer> },
     /// Retain imported images through the last issued draw.
     Image { _image: Rc<Image> },
 }
@@ -977,16 +979,34 @@ impl Executor {
     /// Called immediately after selecting or acquiring the owning context.
     pub(super) fn reserve_current_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         let (target, hint, len) = buffer_layout(source)?;
-        source.native.realize(|| self.allocate_buffer(None, target, hint, len))?;
-        source.mark_dirty(0..source.bytes().len());
+        let native = source.native.realize(|| self.allocate_buffer(None, target, hint, len))?;
+        if source.zero_initial() {
+            // WebGL zeroes fresh stores. Native GLES leaves them undefined.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let gl = self.core.dispatch();
+                let restore = super::bindings::TransferBuffer::CopyWrite.save(&self.core)?;
+                // SAFETY: the fresh non-index store has no readers. Map and
+                // zero its entire checked length before returning ownership.
+                unsafe { gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(native.raw)) };
+                let result = self.core.check_error("bind zero buffer")
+                    .and_then(|()| write_range(&self.core, 0, &[], len as usize));
+                restore();
+                result?;
+                self.core.check_error("initialize zero buffer")?;
+            }
+        } else {
+            source.mark_dirty(0..source.byte_len());
+        }
+        drop(native);
         Ok(())
     }
 
     /// Creates actual storage and installs initialization ownership before issuing any write.
     fn create_buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
-        let bytes = source.bytes().as_slice();
+        let bytes = source.upload_bytes()?;
         let (target, hint, native_len) = buffer_layout(source)?;
-        self.allocate_buffer(Some(bytes), target, hint, native_len)
+        self.allocate_buffer(Some(&bytes), target, hint, native_len)
     }
 
     /// Only initialization with a payload needs upload completion ownership.

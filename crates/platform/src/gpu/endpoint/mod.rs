@@ -71,6 +71,11 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     type Fence: crate::gpu::native::Fence;
     /// Record completion of all preceding work on this device.
     fn fence(&mut self, state: &mut IssueState) -> Result<Self::Fence, String>;
+    /// A CPU fixture can use real native resource types while exercising
+    /// its own byte-exact transfer algorithm. Only physical drivers opt in.
+    const DEVICE_STORAGE: bool = false;
+    /// Byte-copy granularity, independent of uniform and vertex alignment.
+    const LINEAR_ALIGNMENT: usize = 1;
     /// Decline only before issue. A driver error must never trigger a second write.
     fn direct_copy(&mut self, _state: &mut IssueState, _copy: DirectCopy<'_, B>) -> Result<Option<Self::Fence>, RenderError> {
         Ok(None)
@@ -84,6 +89,9 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     }
     /// Copy a stored image rectangle into private native staging.
     fn read_pixels(&mut self, state: &mut IssueState, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
+    /// A browser conversion can synchronously extract an already issued store.
+    #[cfg(target_arch = "wasm32")]
+    fn extract(&self, source: &crate::gpu::resource::BufferVersion<B>, offset: usize, dst: &mut [u8]) -> Result<(), RenderError>;
     /// Read an exact interval from a persistent buffer. Drivers with exact CPU mirrors may
     /// return None and let the host stage the canonical interval directly.
     fn read_linear(
@@ -751,14 +759,6 @@ impl NativeDevice {
         self.resources.get(mesh).unwrap().with(|mesh| Ok(mesh.audit_indices())).unwrap()
     }
 
-    /// Compare committed bytes across a failed operation.
-    #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    pub(crate) fn audit_buffer(&self, buffer: ComRef<'_, IWritableGpuBufferAbi>) -> Vec<u8> {
-        let storage = self.resources.get(buffer).unwrap();
-        let storage = storage.read();
-
-        storage.current.bytes.as_slice().to_vec()
-    }
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {

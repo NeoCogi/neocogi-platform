@@ -48,6 +48,7 @@ impl Address {
 }
 
 /// Bounded source and destination with identical active row counts and widths.
+#[derive(Clone, Copy)]
 pub(super) struct Rows {
     /// Read one immutable snapshot.
     src: Address,
@@ -81,6 +82,7 @@ impl Rows {
 }
 
 /// The only writes possible after region validation.
+#[derive(Clone, Copy)]
 pub(super) enum Edit {
     /// Buffer and texture copies, packs, unpacks and readbacks.
     Copy(Rows),
@@ -116,7 +118,21 @@ impl Edit {
             Capture::Texture(texture) if rows.src.first == 0 && full(texture) => (CopyStorage::Image(texture), 0),
             _ => return None,
         };
-        offset.is_multiple_of(4).then_some(DirectCopy { src, dst, offset, len })
+        offset.is_multiple_of(4).then_some(DirectCopy {
+            src, dst, offset, target: 0, len, previous: None,
+            #[cfg(feature = "wgpu")]
+            middle: None,
+        })
+    }
+
+    /// Translate the validated source from logical to physical coordinates.
+    /// Preserve all internal pitches but trim the unused prefix and tail.
+    pub(super) fn rebase_linear(&mut self, base: usize) -> Result<Range<usize>, NcStatus> {
+        let Self::Copy(rows) = self else { return Err(NC_E_INVALID_ARG) };
+        let start = rows.src.first;
+        let end = rows.src.row(rows.depth - 1, rows.height - 1, rows.width).end;
+        rows.src.first = 0;
+        Ok(base + start..base + end)
     }
 
     /// The full visible footprint of a read includes any leading and intermediate padding.

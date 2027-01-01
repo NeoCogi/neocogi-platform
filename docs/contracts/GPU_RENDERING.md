@@ -574,6 +574,19 @@ Check `GpuFeature::BufferAppend`. GLES3 and WebGL2 upload the initialized
 prefix at preparation. Vulkan writes mapped storage and flushes noncoherent
 intervals. Host reads always use [ordered transfers](#ordered-buffer-transfers).
 
+The 0.5 Rust inspection API exposes `BufferVersion::byte_len()` for the
+initialized backing prefix. The previous `BufferVersion::bytes()`,
+`UniformData::bytes()` and public `VersionBytes` have been removed.
+Use `UniformData::offset()` and `byte_len()` for a binding. Keep authored
+input or request a permitted ordered snapshot to inspect contents. The
+typed COM methods and layouts are unchanged.
+
+Public persistent buffers release their initialization payload on a
+successful mapped write (Vulkan), checked upload (GLES and WebGL) or
+accepted scoped submission (wgpu). A fresh writable buffer starts with
+zero bits, without a matching host vector. A cancelled initialization
+keeps its original payload for the next attempt.
+
 Native wgpu reserves an unmapped destination for each immutable buffer
 and private index store. Creation issues no copy and needs no submission,
 wait or later maintenance. The first native consumer stages the source
@@ -656,6 +669,17 @@ releases owners but cannot change this outcome. A full overwrite with an
 independent source can recover the allocation without touching invalid
 bytes. Submit a read before overwriting or copy into another persistent
 buffer to keep an independently addressable version.
+
+Buffer copies and feedback stores target a new native allocation. The
+GPU preserves the unaffected prefix and suffix. GLES and Vulkan copy
+arbitrary byte intervals. wgpu copies whole words, packs mismatched
+offsets on the host, and merges boundary words once. A needed private
+read can stall up to five seconds per prerequisite on native drivers.
+A timeout rejects the write with `RENDER_E_BUSY`. A later attempt
+recaptures the current operands. WebGL conversions can synchronously
+extract resident bytes, without blocking on a future event-loop turn.
+Explicit host snapshots remain asynchronous. Texture conversions can
+still require temporary host bytes while their formats are migrated.
 
 All physical backends snapshot native storage. Vulkan copies the selected
 bytes to a private mapped allocation and invalidates it after the fence.

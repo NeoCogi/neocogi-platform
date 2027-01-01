@@ -70,7 +70,7 @@ impl Preparation<'_> {
             return Ok(entry.native.clone());
         }
         let (existing, dirty) = source.plan_native()?;
-        let len = source.bytes().len();
+        let len = source.byte_len();
         let (native, span) = match existing {
             Some(native) if !dirty => return Ok(native),
             Some(native) => (native, source.dirty_range()),
@@ -174,7 +174,7 @@ impl Uploads {
     pub(in crate::gpu::backends::vulkan) fn record(&self, command: vk::CommandBuffer) -> Result<(), String> {
         for step in &self.buffers {
             let source = step.source.as_ref().ok_or("published Vulkan buffer upload")?;
-            let bytes = source.bytes().as_slice();
+            let bytes = source.upload_bytes()?;
             step.native.allocation.patch(step.span.start, &bytes[step.span.clone()], bytes.len())?;
         }
         for step in &self.images {

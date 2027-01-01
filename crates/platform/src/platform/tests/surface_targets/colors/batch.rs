@@ -334,11 +334,12 @@ fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure()
             .submit_result(target, p, draws.as_com_ref())
             .into_result()
             .unwrap();
-        let writes = calls::take().writes;
+        let issued = calls::take();
         drop(hold);
         {
             assert_eq!(work.accepted().into_result(), Ok(true));
-            assert_eq!(writes, if prior { ranges - 1 } else { 1 + ranges });
+            assert_eq!(issued.writes, u64::from(!prior));
+            assert_eq!(issued.copies, ranges - u64::from(prior));
             if let Some(earlier) = earlier {
                 wait(gpu, &earlier, NC_OK);
             }

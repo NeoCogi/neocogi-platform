@@ -258,8 +258,51 @@ pub(crate) fn sampler_desc(desc: GpuSamplerDesc) -> Result<(), NcStatus> {
     Ok(())
 }
 
-/// Initialized CPU contents, immutable for the lifetime of every captured slot.
-pub enum VersionBytes {
+/// One-shot authoring input. Shared ownership is required because the
+/// issuing transaction can outlive the borrow of the logical version.
+/// A failed or cancelled plan drops only its handle and leaves bytes retryable.
+#[derive(Clone)]
+pub(crate) struct InitialData(Rc<RefCell<Option<Rc<Vec<u8>>>>>);
+
+impl InitialData {
+    /// Move in the exact provider allocation without copying its contents.
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(Rc::new(RefCell::new(Some(Rc::new(bytes)))))
+    }
+
+    /// End the borrow before entering any driver or provider code.
+    fn pin(&self) -> Option<Rc<Vec<u8>>> {
+        self.0.borrow().clone()
+    }
+
+    /// Only a checked initialization can discard the original bytes.
+    pub(crate) fn commit(&self) {
+        self.0.borrow_mut().take();
+    }
+}
+
+/// A short-lived upload borrow or pin, never exported to the application.
+pub(crate) enum InputBytes<'a> {
+    /// CPU-authored data or a sealed append.
+    Borrowed(&'a [u8]),
+    /// Pinned until native preparation has consumed the bytes.
+    Pinned(Rc<Vec<u8>>),
+}
+impl std::ops::Deref for InputBytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(data) => data,
+            Self::Pinned(data) => data,
+        }
+    }
+}
+
+/// Storage for authored inputs, private geometry and the CPU reference backend.
+pub(crate) enum VersionBytes {
+    /// Public physical version. No payload is needed for an initial zero
+    /// allocation or a private destination written entirely by native commands.
+    Device { len: usize, initial: Option<InitialData> },
     /// Static initial data; this allocation is never writable after publication.
     Owned(Vec<u8>),
     /// Fixed initialized authoring/upload capacity reused after all captures end.
@@ -268,31 +311,24 @@ pub enum VersionBytes {
     Transient(std::cell::OnceCell<buffer::UploadBytes>),
 }
 impl VersionBytes {
-    /// Admitted logical size, excluding allocation padding.
-    pub fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-    /// Whether the logical extent is empty.
-    pub fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+    /// Admitted logical size, independent of upload retirement.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Device { len, .. } => *len,
+            _ => self.as_slice().len(),
+        }
     }
     /// All buffer slots have initialized bytes; native imports have separate contents.
     pub fn as_slice(&self) -> &[u8] {
         match self {
+            Self::Device { .. } => unreachable!("only authored data has a permanent slice"),
             Self::Owned(bytes) => bytes,
             Self::Upload(bytes) => bytes.bytes(),
             Self::Transient(sealed) => sealed.get().expect("upload must be sealed before native use").bytes(),
         }
     }
-    /// Copies the complete defined contents into an already admitted output allocation.
-    pub fn copy_into(&self, output: &mut [u8]) -> Result<(), NcStatus> {
-        if output.len() != self.len() {
-            return Err(NC_E_INVALID_ARG);
-        }
-        output.copy_from_slice(self.as_slice());
-        Ok(())
-    }
     /// Reads a bounded byte interval without allocating another payload.
+    #[cfg(test)]
     pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), NcStatus> {
         let end = offset.checked_add(output.len()).filter(|end| *end <= self.len()).ok_or(NC_E_OUT_OF_RANGE)?;
         output.copy_from_slice(&self.as_slice()[offset..end]);
@@ -538,6 +574,8 @@ impl<B: NativeResources> BufferVersion<B> {
     pub(crate) fn commit_planned(&self, native: &Rc<B::Buffer>) {
         self.native.commit_planned(native);
         self.upload.replace(UploadState::Clean);
+        #[cfg(not(feature = "wgpu"))]
+        self.commit_input();
     }
 
     /// Keep a failed upload dirty. Only the exact successful write can publish.
@@ -545,6 +583,8 @@ impl<B: NativeResources> BufferVersion<B> {
     pub(crate) fn publish_native(&self, native: &Rc<B::Buffer>) -> Result<(), String> {
         self.native.publish(native)?;
         self.upload.replace(UploadState::Clean);
+        #[cfg(not(feature = "wgpu"))]
+        self.commit_input();
         Ok(())
     }
 
@@ -553,13 +593,15 @@ impl<B: NativeResources> BufferVersion<B> {
         check_core::<B>(&self.core, preparation)?;
         #[cfg(feature = "wgpu")]
         if self.native.needs_upload(|native| B::buffer_needs_upload(native, preparation))? {
-            self.mark_dirty(0..self.bytes.len());
+            self.mark_dirty(0..self.byte_len());
         }
         if self.pending_upload().is_some() {
             self.native.refresh(|native| B::update_buffer(self, native, preparation))?;
         }
         let native = self.native.realize(|| B::buffer(self, preparation))?;
         self.upload.replace(UploadState::Clean);
+        #[cfg(not(feature = "wgpu"))]
+        self.commit_input();
         Ok(native)
     }
 }
@@ -683,8 +725,9 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
         self.role
     }
 
-    /// Reads the admitted bytes without granting mutation authority.
-    pub fn bytes(&self) -> &VersionBytes {
+    /// The CPU fixture may inspect its simulated storage.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &VersionBytes {
         &self.bytes
     }
 }

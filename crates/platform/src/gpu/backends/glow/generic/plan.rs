@@ -34,6 +34,8 @@ enum Step {
     Uniform {
         /// Content revision held during the actual write.
         source: Rc<BufferVersion>,
+        /// The earlier buffer step must publish this exact store first.
+        input: Rc<Buffer>,
         /// The destination stays private until the copy succeeds.
         native: Rc<Buffer>,
         /// Exact logical interval, with no neighboring bytes.
@@ -106,16 +108,16 @@ impl Plan {
         }
         let (existing, dirty) = source.plan_native()?;
         let (target, hint, size) = buffer_layout(source)?;
-        let bytes = source.bytes().as_slice();
+        let len = source.byte_len();
         let (native, span) = match existing {
             Some(native) if !dirty => return Ok(native),
             Some(native) => (native, source.dirty_range()),
             None => {
                 executor.core.current()?;
-                (executor.allocate_buffer(None, target, hint, size)?, 0..bytes.len())
+                (executor.allocate_buffer(None, target, hint, size)?, 0..len)
             }
         };
-        let padding = if span.end == bytes.len() { buffer_padding(target, bytes.len()) } else { 0 };
+        let padding = if span.end == len { buffer_padding(target, len) } else { 0 };
         self.push(
             key,
             Step::Buffer {
@@ -135,9 +137,9 @@ impl Plan {
         let native = self.buffer(executor, source)?;
         let len = uniform_extent(data.byte_len())?;
         let span = data.offset..data.offset + data.len;
-        let bytes = source.bytes().as_slice();
-        let tail = (data.offset + len as usize).min(bytes.len());
-        if bytes[span.end..tail].iter().all(|&v| v == 0) {
+        // Native tail padding is zero. Adjacent logical bytes are private
+        // even if the CPU no longer owns a copy of their values.
+        if len as usize == data.len || span.end == source.byte_len() {
             return Ok((native, data.offset(), len));
         }
         let ptr = Rc::as_ptr(source);
@@ -157,10 +159,12 @@ impl Plan {
             self.spare.insert(ptr, spare);
         }
         executor.core.current()?;
+        let input = native;
         let native = executor.allocate_buffer(None, glow::UNIFORM_BUFFER, glow::STATIC_DRAW, len)?;
         self.push(
             key,
             Step::Uniform {
+                input,
                 source: source.clone(),
                 native: native.clone(),
                 span,
@@ -244,14 +248,15 @@ impl Plan {
         for step in &self.steps {
             match step {
                 Step::Buffer { source, native, span, padding } => {
-                    let bytes = source.bytes().as_slice();
+                    let bytes = source.upload_bytes()?;
                     executor
                         .write_buffer(native, span.start as i32, &bytes[span.clone()], *padding)
                         .inspect_err(|_| source.mark_dirty(0..bytes.len()))?;
                     source.publish_native(native)?;
                 }
-                Step::Uniform { source, native, span, padding } => {
-                    executor.write_buffer(native, 0, &source.bytes().as_slice()[span.clone()], *padding)?;
+                Step::Uniform { source, input, native, span, padding } => {
+                    executor.uploads.push(Upload::Uniform { _source: input.clone(), _copy: native.clone() });
+                    executor.copy_span(input, native, span.start, 0, span.len(), *padding)?;
                     let spare = self.spare.get_mut(&Rc::as_ptr(source)).expect("reserved cache");
                     source.native.cache_uniform(source.key, span.clone(), native, spare)?;
                 }
