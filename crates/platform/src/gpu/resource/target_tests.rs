@@ -8,7 +8,7 @@ type Device = testing::TestDevice<testing::Backend>;
 /// Each fixture has its own native identity and the actual portable compiler provider.
 fn device() -> Device {
     testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ))
 }
 

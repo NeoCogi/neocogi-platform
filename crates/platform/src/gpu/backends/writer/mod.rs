@@ -1,6 +1,6 @@
 //! Borrow a checked program for one CPU emission. Only semantic type keys
 //! and nominal member ranges are cached. Bodies remain in the input arena.
-use crate::render::{compiler::CompileError, semantics::*};
+use crate::gpu::{compiler::CompileError, semantics::*};
 use neocogi_platform_contracts::render::shader::{
     ast::{ProgramTables, ProgramView},
     ir::*,

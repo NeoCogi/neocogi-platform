@@ -1,6 +1,6 @@
 //! Synchronous COM adapter for the same CPU emitter used by Rust.
 //! The provider retains neither the program nor validation scratch.
-use crate::render::compiler::{Emit, export_code, variant::Request};
+use crate::gpu::compiler::{Emit, export_code, variant::Request};
 use neocogi_com_sdk::NcCopyFromBufferOffset;
 use neocogi_com_sdk::{com_object, ComRef, ComArc, ComResult, NcStatus, NcOutputWriter, INcBytesAbi, INcStringAbi, NcString, NC_E_INVALID_ARG, NC_OK};
 use neocogi_platform_contracts::render::{

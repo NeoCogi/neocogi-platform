@@ -189,7 +189,7 @@ pub(crate) fn assert_pixels(pixels: &[u8]) {
 /// descriptors checked even when native pixel tests are unavailable.
 #[test]
 fn all_formats_record_into_five_sparse_draws() {
-    use crate::render::{compiler::CompilerObject, shader::ShaderTarget};
+    use crate::{gpu::compiler::CompilerObject, render::shader::ShaderTarget};
     let mut gpu = crate::gpu::testing::device(ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
     let resources = gpu.framebuffer().unwrap();
     let owner = block(&mut gpu, &resources);

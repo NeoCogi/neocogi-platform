@@ -1,7 +1,7 @@
 //! One lexical walk for both text languages. Native spellings and generated
 //! entry adapters are selected statically with the writer's dialect.
 use super::{Context, output::Output};
-use crate::render::{compiler::CompileError, semantics::*};
+use crate::gpu::{compiler::CompileError, semantics::*};
 use neocogi_platform_contracts::render::shader::{access, ir::*};
 use ProgramExprKind as E;
 use ProgramStatement as S;

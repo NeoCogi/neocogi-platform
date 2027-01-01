@@ -108,7 +108,7 @@ impl ShaderCompilerFactory for PlatformObject {
             return self.selection.compiler().into();
         }
         // Keep offline target errors and the optional WGSL test writer.
-        ShaderCompilerFactory::create(&crate::render::compiler::Factory, target)
+        ShaderCompilerFactory::create(&crate::gpu::compiler::Factory, target)
     }
 }
 

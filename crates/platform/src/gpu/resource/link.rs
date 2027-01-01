@@ -43,13 +43,13 @@ impl<B: NativeResources> PipelineVersion<B> {
             return Err(RENDER_E_OWNER.into());
         }
         if let Some(layout) = self.feedback.layout() {
-            let rows = crate::render::compiler::variant::capture_map(&self.vertex.artifact, &layout.selectors, B::interstage_components(&self.core))?;
+            let rows = crate::gpu::compiler::variant::capture_map(&self.vertex.artifact, &layout.selectors, B::interstage_components(&self.core))?;
             let vertex = self.vertex.link_stage(&rows, Some(layout))?;
             return self.raster.set(Raster { vertex, fragment: None }).map_err(|_| RenderError::from(RENDER_E_BUSY));
         }
         // Pipeline creation matched every active fragment input against
         // its producer. Both stages now use exactly the same physical rows.
-        let rows = crate::render::compiler::variant::raster_map(
+        let rows = crate::gpu::compiler::variant::raster_map(
             &self.fragment.artifact,
             B::interstage_components(&self.core),
             self.info.primitive.topology == GpuPrimitiveTopology::Points,

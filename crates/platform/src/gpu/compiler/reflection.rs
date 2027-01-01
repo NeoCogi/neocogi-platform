@@ -39,8 +39,8 @@ fn locations(view: ProgramView<'_>, ty: TypeId, binding: Option<ProgramBinding>,
     match binding {
         Some(ProgramBinding::Builtin(b)) => *builtins |= 1 << b.raw(),
         Some(ProgramBinding::Location { location, qualifier, vertex_format }) => {
-            let ty = crate::render::semantics::semantic(t, ty);
-            aggregate = matches!(ty, crate::render::semantics::Ty::Array(..) | crate::render::semantics::Ty::Matrix(..));
+            let ty = crate::gpu::semantics::semantic(t, ty);
+            aggregate = matches!(ty, crate::gpu::semantics::Ty::Array(..) | crate::gpu::semantics::Ty::Matrix(..));
             let io = ty
                 .location(location, Some(qualifier), vertex_format.into())
                 .expect("checked location declaration");

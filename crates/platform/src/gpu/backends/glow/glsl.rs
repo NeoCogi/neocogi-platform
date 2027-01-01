@@ -1,14 +1,17 @@
 //! OpenGL ES 3.00 source shared by native Glow and browser WebGL.
 
 use super::writer::traversal::{Writer, Dialect};
-use crate::render::{compiler::CompileError, semantics::*};
+use crate::gpu::{
+    compiler::{CompileError, Emission, variant::Layout},
+    semantics::*,
+};
 use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, ShaderQualifier};
 use neocogi_platform_contracts::render::abi::GpuShaderStage;
 use super::writer::Field;
 /// GLSL uses logical names. Only the active subset of the link map matters.
 struct Glsl {
     /// Selection never changes attributes, colors or built-ins.
-    layout: crate::render::compiler::variant::Layout,
+    layout: Layout,
 }
 
 /// Stage-distinct block names are part of the compiler's native reflection contract.
@@ -21,11 +24,7 @@ pub(crate) fn texture_name(r: &ProgramResource) -> String {
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
-pub(crate) fn emit(
-    view: ProgramView<'_>,
-    limit: usize,
-    _layout: crate::render::compiler::variant::Layout,
-) -> Result<crate::render::compiler::Emission, CompileError> {
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize, _layout: Layout) -> Result<Emission, CompileError> {
     let context = super::writer::Context::new(view)?;
     let code = neocogi_platform_contracts::render::shader::ShaderCode::GlslEs300(Writer::emit(&context, limit, Glsl { layout: _layout })?);
     let mut names = Vec::new();
@@ -46,7 +45,7 @@ pub(crate) fn emit(
             bytes,
         });
     }
-    Ok(crate::render::compiler::Emission { code, names })
+    Ok(Emission { code, names })
 }
 impl Dialect for Writer<'_, Glsl> {
     const GLSL: bool = true;

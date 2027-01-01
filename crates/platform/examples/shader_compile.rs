@@ -19,8 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "fragment" => GpuShaderStage::Fragment,
         _ => return Err("unknown stage".into()),
     };
-    let shader =
-        neocogi_platform::render::compiler::Compiler::new(target)?.compile(stage, &std::fs::read_to_string(&a[3])?, &a[2], MAX_SHADER_ARTIFACT_BYTES)?;
+    let shader = neocogi_platform::gpu::compiler::Compiler::new(target)?.compile(stage, &std::fs::read_to_string(&a[3])?, &a[2], MAX_SHADER_ARTIFACT_BYTES)?;
     let bytes = match shader.code {
         ShaderCode::Wgsl(s) | ShaderCode::GlslEs300(s) => s.into_bytes(),
         ShaderCode::SpirV(words) => words.into_iter().flat_map(u32::to_le_bytes).collect(),

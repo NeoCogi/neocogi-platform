@@ -7,7 +7,7 @@ use neocogi_com_sdk::ComOption;
 #[test]
 fn every_family_expires_immediately_without_collection() {
     let mut gpu = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let size = Size { width: 2, height: 2 };
 
@@ -87,7 +87,7 @@ fn every_family_expires_immediately_without_collection() {
 #[test]
 fn device_drop_reclaims_resources_before_surviving_handles_are_released() {
     let mut gpu = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let core = Rc::downgrade(&gpu.core());
 
@@ -112,7 +112,7 @@ fn device_drop_reclaims_resources_before_surviving_handles_are_released() {
 fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
     for second_draw in [false, true] {
         let mut gpu = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let surface = gpu.framebuffer().unwrap();
         let pipeline = transform_pipeline(&mut gpu, &surface);
@@ -164,7 +164,7 @@ fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
 #[test]
 fn indexed_draws_retain_only_the_captured_versions() {
     let mut gpu = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = gpu.framebuffer().unwrap();
     let page = positions(&mut gpu, vec![0; 36]);
@@ -219,7 +219,7 @@ fn indexed_draws_retain_only_the_captured_versions() {
 #[test]
 fn interface_round_trips_recover_the_same_payload() {
     let mut gpu = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     let before = gpu.resources().observe(sampler.as_com_ref()).unwrap();

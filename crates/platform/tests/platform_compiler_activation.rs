@@ -5,9 +5,15 @@ mod isolation;
 use isolation::assert_no_bootstrap;
 use neocogi_platform::render::platform::PlatformAbi;
 
-/// Registering only the platform creates owned roots without adding a compiler plugin to the catalog.
+/// With video unavailable, compile directly before COM activation and through the platform root afterwards.
 #[test]
 fn platform_plugin_exposes_its_builtin_shader_factory() {
+    use neocogi_platform::{
+        gpu::compiler::Compiler,
+        render::abi::{GpuShaderStage, ShaderCompileRequest, ShaderCompilerFactoryAbi},
+        render::shader::{ShaderTarget, MAX_SHADER_ARTIFACT_BYTES},
+    };
+    use neocogi_platform_contracts::render::shader::Shader;
     const CHILD: &str = "NEOCOGI_OWNED_COMPILER_ACTIVATION";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -24,20 +30,25 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
         );
         return;
     }
+    let target = if cfg!(feature = "vulkan") {
+        ShaderTarget::SpirV
+    } else if cfg!(feature = "wgpu") {
+        ShaderTarget::Wgsl
+    } else {
+        ShaderTarget::GlslEs300
+    };
+    let stage = GpuShaderStage::Vertex;
+    let source = "(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.5 1.0))))";
+    let direct: Shader = Compiler::new(target).unwrap().compile(stage, source, "vs", MAX_SHADER_ARTIFACT_BYTES).unwrap();
+    assert_eq!(direct.code.target(), target);
+
     let runtime = neocogi_com_host::initialize_runtime();
     let descriptor = neocogi_platform::platform::plugin_descriptor();
     // SAFETY: All descriptor metadata and code remain statically mapped for process lifetime.
     let plugin = unsafe { runtime.register_plugin_descriptor(descriptor) }.unwrap();
     let first = plugin.acquire_root::<PlatformAbi>().unwrap();
     let second = plugin.acquire_root::<PlatformAbi>().unwrap();
-    let factory = first.query::<neocogi_platform::render::abi::ShaderCompilerFactoryAbi>().unwrap();
-    let target = if cfg!(feature = "vulkan") {
-        neocogi_platform::render::shader::ShaderTarget::SpirV
-    } else if cfg!(feature = "wgpu") {
-        neocogi_platform::render::shader::ShaderTarget::Wgsl
-    } else {
-        neocogi_platform::render::shader::ShaderTarget::GlslEs300
-    };
+    let factory = first.query::<ShaderCompilerFactoryAbi>().unwrap();
     let compiler = factory.create(target).into_result().unwrap();
     assert_no_bootstrap(&first.query().unwrap());
     assert_no_bootstrap(&factory.query().unwrap());
@@ -45,19 +56,19 @@ fn platform_plugin_exposes_its_builtin_shader_factory() {
     drop((first, second, factory));
     let result = compiler
         .compile(
-            neocogi_platform::render::abi::ShaderCompileRequest {
-                stage: neocogi_platform::render::abi::GpuShaderStage::Vertex,
-                max_output_bytes: 4194304,
+            ShaderCompileRequest {
+                stage,
+                max_output_bytes: MAX_SHADER_ARTIFACT_BYTES as u64,
             },
-            neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.5 1.0))))"),
+            neocogi_com_sdk::NcCopyFromBufferOffset::new(0, source.as_bytes()),
             neocogi_com_sdk::NcCopyFromBufferOffset::new(0, b"vs"),
         )
         .unwrap();
     drop(compiler);
     assert_no_bootstrap(&result.query().unwrap());
     let header = result.header().into_result().unwrap();
-    assert_eq!(header.stage, neocogi_platform::render::abi::GpuShaderStage::Vertex);
-    assert_eq!(header.target, target);
+    assert_eq!(header.stage, stage);
+    assert_eq!(header.target, direct.code.target());
     assert!(
         runtime
             .plugin_info(neocogi_com_sdk::guid_from_qualified_name("neocogi.shader.compiler"))

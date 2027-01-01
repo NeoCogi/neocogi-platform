@@ -1,6 +1,6 @@
 //! Exercise selection from real source independently of any graphics context.
 use super::Module;
-use crate::render::compiler::{select, syntax, optimize};
+use crate::gpu::compiler::{select, syntax, optimize};
 use neocogi_com_sdk::{ComArc, NcOutputBuffer, NC_E_INVALID_ARG};
 use neocogi_platform_contracts::render::shader::{
     ast::{ProgramTables, ProgramView},

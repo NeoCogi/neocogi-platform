@@ -3,9 +3,9 @@ use neocogi_platform_examples::sdk;
 #[allow(dead_code)]
 #[path = "../../viewer/implementation/src/shaders.rs"]
 mod shaders;
+use sdk::gpu::compiler::{Compiler, CompileError};
 use sdk::render::{
     abi::GpuShaderStage,
-    compiler::{Compiler, CompileError},
     shader::{ShaderCode, ShaderTarget, MAX_SHADER_ARTIFACT_BYTES},
 };
 use std::{collections::BTreeMap, path::Path, process::Command};

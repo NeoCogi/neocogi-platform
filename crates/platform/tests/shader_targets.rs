@@ -2,7 +2,7 @@
 use neocogi_platform::render::abi::*;
 use neocogi_com_sdk::{ComResult, com_object, ComArc, NcCopyFromBufferOffset, NcStatus, NcBytes, INcStringAbi, INcBytesAbi, ComBytesExt, NC_OK, NC_E_INVALID_ARG};
 use neocogi_platform::{
-    render::compiler::CompilerObject,
+    gpu::compiler::CompilerObject,
     render::abi::GpuShaderStage,
     render::shader::{self, PreparedShader, ShaderCode, ShaderTarget},
 };

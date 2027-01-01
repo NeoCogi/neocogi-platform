@@ -1,4 +1,4 @@
-//! Generic graphics admission and the platform's selected renderer backend.
+//! Shader compilation, graphics admission and the platform's selected renderer backend.
 //!
 //! Semantic geometry, cameras and material shaders belong to callers. Public
 //! resources have exclusive COM owners; commands retain immutable private data.
@@ -27,6 +27,7 @@ pub(crate) mod attachment;
 mod blit;
 
 pub mod command;
+pub mod compiler;
 mod direct;
 mod feedback;
 pub mod native;
@@ -35,6 +36,7 @@ pub(crate) mod native_window;
 mod pipeline;
 mod query;
 mod readback;
+mod semantics;
 mod vertex;
 // Native construction cleanup is crate-private; callers receive concrete completed resources.
 pub mod record;

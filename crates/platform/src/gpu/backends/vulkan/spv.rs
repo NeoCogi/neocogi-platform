@@ -1,6 +1,9 @@
 //! Direct SPIR-V 1.0 emission for Vulkan. No other shader compiler is linked.
 use super::writer::{Context, Field};
-use crate::render::{compiler::CompileError, semantics::*};
+use crate::gpu::{
+    compiler::{CompileError, Emission, variant::Layout},
+    semantics::*,
+};
 use neocogi_platform_contracts::render::shader::{access, ast::ProgramView, ir::*};
 use ProgramExprKind as E;
 use ProgramStatement as S;
@@ -111,7 +114,7 @@ enum Declaration {
 struct Writer<'a> {
     /// Interstage decorations apply only to user varyings. Attribute and
     /// color attachment indices are independent location domains.
-    layout: crate::render::compiler::variant::Layout,
+    layout: Layout,
     /// Validated module borrowed for this one compilation.
     m: &'a Context<'a>,
     /// First absolute local in the current function. Native arrays are dense.
@@ -181,17 +184,13 @@ impl Body {
     }
 }
 /// Emits one entry without retaining another target or relying on runtime external tools.
-pub(crate) fn emit(
-    view: ProgramView<'_>,
-    limit: usize,
-    layout: crate::render::compiler::variant::Layout,
-) -> Result<crate::render::compiler::Emission, CompileError> {
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize, layout: Layout) -> Result<Emission, CompileError> {
     let code = neocogi_platform_contracts::render::shader::ShaderCode::SpirV(encode(view, limit, layout)?);
     let names = Vec::new();
-    Ok(crate::render::compiler::Emission { code, names })
+    Ok(Emission { code, names })
 }
 /// Encode only after the selected arena has passed structural and semantic checks.
-fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<Vec<u32>, CompileError> {
+fn encode(view: ProgramView<'_>, limit: usize, _layout: Layout) -> Result<Vec<u32>, CompileError> {
     let m = &Context::new(view)?;
     let index = view.header().entry.index as usize;
     let mut w = Writer {

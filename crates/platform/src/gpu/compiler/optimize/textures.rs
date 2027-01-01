@@ -83,7 +83,7 @@ impl Rewrite<'_> {
 /// in the program when it hits either limit.
 #[test]
 fn texture_specialization_is_bounded() {
-    use crate::render::compiler::{ir::Module, syntax};
+    use crate::gpu::compiler::{ir::Module, syntax};
     use std::fmt::Write;
     for (levels, fanout, valid) in [(MAX_DEPTH, 1, true), (MAX_DEPTH + 1, 1, false), (MAX_DEPTH, 4, false)] {
         let mut s = String::from(
@@ -112,7 +112,7 @@ fn texture_specialization_is_bounded() {
 /// grow nested lexical guards and must stop before exhausting the stack.
 #[test]
 fn texture_specialization_bounds_nested_return_guards() {
-    use crate::render::compiler::{ir::Module, select, syntax};
+    use crate::gpu::compiler::{ir::Module, select, syntax};
     for (guards, stores, valid) in [
         (MAX_RETURN_GUARDS, 0, true),
         (MAX_RETURN_GUARDS + 1, 0, false),
@@ -144,7 +144,7 @@ fn texture_specialization_bounds_nested_return_guards() {
 /// optimizer has insufficient guard capacity for another expansion.
 #[test]
 fn many_returns_keep_optional_aggregate_calls() {
-    use crate::render::compiler::{ir::Module, select, syntax};
+    use crate::gpu::compiler::{ir::Module, select, syntax};
     let prefix = "(if b (then (return v)))".repeat(MAX_RETURN_GUARDS + 1);
     let s = format!(
         "(module (fn h ((m mat2) (b bool) (v vec4)) (returns vec4)

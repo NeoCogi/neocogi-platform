@@ -171,7 +171,7 @@ fn envelope_limits_precede_stream_callbacks() {
 fn pass_capture_shares_an_open_upload_until_validation() {
     use crate::gpu::testing;
     let mut device = testing::device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut capture = || {

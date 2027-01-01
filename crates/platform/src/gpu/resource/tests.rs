@@ -104,7 +104,7 @@ fn source(bytes: Vec<u8>, mode: ReadMode) -> (ComArc<IGpuDataSourceAbi>, Rc<Cell
 #[test]
 fn image_import_shares_native_storage_without_public_com_cycles() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let core = device.core();
     let image = crate::gpu::testing::Image::ordinary(core.clone(), Size { width: 1, height: 1 }, 7);
@@ -145,7 +145,7 @@ fn buffer(device: &mut Fixture, bytes: &[u8]) -> ComBox<IImmutableGpuBufferAbi> 
 #[test]
 fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let bytes: Vec<_> = (0..SOURCE_CHUNK * 2 + 20).map(|n| n as u8).collect();
@@ -169,7 +169,7 @@ fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
 #[test]
 fn weak_expiry_does_not_invalidate_snapshots_of_retained_versions() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let first = crate::gpu::testing::upload(&mut device, GpuBufferUsage::VERTEX, &[1, 2, 3, 4]).unwrap();
@@ -194,7 +194,7 @@ fn weak_expiry_does_not_invalidate_snapshots_of_retained_versions() {
 fn failed_vertex_registration_leaves_neither_entry() {
     let mut device = Fixture::with_compiler(
         crate::gpu::testing::Core::new(),
-        ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
+        ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
     );
 
     {
@@ -212,7 +212,7 @@ fn failed_vertex_registration_leaves_neither_entry() {
 #[test]
 fn failed_sources_preserve_current_buffer_and_discard_candidates() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let owner = buffer(&mut device, &[1, 2, 3, 4]);
@@ -250,10 +250,10 @@ fn different_devices_and_forged_buffers_reject() {
         fn desc(&self) -> ComResult<GpuBufferDesc, NcStatus> { panic!("foreign getters must not be called") }
     }
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let mut other = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let owner = buffer(&mut device, &[0; 4]);
@@ -270,7 +270,7 @@ fn different_devices_and_forged_buffers_reject() {
 #[test]
 fn failed_static_read_discards_an_abandoned_frame() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
 
@@ -310,7 +310,7 @@ fn failed_static_read_discards_an_abandoned_frame() {
 #[test]
 fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let owner = buffer(&mut device, &[1; 4]);
@@ -336,7 +336,7 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
 #[test]
 fn resources_cannot_expose_an_encoder_and_the_outer_copy_remains_valid() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let status = Rc::new(Cell::new(None));
@@ -356,7 +356,7 @@ fn resources_cannot_expose_an_encoder_and_the_outer_copy_remains_valid() {
 #[test]
 fn texture_upload_preserves_pixels_outside_the_admitted_dynamic_patch() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let mut owner = device
@@ -388,7 +388,7 @@ fn texture_upload_preserves_pixels_outside_the_admitted_dynamic_patch() {
 #[test]
 fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let (input, reads, _) = source(vec![0; 4], ReadMode::Exact);
@@ -441,7 +441,7 @@ fn malformed_shapes_and_overflowing_uploads_reject_before_state_changes() {
 #[test]
 fn native_backing_keeps_only_the_physical_core_alive() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let weak_device = device.lifetime();
     let core = device.core();
@@ -518,7 +518,7 @@ fn shader(device: &mut Fixture, stage: GpuShaderStage, entry: &[u8]) -> ComBox<I
 #[test]
 fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let vertex = shader(&mut device, GpuShaderStage::Vertex, b"vs");
@@ -620,7 +620,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
 #[test]
 fn incompatible_attribute_footprints_and_shader_shapes_reject() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let vertex = shader(&mut device, GpuShaderStage::Vertex, b"vs");
@@ -658,7 +658,7 @@ fn incompatible_attribute_footprints_and_shader_shapes_reject() {
 #[test]
 fn packed_color_footprint_uses_webgpu_alignment() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let code = r#"(module
@@ -702,7 +702,7 @@ fn packed_color_footprint_uses_webgpu_alignment() {
 #[test]
 fn signed_locations_reject_unsigned_aliases() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     for ty in ["i32", "u32"] {
@@ -750,7 +750,7 @@ fn signed_locations_reject_unsigned_aliases() {
 #[test]
 fn independent_shader_stages_require_matching_interpolation() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let flat = "(interpolate flat)";
@@ -799,7 +799,7 @@ fn owned_versions_stay_distinct_across_drivers_updates_and_owner_release() {
     let mut metadata = Vec::new();
     for pixel in [17, 233] {
         let mut device = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
 
         let core = device.core();
@@ -837,7 +837,7 @@ fn owned_versions_stay_distinct_across_drivers_updates_and_owner_release() {
 #[test]
 fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let owner = buffer(&mut device, &[1, 2, 3, 4]);
@@ -861,7 +861,7 @@ fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
 #[test]
 fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let desc = GpuBufferDesc {
@@ -885,7 +885,7 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
 #[test]
 fn driver_identity_is_stable_without_owning_the_driver() {
     let compiler: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi> =
-        ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap());
+        ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap());
     let mut first = new_device(compiler.clone());
     let second = new_device(compiler);
     let weak = first.lifetime();
@@ -917,7 +917,7 @@ fn nominal_identity_requires_an_exact_contract_signature() {
         abi_signature: IRenderEncoderAbi::INTERFACE_ID.abi_signature,
     };
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     assert_eq!(surface.supports_interface_id(&stale).unwrap_err(), neocogi_com_sdk::NC_E_ABI_VERSION);
@@ -1035,10 +1035,8 @@ fn typed_binding_payloads_match_reflection_and_reject_invalid_inputs() {
 /// through COM, then make only the receiver's second reservation fail.
 #[test]
 fn generated_wgsl_uses_the_artifact_budget_through_publication() {
-    use crate::render::{
-        compiler::CompilerObject,
-        shader::{MAX_SHADER_ARTIFACT_BYTES, PreparedShader},
-    };
+    use crate::gpu::compiler::CompilerObject;
+    use crate::render::shader::{MAX_SHADER_ARTIFACT_BYTES, PreparedShader};
     use neocogi_com_sdk::{ComBytesExt, ComStringExt, NC_OK};
     let target = ShaderTarget::Wgsl;
     let stage = GpuShaderStage::Fragment;
@@ -1084,7 +1082,7 @@ fn generated_wgsl_uses_the_artifact_budget_through_publication() {
 /// and the GPU must reject an oversized source before calling its bulk reader.
 #[test]
 fn source_limit_is_independent_of_artifact_headroom() {
-    use crate::render::compiler::CompilerObject;
+    use crate::gpu::compiler::CompilerObject;
     use neocogi_com_sdk::NC_OK;
     let compiler: ComArc<ShaderCompilerAbi> = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
     let mut device = Fixture::with_compiler(crate::gpu::testing::Core::new(), compiler.clone());
@@ -1261,7 +1259,7 @@ fn pipeline_preserves_descriptor_failure_after_surface_release() {
 fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
     let mut device = Fixture::with_compiler(
         crate::gpu::testing::Core::new(),
-        ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
+        ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
     );
 
     let oldest = buffer(&mut device, &[1; 4]);
@@ -1285,7 +1283,7 @@ fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
 fn immutable_buffer_registration_can_retry_after_allocation_failure() {
     let mut device = Fixture::with_compiler(
         crate::gpu::testing::Core::new(),
-        ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
+        ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
     );
 
     let (bytes, reads, _) = source(vec![8; 8], ReadMode::Exact);
@@ -1317,7 +1315,7 @@ fn immutable_buffer_registration_can_retry_after_allocation_failure() {
 #[test]
 fn pipeline_requires_the_same_aggregate_at_both_stages() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let code = crate::gpu::source::Bytes::source(
@@ -1358,7 +1356,7 @@ fn pipeline_requires_the_same_aggregate_at_both_stages() {
 #[test]
 fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     for (index, update) in [GpuTextureUpdate::Dynamic, GpuTextureUpdate::Streamed].into_iter().enumerate() {
@@ -1470,7 +1468,7 @@ fn rgb_expansion_uses_exact_slots_and_preserves_canonical_mips() {
         {
             let mut device = Fixture::with_compiler(
                 crate::gpu::testing::Core::new(),
-                ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
+                ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
             );
 
             let (input, reads, _) = source(data.to_vec(), ReadMode::Exact);

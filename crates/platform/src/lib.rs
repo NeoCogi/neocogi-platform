@@ -16,9 +16,9 @@ mod assembly;
 /// Builtin bounded PCM playback and microphone capture; opening audio needs no window.
 pub mod audio;
 
-/// Typed resources and command recording for the selected renderer.
+/// Shader compilation, typed resources and command recording for the selected renderer.
 pub mod gpu;
 /// Builtin SDL/DOM window hosting with one selected graphics backend.
 pub mod platform;
 /// Backend-neutral graphics/window contracts, upload sources and Rust conveniences.
-pub mod render;
+pub use neocogi_platform_contracts::render;

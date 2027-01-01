@@ -176,7 +176,7 @@ fn main() {
     drop(audio);
     assert!(supported.as_slice().contains(&audio_contracts::PcmType::FixedPoint(32, 16)));
     assert!(supported.as_slice().contains(&audio_contracts::PcmType::UnsignedInteger(8)));
-    let factory: ComArc<gpu_contracts::ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
+    let factory: ComArc<gpu_contracts::ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::gpu::compiler::Factory);
     let root = factory.create(gpu_contracts::ShaderTarget::GlslEs300).into_result().unwrap();
     let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.0 1.0))))";
     let report = root

@@ -1,6 +1,7 @@
 //! Build-selected root activation and fixed CPU service composition.
 //! Only legal target/backend combinations compile this module.
 use super::*;
+use crate::gpu::compiler::CompilerObject;
 use crate::render::abi::{GpuFeedbackVarying, ShaderVariantRequest, ShaderVaryingAssignment};
 use neocogi_com_sdk::NcCopyFromBufferOffset;
 mod open;
@@ -13,7 +14,6 @@ use crate::render::{
     backend::abi::*,
     platform::assembly::*,
     shader::{ir::*, ast::PROGRAM_REVISION},
-    compiler::CompilerObject,
 };
 
 /// The same requirements drive activation, native setup and device admission.

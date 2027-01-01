@@ -173,7 +173,7 @@ pub(super) fn validate(leaves: &[IoLocation], map: &[ShaderVaryingAssignment], p
 
 impl Layout {
     /// Standalone stages do not know which outputs have a consumer.
-    pub(in crate::render::compiler) fn standalone(target: ShaderTarget, stage: GpuShaderStage, reflection: &Reflection) -> Result<Self, CompileError> {
+    pub(in crate::gpu::compiler) fn standalone(target: ShaderTarget, stage: GpuShaderStage, reflection: &Reflection) -> Result<Self, CompileError> {
         let values = leaves(stage, reflection);
         let map = assign(values, 16)
             .or_else(|status| {

@@ -100,7 +100,7 @@ unsafe impl GlobalAlloc for Allocator {
 #[test]
 fn recording_growth_depends_on_arrays_instead_of_command_count() {
     use neocogi_platform::gpu::{source::PipelineDesc, testing};
-    use neocogi_platform::render::{compiler::CompilerObject, shader::ShaderTarget};
+    use neocogi_platform::{gpu::compiler::CompilerObject, render::shader::ShaderTarget};
     let mut device = testing::device(neocogi_com_sdk::ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
     let surface = device.framebuffer().unwrap();
     let source = Bytes::source(
@@ -177,7 +177,7 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
 #[test]
 fn sampler_release_burst_needs_no_allocation() {
     use neocogi_platform::gpu::testing;
-    use neocogi_platform::render::{compiler::CompilerObject, shader::ShaderTarget};
+    use neocogi_platform::{gpu::compiler::CompilerObject, render::shader::ShaderTarget};
     let mut device = testing::device(ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap()));
     let mut owners = Vec::with_capacity(512);
     for _ in 0..2 {
@@ -233,7 +233,7 @@ fn warm(name: &str, mut run: impl FnMut()) -> (Heap, Heap) {
 #[ignore = "opt-in CPU storage measurements, run with --release and --nocapture"]
 fn warm_recording_and_repeated_block_admission() {
     use neocogi_platform::gpu::testing::{self, Backend, TestDevice};
-    use neocogi_platform::render::{compiler::CompilerObject, shader::ShaderTarget};
+    use neocogi_platform::{gpu::compiler::CompilerObject, render::shader::ShaderTarget};
     let target = ShaderTarget::Wgsl;
     let mut gpu = testing::device_with_target(ComArc::new(CompilerObject::new(target).unwrap()), target).unwrap();
     let surface = gpu.framebuffer().unwrap();

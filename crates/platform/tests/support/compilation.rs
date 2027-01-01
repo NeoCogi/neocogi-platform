@@ -1,5 +1,5 @@
 //! Common compiler/validator qualification without a renderer or checkout-relative assets.
-use neocogi_platform::render::compiler::Compiler;
+use neocogi_platform::gpu::compiler::Compiler;
 use neocogi_platform_contracts::render::{
     abi::GpuShaderStage,
     shader::{ShaderTarget, Shader, ShaderCode, MAX_SHADER_ARTIFACT_BYTES},

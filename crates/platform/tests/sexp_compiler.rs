@@ -1,6 +1,6 @@
 //! Exercise typed frontend, independently owned reports, and actual native validators.
 use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset, NC_OK};
-use neocogi_platform::render::compiler::{Compiler, CompileError, CompilerObject};
+use neocogi_platform::gpu::compiler::{Compiler, CompileError, CompilerObject};
 use neocogi_platform_contracts::render::{
     abi::{GpuShaderStage, ShaderCompileRequest, ShaderCompilerAbi},
     shader::{PreparedShader, Shader, ShaderTarget, MAX_SHADER_ARTIFACT_BYTES},

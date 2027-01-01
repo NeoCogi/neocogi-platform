@@ -24,7 +24,7 @@ use neocogi_platform::render::shader::testing as admission;
 /// Matching report metadata is insufficient when the actual output belongs to another backend.
 #[test]
 fn foreign_fixed_format_is_rejected_without_publishing_a_shader() {
-    use crate::render::compiler::CompilerObject;
+    use crate::gpu::compiler::CompilerObject;
     let compiler = ComArc::new(CompilerObject::new(ShaderTarget::Wgsl).unwrap());
     let mut gpu = new_device(compiler);
 
@@ -69,7 +69,7 @@ fn device_owned_compilers_follow_their_immutable_backend_format() {
 /// A rejected module publishes no resource and leaves the next compilation usable.
 #[test]
 fn inactive_profile_violations_reject_through_the_resource_factory() {
-    let compiler = ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(NATIVE_TARGET).unwrap());
+    let compiler = ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(NATIVE_TARGET).unwrap());
     let mut gpu = new_device(compiler);
 
     // Input syntax is independent of the provider's output format.
@@ -455,7 +455,7 @@ pub(crate) fn observe_publication(compiler: &mut ComArc<ShaderCompilerAbi>) -> R
 /// Construct the device with a provider that can reenter on release.
 fn fixture(target: ShaderTarget, fault: Fault) -> (Fixture, ComArc<IRenderSurfaceAbi>, Rc<Probe>) {
     let probe = Probe::new(fault);
-    let inner = ComArc::new(crate::render::compiler::CompilerObject::new(target).unwrap());
+    let inner = ComArc::new(crate::gpu::compiler::CompilerObject::new(target).unwrap());
     let root = ComArc::new(CompilerProxy { inner, probe: probe.clone() });
     let mut device = Fixture::with_compiler(crate::gpu::testing::Core::with_target(target), root);
     let surface = device.framebuffer().unwrap();

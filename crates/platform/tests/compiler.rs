@@ -1,7 +1,7 @@
 //! Schema-generated COM calls verify format selection, ownership and exact quotas.
 use neocogi_com_sdk::{ComArc, ComInterface, ComBytesExt, ComStringExt, NcCopyFromBufferOffset, NC_OK, NC_E_INVALID_ARG, NC_E_NOINTERFACE, NC_E_OUT_OF_RANGE};
 use neocogi_platform::{
-    render::compiler::{Compiler, CompilerObject, Diagnostic},
+    gpu::compiler::{Compiler, CompilerObject, Diagnostic},
     render::abi::GpuShaderStage,
     render::shader::{self, PreparedShader, ShaderTarget},
 };

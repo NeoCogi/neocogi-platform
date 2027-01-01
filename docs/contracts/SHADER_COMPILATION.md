@@ -1,6 +1,6 @@
 # Portable shader compilation, version 1
 
-`neocogi-platform::render::compiler` implements the shader service built into the
+`neocogi_platform::gpu::compiler` implements the shader service built into the
 existing platform COM plugin. Each backend is delivered in its one existing
 platform library, `libnc_platform.so` on Linux. The platform compiler owns
 parsing, semantic checking, optimization, selection and immutable reports.
@@ -24,8 +24,9 @@ returns an independent `ShaderCompiler` fixed to an enabled output format.
 
 Each renderer device constructs and retains its built-in compiler with its native
 output format. Shader creation and drawing perform no plugin lookup. Linked
-CPU-only tools may instantiate the same `render::compiler::Factory` COM object,
-or use the pure Rust `Compiler` facade. There is no global runtime lookup, erased
+CPU-only tools can instantiate the `gpu::compiler::Factory` COM object or call
+`gpu::compiler::Compiler` directly without initializing COM. Both paths use the
+build-selected writers. There is no global runtime lookup, erased
 payload, downcast registry, or mutable last-error slot.
 
 `ShaderCompileRequest` carries a graphics stage and output quota. The source is
@@ -323,7 +324,7 @@ can use the same slot number with different fields.
 
 ### Literal and expression rules
 
-Both frontends use the same [decimal parser](../../crates/platform/src/render/compiler/decimal.rs)
+Both frontends use the same [decimal parser](../../crates/platform/src/gpu/compiler/decimal.rs)
 for binary32 literals. It scans the entire bounded token and stores 45 integer
 places and 153 fractional places in 22 fixed words. Every binary32 rounding
 midpoint is a multiple of 2⁻¹⁵⁰ and has at most 150 fractional decimal
@@ -1816,7 +1817,7 @@ restricted to its two probes.
 
 ```sh
 cargo test --locked -p neocogi-platform --features test-support,shader-python \
-  --lib render::compiler::measurement:: -- --ignored --nocapture --test-threads=1
+  --lib gpu::compiler::measurement:: -- --ignored --nocapture --test-threads=1
 ```
 
 The x86-64 Linux debug test on 24 December 2026 used a fragment entry

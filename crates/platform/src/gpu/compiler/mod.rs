@@ -1,5 +1,6 @@
-//! Bounded S-expression/Python-like frontends sharing typed graphics IR and backend writers.
-//! The platform COM plugin exposes this built-in service in static and shared-library builds.
+//! CPU shader compilation for the selected backend, with S-expression and optional Python-like frontends.
+//! Linked tools can use [`Compiler`] without initializing COM, a window or a device.
+//! The platform plugin exposes the same compiler through its shader factory.
 #![deny(missing_docs)]
 mod arena;
 mod arithmetic;

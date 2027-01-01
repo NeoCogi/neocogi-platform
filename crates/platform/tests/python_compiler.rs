@@ -1,5 +1,5 @@
 //! Python-like syntax shares validation, optimization, reflection and code with S-expressions.
-use neocogi_platform::render::compiler::{Compiler, CompileError};
+use neocogi_platform::gpu::compiler::{Compiler, CompileError};
 use neocogi_platform_contracts::render::{
     abi::GpuShaderStage,
     shader::{ShaderCode, MAX_SHADER_ARTIFACT_BYTES},
@@ -555,7 +555,7 @@ def fs() -> location[vec4, 0]:
 #[test]
 fn private_results_cannot_be_array_elements_before_entry_selection() {
     use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset, NC_E_INVALID_ARG};
-    use neocogi_platform::render::compiler::CompilerObject;
+    use neocogi_platform::gpu::compiler::CompilerObject;
     use neocogi_platform_contracts::render::abi::{ShaderCompileRequest, ShaderCompilerAbi};
 
     let called = "def read(x: f32) -> f32:

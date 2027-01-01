@@ -1,6 +1,8 @@
 //! Build-time composition of renderer-specific services.
-use crate::render::compiler::{Compiler, CompileError, Emit};
+use crate::gpu::compiler::{Compiler, CompileError, CompilerObject, Emit, error_status};
+use neocogi_com_sdk::{ComArc, NcStatus};
 use neocogi_platform_contracts::render::shader::ShaderTarget;
+use neocogi_platform_contracts::render::shader::ir::IShaderWriterV3Abi;
 
 /// One encoding for the build-selected platform. The owning platform
 /// module rejects illegal feature combinations before any activation.
@@ -34,10 +36,6 @@ impl Compiler {
         Ok(Self::with_writer(target, writer(target)?))
     }
 }
-
-use crate::render::compiler::{CompilerObject, error_status};
-use neocogi_com_sdk::{ComArc, NcStatus};
-use neocogi_platform_contracts::render::shader::ir::IShaderWriterV3Abi;
 
 /// Construct the selected CPU implementation without touching the video driver.
 pub(crate) fn cpu_writer(target: ShaderTarget) -> Result<ComArc<IShaderWriterV3Abi>, NcStatus> {

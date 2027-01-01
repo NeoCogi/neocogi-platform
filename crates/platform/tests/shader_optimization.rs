@@ -1,7 +1,7 @@
 //! Structural cost regressions complement native pixels; no GPU-specific instruction count is assumed.
 use neocogi_com_sdk::{ComArc, ComStringExt, NcCopyFromBufferOffset, NC_E_INVALID_ARG, NC_OK};
 use neocogi_platform::gpu::testing::optimization;
-use neocogi_platform::render::compiler::{CompileError, Compiler, Factory};
+use neocogi_platform::gpu::compiler::{CompileError, Compiler, Factory};
 use neocogi_platform_contracts::render::{
     abi::{GpuShaderStage, IShaderCompilationAbi, ShaderCompileRequest, ShaderCompilerFactoryAbi},
     shader::{PreparedShader, Shader, ShaderCode, ShaderTarget, MAX_SHADER_ARTIFACT_BYTES},

@@ -1,7 +1,10 @@
 //! WGSL source and helpers, independent of native WGPU activation.
 
 use super::writer::traversal::{Writer, Dialect};
-use crate::render::{compiler::CompileError, semantics::*};
+use crate::gpu::{
+    compiler::{CompileError, Emission, variant::Layout},
+    semantics::*,
+};
 use neocogi_platform_contracts::render::shader::{ast::ProgramView, ir::*, ShaderQualifier};
 use neocogi_platform_contracts::render::abi::GpuShaderStage;
 
@@ -16,7 +19,7 @@ mod math;
 #[derive(Default)]
 struct Wgsl {
     /// Empty for the ordinary direct stage signature.
-    layout: crate::render::compiler::variant::Layout,
+    layout: Layout,
     /// WGSL shift operators and types used by the selected functions, in deterministic order.
     shift_helpers: BTreeSet<(Binary, Ty)>,
     /// Typed WGSL identities required after expansion of selected functions.
@@ -28,17 +31,13 @@ struct Wgsl {
 }
 
 /// Lower a borrowed program with an exact upper bound on code bytes.
-pub(crate) fn emit(
-    view: ProgramView<'_>,
-    limit: usize,
-    layout: crate::render::compiler::variant::Layout,
-) -> Result<crate::render::compiler::Emission, CompileError> {
+pub(crate) fn emit(view: ProgramView<'_>, limit: usize, layout: Layout) -> Result<Emission, CompileError> {
     let code = neocogi_platform_contracts::render::shader::ShaderCode::Wgsl(encode(view, limit, layout)?);
     let names = Vec::new();
-    Ok(crate::render::compiler::Emission { code, names })
+    Ok(Emission { code, names })
 }
 /// Encode only after the selected arena has passed structural and semantic checks.
-fn encode(view: ProgramView<'_>, limit: usize, _layout: crate::render::compiler::variant::Layout) -> Result<String, CompileError> {
+fn encode(view: ProgramView<'_>, limit: usize, _layout: Layout) -> Result<String, CompileError> {
     {
         // WGSL supports integer loads and size queries. It has no
         // sampler overload for a signed or unsigned color texture.

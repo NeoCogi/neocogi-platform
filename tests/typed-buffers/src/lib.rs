@@ -51,7 +51,7 @@ mod tests {
     #[test]
     fn application_specialization_lends_only_its_authenticated_input() {
         let mut gpu = neocogi_platform::gpu::testing::device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let points = [Point { x: 3., y: 7. }; 4];
         let buffer = TypedGpuBuffer::append(gpu.encoder(), GpuBufferUsage::VERTEX, &points).unwrap();
@@ -71,7 +71,7 @@ mod tests {
     #[test]
     fn uniform_arrays_are_dense_and_existing_owners_must_match() {
         let mut gpu = neocogi_platform::gpu::testing::device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let layout = TypedGpuBufferDesc::Uniform { element_count: 2 };
         let values = [[1u32; 12], [2; 12]];

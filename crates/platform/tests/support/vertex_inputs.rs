@@ -1,7 +1,7 @@
 //! Vertex input annotations cross the selected compiler and writer interfaces.
 //! Equivalent value types should yield identical native instructions.
 use super::*;
-use neocogi_platform::render::{compiler::Compiler, shader::Shader};
+use neocogi_platform::{gpu::compiler::Compiler, render::shader::Shader};
 
 /// Round-trip reflection and both standalone and linked artifacts after
 /// dropping the original compiler. The direct path must agree with COM.

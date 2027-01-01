@@ -12,7 +12,7 @@ use neocogi_platform_contracts::render::{
 #[test]
 fn static_com_factory_and_owned_reports() {
     let _runtime = neocogi_com_host::initialize_runtime();
-    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
+    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::gpu::compiler::Factory);
     let source = b"(module (vertex vs () (returns vec4 (builtin position)) (return (vec4 0.0 0.0 0.5 1.0))))";
     for (target, enabled) in [
         (ShaderTarget::Wgsl, cfg!(any(feature = "wgpu", feature = "test-support"))),
@@ -176,7 +176,7 @@ fn dynamic_platform_plugin_exposes_its_builtin_compiler() {
 #[cfg(feature = "shader-python")]
 fn both_frontends_export_owned_source_diagnostics_through_com() {
     let _runtime = neocogi_com_host::initialize_runtime();
-    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
+    let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::gpu::compiler::Factory);
     let mut diagnostics = Vec::new();
     for (target, enabled) in [
         (ShaderTarget::Wgsl, cfg!(any(feature = "wgpu", feature = "test-support"))),
@@ -233,7 +233,7 @@ fn huge_declaration_keeps_useful_owned_diagnostic() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let diagnostic = {
         let source = format!("(module\n (unknown{} item))", "x".repeat(1_000_000));
-        let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::render::compiler::Factory);
+        let factory: ComArc<ShaderCompilerFactoryAbi> = ComArc::new(neocogi_platform::gpu::compiler::Factory);
         let compiler = factory.create(ShaderTarget::Wgsl).into_result().unwrap();
         let report = compiler
             .compile_result(

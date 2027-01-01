@@ -1,5 +1,5 @@
 //! Bounded output shared by the text emitters.
-use crate::render::compiler::CompileError;
+use crate::gpu::compiler::CompileError;
 use std::fmt::Write;
 /// Bounded output owns the first failure; formatting never silently truncates successful code.
 pub(super) struct Output {

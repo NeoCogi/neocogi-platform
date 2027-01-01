@@ -40,9 +40,11 @@ device and context. Backend code can import its own contracts
 without importing window events or audio. The Rust
 `render::shader::ast` reader validates the frozen tables before emission.
 
-`neocogi-platform` re-exports the canonical types. Its
-[compiler](../../crates/platform/src/render/compiler) parses both source
-languages and checks every body before optimization and entry selection.
+`neocogi_platform::render` directly re-exports the contracts crate's
+`render` module. The [GPU compiler](../../crates/platform/src/gpu/compiler)
+parses both source languages and checks every body before optimization and
+entry selection. The compiler and backend writers share private
+[semantic types](../../crates/platform/src/gpu/semantics.rs).
 [Private result records](../contracts/SHADER_COMPILATION.md#private-result-records)
 can be local values. They cannot be array elements, even in unused functions.
 The V3 reader independently enforces the same rule for imported tables.

@@ -87,7 +87,7 @@ fn root() -> RenderViewRoot {
 #[test]
 fn dropping_unfinished_view_preserves_recording_until_host_expiry() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
@@ -112,7 +112,7 @@ fn dropping_unfinished_view_preserves_recording_until_host_expiry() {
 #[test]
 fn cancel_and_drop_preserve_rejection_and_its_first_status() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
@@ -138,7 +138,7 @@ fn cancel_and_drop_preserve_rejection_and_its_first_status() {
 #[test]
 fn healthy_cancel_is_idempotent_and_finish_survives_view_handle_drop() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
@@ -215,7 +215,7 @@ const PROCEDURAL: &str = r#"(module
 #[test]
 fn empty_views_do_not_clear_depth_and_color_only_targets_reject_depth_clears() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let color_only = device
         .create_surface(RenderSurfaceDesc::Image(Size { width: 16, height: 16 }))
@@ -250,7 +250,7 @@ fn empty_views_do_not_clear_depth_and_color_only_targets_reject_depth_clears() {
 #[test]
 fn color_only_pipeline_admission_excludes_depth_state() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let resources = device
         .create_surface(RenderSurfaceDesc::Image(Size { width: 16, height: 16 }))
@@ -378,7 +378,7 @@ fn transform_pipeline(gpu: &mut Fixture, surface: &ComArc<IRenderSurfaceAbi>) ->
 fn uniform_draws_share_backings_and_replay_after_three_growths() {
     use crate::gpu::testing::{Preparation};
     let mut gpu = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let core = gpu.core();
     let surface = gpu.framebuffer().unwrap();
@@ -424,7 +424,7 @@ fn uniform_draws_share_backings_and_replay_after_three_growths() {
 #[test]
 fn same_frame_uniform_draws_capture_only_the_requested_revisions() {
     let mut gpu = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let resources = gpu.framebuffer().unwrap();
     let owner = crate::gpu::testing::sampled::uniform_update_block(&mut gpu, &resources);
@@ -476,7 +476,7 @@ fn two_vertex_inputs_share_a_backing_with_independent_bounds() {
 #[test]
 fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let pipeline = vertex_pipeline(&mut device, &surface);
@@ -527,7 +527,7 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
 #[test]
 fn weak_bindings_do_not_keep_resource_owners_alive() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let pipeline = vertex_pipeline(&mut device, &surface);
@@ -557,7 +557,7 @@ fn weak_bindings_do_not_keep_resource_owners_alive() {
 #[test]
 fn frame_drop_aborts_pending_work_and_old_finished_drop_cannot_abort_a_new_frame() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
 
@@ -584,7 +584,7 @@ fn frame_drop_aborts_pending_work_and_old_finished_drop_cannot_abort_a_new_frame
 #[test]
 fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut frame = device.begin_frame().into_result().unwrap();
@@ -631,7 +631,7 @@ fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
 #[test]
 fn dropping_the_surface_preserves_a_sealed_view_and_its_commands() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
 
@@ -662,10 +662,10 @@ fn other_device_blocks_factories_and_client_qi_cannot_recover_host_authority() {
     struct Forged;
     impl IRenderViewBlock for Forged {}
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let mut other = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let foreign = other.framebuffer().unwrap();
@@ -692,7 +692,7 @@ fn other_device_blocks_factories_and_client_qi_cannot_recover_host_authority() {
 fn zero_instances_emit_no_commands_and_disabled_restart_preserves_max_indices() {
     let mut device = Fixture::with_compiler(
         crate::gpu::testing::Core::new(),
-        ComArc::new(neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
+        ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap()),
     );
     let surface = device.framebuffer().unwrap();
     let pipeline = make_pipeline(&mut device, &surface, PROCEDURAL, Vec::new(), Vec::new(), Vec::new());
@@ -738,7 +738,7 @@ fn zero_instances_emit_no_commands_and_disabled_restart_preserves_max_indices() 
 fn invalid_range_instance_binding_procedural_input_and_depth_reject_atomically() {
     for case in 0..5 {
         let mut device = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let surface = device.framebuffer().unwrap();
         let pipeline = vertex_pipeline(&mut device, &surface);
@@ -776,7 +776,7 @@ fn invalid_range_instance_binding_procedural_input_and_depth_reject_atomically()
 fn unbalanced_stack_and_root_pop_reject_even_after_cancel() {
     for unbalanced in [false, true] {
         let mut device = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let surface = device.framebuffer().unwrap();
         let mut frame = device.begin_frame().into_result().unwrap();
@@ -805,7 +805,7 @@ fn unbalanced_stack_and_root_pop_reject_even_after_cancel() {
 fn instance_streams_are_validated_independently_and_capture_each_binding() {
     for valid in [false, true] {
         let mut device = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let surface = device.framebuffer().unwrap();
         let pipeline = paired_pipeline(&mut device, &surface, GpuStepMode::Instance, 8);
@@ -866,7 +866,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
   (fragment fs ((input Out)) (returns vec4 (location 0))
     (return (* (sample image (. input uv)) (. tint color)))))"#;
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let pipeline = make_pipeline(
@@ -1029,7 +1029,7 @@ fn draw_work_is_independent_of_the_number_of_indices() {
     use crate::gpu::resource::VALIDATED;
     for (short, editable) in [true, false].into_iter().flat_map(|short| [false, true].map(|k| (short, k))) {
         let mut device = new_device(ComArc::new(
-            neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+            neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let surface = device.framebuffer().unwrap();
         let vertices = positions(&mut device, floats(&[0.5; 9]));
@@ -1164,7 +1164,7 @@ fn paired_layout(
 fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
     use crate::gpu::resource::VALIDATED;
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut bytes = vec![0; 60];
@@ -1312,7 +1312,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
 #[test]
 fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut bytes = vec![0; 48];
@@ -1435,7 +1435,7 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
 #[test]
 fn geometry_capture_checks_ordinal_owner_and_pipeline_even_when_clipped() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut foreign = Fixture::new(device.core()).unwrap();
@@ -1803,7 +1803,7 @@ fn direct_draws_keep_exact_revisions() {
 #[test]
 fn first_missing_binding_in_each_stage_is_rejected() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let limits = device.capabilities().into_result().unwrap().limits().into_result().unwrap();
@@ -1855,7 +1855,7 @@ fn first_missing_binding_in_each_stage_is_rejected() {
 fn sampler_state_validation_precedes_registration() {
     use neocogi_com_sdk::ComOption;
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
 
     let default = GpuSamplerDesc::default();
@@ -1948,7 +1948,7 @@ fn color_texture_rejects_incompatible_sampler() {
 /// Give each invalid pair a fresh view and check its terminal state.
 fn rejects_sampler(format: GpuTextureFormat, state: GpuSamplerDesc) {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let texture = device
@@ -1985,7 +1985,7 @@ fn rejects_sampler(format: GpuTextureFormat, state: GpuSamplerDesc) {
 fn texture_view_validation_at_bind() {
     use neocogi_com_sdk::{NC_E_INVALID_TAG, NC_E_OUT_OF_RANGE};
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
@@ -2255,7 +2255,7 @@ fn pipeline_reuses_layout_without_retaining_the_original_target() {
 #[test]
 fn scratch_reuse_survives_view_and_frame_transitions() {
     let mut device = new_device(ComArc::new(
-        neocogi_platform::render::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
     let mut previous = None;

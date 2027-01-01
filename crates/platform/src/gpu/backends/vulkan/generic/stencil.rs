@@ -1,7 +1,7 @@
 //! Vulkan attachment clears ignore stencil write masks. A private draw
 //! replaces only selected bits and never writes color or depth.
 use super::*;
-use crate::render::{compiler::Compiler, shader::ShaderTarget};
+use crate::{gpu::compiler::Compiler, render::shader::ShaderTarget};
 
 /// No vertex streams, descriptor sets or user-visible shader bindings.
 const SOURCE: &str = r#"(module

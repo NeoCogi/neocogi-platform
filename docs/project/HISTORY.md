@@ -1,5 +1,10 @@
 # 0.5.0-alpha.1 (unreleased)
 
+Linked Rust callers should replace `neocogi_platform::render::compiler` with
+`neocogi_platform::gpu::compiler`. The SDK now re-exports the contracts
+crate's `render` module directly. Shader types remain in `render::shader`.
+The move preserves the COM interfaces and CPU-only compilation.
+
 Renderer resource policy now belongs to the application. Window creation
 and attachment no longer accept a budget, and the host budget query has
 been removed. Rebuild providers and consumers together. See the

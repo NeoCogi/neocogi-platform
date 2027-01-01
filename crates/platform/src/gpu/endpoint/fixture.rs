@@ -188,7 +188,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Create a CPU-only fixture for a backend's own internal tests.
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn new(core: Rc<B::Core>) -> Result<Self, NcStatus> {
-        let compiler = ComArc::try_new(crate::render::compiler::CompilerObject::new(B::shader_target(&core))?)?;
+        let compiler = ComArc::try_new(crate::gpu::compiler::CompilerObject::new(B::shader_target(&core))?)?;
         Ok(Self::with_compiler(core, compiler))
     }
 
