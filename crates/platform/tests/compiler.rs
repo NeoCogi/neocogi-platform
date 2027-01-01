@@ -1,7 +1,7 @@
 //! Schema-generated COM calls verify format selection, ownership and exact quotas.
 use neocogi_com_sdk::{ComArc, ComInterface, ComBytesExt, ComStringExt, NcCopyFromBufferOffset, NC_OK, NC_E_INVALID_ARG, NC_E_NOINTERFACE, NC_E_OUT_OF_RANGE};
 use neocogi_platform::{
-    render::compiler::CompilerObject,
+    render::compiler::{Compiler, CompilerObject, Diagnostic},
     render::abi::GpuShaderStage,
     render::shader::{self, PreparedShader, ShaderTarget},
 };
@@ -82,6 +82,62 @@ fn exactly_one_owned_format_and_target_specific_names() {
         assert_eq!(location.info().into_result().unwrap().location, 0);
         assert_eq!(uniform.info().into_result().unwrap().byte_len, 16);
     }
+}
+
+/// The source header stays absolute when the diagnostic window moves.
+/// Both frontends expose the same text through Rust and the generated COM caller.
+#[test]
+fn diagnostic_windows_keep_the_token_and_caret_together() {
+    let stage = GpuShaderStage::Fragment;
+    for (prefix, suffix, line) in [
+        ("(module (fragment fs () (returns vec4 (location 0)) (return ", ")))", 1),
+        #[cfg(feature = "shader-python")]
+        ("@fragment\ndef fs() -> location[vec4, 0]:\n    return ", "\n", 3),
+    ] {
+        let first = prefix.lines().last().unwrap().len() + 1;
+        for column in [first, 159, 160, 161, 162, first + 200] {
+            let padding = " ".repeat(column - first);
+            let source = format!("{prefix}{padding}missing{suffix}");
+            for target in targets() {
+                let text = Compiler::new(target)
+                    .unwrap()
+                    .compile(stage, &source, "fs", shader::MAX_SHADER_ARTIFACT_BYTES)
+                    .unwrap_err()
+                    .to_string();
+                let report = compile(stage, target, &source, "fs", shader::MAX_SHADER_ARTIFACT_BYTES as u64);
+                assert_eq!(report.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
+                let diagnostic = report.diagnostic().into_result().unwrap();
+                drop(report);
+                assert_eq!(diagnostic.to_string_bounded(shader::MAX_DIAGNOSTIC_BYTES).unwrap(), text);
+                let mut lines = text.lines();
+                assert_eq!(lines.next().unwrap(), format!("{line}:{column}: unknown value 'missing'"));
+                let excerpt = lines.next().unwrap();
+                assert!(excerpt.len() <= 160 && excerpt.contains("missing"), "{text}");
+                assert_eq!(lines.next().unwrap(), format!("{}^", " ".repeat(excerpt.find("missing").unwrap())));
+            }
+        }
+    }
+}
+
+/// Offsets are bytes, columns count Unicode scalars, and tabs must align on both lines.
+#[test]
+fn diagnostic_windows_preserve_utf8_tabs_and_insertion_points() {
+    let render = |source: &str, offset| Diagnostic { offset, message: "error".into() }.render(source);
+    let source = format!("first\n{}\té!{}", "λ".repeat(210), "β".repeat(200));
+    let text = render(&source, source.find('é').unwrap() + 1);
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("2:212: error"));
+    let excerpt = lines.next().unwrap();
+    assert_eq!(excerpt.chars().count(), 160);
+    let (left, _) = excerpt.split_once("\té!").unwrap();
+    assert_eq!(lines.next().unwrap(), format!("{}\t^", " ".repeat(left.chars().count())));
+
+    let line = "λ".repeat(200);
+    let expected = format!("1:201: error\n{}\n{}^", "λ".repeat(160), " ".repeat(160));
+    assert_eq!(render(&format!("{line}\r\nnext"), line.len()), expected);
+    assert_eq!(render(&line, usize::MAX), expected);
+    assert_eq!(render("end\n", 4), "2:1: error\n\n^");
+    assert_eq!(render("", 0), "1:1: error\n\n^");
 }
 
 /// Explicit annotations cannot be reinterpreted as inferred values by the shared checker.

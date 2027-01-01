@@ -35,20 +35,21 @@ pub struct Diagnostic {
     pub message: String,
 }
 impl Diagnostic {
-    /// Formats a one-based line/column and a bounded excerpt with a caret.
+    /// Report the absolute one-based line and Unicode scalar column.
+    /// Only the excerpt and its caret move when the line is long.
     pub fn render(&self, source: &str) -> String {
-        let offset = self.offset.min(source.len());
-        let offset = (0..=offset).rev().find(|&i| source.is_char_boundary(i)).unwrap_or(0);
+        const WIDTH: usize = 160;
+        let offset = source.floor_char_boundary(self.offset);
         let prefix = &source[..offset];
         let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
         let start = prefix.rfind('\n').map_or(0, |i| i + 1);
-        let column = source[start..offset].chars().count() + 1;
-        let excerpt = source[start..].lines().next().unwrap_or("").chars().take(160).collect::<String>();
-        format!(
-            "{line}:{column}: {}\n{excerpt}\n{}^",
-            self.message,
-            " ".repeat(column.saturating_sub(1).min(160))
-        )
+        let index = source[start..offset].chars().count();
+        let text = source[start..].lines().next().unwrap_or_default();
+        // Center the error when possible, keeping a full window near either end.
+        let left = index.saturating_sub(WIDTH / 2).min(text.chars().count().saturating_sub(WIDTH));
+        let excerpt: String = text.chars().skip(left).take(WIDTH).collect();
+        let indent: String = excerpt.chars().take(index - left).map(|c| if c == '\t' { c } else { ' ' }).collect();
+        format!("{line}:{}: {}\n{excerpt}\n{indent}^", index + 1, self.message)
     }
 }
 /// Compilation failures distinguish invalid inputs, target availability, quota, and allocation.

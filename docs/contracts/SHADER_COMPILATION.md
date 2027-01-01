@@ -58,8 +58,12 @@ The reported entry name identifies the selected source declaration. A WGSL
 module emits one independently named entry for its stage, so WGPU selects the
 unique stage entry. SPIR-V uses the source entry name and GLSL uses `main`.
 
-Syntax and validation diagnostics include one-based line/column, a bounded source
-excerpt, and a caret. Raw COM diagnostics are capped at 4096 UTF-8 bytes without
+Syntax and validation diagnostics report the one-based line and column in
+the original source. Columns count Unicode scalar values. On a long line
+the compiler shows up to 160 scalars around the error. The caret is relative
+to that excerpt and repeats its leading tabs for alignment. It can follow
+the last character when the error is at the end of the line.
+Raw COM diagnostics are capped at 4096 UTF-8 bytes without
 splitting a character. The same bound applies to retained string capacity,
 excluding object overhead and temporary formatting. Unknown identifiers in
 semantic errors show at most 80 characters to keep the caret visible.
