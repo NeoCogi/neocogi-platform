@@ -162,6 +162,12 @@ impl<B: NativeResources> BufferObject<B> {
 }
 
 impl<B: NativeResources> BufferVersion<B> {
+    /// Initialized logical extent of this backing, excluding spare append
+    /// capacity and driver padding. Individual bindings can be smaller.
+    pub fn byte_len(&self) -> usize {
+        self.with_prefix(<[u8]>::len)
+    }
+
     /// Local reads of an initialized prefix cannot keep a borrowed slice.
     pub(crate) fn with_prefix<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
         match &*self.upload.borrow() {

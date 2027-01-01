@@ -420,7 +420,7 @@ impl<B: NativeResources> IndexBuffer<B> {
     /// Complete all fallible steps before replacing physical ranges and bytes.
     fn append(&mut self, data: IndexData<'_>, ranges: &[GpuDrawRange]) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let key = self.storage.key.next()?;
-        let mut bytes = zeroed(self.storage.bytes.len())?;
+        let mut bytes = zeroed(self.storage.byte_len())?;
         if let Some(expansion) = &mut self.expanded {
             expansion.compile_set(ranges, &data, self.format, &mut bytes);
         } else {

@@ -104,10 +104,10 @@ impl Edit {
             let desc = texture.desc;
             desc.dimension == GpuTextureDimension::D2 && desc.format == GpuTextureFormat::Rgba8Unorm
                 && desc.mip_count == 1 && desc.depth_or_layers == 1
-                && texture.pixels().is_some_and(|pixels| pixels.len() == len)
+                && texture.imported_image().is_none() && desc.texture_bytes(len as u64) == Ok(len as u64)
         };
         match &dst {
-            CopyStorage::Buffer(buffer) if buffer.bytes().len() == len => {}
+            CopyStorage::Buffer(buffer) if buffer.byte_len() == len => {}
             CopyStorage::Image(texture) if full(texture) => {}
             _ => return None,
         }

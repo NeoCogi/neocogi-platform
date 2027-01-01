@@ -3,11 +3,19 @@ use super::*;
 use crate::gpu::readback::PixelRead;
 use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
+/// The initialized portion of the staging allocation and its interpretation.
+enum Payload {
+    /// Pixel rows, possibly requiring conversion to the caller's layout.
+    Pixels(PixelRead),
+    /// Unformatted bytes. Keep the exact source alive through uncertain issue.
+    Linear { _source: Rc<Buffer>, len: usize },
+}
+
 /// The completion fence waits before dropping the pool or mapped allocation.
 /// The submission independently pins the exact source image.
 pub(in crate::gpu::backends::vulkan) struct Readback {
     /// Checked layout of both the copy region and the user result.
-    read: PixelRead,
+    payload: Payload,
     /// Host-visible, dedicated mapped transfer destination.
     buffer: Allocation,
     /// Only an offscreen copy owns its command pool. Window copies are
@@ -20,7 +28,7 @@ impl Readback {
         core.check()?;
         // The image copy fills every exposed byte before resolution.
         let buffer = Allocation::reserve(core, read.packed_len(), vk::BufferUsageFlags::TRANSFER_DST)?;
-        Ok(Self { read, buffer, recording: None })
+        Ok(Self { payload: Payload::Pixels(read), buffer, recording: None })
     }
 
     /// The standalone transfer proof submits this command exactly once.
@@ -32,7 +40,8 @@ impl Readback {
     /// next consumer. The caller holds both native owners until retirement.
     pub(in crate::gpu::backends::vulkan) fn encode(&self, command: vk::CommandBuffer, image: vk::Image, window: bool) {
         let device = &self.buffer.core().device;
-        let rect = self.read.rect;
+        let Payload::Pixels(read) = self.payload else { unreachable!("image recording requires pixels") };
+        let rect = read.rect;
         let barrier = |old, new, src, dst| {
             vk::ImageMemoryBarrier::default()
                 .image(image)
@@ -108,16 +117,54 @@ impl Readback {
         Ok(pixels)
     }
 
-    /// Copy only initialized pixels after host visibility and completion.
+    /// Snapshot an arbitrary logical interval without exposing physical padding.
+    /// The independent proof takes ownership before the queue can see the command.
+    pub(super) fn linear(core: &Rc<Core>, source: Rc<Buffer>, offset: usize, len: usize) -> Result<Self, String> {
+        core.check()?;
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end as u64 > source.allocation.size) {
+            return Err("invalid linear readback range".into());
+        }
+        let buffer = Allocation::reserve(core, len, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let recording = Recording::new(core, |command| {
+            let device = &core.device;
+            let barrier = |from, to, written, visible| {
+                // SAFETY: both dependencies belong to this graphics queue. The
+                // first covers previous writes and the second precedes invalidation.
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        command, from, to, vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default().src_access_mask(written).dst_access_mask(visible)], &[], &[],
+                    );
+                }
+            };
+            barrier(Stage::ALL_COMMANDS, Stage::TRANSFER, Access::MEMORY_WRITE, Access::TRANSFER_READ);
+            let span = vk::BufferCopy::default().src_offset(offset as u64).size(len as u64);
+            // SAFETY: separate transfer allocations cover the checked byte interval.
+            unsafe { device.cmd_copy_buffer(command, source.allocation.raw, buffer.raw, &[span]) };
+            barrier(Stage::TRANSFER, Stage::HOST, Access::TRANSFER_WRITE, Access::HOST_READ);
+        })?;
+        Ok(Self { payload: Payload::Linear { _source: source, len }, buffer, recording: Some(recording) })
+    }
+
+    /// Copy only initialized bytes after host visibility and completion.
     pub(in crate::gpu::backends::vulkan) fn resolve(&self, dst: &mut [u8]) -> Result<(), String> {
-        self.buffer.invalidate("invalidate pixel copy")?;
+        let len = match self.payload {
+            Payload::Pixels(read) => read.packed_len(),
+            Payload::Linear { len, .. } => len,
+        };
+        self.buffer.invalidate("invalidate readback")?;
         let memory = &self.buffer.memory;
         // SAFETY: the fence completed the transfer and host barrier. The
         // entire allocation is mapped and dedicated to this read. Invalidate
         // whole memory for atom alignment and expose only the copied bytes.
-        unsafe {
-            let bytes = std::slice::from_raw_parts(memory.pointer.as_ptr(), self.read.packed_len());
-            self.read.pack(bytes, self.read.row, dst)
+        let bytes = unsafe { std::slice::from_raw_parts(memory.pointer.as_ptr(), len) };
+        match self.payload {
+            Payload::Pixels(read) => read.pack(bytes, read.row, dst),
+            Payload::Linear { .. } if len != dst.len() => Err("invalid linear readback size".into()),
+            Payload::Linear { .. } => {
+                dst.copy_from_slice(bytes);
+                Ok(())
+            }
         }
     }
 }

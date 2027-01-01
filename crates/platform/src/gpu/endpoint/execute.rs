@@ -415,7 +415,6 @@ impl Driver<Backend> for Renderer {
         #[cfg(not(feature = "wgpu"))]
         self.create_texture(size, pixels).map_err(|e| failure(e.to_string()))
     }
-    #[cfg(feature = "wgpu")]
     fn read_linear(
         &mut self,
         state: &mut IssueState,

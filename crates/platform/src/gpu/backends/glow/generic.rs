@@ -949,7 +949,7 @@ impl Executor {
     /// Prepare a single destination. A failed bind or allocation may have
     /// installed a provisional owner without writing a byte. It must not
     /// force a phantom submission on the next maintenance call.
-    fn standalone_upload(&mut self, upload: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+    fn standalone_upload<T>(&mut self, upload: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         self.collect()?;
         let start = self.uploads.len();
         self.upload_state = Default::default();

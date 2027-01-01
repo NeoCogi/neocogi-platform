@@ -162,7 +162,7 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
             if fill == 3 {
                 // Fail after installing a provisional owner but before a GL
                 // write. Collection must not arm another sync for this use.
-                let failed = executor.standalone_upload(|executor| {
+                let failed = executor.standalone_upload::<()>(|executor| {
                     executor.uploads.push(Upload::Buffer { _resource: backing.clone() });
                     Err("failed binding".into())
                 });

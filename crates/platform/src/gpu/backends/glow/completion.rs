@@ -5,14 +5,44 @@ use crate::gpu::readback::PixelRead;
 
 use super::bindings;
 
-/// ReadPixels writes to this private buffer before the fence signals.
+/// Each private pack store holds one exact interval or one pixel rectangle.
+#[derive(Clone, Copy)]
+enum Payload {
+    /// Raw, unpadded bytes.
+    Linear(usize),
+    /// A potentially wider native color encoding.
+    Pixels(PixelRead),
+}
+impl Payload {
+    /// Bytes actually written by the GPU, excluding user pitch gaps.
+    fn gl_len(self) -> usize {
+        match self {
+            Self::Linear(len) => len,
+            Self::Pixels(read) => read.gl_len(),
+        }
+    }
+
+    /// Publish only a complete snapshot after the corresponding fence.
+    fn pack_gl(self, src: &[u8], dst: &mut [u8]) -> Result<(), String> {
+        match self {
+            Self::Pixels(read) => read.pack_gl(src, dst),
+            Self::Linear(len) if len == src.len() && len == dst.len() => {
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+            Self::Linear(_) => Err("invalid GL buffer staging".into()),
+        }
+    }
+}
+
+/// ReadPixels or CopyBufferSubData fills this private store before the fence signals.
 struct Readback {
     /// The pack buffer belongs to this context generation.
     core: Rc<Core>,
-    /// Only active bytes are written, in tight RGBA8 rows.
+    /// Only active bytes are written, with pixel rows tightly packed.
     pack: glow::Buffer,
     /// Checked native dimensions and result layout.
-    read: PixelRead,
+    read: Payload,
 }
 impl Drop for Readback {
     fn drop(&mut self) {
@@ -106,6 +136,15 @@ impl Readback {
     /// Browser contexts expose a checked copy instead of mapped pointers.
     #[cfg(target_arch = "wasm32")]
     fn copy(&self, bytes: &mut [u8]) -> Result<(), String> {
+        if let Payload::Linear(len) = self.read {
+            if len != bytes.len() {
+                return Err("invalid GL buffer staging".into());
+            }
+            // SAFETY: the signalled buffer covers this exact result. The
+            // enclosing binding guard checks GL errors before publication.
+            unsafe { self.core.dispatch().get_buffer_sub_data(glow::PIXEL_PACK_BUFFER, 0, bytes) };
+            return Ok(());
+        }
         let mut src = crate::gpu::resource::zeroed(self.read.gl_len()).map_err(|_| "pixel readback allocation failed")?;
         // SAFETY: the bound pack buffer contains exactly this many copied bytes.
         unsafe { self.core.dispatch().get_buffer_sub_data(glow::PIXEL_PACK_BUFFER, 0, &mut src) };
@@ -126,17 +165,44 @@ pub(crate) struct CompletionFence {
     pixels: Option<Readback>,
 }
 impl CompletionFence {
+    /// Copy a checked span into an independent staging store. Restore foreign
+    /// buffer bindings before inserting the marker, even on a failed bind.
+    pub(super) fn read_linear(core: Rc<Core>, source: glow::Buffer, offset: usize, len: usize, state: &mut IssueState) -> Result<Self, String> {
+        let offset = i32::try_from(offset).map_err(|_| "GL read offset overflow")?;
+        let staging = Self::allocate(&core, Payload::Linear(len))?;
+        let read = bindings::TransferBuffer::CopyRead.save(&core)?;
+        let write = bindings::TransferBuffer::CopyWrite.save(&core)?;
+        let gl = core.dispatch();
+        // SAFETY: the checked source and private destination are distinct
+        // non-index stores. Allocation validated the signed byte count.
+        unsafe {
+            gl.bind_buffer(glow::COPY_READ_BUFFER, Some(source));
+            gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(staging.pack));
+            let result = core.check_error("bind linear readback").map(|()| {
+                state.begin();
+                gl.copy_buffer_sub_data(glow::COPY_READ_BUFFER, glow::COPY_WRITE_BUFFER, offset, 0, len as i32);
+            });
+            write();
+            read();
+            result?;
+        }
+        core.check_error("stage linear readback")?;
+        let mut fence = Self::insert(core, state)?;
+        fence.pixels = Some(staging);
+        Ok(fence)
+    }
+
     /// The offscreen texture's row zero is the logical top. Attach it to
     /// a temporary read FBO and preserve the caller's complete pack state.
     pub(crate) fn read_pixels(core: Rc<Core>, image: &Image, read: PixelRead, state: &mut IssueState) -> Result<Self, String> {
-        let pixels = Self::allocate(&core, read)?;
+        let pixels = Self::allocate(&core, Payload::Pixels(read))?;
         Self::copy_pixels(core, Some(image), pixels, state)
     }
 
     /// Reserve the PBO and check the default read framebuffer before drawing.
     /// The returned operation only issues the copy and its completion proof.
     pub(crate) fn prepare_window(core: Rc<Core>, read: PixelRead) -> Result<impl FnOnce() -> Result<Self, String>, String> {
-        let pixels = Self::allocate(&core, read)?;
+        let pixels = Self::allocate(&core, Payload::Pixels(read))?;
         let restore = bindings::Framebuffer::Read.save(&core)?;
         // SAFETY: this context owns the default read framebuffer. Preserve
         // the previous binding even when its completeness check fails.
@@ -155,9 +221,10 @@ impl CompletionFence {
     }
 
     /// Reserve all pack storage, restoring client state even after GL errors.
-    fn allocate(core: &Rc<Core>, read: PixelRead) -> Result<Readback, String> {
+    fn allocate(core: &Rc<Core>, read: Payload) -> Result<Readback, String> {
         core.current()?;
         let gl = core.dispatch();
+        let len = i32::try_from(read.gl_len()).map_err(|_| "GL staging size overflow")?;
         let restore = bindings::TransferBuffer::Pack.save(core)?;
         // SAFETY: tightly packed bytes are bounded by the host result limit.
         // Ownership begins before any fallible storage operation.
@@ -168,8 +235,11 @@ impl CompletionFence {
                 read,
             };
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
-            gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, read.gl_len() as i32, glow::STREAM_READ);
+            let result = core.check_error("bind capture storage").map(|()| {
+                gl.buffer_data_size(glow::PIXEL_PACK_BUFFER, len, glow::STREAM_READ);
+            });
             restore();
+            result?;
             pixels
         };
         core.check_error("reserve capture storage")?;
@@ -180,7 +250,8 @@ impl CompletionFence {
     fn copy_pixels(core: Rc<Core>, image: Option<&Image>, pixels: Readback, state: &mut IssueState) -> Result<Self, String> {
         core.current()?;
         let gl = core.dispatch();
-        let rect = pixels.read.rect;
+        let Payload::Pixels(read) = pixels.read else { unreachable!("image recording requires pixels") };
+        let rect = read.rect;
         let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
         // SAFETY: the source belongs to this current context. RAII owns all
         // names before mutation. Restore bindings before propagating errors.
@@ -216,7 +287,7 @@ impl CompletionFence {
                 for (name, value) in names.into_iter().zip([1, 0, 0, 0]) {
                     gl.pixel_store_i32(name, value);
                 }
-                let (channels, element, _) = pixels.read.gl_encoding();
+                let (channels, element, _) = read.gl_encoding();
                 state.begin();
                 gl.read_pixels(rect.x, rect.y, rect.width, rect.height, channels, element, glow::PixelPackData::BufferOffset(0));
                 for (name, value) in names.into_iter().zip(saved) {
@@ -262,7 +333,7 @@ impl Fence for CompletionFence {
         unsafe {
             let restore = bindings::TransferBuffer::Pack.save(&self.core)?;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(pixels.pack));
-            let result = pixels.copy(bytes);
+            let result = self.core.check_error("bind readback").and_then(|()| pixels.copy(bytes));
             let cleanup = self.core.ensure_live().and_then(|()| {
                 restore();
                 self.core.check_error("read pixel pack buffer")

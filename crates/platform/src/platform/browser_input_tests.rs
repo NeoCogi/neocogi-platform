@@ -1925,6 +1925,30 @@ async fn browser_direct_copies() {
     assert_eq!(gl.get_parameter(Gl::UNPACK_ROW_LENGTH).unwrap(), JsValue::from(9));
     let bytes = finish.call0(&JsValue::NULL).unwrap();
     assert_eq!(js_sys::Uint8Array::new(&bytes).to_vec(), data);
+
+    // The public read must preserve every application binding both at
+    // issue and when getBufferSubData resolves the signalled snapshot.
+    let check_bindings = || {
+        for name in [Gl::PIXEL_PACK_BUFFER_BINDING, Gl::COPY_READ_BUFFER_BINDING, Gl::COPY_WRITE_BUFFER_BINDING] {
+            assert_eq!(gl.get_parameter(name).unwrap(), JsValue::from(foreign.clone()));
+        }
+    };
+    let read = device.query_mut::<IRenderTransferAbi>().unwrap()
+        .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 3, byte_len: 13 }).into_result().unwrap();
+    drop(dst);
+    check_bindings();
+    let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    for attempt in 0..200 {
+        match completion.poll(read.as_com_ref()).into_result().unwrap() {
+            GpuCompletion::Complete => break,
+            GpuCompletion::Pending if attempt < 199 => wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap(),
+            state => panic!("WebGL buffer snapshot did not complete: {state:?}"),
+        };
+    }
+    let mut out = neocogi_com_sdk::NcOutputBuffer::new();
+    completion.readback(read.as_com_ref(), out.output(0, 13)).into_result().unwrap();
+    assert_eq!(out.as_slice(), &data[3..]);
+    check_bindings();
     gl.delete_framebuffer(Some(&framebuffer));
     gl.delete_texture(Some(&texture));
     gl.delete_buffer(Some(&foreign));

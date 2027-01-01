@@ -31,6 +31,19 @@ impl DeviceCopy {
 }
 
 impl VulkanRenderer {
+    /// Order a private snapshot after every earlier writer on the graphics queue.
+    pub(crate) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<CompletionFence, String> {
+        self.ensure_usable()?;
+        let executor = &mut self.generic;
+        let source = source.native(&mut Preparation { executor, pass: vk::RenderPass::null() })?;
+        let reservation = ReservedFence::new(executor)?;
+        let staging = readback::Readback::linear(&executor.core, source, offset, len)?;
+        let mut state = crate::gpu::native::IssueState::default();
+        let result = reservation.issue(executor, Some(Rc::new(staging)), &mut state, Ok);
+        executor.upload_state = state;
+        result
+    }
+
     /// A cold or dirty image uses the canonical edit to avoid forcing a
     /// synchronous source upload. Linear initialization flushes mapped bytes.
     pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<Option<CompletionFence>, String> {

@@ -418,6 +418,27 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         use crate::render::abi::{GpuBufferDesc, IGpuBufferAbi, GpuBufferRange};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
         let mut encoder = window.encoder().into_result().unwrap();
+        // Read two overlapping odd intervals of a cold, copy-only input.
+        // Results belong to independent receipts and survive owner release.
+        let data = crate::render::source::Bytes::source((0u8..14).collect());
+        let cold = encoder.create_immutable_buffer(
+            GpuBufferDesc { byte_len: 14, usage: GpuBufferUsage::NONE }, data.as_com_ref(),
+        ).into_result().unwrap();
+        drop(data);
+        let mut queue = window.transfer().into_result().unwrap();
+        let reads = [1, 7].map(|offset| queue.read_immutable_buffer_result(
+            cold.as_com_ref(), GpuBufferRange { offset, byte_len: 14 - offset },
+        ).into_result().unwrap());
+        drop(cold);
+        for i in [1, 0, 1] {
+            wait_transfer(&mut window, &reads[i], "cold buffer snapshot");
+            let start = [1u8, 7][i];
+            let mut out = NcOutputBuffer::new();
+            window.completion().into_result().unwrap()
+                .readback(reads[i].as_com_ref(), out.output(0, (14 - start) as usize)).into_result().unwrap();
+            assert_eq!(out.as_slice(), (start..14).collect::<Vec<_>>());
+        }
+        let mut encoder = window.encoder().into_result().unwrap();
         let mut inputs = Vec::new();
         for value in 1..=3 {
             let mut input = [0; 16];

@@ -657,6 +657,12 @@ independent source can recover the allocation without touching invalid
 bytes. Submit a read before overwriting or copy into another persistent
 buffer to keep an independently addressable version.
 
+All physical backends snapshot native storage. Vulkan copies the selected
+bytes to a private mapped allocation and invalidates it after the fence.
+GLES and WebGL copy to a private buffer and restore the application's
+bindings before returning. GLES maps it after completion. WebGL polls
+and uses `getBufferSubData` only once the sync signals.
+
 wgpu stages only the enclosing aligned words in a request-local
 `COPY_DST | MAP_READ` buffer. Each request can progress independently.
 The result excludes the leading and trailing bytes outside the selection.
@@ -666,9 +672,7 @@ a pending receipt. The receipt owns the completed result.
 Readback snapshots the exact submitted range. Dropping or modifying the
 source after acceptance cannot change it. Reading a pending
 result returns `RENDER_E_BUSY`. After completion the host can read the
-same bytes repeatedly without issuing new work. A future writer that
-modifies only native storage must either synchronize its exact bytes
-through a native readback path or reject this transfer.
+same bytes repeatedly without issuing new work.
 
 ## Ordered texture transfers
 

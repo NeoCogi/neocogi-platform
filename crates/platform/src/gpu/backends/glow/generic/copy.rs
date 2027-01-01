@@ -15,6 +15,14 @@ enum Destination {
 }
 
 impl GLRenderer {
+    /// Count a lazy source upload and its ordered snapshot as one issue attempt.
+    pub(crate) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<CompletionFence, String> {
+        self.generic.standalone_upload(|executor| {
+            let source = source.native(&mut Preparation { executor })?;
+            CompletionFence::read_linear(executor.core.clone(), source.raw, offset, len, &mut executor.upload_state)
+        })
+    }
+
     /// The submission pins both native slots. GL retains command references
     /// to the temporary read framebuffer after its name is released.
     pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<Option<CompletionFence>, String> {

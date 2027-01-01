@@ -1,6 +1,6 @@
 //! Ordered, byte-exact buffer and image transfers. All current writers can construct
 //! the complete destination before issue. Keep that immutable staging image
-//! for unaligned copies, GL padding and readback. The native upload and
+//! for unaligned copies and GL padding. The native upload and
 //! queue fence must both succeed before changing the logical destination.
 use super::*;
 mod import;
@@ -13,17 +13,17 @@ use crate::gpu::{
 use neocogi_com_sdk::{ComMut, NcOutputWriter, NC_E_OUT_OF_RANGE};
 use std::ops::Range;
 
-/// The CPU path finishes the copy before publication. An imported
-/// native image fills its result only after queue completion.
+/// Ordered snapshots of native buffers and imported images are resolved
+/// only after queue completion. Fixture and authored reads own ready bytes.
 pub(super) enum Readback {
     /// Canonical payload from immutable staging.
     Ready(Vec<u8>),
-    /// Zeroed destination for native pixel resolution.
+    /// Zeroed destination for native transfer resolution.
     Native(Vec<u8>),
 }
 
 impl Readback {
-    /// Resolve only transfers backed by a real native pixel copy.
+    /// Resolve only transfers backed by a native copy.
     pub(super) fn staging(&mut self) -> Option<&mut [u8]> {
         match self {
             Self::Native(bytes) => Some(bytes),
@@ -217,7 +217,7 @@ impl<B: NativeResources> Capture<B> {
     fn len(&self) -> Result<usize, NcStatus> {
         match self {
             Self::Buffer(_, range) => Ok(range.len()),
-            Self::Texture(t) => t.pixels().map(<[u8]>::len).ok_or(RENDER_E_UNSUPPORTED),
+            Self::Texture(t) => Ok(t.desc.texture_bytes(usize::MAX as u64)? as usize),
         }
     }
     /// Image operations need the admitted shape and format.
