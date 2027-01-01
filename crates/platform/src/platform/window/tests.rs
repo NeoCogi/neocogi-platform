@@ -186,6 +186,7 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         let mut out = device.create_writable_buffer(buffer).into_result().unwrap();
         let mut queue = window.transfer().into_result().unwrap();
         let before = crate::gpu::endpoint::DIRECT_COPIES.get();
+        let converted = crate::gpu::endpoint::CONVERSION_BYTES.get();
         let unpack = queue.copy_buffer_to_texture_result(input.query_ref::<IGpuBufferAbi>().unwrap(), layout, a.as_com_mut(), region).into_result().unwrap();
         let copy = queue.copy_texture_result(a.as_com_ref(), b.as_com_mut(), GpuTextureCopy { src: region, dst: region }).into_result().unwrap();
         let pack = queue.copy_texture_to_buffer_result(b.as_com_ref(), region, packed.as_com_mut(), layout).into_result().unwrap();
@@ -200,7 +201,8 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         drop(packed);
         wait_transfer(window, &linear, "direct buffer transfer");
         let count = crate::gpu::endpoint::DIRECT_COPIES.get() - before;
-        assert_eq!(count, if cfg!(feature = "wgpu") && width == 63 { 2 } else { 4 });
+        assert_eq!(count, 4, "all four commands must stay on the device");
+        assert_eq!(crate::gpu::endpoint::CONVERSION_BYTES.get(), converted);
         let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
             out.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len as u64 },
         ).into_result().unwrap();
@@ -489,6 +491,17 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         texture_transfers(&mut window);
         direct_transfers(&mut window);
         linear_revisions(&mut window);
+        let converted = crate::gpu::endpoint::CONVERSION_BYTES.get();
+        let issue = crate::gpu::testing::transfers::rectangles(&mut window.device().into_result().unwrap());
+        let reads = issue(&mut window.transfer().into_result().unwrap());
+        assert_eq!(crate::gpu::endpoint::CONVERSION_BYTES.get() - converted, 64);
+        for (read, expected) in reads {
+            wait_transfer(&mut window, &read, "rectangular image snapshot");
+            let mut out = NcOutputBuffer::new();
+            window.completion().into_result().unwrap()
+                .readback(read.as_com_ref(), out.output(0, expected.len())).into_result().unwrap();
+            assert_eq!(out.as_slice(), expected);
+        }
         // Submit an unaligned copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::GpuBufferCopy;

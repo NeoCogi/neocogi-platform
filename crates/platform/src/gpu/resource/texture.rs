@@ -62,11 +62,44 @@ pub(crate) fn sampled_support(_format: GpuTextureFormat) -> GpuSupport {
 }
 
 impl<B: NativeResources> TextureVersion<B> {
+    /// Exact native copies are legal only for admitted physical roots.
+    pub(crate) fn fixed(&self) -> bool {
+        matches!(self.contents, TextureContents::Fixed(_))
+    }
+
+    /// A materialized zero revision remains immutable.
+    pub(crate) fn zero_image(&self) -> bool {
+        matches!(self.contents, TextureContents::Fixed(FixedImage::Zero))
+    }
+
+    /// The upload transaction can pin the input without retaining the version.
+    pub(crate) fn initial(&self) -> Option<&InitialData> {
+        match &self.contents {
+            TextureContents::Fixed(FixedImage::Initial(input)) => Some(input),
+            _ => None,
+        }
+    }
+
+    /// Return the initialized slot after successful native preparation.
+    pub(crate) fn physical(&self) -> Result<Rc<B::Image>, String> {
+        self.native.inspect(false)?.ok_or_else(|| "missing physical image".into())
+    }
+
     /// Produce the descriptor and bytes together, so native pitches and
     /// mip boundaries always use the same representation. Called only for
     /// initial realization and idle refresh. Never mutates the CPU source.
-    pub(crate) fn upload_pixels(&self) -> Result<(GpuTextureDesc, std::borrow::Cow<'_, [u8]>), String> {
-        use std::borrow::Cow;
+    pub(crate) fn upload_pixels(&self) -> Result<(GpuTextureDesc, InputBytes<'_>), String> {
+        if let TextureContents::Fixed(fixed) = &self.contents {
+            let pixels = match fixed {
+                FixedImage::Zero => {
+                    let len = self.desc.texture_bytes(MAX_IMAGE_BYTES as u64).map_err(|e| e.to_string())?;
+                    Rc::new(zeroed(len as usize).map_err(|e| e.to_string())?)
+                }
+                FixedImage::Initial(data) => data.pin().ok_or("image initialization already consumed")?,
+                FixedImage::Copy => return Err("unpublished image cannot be sampled".into()),
+            };
+            return Ok((self.desc, InputBytes::Pinned(pixels)));
+        }
         let pixels = self.pixels().ok_or("imported image has no upload bytes")?;
         if let Some((format, alpha)) = expanded(self.desc.format) {
             let desc = GpuTextureDesc { format, ..self.desc };
@@ -79,20 +112,20 @@ impl<B: NativeResources> TextureVersion<B> {
                 bytes.extend_from_slice(alpha);
             }
             debug_assert_eq!(bytes.len(), size);
-            return Ok((desc, Cow::Owned(bytes)));
+            return Ok((desc, InputBytes::Pinned(Rc::new(bytes))));
         }
         #[cfg(any(feature = "glow", feature = "webgl"))]
         if self.desc.format == GpuTextureFormat::Depth24Unorm {
-            return Ok((self.desc, Cow::Owned(depth::normalized_words(pixels)?)));
+            return Ok((self.desc, InputBytes::Pinned(Rc::new(depth::normalized_words(pixels)?))));
         }
         #[cfg(feature = "vulkan")]
         {
             let size = depth::split_size(self.desc, pixels.len()).map_err(|e| e.to_string())?;
             if size > 0 {
-                return Ok((self.desc, Cow::Owned(depth::split(self.desc, pixels, size)?)));
+                return Ok((self.desc, InputBytes::Pinned(Rc::new(depth::split(self.desc, pixels, size)?))));
             }
         }
-        Ok((self.desc, Cow::Borrowed(pixels)))
+        Ok((self.desc, InputBytes::Borrowed(pixels)))
     }
 }
 
@@ -213,14 +246,23 @@ impl<B: NativeResources> TextureObject<B> {
         desc: GpuTextureDesc,
         len: usize,
         source: Option<ComRef<'_, IGpuDataSourceAbi>>,
+        fixed: bool,
     ) -> Result<Self, NcStatus> {
-        let bytes = buffer::initial_bytes(len, desc.update, source)?;
-        depth::validate(desc.format, bytes.as_slice())?;
+        let contents = if fixed && source.is_none() {
+            TextureContents::Fixed(FixedImage::Zero)
+        } else {
+            let bytes = buffer::initial_bytes(len, desc.update, source)?;
+            depth::validate(desc.format, bytes.as_slice())?;
+            match bytes {
+                VersionBytes::Owned(data) if fixed => TextureContents::Fixed(FixedImage::Initial(InitialData::new(data))),
+                bytes => TextureContents::Pixels(bytes),
+            }
+        };
         Ok(Self::imported(Rc::new(TextureVersion {
             core: core.clone(),
             key,
             desc,
-            contents: TextureContents::Pixels(bytes),
+            contents,
             native: NativeSlot::default(),
             dirty: Cell::new(false),
         })))
@@ -234,6 +276,19 @@ impl<B: NativeResources> TextureObject<B> {
     pub(crate) fn texture(&self) -> Result<&Rc<TextureVersion<B>>, NcStatus> {
         Ok(&self.current)
     }
+    /// An exact replacement carries only the descriptor and identity.
+    /// Native initialization and acceptance must precede publication.
+    pub(crate) fn replacement(&self) -> Result<Rc<TextureVersion<B>>, NcStatus> {
+        let previous = &self.current;
+        if !previous.fixed() || previous.desc.update != GpuTextureUpdate::Device || !previous.desc.usage.contains(GpuTextureUsage::COPY_DST) {
+            return Err(RENDER_E_PERMISSION);
+        }
+        Ok(Rc::new(TextureVersion {
+            core: previous.core.clone(), key: previous.key.next()?, desc: previous.desc,
+            dirty: Cell::new(false), contents: TextureContents::Fixed(FixedImage::Copy), native: NativeSlot::default(),
+        }))
+    }
+
     /// A device write builds an isolated canonical version first. Only
     /// storage whose complete contents are known can use this path.
     pub(crate) fn copy_candidate(&self, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<Rc<TextureVersion<B>>, NcStatus> {

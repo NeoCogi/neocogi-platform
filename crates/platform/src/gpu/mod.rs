@@ -120,7 +120,7 @@ pub use neocogi_platform::render::source;
 /// ```
 /// use neocogi_platform::gpu::{record::Block, resource::TextureVersion};
 /// fn inspect<B:neocogi_platform::gpu::native::NativeResources>(block: &Block<B>, image: &TextureVersion<B>) {
-///     let _ = (block.root(), block.commands(), image.desc(), image.pixels());
+///     let _ = (block.root(), block.commands(), image.desc());
 ///     for draw in block.draws() {
 ///         let _ = (draw.vertex_buffers, draw.textures, draw.uniforms, draw.clip);
 ///     }

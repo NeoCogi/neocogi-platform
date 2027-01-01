@@ -2,14 +2,14 @@
 //! Save actual application state, including WebGL objects unknown to glow.
 use super::*;
 use super::super::{CompletionFence, FramebufferAllocation, GLRenderer, bindings};
-use crate::gpu::endpoint::{CopyStorage, DirectCopy};
+use crate::gpu::endpoint::{CopyStorage, DirectCopy, ImageArea};
 use bindings::TransferBuffer;
 
 /// Prepare both resources before saving GL state. Texture allocation can
 /// reselect the context through its provider.
 enum Destination {
     /// Complete public buffer and any private std140 tail.
-    Buffer(Rc<Buffer>, usize),
+    Buffer(Rc<Buffer>, usize, usize),
     /// Private same-size RGBA8 texture.
     Image(Rc<Image>),
 }
@@ -46,9 +46,9 @@ impl GLRenderer {
 
     /// The submission pins both native slots. GL retains command references
     /// to the temporary read framebuffer after its name is released.
-    pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<Option<CompletionFence>, String> {
+    pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<CompletionFence, String> {
         self.generic.standalone_upload(|executor| executor.copy(copy))?;
-        CompletionFence::insert(self.generic.core.clone(), &mut self.generic.upload_state).map(Some)
+        CompletionFence::insert(self.generic.core.clone(), &mut self.generic.upload_state)
     }
 }
 
@@ -115,12 +115,15 @@ impl Executor {
             (Buffer(input), Image(output)) => {
                 let src = input.native(&mut Preparation { executor: self })?;
                 let dst = output.native.realize(|| self.color_image(output.desc.size(), output.desc.format))?;
+                self.preserve_image(copy.previous_image, &dst)?;
+                let area = copy.area.expect("validated image rectangle");
                 let texture = bindings::save_texture(&core, glow::TEXTURE_2D)?;
                 let unpack = bindings::save_unpack(&core)?;
-                // SAFETY: one tightly packed level fits the frozen PBO span.
+                // SAFETY: the checked rectangle fits the frozen PBO span.
                 // Disable browser conversion and all caller pixel addressing.
                 unsafe {
                     GLRenderer::prepare_upload(gl);
+                    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, (area.pitch / 4) as i32);
                     gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, Some(src.raw));
                     gl.bind_texture(glow::TEXTURE_2D, Some(dst.raw));
                     let result = core.check_error("bind unpack copy").map(|()| {
@@ -128,10 +131,10 @@ impl Executor {
                         gl.tex_sub_image_2d(
                             glow::TEXTURE_2D,
                             0,
-                            0,
-                            0,
-                            dst.size.width,
-                            dst.size.height,
+                            area.dst[0] as i32,
+                            area.dst[1] as i32,
+                            area.size.width,
+                            area.size.height,
                             glow::RGBA,
                             glow::UNSIGNED_BYTE,
                             glow::PixelUnpackData::BufferOffset(offset as u32),
@@ -145,45 +148,80 @@ impl Executor {
             (Image(input), output) => {
                 let src = input.native(&mut Preparation { executor: self })?;
                 let output = match output {
-                    Buffer(buffer) => Destination::Buffer(self.copy_buffer(buffer)?, buffer_layout(buffer)?.2 as usize - buffer.byte_len()),
-                    Image(image) => Destination::Image(image.native.realize(|| self.color_image(src.size, image.desc.format))?),
-                };
-                // SAFETY: the selected context owns the framebuffer and the
-                // immutable, renderable color level. Only the private FBO's
-                // read buffer changes. Restore the caller on every return.
-                let fbo = FramebufferAllocation {
-                    core: core.clone(),
-                    raw: unsafe { gl.create_framebuffer()? },
-                    multisample: None,
-                };
-                let read = bindings::Framebuffer::Read.save(&core)?;
-                let result = (|| {
-                    unsafe {
-                        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.raw));
-                        core.check_error("bind image copy framebuffer")?;
-                        gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(src.raw), 0);
-                        gl.read_buffer(glow::COLOR_ATTACHMENT0);
-                        core.check_error("attach copy source")?;
-                        if gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
-                            return Err("incomplete image copy framebuffer".into());
+                    Buffer(buffer) => {
+                        let dst = self.copy_buffer(buffer)?;
+                        let len = buffer.byte_len();
+                        let padding = buffer_layout(buffer)?.2 as usize - len;
+                        if let Some(old) = copy.previous {
+                            let old = old.native(&mut Preparation { executor: self })?;
+                            self.copy_span(&old, &dst, 0, 0, len, padding)?;
                         }
+                        Destination::Buffer(dst, len, padding)
                     }
-                    self.copy_pixels(output, src.size)?;
-                    core.check_error("copy framebuffer pixels")
-                })();
-                read();
-                result?;
+                    Image(image) => {
+                        let dst = image.native.realize(|| self.color_image(image.desc.size(), image.desc.format))?;
+                        self.preserve_image(copy.previous_image, &dst)?;
+                        Destination::Image(dst)
+                    }
+                };
+                self.copy_from(&src, output, copy.area.expect("validated image rectangle"), copy.target as u32)?;
             }
         }
         core.check_error("copy and restore transfer bindings")
     }
 
+    /// Copy the old level only when the patch leaves some texels untouched.
+    fn preserve_image(&mut self, old: Option<&TextureVersion>, dst: &Rc<Image>) -> Result<(), String> {
+        if let Some(old) = old {
+            let src = old.native(&mut Preparation { executor: self })?;
+            let area = ImageArea { src: [0, 0], dst: [0, 0], size: src.size, pitch: old.desc.width * 4 };
+            self.copy_from(&src, Destination::Image(dst.clone()), area, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Select only the private read FBO for this one rectangle.
+    fn copy_from(&mut self, src: &Image, output: Destination, area: ImageArea, target: u32) -> Result<(), String> {
+        let core = self.core.clone();
+        let gl = core.dispatch();
+        // SAFETY: the selected context owns the framebuffer and the
+        // immutable, renderable color level. Only the private FBO's
+        // read buffer changes. Restore the caller on every return.
+        let fbo = FramebufferAllocation {
+            core: core.clone(),
+            raw: unsafe { gl.create_framebuffer()? },
+            multisample: None,
+        };
+        let read = bindings::Framebuffer::Read.save(&core)?;
+        let result = (|| {
+            unsafe {
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.raw));
+                core.check_error("bind image copy framebuffer")?;
+                gl.framebuffer_texture_2d(glow::READ_FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(src.raw), 0);
+                gl.read_buffer(glow::COLOR_ATTACHMENT0);
+                core.check_error("attach copy source")?;
+                if gl.check_framebuffer_status(glow::READ_FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                    return Err("incomplete image copy framebuffer".into());
+                }
+            }
+            self.copy_pixels(output, area, target)?;
+            core.check_error("copy framebuffer pixels")
+        })();
+        read();
+        drop(fbo);
+        result?;
+        core.ensure_live()?;
+        core.check_error("restore transfer framebuffer")
+    }
+
     /// Copy the current private read framebuffer without changing orientation.
-    fn copy_pixels(&mut self, output: Destination, size: Size) -> Result<(), String> {
+    fn copy_pixels(&mut self, output: Destination, area: ImageArea, target: u32) -> Result<(), String> {
+        let size = area.size;
+        let [x, y] = area.src.map(|v| v as i32);
         let core = self.core.clone();
         let gl = core.dispatch();
         match output {
-            Destination::Buffer(dst, padding) => {
+            Destination::Buffer(dst, len, padding) => {
                 let pack = TransferBuffer::Pack.save(&core)?;
                 let names = [glow::PACK_ALIGNMENT, glow::PACK_ROW_LENGTH, glow::PACK_SKIP_ROWS, glow::PACK_SKIP_PIXELS];
                 // SAFETY: restoring these fields on the same generation is
@@ -192,22 +230,22 @@ impl Executor {
                     let saved = names.map(|name| gl.get_parameter_i32(name));
                     core.check_error("save pixel pack state")?;
                     gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(dst.raw));
-                    for (name, value) in names.into_iter().zip([1, 0, 0, 0]) {
+                    for (name, value) in names.into_iter().zip([1, (area.pitch / 4) as i32, 0, 0]) {
                         gl.pixel_store_i32(name, value);
                     }
                     let result = core.check_error("bind pack copy").map(|()| {
                         self.upload_state.begin();
                         gl.read_pixels(
-                            0,
-                            0,
+                            x,
+                            y,
                             size.width,
                             size.height,
                             glow::RGBA,
                             glow::UNSIGNED_BYTE,
-                            glow::PixelPackData::BufferOffset(0),
+                            glow::PixelPackData::BufferOffset(target),
                         );
                         if padding != 0 {
-                            gl.buffer_sub_data_u8_slice(glow::PIXEL_PACK_BUFFER, size.width * size.height * 4, &[0; 15][..padding]);
+                            gl.buffer_sub_data_u8_slice(glow::PIXEL_PACK_BUFFER, len as i32, &[0; 15][..padding]);
                         }
                     });
                     if core.ensure_live().is_ok() {
@@ -226,7 +264,7 @@ impl Executor {
                     gl.bind_texture(glow::TEXTURE_2D, Some(dst.raw));
                     let result = core.check_error("bind image copy destination").map(|()| {
                         self.upload_state.begin();
-                        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, size.width, size.height);
+                        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, area.dst[0] as i32, area.dst[1] as i32, x, y, size.width, size.height);
                     });
                     restore();
                     result

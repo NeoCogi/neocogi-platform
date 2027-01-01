@@ -1,7 +1,7 @@
 //! Upload planning spans every pass and segment in one graphics submission.
 //! Preparation reserves owners only. Queue acceptance publishes their contents.
 use super::*;
-use std::{borrow::Cow, ops::Range};
+use std::ops::Range;
 use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
 /// Dense writes in first-use order. The source slot remembers a possible
@@ -30,7 +30,7 @@ struct Sample {
     /// Pins authored contents only until publication.
     source: Option<Rc<TextureVersion>>,
     /// Converted native payload for RGB expansion or split depth and stencil.
-    expanded: Option<Vec<u8>>,
+    expanded: Option<Rc<Vec<u8>>>,
     /// Also covers temporary staging for immutable initializations.
     staging: Rc<Allocation>,
     /// Retains the destination and any reusable staging.
@@ -151,8 +151,8 @@ impl Preparation<'_> {
             }
         };
         let expanded = match pixels {
-            Cow::Borrowed(_) => None,
-            Cow::Owned(bytes) => Some(bytes),
+            crate::gpu::resource::InputBytes::Borrowed(_) => None,
+            crate::gpu::resource::InputBytes::Pinned(bytes) => Some(bytes),
         };
         plan.images.try_reserve(1).map_err(|e| e.to_string())?;
         source.native.upload_index.set(plan.images.len());
@@ -179,7 +179,7 @@ impl Uploads {
         }
         for step in &self.images {
             let source = step.source.as_ref().ok_or("published Vulkan image upload")?;
-            let bytes = step.expanded.as_deref().or_else(|| source.pixels()).ok_or("missing sampled texture bytes")?;
+            let bytes = step.expanded.as_deref().map(Vec::as_slice).or_else(|| source.pixels()).ok_or("missing sampled texture bytes")?;
             step.staging.overwrite(bytes.len(), Some(bytes))?;
         }
         // SAFETY: All writes and required flushes are complete. These

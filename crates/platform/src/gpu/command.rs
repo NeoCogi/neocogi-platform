@@ -72,7 +72,8 @@ impl<B: crate::gpu::native::NativeResources> SampleSource<B> {
         }
     }
     /// A pass result never has a CPU-authored payload.
-    pub fn pixels(&self) -> Option<&[u8]> {
+    #[cfg(test)]
+    pub(crate) fn pixels(&self) -> Option<&[u8]> {
         match self {
             Self::Texture(v) => v.pixels(),
             Self::Pass(_) => None,

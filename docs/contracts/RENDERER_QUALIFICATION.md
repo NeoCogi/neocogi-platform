@@ -178,16 +178,17 @@ same fence. Require a real completion and verify the callback ran.
 ## Ordered device copies
 
 The linked-window test sends two unequal rows through buffer → texture →
-texture → buffer → buffer. Drop source handles before waiting. On wgpu,
-a 64-pixel RGBA8 row allows all four native encoder commands. A 63-pixel
-row uses the canonical path for pack and unpack. The test counts direct
-submissions and verifies a mapped read of the final native allocation.
-The source begins after a separate append in the same backing.
+texture → buffer → buffer. Drop source handles before waiting. Require
+four native submissions and zero host conversion bytes for both 63- and
+64-pixel RGBA8 rows. A 64-pixel row has 256-byte pitch. wgpu uses separate
+single-row commands when the pitch is unaligned. The source begins after
+a separate append in the same backing. Verify the actual final allocation
+through a native read, including a destination with private uniform padding.
 
-Vulkan accepts both widths on the tested Intel Arc adapter. A source
-image must already be resident, clean and created with transfer source
-usage. A private command pool and both resources follow the standalone
-completion fence. The copy restores the sampled layout. The
+Vulkan checks combined transfer usage before selecting physical storage.
+A cold image upload shares the transfer command. A private command pool,
+native owners and any initial staging follow the standalone completion
+fence. The copy restores the sampled layout. The
 `texture_bytes_become_vertex_positions_without_conversion` test moves
 three positions through two images and a writable vertex buffer before
 drawing a full-screen triangle. Check the actual eight blue pixels and
@@ -195,16 +196,17 @@ run both tests under `VK_LAYER_KHRONOS_validation`.
 
 On GLES and WebGL 2 the same operations use copy buffers, pixel
 unpack, a private read framebuffer and pixel pack. A padded uniform
-destination keeps the exact initialization path. The browser fixture
+destination explicitly clears its private tail. The browser fixture
 observes all four WebGL calls, checks the physical pack bytes after the
 fence and verifies foreign bindings and pixel store state. The GLES
 fixture verifies the texture-to-vertex draw on the native adapter.
 
-Only tightly packed, whole replacements with a canonical mirror are
-eligible. Uploads precede dependent copies on the same queue. No CPU
-readback or synchronous GPU wait is required between the three image
-operations. Retain the CPU edit for ordered reads and future partial
-writes. Report mixed support as `Emulated`.
+Verify a cold zero read, a partial image copy, a disjoint self-copy
+and an array-layer round trip in one call sequence. Observe the three
+receipts in reverse order and check the zero prefix and pitch gaps.
+The two array crossings serve as a positive control for the conversion
+counter. Also check arbitrary byte patches against a CPU reference for
+all four public buffer usages. Report mixed support as `Emulated`.
 
 ## Same-frame buffer updates
 

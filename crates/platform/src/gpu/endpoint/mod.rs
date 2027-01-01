@@ -26,8 +26,10 @@ pub(crate) mod fixture;
 mod prepared;
 mod transfer;
 pub(crate) use transfer::{CopyStorage, DirectCopy};
+#[cfg(not(feature = "vulkan"))]
+pub(crate) use transfer::ImageArea;
 #[cfg(test)]
-pub(crate) use transfer::DIRECT_COPIES;
+pub(crate) use transfer::{DIRECT_COPIES, CONVERSION_BYTES};
 use prepared::{ValidatedBlocks, Submission};
 use crate::gpu::{
     blit::{ColorInit, Colors, Images, PassInit, PassImages, DepthInit},
@@ -74,11 +76,16 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// A CPU fixture can use real native resource types while exercising
     /// its own byte-exact transfer algorithm. Only physical drivers opt in.
     const DEVICE_STORAGE: bool = false;
+    /// The driver must support all three roles on one RGBA8 allocation.
+    fn exact_rgba(&self, _desc: GpuTextureDesc) -> bool {
+        Self::DEVICE_STORAGE
+    }
     /// Byte-copy granularity, independent of uniform and vertex alignment.
     const LINEAR_ALIGNMENT: usize = 1;
-    /// Decline only before issue. A driver error must never trigger a second write.
-    fn direct_copy(&mut self, _state: &mut IssueState, _copy: DirectCopy<'_, B>) -> Result<Option<Self::Fence>, RenderError> {
-        Ok(None)
+    /// Only an already qualified request reaches native issue. A failure
+    /// here cannot fall back to a second attempt.
+    fn direct_copy(&mut self, _state: &mut IssueState, _copy: DirectCopy<'_, B>) -> Result<Self::Fence, RenderError> {
+        Err(RENDER_E_UNSUPPORTED.into())
     }
     /// A staged native copy may briefly wait for the source pixels.
     /// Browser calls must yield to the event loop before polling again.

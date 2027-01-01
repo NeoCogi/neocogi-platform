@@ -382,6 +382,10 @@ impl NativeResources for Backend {
             executor.uploads.push(Upload::Image { _image: image.clone() });
             return Ok(image.clone());
         }
+        if source.zero_image() {
+            let format = sampled_format(source.desc.format).ok_or("unsupported zero image format")?;
+            return executor.create_texture(source.desc, format, None, true);
+        }
         let (desc, bytes) = source.upload_pixels()?;
         let format = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
         executor.create_texture(desc, format, Some(&bytes), true)

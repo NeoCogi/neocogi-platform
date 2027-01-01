@@ -91,38 +91,57 @@ pub(super) enum Edit {
 }
 
 impl Edit {
-    /// Both addresses and the logical source span have already been checked.
-    /// Keep the exact CPU edit for later partial writes and ordered reads.
-    /// Imports, other encodings, subresources and gaps use ordinary preparation.
-    pub(super) fn direct<'a, B: NativeResources>(&self, source: &'a Capture<B>, dst: CopyStorage<'a, B>) -> Option<DirectCopy<'a, B>> {
+    /// A full overwrite covers all logical bytes regardless of the
+    /// input pitch or the private alignment of the output allocation.
+    pub(super) fn complete<B: NativeResources>(&self, dst: &Capture<B>) -> Result<bool, NcStatus> {
+        Ok(self.buffer_write_len()? == dst.len()?)
+    }
+
+    /// Qualified image transfers address integral RGBA8 texels. A stride
+    /// that is never used cannot prevent a legal single-row transfer.
+    pub(super) fn area<B: NativeResources>(&self, src: &Capture<B>, dst: &Capture<B>) -> Option<(ImageArea, usize, usize)> {
         let Self::Copy(rows) = self else { return None };
-        let len = rows.width * rows.height;
-        if rows.depth != 1 || rows.dst.first != 0 || !len.is_multiple_of(4)
-            || (rows.height > 1 && (rows.src.pitch != rows.width || rows.dst.pitch != rows.width))
-        {
+        let origin = |endpoint: &Capture<B>, address: Address| match endpoint {
+            Capture::Texture(t) if t.fixed() => {
+                let start = address.first / 4;
+                Some(([(start % t.desc.width as usize) as u32, (start / t.desc.width as usize) as u32], 0))
+            }
+            Capture::Buffer(_, span) => Some(([0, 0], span.start + address.first)),
+            _ => None,
+        };
+        let (from, offset) = origin(src, rows.src)?;
+        let (to, target) = origin(dst, rows.dst)?;
+        let pitch = match (src, dst) {
+            (Capture::Buffer(..), Capture::Texture(_)) => rows.src.pitch,
+            (Capture::Texture(_), Capture::Buffer(..)) => rows.dst.pitch,
+            (Capture::Texture(_), Capture::Texture(_)) => rows.width,
+            _ => return None,
+        };
+        let pitch = if rows.height == 1 { rows.width } else { pitch };
+        if !offset.is_multiple_of(4) || !target.is_multiple_of(4) || !pitch.is_multiple_of(4) {
             return None;
         }
-        let full = |texture: &TextureVersion<B>| {
-            let desc = texture.desc;
-            desc.dimension == GpuTextureDimension::D2 && desc.format == GpuTextureFormat::Rgba8Unorm
-                && desc.mip_count == 1 && desc.depth_or_layers == 1
-                && texture.imported_image().is_none() && desc.texture_bytes(len as u64) == Ok(len as u64)
+        let size = Size { width: (rows.width / 4) as i32, height: rows.height as i32 };
+        Some((ImageArea { src: from, dst: to, size, pitch: pitch as u32 }, offset, target))
+    }
+
+    /// Convert a legacy or unaligned source to a tight patch without
+    /// constructing the remainder of the physical destination on the host.
+    pub(super) fn image_patch(&self, desc: GpuTextureDesc, input: &[u8]) -> Result<(ImageArea, Vec<u8>), NcStatus> {
+        let Self::Copy(mut rows) = *self else { return Err(NC_E_INVALID_ARG) };
+        let first = rows.dst.first / 4;
+        let area = ImageArea {
+            src: [0, 0],
+            dst: [(first % desc.width as usize) as u32, (first / desc.width as usize) as u32],
+            size: Size { width: (rows.width / 4) as i32, height: rows.height as i32 },
+            pitch: rows.width as u32,
         };
-        match &dst {
-            CopyStorage::Buffer(buffer) if buffer.byte_len() == len => {}
-            CopyStorage::Image(texture) if full(texture) => {}
-            _ => return None,
-        }
-        let (src, offset) = match source {
-            Capture::Buffer(buffer, range) => (CopyStorage::Buffer(buffer), range.start + rows.src.first),
-            Capture::Texture(texture) if rows.src.first == 0 && full(texture) => (CopyStorage::Image(texture), 0),
-            _ => return None,
-        };
-        offset.is_multiple_of(4).then_some(DirectCopy {
-            src, dst, offset, target: 0, len, previous: None,
-            #[cfg(feature = "wgpu")]
-            middle: None,
-        })
+        rows.dst = Address { first: 0, pitch: rows.width, slice: rows.width * rows.height };
+        #[cfg(test)]
+        CONVERSION_BYTES.update(|n| n + rows.width * rows.height);
+        let mut bytes = zeroed(rows.width * rows.height)?;
+        Self::Copy(rows).apply(input, &mut bytes)?;
+        Ok((area, bytes))
     }
 
     /// Translate the validated source from logical to physical coordinates.

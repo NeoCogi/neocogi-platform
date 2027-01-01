@@ -1949,6 +1949,23 @@ async fn browser_direct_copies() {
     completion.readback(read.as_com_ref(), out.output(0, 13)).into_result().unwrap();
     assert_eq!(out.as_slice(), &data[3..]);
     check_bindings();
+    // The mixed array path must work in one turn without a BUSY retry.
+    let issue = neocogi_platform::gpu::testing::transfers::rectangles(device);
+    let reads = issue(&mut device.query_mut::<IRenderTransferAbi>().unwrap());
+    for (read, expected) in reads {
+        let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
+        for attempt in 0..200 {
+            match completion.poll(read.as_com_ref()).into_result().unwrap() {
+                GpuCompletion::Complete => break,
+                GpuCompletion::Pending if attempt < 199 => wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap(),
+                state => panic!("WebGL image snapshot did not complete: {state:?}"),
+            };
+        }
+        let mut out = neocogi_com_sdk::NcOutputBuffer::new();
+        completion.readback(read.as_com_ref(), out.output(0, expected.len())).into_result().unwrap();
+        assert_eq!(out.as_slice(), expected);
+        check_bindings();
+    }
     gl.delete_framebuffer(Some(&framebuffer));
     gl.delete_texture(Some(&texture));
     gl.delete_buffer(Some(&foreign));

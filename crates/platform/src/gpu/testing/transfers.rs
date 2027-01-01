@@ -73,3 +73,50 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
         Revision { copy, read, expected }
     })
 }
+
+/// Issue all operations consecutively, including a round trip through an
+/// array layer. Retain only independent reads, in reverse observation order.
+pub(crate) fn rectangles(device: &mut IRenderDeviceWrapper) -> impl FnOnce(&mut IRenderTransferWrapper) -> Vec<(ComBox<IGpuSubmissionAbi>, Vec<u8>)> + use<> {
+    let size = Size { width: 4, height: 2 };
+    let desc = GpuTextureDesc {
+        usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST | GpuTextureUsage::SAMPLED,
+        ..GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
+    };
+    let data = (1u8..=32).collect::<Vec<_>>();
+    let input = crate::gpu::source::Bytes::source(data.clone());
+    let src = device.create_texture(GpuTextureDesc {
+        usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::SAMPLED, update: GpuTextureUpdate::Static, ..desc
+    }, ComOption::Some(input.as_com_ref())).into_result().unwrap();
+    let mut dst = device.create_texture(desc, ComOption::None).into_result().unwrap();
+    let mut array = device.create_texture(GpuTextureDesc {
+        dimension: GpuTextureDimension::D2Array, depth_or_layers: 2, ..desc
+    }, ComOption::None).into_result().unwrap();
+    let whole = GpuTextureRegion { x: 0, y: 0, z: 0, mip: 0, width: 4, height: 2, depth: 1 };
+    let left = GpuTextureRegion { width: 2, ..whole };
+    let right = GpuTextureRegion { x: 2, ..left };
+    let layer = GpuTextureRegion { z: 1, ..whole };
+    let tight = GpuImageLayout::tightly_packed(16, 2).unwrap();
+    let padded = GpuImageLayout { offset: 3, row_bytes: 19, slice_bytes: 38 };
+    move |queue| {
+        let zero = queue.read_texture_result(dst.as_com_ref(), whole, tight).into_result().unwrap();
+        let first = queue.copy_texture_result(src.as_com_ref(), dst.as_com_mut(), GpuTextureCopy { src: right, dst: left }).into_result().unwrap();
+        let old = queue.read_texture_result(dst.as_com_ref(), whole, padded).into_result().unwrap();
+        let second = queue.copy_within_texture_result(dst.as_com_mut(), GpuTextureCopy { src: left, dst: right }).into_result().unwrap();
+        let export = queue.copy_texture_result(dst.as_com_ref(), array.as_com_mut(), GpuTextureCopy { src: whole, dst: layer }).into_result().unwrap();
+        let import = queue.copy_texture_result(array.as_com_ref(), dst.as_com_mut(), GpuTextureCopy { src: layer, dst: whole }).into_result().unwrap();
+        for work in [first, second, export, import] {
+            assert!(work.accepted().into_result().unwrap());
+            assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
+        }
+        let current = queue.read_texture_result(dst.as_com_ref(), whole, tight).into_result().unwrap();
+        let mut partial = vec![0; 38];
+        let mut repeated = Vec::new();
+        for row in 0..2 {
+            let pixels = &data[row * 16 + 8..row * 16 + 16];
+            partial[3 + row * 19..11 + row * 19].copy_from_slice(pixels);
+            repeated.extend_from_slice(pixels);
+            repeated.extend_from_slice(pixels);
+        }
+        vec![(current, repeated), (old, partial), (zero, vec![0; 32])]
+    }
+}

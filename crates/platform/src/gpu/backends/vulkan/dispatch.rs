@@ -141,6 +141,7 @@ device_commands! {
     cmd_blit_image: PFN_vkCmdBlitImage,
     cmd_copy_image_to_buffer: PFN_vkCmdCopyImageToBuffer,
     cmd_clear_attachments: PFN_vkCmdClearAttachments,
+    cmd_clear_color_image: PFN_vkCmdClearColorImage,
     cmd_pipeline_barrier: PFN_vkCmdPipelineBarrier,
     cmd_begin_render_pass: PFN_vkCmdBeginRenderPass,
     cmd_end_render_pass: PFN_vkCmdEndRenderPass,

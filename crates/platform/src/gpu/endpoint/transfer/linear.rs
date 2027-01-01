@@ -72,18 +72,11 @@ pub(super) fn request<'a, B: NativeResources>(
     input: &'a BufferVersion<B>, offset: usize, old: &'a BufferVersion<B>, candidate: &'a BufferVersion<B>, range: Range<usize>,
 ) -> DirectCopy<'a, B> {
     DirectCopy {
+        area: None, previous_image: None,
         src: CopyStorage::Buffer(input), dst: CopyStorage::Buffer(candidate),
         offset, target: range.start, len: range.len(),
         #[cfg(feature = "wgpu")]
         middle: None,
         previous: (range.start != 0 || range.end < old.byte_len()).then_some(old),
     }
-}
-
-/// A physical driver must accept every validated linear command. Never
-/// retry through the CPU if native preparation or submission fails.
-pub(super) fn submit<B: NativeResources, D: Driver<B>>(
-    driver: &mut D, state: &mut IssueState, request: DirectCopy<'_, B>,
-) -> Result<D::Fence, RenderError> {
-    driver.direct_copy(state, request)?.ok_or_else(|| RENDER_E_BACKEND.into())
 }

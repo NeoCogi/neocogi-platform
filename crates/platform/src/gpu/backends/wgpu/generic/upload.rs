@@ -166,6 +166,8 @@ impl CompressedCopy {
 
 /// A staged image is installed only after every region has been filled.
 pub(super) struct ImageCopy {
+    /// Held only until scoped submit accepts or cancels the first upload.
+    pub(super) input: Option<crate::gpu::resource::InitialData>,
     /// Private staging per region, submitted in order.
     copies: Vec<(Region, wgpu::Buffer)>,
     /// The image remains alive through upload.
@@ -223,7 +225,7 @@ impl Executor {
     }
 
     /// Check the entire padded payload before allocating a region.
-    pub(super) fn stage_image(&mut self, image: &Rc<Image>, desc: GpuTextureDesc, pixels: &[u8]) -> Result<(), String> {
+    pub(super) fn stage_image(&mut self, image: &Rc<Image>, desc: GpuTextureDesc, pixels: &[u8], input: Option<crate::gpu::resource::InitialData>) -> Result<(), String> {
         let limit = self.core.device.limits().max_buffer_size;
         #[cfg(test)]
         let limit = limit.min(self.upload_limit);
@@ -284,7 +286,7 @@ impl Executor {
             staging.unmap();
             copies.push((region, staging));
         }
-        self.uploads.push(Upload::Image(ImageCopy { copies, image: image.clone() }));
+        self.uploads.push(Upload::Image(ImageCopy { copies, image: image.clone(), input }));
         image.retry.set(false);
         Ok(())
     }

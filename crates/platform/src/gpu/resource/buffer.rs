@@ -161,8 +161,7 @@ impl<B: NativeResources> BufferObject<B> {
 
     /// Make a private, narrowly scoped patch available to a native copy.
     pub(crate) fn patch(&self, bytes: Vec<u8>) -> Rc<BufferVersion<B>> {
-        let old = &self.current;
-        Rc::new(BufferVersion::linear(&old.core, old.key, LinearRole::Buffer(GpuBufferUsage::NONE), VersionBytes::Owned(bytes)))
+        BufferVersion::patch(&self.current.core, self.current.key, bytes)
     }
 
     /// Build an independent version. A full overwrite never needs to read the
@@ -205,6 +204,11 @@ impl<B: NativeResources> BufferObject<B> {
 }
 
 impl<B: NativeResources> BufferVersion<B> {
+    /// An encoded patch never enters resource registration or binding caches.
+    pub(crate) fn patch(core: &Rc<B::Core>, key: ContentKey, bytes: Vec<u8>) -> Rc<Self> {
+        Rc::new(Self::linear(core, key, LinearRole::Buffer(GpuBufferUsage::NONE), VersionBytes::Owned(bytes)))
+    }
+
     /// Initialized logical extent of this backing, excluding spare append
     /// capacity and driver padding. Individual bindings can be smaller.
     pub fn byte_len(&self) -> usize {

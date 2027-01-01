@@ -20,7 +20,9 @@ pub(in crate::gpu::backends::vulkan) struct DeviceCopy {
     /// Exact source allocation, including an earlier append backing.
     _src: Storage,
     /// Only preserved ranges need a dependency on the old destination.
-    _previous: Option<Rc<Buffer>>,
+    _previous: Option<Storage>,
+    /// A cold source is initialized in this same queue submission.
+    _initial: Option<Allocation>,
     /// Private replacement, never the previous live version.
     _dst: Storage,
 }
@@ -33,6 +35,14 @@ impl DeviceCopy {
 }
 
 impl VulkanRenderer {
+    /// The exact combination must support sampling and both transfer roles.
+    pub(crate) fn supports_rgba_transfer(&self, desc: GpuTextureDesc) -> bool {
+        let core = &self.generic.core;
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        core.copy_source(format) && core.image_levels(format, ImageShape::from_desc(desc), usage).is_ok_and(|levels| levels != 0)
+    }
+
     /// Order a private snapshot after every earlier writer on the graphics queue.
     pub(crate) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<CompletionFence, String> {
         self.ensure_usable()?;
@@ -46,22 +56,50 @@ impl VulkanRenderer {
         result
     }
 
-    /// A cold or dirty image uses the canonical edit to avoid forcing a
-    /// synchronous source upload. Linear initialization flushes mapped bytes.
-    pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<Option<CompletionFence>, String> {
+    /// Initialize cold inputs before recording this immutable revision.
+    /// Keep issue tracking across all synchronous source preparations.
+    pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<CompletionFence, String> {
         self.ensure_usable()?;
         let executor = &mut self.generic;
+        let mut initial = None;
+        let mut preparation = Preparation { executor, pass: vk::RenderPass::null() };
         let src = match copy.src {
-            CopyStorage::Buffer(buffer) => Storage::Buffer(buffer.native(&mut Preparation { executor, pass: vk::RenderPass::null() })?),
+            CopyStorage::Buffer(buffer) => Storage::Buffer(buffer.native(&mut preparation)?),
             CopyStorage::Image(texture) => {
-                let (Some(image), false) = texture.plan_native()? else { return Ok(None) };
+                let image = match texture.plan_native()? {
+                    (Some(image), false) => image,
+                    (None, false) => {
+                        // Keep this image private until the copy submission
+                        // succeeds. No separate upload fence or CPU wait.
+                        let executor = &mut preparation.executor;
+                        let core = &executor.core;
+                        let size = texture.desc.size();
+                        let len = rgba_bytes(size).map_err(|e| e.to_string())?;
+                        let data = if texture.zero_image() { None } else { Some(texture.upload_pixels()?.1) };
+                        let staging = Allocation::new(core, len, data.as_deref(), vk::BufferUsageFlags::TRANSFER_SRC)?;
+                        let upload = uploads::ImageCopy::new(texture.desc, false, len)?;
+                        let image = executor.own_image(Image::allocate(
+                            core, size, vk::Format::R8G8B8A8_UNORM,
+                            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR,
+                        )?, size);
+                        initial = Some((texture, image.clone(), upload, staging));
+                        image
+                    }
+                    _ => return Err("dirty mutable image in fixed transfer".into()),
+                };
                 if !image.native.transfer_src {
-                    return Ok(None);
+                    return Err("image missing transfer source usage".into());
                 }
                 Storage::Image(image)
             }
         };
-        let previous = copy.previous.map(|old| old.native(&mut Preparation { executor, pass: vk::RenderPass::null() })).transpose()?;
+        let previous = match (copy.previous, copy.previous_image) {
+            (Some(old), None) => Some(Storage::Buffer(old.native(&mut preparation)?)),
+            (None, Some(old)) if old.zero_image() => None,
+            (None, Some(old)) => Some(Storage::Image(old.physical()?)),
+            (None, None) => None,
+            _ => unreachable!("one preserved destination"),
+        };
         let reservation = ReservedFence::new(executor)?;
         let core = &executor.core;
         let dst = match copy.dst {
@@ -86,7 +124,12 @@ impl VulkanRenderer {
             })?),
         };
         let recording = readback::Recording::new(core, |command| {
-            if let (Some(old), Storage::Buffer(new)) = (&previous, &dst) {
+            if let Some((_, image, upload, staging)) = &initial {
+                // SAFETY: fresh image, flushed dedicated allocation, checked
+                // color footprint. Both objects are owned by the copy proof.
+                unsafe { upload.record(command, staging, &image.native) };
+            }
+            if copy.area.is_none() && let (Some(Storage::Buffer(old)), Storage::Buffer(new)) = (&previous, &dst) {
                 let end = copy.target + copy.len;
                 let size = copy.previous.expect("preserved revision").byte_len();
                 for range in [0..copy.target, end..size] {
@@ -98,30 +141,37 @@ impl VulkanRenderer {
                     }
                 }
             }
-            encode(&core.device, command, &src, &dst, copy.offset as u64, copy.target as u64, copy.len as u64);
+            encode(&core.device, command, &src, &dst, previous.as_ref(), &copy);
         })?;
-        let command = DeviceCopy { recording, _src: src, _dst: dst, _previous: previous };
-        let mut state = crate::gpu::native::IssueState::default();
+        let (publish, staging) = match initial {
+            Some((version, image, _, staging)) => (Some((version, image)), Some(staging)),
+            None => (None, None),
+        };
+        let command = DeviceCopy { recording, _src: src, _dst: dst, _previous: previous, _initial: staging };
+        let mut state = std::mem::take(&mut executor.upload_state);
         let result = reservation.copy(executor, command, &mut state);
         executor.upload_state = state;
-        result.map(Some)
+        if result.is_ok() && let Some((version, image)) = publish {
+            version.commit_planned(&image);
+        }
+        result
     }
 }
 
 /// Order preceding writes before the copy, then expose the replacement to
 /// vertex, uniform, sampling and further transfer reads on this same queue.
-fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Storage, offset: u64, target: u64, len: u64) {
+fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Storage, previous: Option<&Storage>, copy: &DirectCopy<'_, Backend>) {
     let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-    let extent = |texture: &Texture| vk::Extent3D {
-        width: texture.size.width as u32,
-        height: texture.size.height as u32,
-        depth: 1,
-    };
-    let buffer_image = |image| {
+    let position = |[x, y]: [u32; 2]| vk::Offset3D { x: x as i32, y: y as i32, z: 0 };
+    let extent = |size: Size| vk::Extent3D { width: size.width as u32, height: size.height as u32, depth: 1 };
+    let buffer_image = |unpack: bool| {
+        let area = copy.area.expect("image rectangle");
         vk::BufferImageCopy::default()
-            .buffer_offset(offset)
+            .buffer_offset(if unpack { copy.offset } else { copy.target } as u64)
+            .buffer_row_length(area.pitch / 4)
+            .image_offset(position(if unpack { area.dst } else { area.src }))
             .image_subresource(layers)
-            .image_extent(extent(image))
+            .image_extent(extent(area.size))
     };
     let transition = |storage: &Storage, old, new, from, to| {
         if let Storage::Image(image) = storage {
@@ -156,8 +206,39 @@ fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Sto
     let sampled = Layout::SHADER_READ_ONLY_OPTIMAL;
     let read = Layout::TRANSFER_SRC_OPTIMAL;
     let write = Layout::TRANSFER_DST_OPTIMAL;
-    transition(src, sampled, read, Access::MEMORY_WRITE | Access::MEMORY_READ, Access::TRANSFER_READ);
     transition(dst, Layout::UNDEFINED, write, Access::empty(), Access::TRANSFER_WRITE);
+    if copy.previous_image.is_some_and(|old| old.zero_image()) && let Storage::Image(image) = dst {
+        // SAFETY: RGBA8 zero bits are exactly transparent black. The clear
+        // initializes every untouched texel before the patch writes its box.
+        unsafe {
+            let level = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            device.cmd_clear_color_image(cmd, image.native.raw, write, &vk::ClearColorValue::default(), &[level]);
+            let barrier = vk::MemoryBarrier::default().src_access_mask(Access::TRANSFER_WRITE).dst_access_mask(Access::TRANSFER_WRITE);
+            device.cmd_pipeline_barrier(cmd, Stage::TRANSFER, Stage::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+        }
+    }
+    if copy.area.is_some() && let Some(old) = previous {
+        transition(old, sampled, read, Access::MEMORY_WRITE | Access::MEMORY_READ, Access::TRANSFER_READ);
+        // SAFETY: both allocations have the same checked descriptor. The
+        // patch follows a write dependency and never aliases the old head.
+        unsafe {
+            match (old, dst) {
+                (Storage::Buffer(a), Storage::Buffer(b)) => {
+                    let len = copy.previous.expect("linear extent").byte_len();
+                    device.cmd_copy_buffer(cmd, a.allocation.raw, b.allocation.raw, &[vk::BufferCopy::default().size(len as u64)]);
+                }
+                (Storage::Image(a), Storage::Image(b)) => {
+                    let whole = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(extent(a.size));
+                    device.cmd_copy_image(cmd, a.native.raw, read, b.native.raw, write, &[whole]);
+                }
+                _ => unreachable!("preservation never changes type"),
+            }
+            let barrier = vk::MemoryBarrier::default().src_access_mask(Access::TRANSFER_WRITE).dst_access_mask(Access::TRANSFER_WRITE);
+            device.cmd_pipeline_barrier(cmd, Stage::TRANSFER, Stage::TRANSFER, vk::DependencyFlags::empty(), &[barrier], &[], &[]);
+        }
+        transition(old, read, sampled, Access::TRANSFER_READ, Access::MEMORY_READ);
+    }
+    transition(src, sampled, read, Access::MEMORY_WRITE | Access::MEMORY_READ, Access::TRANSFER_READ);
     // SAFETY: the checked source includes offset and len. Both allocations
     // have transfer usage, never alias and remain pinned by the submission.
     // Queue submission makes flushed host writes available. A previous copy
@@ -168,17 +249,21 @@ fn encode(device: &ash::Device, cmd: vk::CommandBuffer, src: &Storage, dst: &Sto
                 cmd,
                 a.allocation.raw,
                 b.allocation.raw,
-                &[vk::BufferCopy::default().src_offset(offset).dst_offset(target).size(len)],
+                &[vk::BufferCopy::default().src_offset(copy.offset as u64).dst_offset(copy.target as u64).size(copy.len as u64)],
             ),
-            (Storage::Buffer(a), Storage::Image(b)) => device.cmd_copy_buffer_to_image(cmd, a.allocation.raw, b.native.raw, write, &[buffer_image(b)]),
-            (Storage::Image(a), Storage::Buffer(b)) => device.cmd_copy_image_to_buffer(cmd, a.native.raw, read, b.allocation.raw, &[buffer_image(a)]),
+            (Storage::Buffer(a), Storage::Image(b)) => device.cmd_copy_buffer_to_image(cmd, a.allocation.raw, b.native.raw, write, &[buffer_image(true)]),
+            (Storage::Image(a), Storage::Buffer(b)) => device.cmd_copy_image_to_buffer(cmd, a.native.raw, read, b.allocation.raw, &[buffer_image(false)]),
             (Storage::Image(a), Storage::Image(b)) => device.cmd_copy_image(
                 cmd,
                 a.native.raw,
                 read,
                 b.native.raw,
                 write,
-                &[vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers).extent(extent(a))],
+                &[{
+                    let area = copy.area.expect("image rectangle");
+                    vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers)
+                        .src_offset(position(area.src)).dst_offset(position(area.dst)).extent(extent(area.size))
+                }],
             ),
         }
         if matches!(dst, Storage::Buffer(_)) {

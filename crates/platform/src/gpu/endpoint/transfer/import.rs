@@ -77,6 +77,8 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
     pub(super) fn linear<D: Driver<B, Fence = F>>(
         _slot: &mut Option<Self>, driver: &mut D, version: &Rc<BufferVersion<B>>, range: Range<usize>,
     ) -> Result<Vec<u8>, RenderError> {
+        #[cfg(test)]
+        CONVERSION_BYTES.update(|n| n + range.len());
         let mut bytes = zeroed(range.len())?;
         if version.copy_input(range.clone(), &mut bytes) {
             return Ok(bytes);
@@ -132,6 +134,46 @@ impl<B: NativeResources, F: Fence> Staging<B, F> {
         let mut done = slot.take().expect("observed completion");
         done.fence.as_mut().expect("observed proof").resolve_pixels(&mut done.data.bytes).map_err(failure)?;
         Ok(done.data.bytes)
+    }
+
+    /// Convert a qualified image into a legacy format or byte layout.
+    /// Only the requested rectangle crosses the GPU/CPU boundary.
+    pub(super) fn pixels<D: Driver<B, Fence = F>>(
+        _slot: &mut Option<Self>, driver: &mut D, version: &Rc<TextureVersion<B>>, read: PixelRead,
+    ) -> Result<Source, RenderError> {
+        #[cfg(test)]
+        CONVERSION_BYTES.update(|n| n + read.len);
+        let mut bytes = zeroed(read.len)?;
+        if let Some(input) = version.initial().and_then(|data| data.pin()) {
+            // A cold input can supply a private conversion without a GPU
+            // round trip. The read layout is tight for a staged source.
+            let pitch = version.desc.width as usize * 4;
+            let first = read.rect.y as usize * pitch + read.rect.x as usize * 4;
+            for (row, dst) in bytes.chunks_exact_mut(read.row).enumerate() {
+                let offset = first + row * pitch;
+                dst.copy_from_slice(&input[offset..offset + read.row]);
+            }
+            return Ok(Source { bytes });
+        }
+        if version.zero_image() {
+            return Ok(Source { bytes });
+        }
+        let read_source = |driver: &mut D, state: &mut IssueState, _len: usize| {
+            driver.prepare_image(state, version.clone())?;
+            let image = version.physical().map_err(failure)?;
+            driver.read_pixels(state, &image, read).map_err(failure)
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = Self::temporary(_slot, driver, Capture::Texture(version.clone()), bytes, read_source)?;
+        #[cfg(target_arch = "wasm32")]
+        let bytes = {
+            // WebGL getBufferSubData orders the synchronous extraction
+            // behind the PBO write. No polling or import-slot replacement.
+            let mut proof = read_source(driver, &mut IssueState::default(), read.len)?;
+            proof.resolve_pixels(&mut bytes).map_err(failure)?;
+            bytes
+        };
+        Ok(Source { bytes })
     }
 
     /// Retry only the source read. Revalidate the requested destination on each call.

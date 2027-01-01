@@ -374,10 +374,10 @@ impl NativeResources for Backend {
     /// A cancelled upload may include the original compressed prefix.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         if let Some((desc, _, pixels)) = source.prefixed_upload() {
-            return preparation.executor.stage_image(native, desc, pixels);
+            return preparation.executor.stage_image(native, desc, pixels, None);
         }
         let (desc, bytes) = source.upload_pixels()?;
-        preparation.executor.stage_image(native, desc, &bytes)
+        preparation.executor.stage_image(native, desc, &bytes, source.initial().cloned())
     }
     fn sampler(source: &SamplerVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Sampler>, String> {
         let core = preparation.executor.core.clone();
@@ -402,14 +402,15 @@ impl NativeResources for Backend {
                 None,
             );
         }
+        if source.zero_image() {
+            // WebGPU initializes every subresource before its first use.
+            return executor.create_image(source.desc, 0, wgpu::TextureFormat::Rgba8Unorm, None, None);
+        }
         let (desc, bytes) = source.upload_pixels()?;
-        executor.create_image(
-            desc,
-            0,
-            sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?,
-            Some(&bytes),
-            None,
-        )
+        let format = sampled_format(desc.format).ok_or("unsupported sampled texture encoding")?;
+        let image = executor.create_image(desc, 0, format, None, None)?;
+        executor.stage_image(&image, desc, &bytes, source.initial().cloned())?;
+        Ok(image)
     }
 }
 /// Linear storage and all persistent mapping handles share one reservation.
@@ -909,7 +910,12 @@ impl Executor {
             // The scoped submit accepted every tentative upload. Release
             // authoring data now, retaining staging until its own retirement.
             for upload in &mut self.submitted[index]._uploads {
-                if let Upload::Copy(copy) = upload && let Some(input) = copy.input.take() {
+                let input = match upload {
+                    Upload::Copy(copy) => copy.input.take(),
+                    Upload::Image(copy) => copy.input.take(),
+                    _ => None,
+                };
+                if let Some(input) = input {
                     input.commit();
                 }
             }
@@ -1169,7 +1175,7 @@ impl Executor {
             Ok(image)
         })?;
         if let Some(bytes) = pixels {
-            self.stage_image(&image, desc, bytes)?;
+            self.stage_image(&image, desc, bytes, None)?;
         }
         Ok(image)
     }
@@ -1827,21 +1833,10 @@ fn aligned_updates_preserve_neighbors_and_only_pad_the_last_word() {
 
 
 impl super::WgpuRenderer {
-    /// Encode the complete replacement after any lazy source uploads on the same
-    /// queue. The request holds both native slots through its submission index.
-    pub(crate) fn direct_copy(&mut self, copy: crate::gpu::endpoint::DirectCopy<'_, Backend>) -> Result<Option<super::CompletionFence>, String> {
+    /// Encode all preservation and patch commands after lazy uploads.
+    pub(crate) fn direct_copy(&mut self, copy: crate::gpu::endpoint::DirectCopy<'_, Backend>) -> Result<super::CompletionFence, String> {
         use crate::gpu::endpoint::CopyStorage::{Buffer, Image};
         let offset = copy.offset as u64;
-        let layout = |offset, width| wgpu::TexelCopyBufferLayout {
-            offset,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: None,
-        };
-        if let (Image(texture), Buffer(_)) | (Buffer(_), Image(texture)) = (&copy.src, &copy.dst)
-            && !(texture.desc.width * 4).is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-        {
-            return Ok(None);
-        }
         self.generic.preflight(|executor| {
             let core = executor.core.clone();
             let command = core.scoped(|| {
@@ -1877,30 +1872,76 @@ impl super::WgpuRenderer {
                     (Buffer(input), Image(output)) => {
                         let src = input.native(&mut Preparation { executor })?;
                         let dst = executor.copy_destination(output)?;
-                        let info = wgpu::TexelCopyBufferInfo { buffer: &src.raw, layout: layout(offset, output.desc.width) };
-                        encoder.copy_buffer_to_texture(info, dst._texture.as_image_copy(), dst._texture.size());
+                        executor.preserve_image(&mut encoder, copy.previous_image, &dst)?;
+                        image_rows(&mut encoder, &src.raw, &dst._texture, copy.area.unwrap(), offset, true);
                     }
                     (Image(input), Buffer(output)) => {
                         let src = input.native(&mut Preparation { executor })?;
                         let dst = output.native.realize(|| executor.allocate_buffer(output, None))?;
-                        let info = wgpu::TexelCopyBufferInfo { buffer: &dst.raw, layout: layout(0, input.desc.width) };
-                        encoder.copy_texture_to_buffer(src._texture.as_image_copy(), info, src._texture.size());
+                        if let Some(old) = copy.previous {
+                            let old = old.native(&mut Preparation { executor })?;
+                            encoder.copy_buffer_to_buffer(&old.raw, 0, &dst.raw, 0, dst.raw.size());
+                        }
+                        image_rows(&mut encoder, &dst.raw, &src._texture, copy.area.unwrap(), copy.target as u64, false);
                     }
                     (Image(input), Image(output)) => {
                         let src = input.native(&mut Preparation { executor })?;
                         let dst = executor.copy_destination(output)?;
-                        encoder.copy_texture_to_texture(src._texture.as_image_copy(), dst._texture.as_image_copy(), src._texture.size());
+                        executor.preserve_image(&mut encoder, copy.previous_image, &dst)?;
+                        let area = copy.area.unwrap();
+                        let mut from = src._texture.as_image_copy();
+                        let mut to = dst._texture.as_image_copy();
+                        from.origin = wgpu::Origin3d { x: area.src[0], y: area.src[1], z: 0 };
+                        to.origin = wgpu::Origin3d { x: area.dst[0], y: area.dst[1], z: 0 };
+                        encoder.copy_texture_to_texture(from, to, wgpu::Extent3d {
+                            width: area.size.width as u32, height: area.size.height as u32, depth_or_array_layers: 1,
+                        });
                     }
                 }
                 Ok(encoder.finish())
             })?;
             let index = executor.submit(Some(command), Vec::new(), Vec::new())?;
-            Ok(Some(super::CompletionFence::submitted(core, index)))
+            Ok(super::CompletionFence::submitted(core, index))
         })
     }
 }
 
+/// Aligned rows fit one transfer. For other pitches a single row has no
+/// stride requirement. Never include a gap in the copied byte interval.
+fn image_rows(
+    encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, texture: &wgpu::Texture,
+    area: crate::gpu::endpoint::ImageArea, offset: u64, unpack: bool,
+) {
+    let [x, y] = if unpack { area.dst } else { area.src };
+    let stride = area.pitch.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT).then_some(area.pitch);
+    let height = if stride.is_some() { area.size.height as u32 } else { 1 };
+    let extent = wgpu::Extent3d { width: area.size.width as u32, height, depth_or_array_layers: 1 };
+    for row in (0..area.size.height as u32).step_by(height as usize) {
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: offset + u64::from(row) * u64::from(area.pitch),
+            bytes_per_row: stride, rows_per_image: None,
+        };
+        let linear = wgpu::TexelCopyBufferInfo { buffer, layout };
+        let mut image = texture.as_image_copy();
+        image.origin = wgpu::Origin3d { x, y: y + row, z: 0 };
+        if unpack {
+            encoder.copy_buffer_to_texture(linear, image, extent);
+        } else {
+            encoder.copy_texture_to_buffer(image, linear, extent);
+        }
+    }
+}
+
 impl Executor {
+    /// A partial patch follows a complete preservation copy in queue order.
+    fn preserve_image(&mut self, encoder: &mut wgpu::CommandEncoder, previous: Option<&TextureVersion>, dst: &Image) -> Result<(), String> {
+        if let Some(old) = previous && !old.zero_image() {
+            let src = old.native(&mut Preparation { executor: self })?;
+            encoder.copy_texture_to_texture(src._texture.as_image_copy(), dst._texture.as_image_copy(), dst._texture.size());
+        }
+        Ok(())
+    }
+
     /// Allocate without a redundant upload. Only a successful issue publishes the version.
     fn copy_destination(&mut self, output: &TextureVersion) -> Result<Rc<Image>, String> {
         output.native.realize(|| self.create_image(output.desc, 0, wgpu::TextureFormat::Rgba8Unorm, None, None))

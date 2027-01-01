@@ -1376,7 +1376,7 @@ fn texture_patch_copies_active_rows_across_slices_and_preserves_captures() {
         assert_eq!(len, 768 + 96 + 12);
         let (initial, _, _) = source(vec![55; len], ReadMode::Exact);
         let key = ContentKey { storage: 1 + index as u64, revision: 0 };
-        let mut texture = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), key, desc, len, Some(initial.as_com_ref())).unwrap();
+        let mut texture = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), key, desc, len, Some(initial.as_com_ref()), false).unwrap();
         let old = texture.texture().unwrap().clone();
         let region = GpuTextureRegion {
             mip: 1,
@@ -1475,7 +1475,7 @@ fn rgb_expansion_uses_exact_slots_and_preserves_canonical_mips() {
 
             let (input, reads, _) = source(data.to_vec(), ReadMode::Exact);
             let key = ContentKey { storage: 1, revision: 0 };
-            let object = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), key, desc, data.len(), Some(input.as_com_ref()));
+            let object = TextureObject::<crate::gpu::testing::Backend>::create(&device.core(), key, desc, data.len(), Some(input.as_com_ref()), false);
             let texture = object.unwrap();
             assert_eq!(reads.get(), 1);
 

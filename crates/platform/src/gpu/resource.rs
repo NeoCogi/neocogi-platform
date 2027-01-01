@@ -271,7 +271,7 @@ impl InitialData {
     }
 
     /// End the borrow before entering any driver or provider code.
-    fn pin(&self) -> Option<Rc<Vec<u8>>> {
+    pub(crate) fn pin(&self) -> Option<Rc<Vec<u8>>> {
         self.0.borrow().clone()
     }
 
@@ -405,8 +405,23 @@ pub struct TextureVersion<B: NativeResources> {
     /// First use of an imported image can require backend initialization.
     pub(crate) native: NativeSlot<B::Image>,
 }
+
+/// How to initialize a fixed image before its first native use.
+enum FixedImage {
+    /// No allocation until a draw, preservation or a read needs it.
+    Zero,
+    /// Discardable input. Cancelled preparation leaves it retryable.
+    Initial(InitialData),
+    /// Only a copy encoder may initialize the private destination.
+    /// Its native slot must be present before the head is published.
+    Copy,
+}
+
 /// Authoritative slot contents; captures freeze pixel storage and imports are always read-only.
 enum TextureContents<B: NativeResources> {
+    /// A single-level exact physical image. All consumer roles share one
+    /// immutable native slot, including the revision produced by a copy.
+    Fixed(FixedImage),
     /// Immutable pixels assembled from separate attachment images.
     Packed(Rc<attachment::Snapshot>),
     /// Complete initialized pixels; writes require exclusive idle-slot ownership.
@@ -431,19 +446,19 @@ enum TextureContents<B: NativeResources> {
 }
 impl<B: NativeResources> TextureVersion<B> {
     /// Imported images have no CPU contents and reject uploads and CPU reads.
-    pub fn pixels(&self) -> Option<&[u8]> {
+    pub(crate) fn pixels(&self) -> Option<&[u8]> {
         match &self.contents {
             TextureContents::Pixels(bytes) => Some(bytes.as_slice()),
             TextureContents::Packed(snapshot) => Some(&snapshot.bytes),
             TextureContents::Levels { source, bytes, .. } => source.pixels()?.get(bytes.clone()),
-            TextureContents::Imported { .. } => None,
+            TextureContents::Imported { .. } | TextureContents::Fixed(_) => None,
         }
     }
     /// Backend-only realization input after trusted ordinary-image authentication.
     pub fn imported_image(&self) -> Option<&Rc<B::Image>> {
         match &self.contents {
             TextureContents::Imported { image } => Some(image),
-            TextureContents::Pixels(_) => None,
+            TextureContents::Pixels(_) | TextureContents::Fixed(_) => None,
             TextureContents::Levels { .. } | TextureContents::Packed(_) => None,
         }
     }
@@ -618,6 +633,10 @@ impl<B: NativeResources> TextureVersion<B> {
     pub(crate) fn commit_planned(&self, native: &Rc<B::Image>) {
         self.native.commit_planned(native);
         self.dirty.set(false);
+        #[cfg(not(feature = "wgpu"))]
+        if let Some(input) = self.initial() {
+            input.commit();
+        }
     }
 
     /// Keep a failed upload dirty. Only the exact successful write can publish.
@@ -625,6 +644,10 @@ impl<B: NativeResources> TextureVersion<B> {
     pub(crate) fn publish_native(&self, native: &Rc<B::Image>) -> Result<(), String> {
         self.native.publish(native)?;
         self.dirty.set(false);
+        #[cfg(not(feature = "wgpu"))]
+        if let Some(input) = self.initial() {
+            input.commit();
+        }
         Ok(())
     }
 
@@ -640,6 +663,10 @@ impl<B: NativeResources> TextureVersion<B> {
         }
         let native = self.native.realize(|| B::image(self, preparation))?;
         self.dirty.set(false);
+        #[cfg(not(feature = "wgpu"))]
+        if let Some(input) = self.initial() {
+            input.commit();
+        }
         Ok(native)
     }
 }

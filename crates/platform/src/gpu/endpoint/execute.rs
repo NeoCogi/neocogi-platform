@@ -340,6 +340,10 @@ impl Renderer {
 }
 impl Driver<Backend> for Renderer {
     const DEVICE_STORAGE: bool = true;
+    #[cfg(feature = "vulkan")]
+    fn exact_rgba(&self, desc: GpuTextureDesc) -> bool {
+        self.supports_rgba_transfer(desc)
+    }
     type Prepared = Prepared;
 
     type Fence = CompletionFence;
@@ -431,12 +435,10 @@ impl Driver<Backend> for Renderer {
     }
     #[cfg(feature = "wgpu")]
     const LINEAR_ALIGNMENT: usize = 4;
-    fn direct_copy(&mut self, state: &mut IssueState, copy: DirectCopy<'_, Backend>) -> Result<Option<Self::Fence>, RenderError> {
+    fn direct_copy(&mut self, state: &mut IssueState, copy: DirectCopy<'_, Backend>) -> Result<Self::Fence, RenderError> {
         let proof = self.track_upload(state, |renderer| renderer.direct_copy(copy))?;
         #[cfg(test)]
-        if proof.is_some() {
-            DIRECT_COPIES.update(|n| n + 1);
-        }
+        DIRECT_COPIES.update(|n| n + 1);
         Ok(proof)
     }
     fn prepare_buffer(&mut self, state: &mut IssueState, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), RenderError> {

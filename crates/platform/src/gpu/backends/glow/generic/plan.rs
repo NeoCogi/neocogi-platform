@@ -54,7 +54,7 @@ enum Step {
         /// Matches every level of the physical layout.
         encoding: Encoding,
         /// None borrows the pinned version without another pixel allocation.
-        expanded: Option<Vec<u8>>,
+        expanded: Option<Rc<Vec<u8>>>,
     },
 }
 
@@ -205,8 +205,8 @@ impl Plan {
             }
         }
         let expanded = match bytes {
-            std::borrow::Cow::Borrowed(_) => None,
-            std::borrow::Cow::Owned(bytes) => Some(bytes),
+            crate::gpu::resource::InputBytes::Borrowed(_) => None,
+            crate::gpu::resource::InputBytes::Pinned(bytes) => Some(bytes),
         };
         let native = match existing {
             Some(native) => native,
@@ -261,7 +261,7 @@ impl Plan {
                     source.native.cache_uniform(source.key, span.clone(), native, spare)?;
                 }
                 Step::Image { source, native, desc, encoding, expanded } => {
-                    let bytes = expanded.as_deref().or_else(|| source.pixels()).ok_or("missing pinned pixels")?;
+                    let bytes = expanded.as_deref().map(Vec::as_slice).or_else(|| source.pixels()).ok_or("missing pinned pixels")?;
                     executor.write_image(native, *desc, *encoding, bytes)?;
                     source.publish_native(native)?;
                 }

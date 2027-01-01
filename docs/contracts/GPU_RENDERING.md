@@ -627,11 +627,9 @@ copy immediately. A ready alias needs no work. Cancellation issues no queue comm
 
 The host queries `IRenderTransfer` and `IRenderCompletion` on the same
 exclusive device. Check `GpuFeature::BufferCopy` first. The provider
-reports `Emulated` for linear transfers. Its exact
-staging data covers every supported writer, including earlier copies.
-Destination preparation writes an independent candidate before issuing
-an ordered fence. Byte ranges may be unaligned. A small patch can require
-a full destination upload.
+reports `Emulated` for linear transfers because arbitrary byte ranges
+can require alignment repair. A small patch may still copy most of the
+old allocation on the GPU to preserve a recorded revision.
 Transfers require an idle recorder and same-device operands. All buffer
 types can supply a copy. Only an exclusive writable borrow may receive
 one. Transient sources remain open when validation rejects a copy.
@@ -702,7 +700,7 @@ same bytes repeatedly without issuing new work.
 
 The same host interfaces and usage checks apply to textures. Device texture
 writes allocate independent versions. Providers report `Emulated` for
-`GpuFeature::TextureCopy` because only [eligible whole replacements](RENDERER_QUALIFICATION.md#ordered-device-copies)
+`GpuFeature::TextureCopy` because only [qualified copies](RENDERER_QUALIFICATION.md#ordered-device-copies)
 use native commands. Read the per-format `copy_src`, `copy_dst`,
 `readback` and `mip_generation` results and check `texture_support` for
 the actual usage combination. Copy-only textures cannot be bound to a
@@ -729,10 +727,29 @@ one complete eight-byte block from each row. With `offset = 1`,
 A copy to an existing buffer preserves the other bytes.
 A readback exposes all 21 bytes.
 
-Each write constructs a complete private destination from the previous
-version and prepares it on the native driver. Canonical storage preserves
-the exact packed bits, including compressed and combined depth/stencil
-formats. Raw copies do no color conversion or swizzling.
+Single-level 2D `Rgba8Unorm` textures with `Static` or `Device` updates
+use a native image when the device supports the combined physical roles.
+Linear endpoints with four-byte aligned origins and row pitches can
+transfer rectangles directly, including pitched rows. A partial replacement
+preserves the old level or buffer before applying the patch. Explicit reads
+capture the selected physical rectangle and expose only the requested rows.
+Vulkan checks sampled and both transfer roles together. A cold source upload
+and its dependent image copy share the same Vulkan command buffer.
+
+The low-level Rust methods `TextureVersion::pixels()` and
+`SampleSource::pixels()` are no longer public. Keep original provider
+data or request an authorized snapshot. The COM ABI is unchanged.
+
+Dynamic and streamed textures, additional levels, arrays, cubes, volumes
+and other formats still use canonical CPU storage. This preserves exact
+packed bits for compressed and combined depth/stencil formats. Transfers
+between representations and misaligned pack or unpack layouts can require
+a temporary conversion. A partial emulated pack can read and rebuild the
+previous destination to preserve gaps. On native drivers these private
+reads have the same bounded wait as buffer conversions. WebGL may stall
+during synchronous extraction. Only imported images use the browser retry
+slot. Raw copies do no color conversion or swizzling.
+
 Failed validation, allocation, preparation or issue leaves the old contents
 and selected views intact.
 
