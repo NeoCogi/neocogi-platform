@@ -1557,6 +1557,7 @@ fn uploads_reuse_idle_buffers_and_textures_without_overwriting_captures() {
             // The first attempt aborts before any native write. The second records
             // the complete list but loses its acquisition before submission.
             let allocations = core.live_allocations();
+            assert_eq!(source.upload_bytes().unwrap().as_ref(), vec![fill; len]);
             let buffer_dirty = source.plan_native().unwrap().1;
             let (prior, image_dirty) = pixels.plan_native().unwrap();
             let first = prior.is_none();
@@ -1675,6 +1676,8 @@ fn uploads_reuse_idle_buffers_and_textures_without_overwriting_captures() {
         }
         drop(accepted);
         assert!(!source.plan_native().unwrap().1 && !pixels.plan_native().unwrap().1);
+        assert!(source.input().is_none());
+        assert_eq!(source.byte_len(), len);
         let upload = texture.upload.as_ref().unwrap();
         let current = (native.allocation.raw, texture.native.raw, upload.raw);
         assert_eq!(*handles.get_or_insert(current), current);

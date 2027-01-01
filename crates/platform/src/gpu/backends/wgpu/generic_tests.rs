@@ -950,7 +950,7 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         if expected.is_none() {
             executor.reserve_buffer(&source).unwrap();
             assert!(source.native.idle());
-            assert_eq!(source.dirty_range(), 0..source.bytes().len());
+            assert_eq!(source.dirty_range(), 0..source.byte_len());
         }
         let backing = source.native(&mut executor.test_preparation()).unwrap();
         let texture = pixels.native(&mut executor.test_preparation()).unwrap();

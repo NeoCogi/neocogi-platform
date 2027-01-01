@@ -162,7 +162,7 @@ fn exclusive_buffer_creation_reads_bounded_chunks_and_exposes_no_renderer() {
     assert!(owner.query_ref::<IRenderDeviceAbi>().is_err());
     assert!(owner.query_ref::<IRenderSurfaceAbi>().is_err());
     assert!(surface.query::<IRenderHostAbi>().is_err());
-    assert_eq!(device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().bytes.as_slice(), bytes);
+    assert_eq!(device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().upload_bytes().unwrap().as_ref(), bytes);
 }
 
 /// No public owner promotion occurs; captured A/B versions determine actual byte retirement.
@@ -181,8 +181,8 @@ fn weak_expiry_does_not_invalidate_snapshots_of_retained_versions() {
     assert!(!Rc::ptr_eq(&before, &after));
 
     assert!(weak.strong_count() == 0);
-    assert_eq!(before.bytes().as_slice(), &[1, 2, 3, 4]);
-    assert_eq!(after.bytes().as_slice(), &[9; 4]);
+    assert_eq!(before.upload_bytes().unwrap().as_ref(), &[1, 2, 3, 4]);
+    assert_eq!(after.upload_bytes().unwrap().as_ref(), &[9; 4]);
 
     drop(before);
 
@@ -327,7 +327,7 @@ fn owner_removal_during_static_creation_does_not_pin_another_public_value() {
         .unwrap();
     assert!(owner.borrow().is_none());
     assert!(weak.strong_count() == 0);
-    assert_eq!(captured.bytes.as_slice(), [1; 4]);
+    assert_eq!(captured.upload_bytes().unwrap().as_ref(), [1; 4]);
 
     drop(created);
 }
@@ -349,7 +349,7 @@ fn resources_cannot_expose_an_encoder_and_the_outer_copy_remains_valid() {
         .into_result()
         .unwrap();
     assert_eq!(status.get(), Some(neocogi_com_sdk::NC_E_NOINTERFACE));
-    assert_eq!(device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().bytes.as_slice(), [7; 4]);
+    assert_eq!(device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().upload_bytes().unwrap().as_ref(), [7; 4]);
 }
 
 /// Rectangle composition crosses pixel rows without changing other dynamic texels.
@@ -853,7 +853,7 @@ fn resource_owned_slots_retry_failures_and_check_health_on_reuse() {
     assert!(source.native(&mut crate::gpu::testing::Preparation::new(&core)).is_err());
     assert_eq!(core.created(), 1);
     let mut bytes = [0; 4];
-    source.bytes().read(0, &mut bytes).unwrap();
+    bytes.copy_from_slice(&source.upload_bytes().unwrap());
     assert_eq!(bytes, [1, 2, 3, 4]);
 }
 
@@ -1272,7 +1272,7 @@ fn temporary_and_out_of_order_releases_reclaim_exactly_the_dead_entries() {
     let newest = buffer(&mut device, &[4; 4]);
     drop(oldest);
     let next = buffer(&mut device, &[5; 4]);
-    assert_eq!(device.input_snapshot(newest.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().bytes().as_slice(), &[4; 4]);
+    assert_eq!(device.input_snapshot(newest.query_ref::<IGpuBufferAbi>().unwrap()).unwrap().upload_bytes().unwrap().as_ref(), &[4; 4]);
     drop((middle, next));
 
     assert_eq!(device.resources().occupied::<IImmutableGpuBufferAbi>(), 1);

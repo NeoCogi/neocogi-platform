@@ -2,9 +2,8 @@
 
 use super::*;
 
-/// CPU storage for authoring and refresh. Appends clear and refill the same
-/// vector when exclusive. Growth starts a different backing for later slices.
-pub struct UploadBytes {
+/// Fixed CPU storage for texture authoring and refresh.
+pub(crate) struct UploadBytes {
     /// Logical bytes, initialized prefix within a fixed allocation.
     pub(super) bytes: Vec<u8>,
 }
@@ -28,7 +27,7 @@ impl VersionBytes {
     pub(super) fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
         match self {
             Self::Upload(data) => Ok(data.bytes_mut()),
-            Self::Device { .. } | Self::Owned(_) | Self::Transient(_) => Err(RENDER_E_PERMISSION),
+            Self::Device { .. } | Self::Owned(_) | Self::Transient { .. } => Err(RENDER_E_PERMISSION),
         }
     }
 }
@@ -212,9 +211,6 @@ impl<B: NativeResources> BufferVersion<B> {
     /// Initialized logical extent of this backing, excluding spare append
     /// capacity and driver padding. Individual bindings can be smaller.
     pub fn byte_len(&self) -> usize {
-        if let UploadState::Open(bytes) = &*self.upload.borrow() {
-            return bytes.bytes.len();
-        }
         self.bytes.len()
     }
 
@@ -222,6 +218,10 @@ impl<B: NativeResources> BufferVersion<B> {
     /// A resident public revision must be read through its native allocation.
     pub(crate) fn input(&self) -> Option<InputBytes<'_>> {
         match &self.bytes {
+            VersionBytes::Transient { data, len, .. } => {
+                let pin = data.pin()?;
+                (pin.len() == len.get()).then_some(InputBytes::Pinned(pin))
+            }
             VersionBytes::Device { initial, .. } => Some(InputBytes::Pinned(initial.as_ref()?.pin()?)),
             _ => Some(InputBytes::Borrowed(self.bytes.as_slice())),
         }
@@ -237,10 +237,11 @@ impl<B: NativeResources> BufferVersion<B> {
         matches!(self.bytes, VersionBytes::Device { initial: None, .. } ) && matches!(self.contents, Contents::Ready)
     }
 
-    /// Return the commit handle only for a pending immutable payload.
+    /// Share the upload owner with a tentative submission without pinning its bytes.
     pub(crate) fn initial(&self) -> Option<&InitialData> {
         match &self.bytes {
             VersionBytes::Device { initial, .. } => initial.as_ref(),
+            VersionBytes::Transient { data, .. } => Some(data),
             _ => None,
         }
     }
@@ -258,8 +259,6 @@ impl<B: NativeResources> BufferVersion<B> {
     pub(crate) fn copy_input(&self, range: std::ops::Range<usize>, dst: &mut [u8]) -> bool {
         if self.zero_initial() {
             dst.fill(0);
-        } else if let UploadState::Open(data) = &*self.upload.borrow() {
-            dst.copy_from_slice(&data.bytes[range]);
         } else if let Some(data) = self.input() {
             dst.copy_from_slice(&data[range]);
         } else {
@@ -270,61 +269,34 @@ impl<B: NativeResources> BufferVersion<B> {
 
     /// Local reads of an initialized prefix cannot keep a borrowed slice.
     pub(crate) fn with_prefix<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
-        match &*self.upload.borrow() {
-            UploadState::Open(bytes) => read(bytes.bytes()),
-            _ => read(self.bytes.as_slice()),
-        }
+        let bytes = self.input().expect("reference storage has authored bytes");
+        read(&bytes)
     }
 
-    /// First consumption moves the allocation once. Later consumers use
-    /// immutable native bytes without borrowing the open state.
+    /// First consumption freezes the exact prefix without moving the vector.
     pub(crate) fn seal(&self) {
-        let VersionBytes::Transient(sealed) = &self.bytes else { return };
-        if sealed.get().is_some() {
-            return;
-        }
-        let UploadState::Open(bytes) = self.upload.take() else {
-            unreachable!("missing open allocation")
-        };
-        let len = bytes.bytes.len();
-        assert!(sealed.set(bytes).is_ok(), "one publication per version");
-        if len != 0 {
-            self.upload.replace(UploadState::Dirty(0, len));
+        if self.transient() && matches!(*self.upload.borrow(), UploadState::Open) {
+            self.upload.replace(UploadState::Dirty(0, self.byte_len()));
         }
     }
-}
 
-
-impl<B: NativeResources> BufferVersion<B> {
-    /// Reserve the whole append capacity on first native use. Bindings and copies
-    /// are always checked against the initialized slice, never this spare capacity.
+    /// Spare capacity belongs to the pool even after consumption.
     pub(crate) fn capacity(&self) -> usize {
         match &self.bytes {
-            VersionBytes::Transient(sealed) => {
-                let capacity = match sealed.get() {
-                    Some(upload) => upload.bytes.capacity(),
-                    None => match &*self.upload.borrow() {
-                        UploadState::Open(upload) => upload.bytes.capacity(),
-                        _ => unreachable!("unsealed append storage"),
-                    },
-                };
-                capacity.min(append_limit::<B>(&self.core))
-            }
+            VersionBytes::Transient { capacity, .. } => *capacity,
             bytes => bytes.len(),
         }
     }
 
-    /// No logical or native reader remains. Move the published vector back into the cursor
-    /// and assign a fresh identity before reusing any cached native storage.
-    fn restart(&mut self, key: ContentKey, data: &[u8]) {
-        let VersionBytes::Transient(sealed) = &mut self.bytes else { unreachable!("append storage") };
-        let state = self.upload.get_mut();
-        if let Some(upload) = sealed.take() {
-            *state = UploadState::Open(upload);
-        }
-        let UploadState::Open(upload) = state else { unreachable!("open append storage") };
-        upload.bytes.clear();
-        upload.bytes.extend_from_slice(data);
+    /// Proven idle storage starts a fresh generation. An abandoned prefix
+    /// may still have data if it never reached the driver.
+    fn restart(&mut self, key: ContentKey, input: &[u8]) {
+        let VersionBytes::Transient { data, len, .. } = &self.bytes else { unreachable!("append storage") };
+        let mut bytes = data.cursor();
+        bytes.clear();
+        bytes.extend_from_slice(input);
+        len.set(input.len());
+        *self.upload.get_mut() = UploadState::Open;
         self.key = key;
     }
 }
@@ -340,8 +312,8 @@ pub(super) fn initial_capacity<B: NativeResources>(core: &B::Core) -> usize {
 }
 
 impl<B: NativeResources> BufferVersion<B> {
-    /// Reserve empty storage. The empty published slice lets each backend
-    /// allocate its native peer without uploading any uninitialized bytes.
+    /// Reserve an empty prefix and let the backend allocate its native
+    /// peer without uploading any uninitialized bytes.
     pub(super) fn scratch(core: &Rc<B::Core>, key: ContentKey, capacity: usize) -> Result<Rc<Self>, NcStatus> {
         if capacity > append_limit::<B>(core) {
             return Err(NC_E_OUT_OF_RANGE);
@@ -349,7 +321,7 @@ impl<B: NativeResources> BufferVersion<B> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(capacity).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let role = LinearRole::Buffer(GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM);
-        let empty = VersionBytes::Transient(std::cell::OnceCell::from(UploadBytes { bytes }));
+        let empty = VersionBytes::Transient { data: InitialData::pooled(bytes), len: Cell::new(0), capacity };
         Ok(Rc::new(Self::linear(core, key, role, empty)))
     }
 }
@@ -369,14 +341,16 @@ impl<B: NativeResources> ResourceManager<B> {
         let minimum = data.len().checked_next_multiple_of(4).filter(|n| *n <= limit).ok_or(NC_E_OUT_OF_RANGE)?;
         let capacity = current.capacity();
         let mut grow = false;
-        if Rc::get_mut(current).is_none() && let UploadState::Open(upload) = &mut *current.upload.borrow_mut() {
-            let bytes = &mut upload.bytes;
+        if Rc::get_mut(current).is_none() && matches!(*current.upload.borrow(), UploadState::Open) {
+            let VersionBytes::Transient { data: scratch, len, .. } = &current.bytes else { unreachable!("append storage") };
+            let mut bytes = scratch.cursor();
             let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
             let base = bytes.len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
             let end = base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)?;
             if end <= capacity {
                 bytes.resize(base, 0);
                 bytes.extend_from_slice(data);
+                len.set(bytes.len());
                 return Ok(BufferObject { desc, base: base as u64, current: current.clone() });
             }
             // Grow this slot as many times as needed within one recording.
@@ -405,6 +379,9 @@ impl<B: NativeResources> ResourceManager<B> {
         if idle.is_none() || size < target {
             let replacement = BufferVersion::scratch(&self.appends[index].core, key, target)?;
             reserve(&replacement)?;
+            // Only a fully reserved replacement can displace scratch.
+            let VersionBytes::Transient { data, .. } = &self.appends[index].bytes else { unreachable!("append storage") };
+            data.displace();
             self.appends[index] = replacement;
         }
         self.appends[..=index].rotate_right(1);

@@ -1,6 +1,18 @@
 # GPU storage and ordered transfers
 
-Design proposal against `0c08603e` on `gpu/three-append-buffers`. No renderer change is included.
+Design baseline at `0c08603e` on `gpu/three-append-buffers`. The comparisons
+and Rust sketches below describe that baseline and the proposed migration.
+
+**Implementation status.** The first delivery covers ordered native buffer
+reads, persistent linear storage and single-level 2D RGBA8 device transfers.
+It also implements the append lifetime change from step 6. The backend
+transaction shares an upload owner. Its temporary byte pins end before
+commit. The pool retains cleared capacity and displaced owners release it.
+Other texture formats, mip chains, arrays, cubes and volumes still use the
+compatibility representation. Removing that path depends on step 5.
+Direct mapped appends remain a separate experiment. See the
+[rendering contract](../contracts/GPU_RENDERING.md#shared-upload-storage)
+for current behavior.
 
 ## Decision
 

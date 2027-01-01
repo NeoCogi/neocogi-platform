@@ -28,6 +28,11 @@ fn bytes(data: Vec<u8>) -> ComArc<IGpuDataSourceAbi> {
     ComArc::new(Bytes { data })
 }
 
+/// Inspect only the captured binding of the CPU reference backend.
+fn check_uniform(data: &crate::gpu::command::UniformData<crate::gpu::testing::Backend>, expected: &[u8]) {
+    data.buffer.with_prefix(|bytes| assert_eq!(&bytes[data.offset..data.offset + data.len], expected));
+}
+
 /// Exact initialized output copied through generated thunks, not a native slice alias.
 fn copy<T: ComInlineValue>(data: &[T], mut output: NcOutputWriter<'_, T>) -> Result<(), NcStatus> {
     let start = usize::try_from(output.offset()).map_err(|_| NC_E_OUT_OF_RANGE)?;
@@ -407,7 +412,7 @@ fn uniform_draws_share_backings_and_replay_after_three_growths() {
             let offset = data.offset() as usize;
             data.buffer.native(&mut Preparation::new(&core)).unwrap();
             assert_eq!(offset % 256, 0);
-            assert_eq!(&data.buffer.bytes.as_slice()[offset..offset + 64], &[count as u8; 64]);
+            assert_eq!(&data.buffer.upload_bytes().unwrap().as_ref()[offset..offset + 64], &[count as u8; 64]);
             count += 1;
         }
         assert_eq!(count, 128);
@@ -512,8 +517,8 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     let b = block.draw_at(2).unwrap();
     assert!(Rc::ptr_eq(&a.vertex_buffers[0].buffer, &b.vertex_buffers[0].buffer));
     assert_eq!((a.vertex_buffers[0].offset, b.vertex_buffers[0].offset), (0, 36));
-    assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.0f32.to_le_bytes());
-    assert_eq!(&b.vertex_buffers[0].buffer.bytes.as_slice()[36..40], &0.25f32.to_le_bytes());
+    assert_eq!(&a.vertex_buffers[0].buffer.upload_bytes().unwrap().as_ref()[..4], &0.0f32.to_le_bytes());
+    assert_eq!(&b.vertex_buffers[0].buffer.upload_bytes().unwrap().as_ref()[36..40], &0.25f32.to_le_bytes());
     assert_eq!(a.viewport.x, 10);
     assert_eq!(a.viewport.width, 100);
 }
@@ -1002,7 +1007,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
             expected[64..68].copy_from_slice(&code.to_ne_bytes());
             expected[132..136].copy_from_slice(&1f32.to_ne_bytes());
             expected[136..140].copy_from_slice(&1f32.to_ne_bytes());
-            assert_eq!(block.bytes(), expected);
+            check_uniform(block, &expected);
         }
     }
     let ranges = [&first, &repeat, &last].map(|draw| &draw.uniforms[0].data);
@@ -1010,7 +1015,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
     assert!(Rc::ptr_eq(&ranges[0].buffer, &ranges[2].buffer));
     for (data, (offset, expected)) in ranges.into_iter().zip([(256, &a), (256, &a), (768, &b)]) {
         assert_eq!((data.offset(), data.byte_len()), (offset, 16));
-        assert_eq!(data.bytes(), expected);
+        check_uniform(data, expected);
     }
     assert_eq!(first.textures[0].texture.pixels().unwrap(), [255; 4]);
     assert_eq!(last.textures[0].texture.pixels().unwrap(), [0; 4]);
@@ -1100,7 +1105,7 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         let a = block.draw_at(2).unwrap();
         let b = block.draw_at(1001).unwrap();
         assert!(matches!(b.range, DrawRange::Indices { first: 3, count: 3, instances: 1 }));
-        assert_eq!(&a.vertex_buffers[0].buffer.bytes.as_slice()[..4], &0.5f32.to_le_bytes());
+        assert_eq!(&a.vertex_buffers[0].buffer.upload_bytes().unwrap().as_ref()[..4], &0.5f32.to_le_bytes());
         let a = &a.index.as_ref().unwrap().buffer;
         let b = &b.index.as_ref().unwrap().buffer;
         assert_eq!(Rc::ptr_eq(a, b), !editable);
@@ -1113,8 +1118,8 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         };
         let original = encode([0, 1, 2, 0, 2, 1]);
         let replaced = encode([0, 1, 2, 1, 0, 2]);
-        assert_eq!(a.bytes.as_slice(), original);
-        assert_eq!(b.bytes.as_slice(), if !editable { original } else { replaced });
+        assert_eq!(a.upload_bytes().unwrap().as_ref(), original);
+        assert_eq!(b.upload_bytes().unwrap().as_ref(), if !editable { original } else { replaced });
     }
 }
 
@@ -1242,7 +1247,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
     assert!(Rc::ptr_eq(&a_offset.buffer, &b_offset.buffer));
     for (stream, offset, byte) in [(a_position, 24, 7), (b_position, 24, 7), (a_offset, 8, 3), (b_offset, 24, 9)] {
         assert_eq!(stream.offset, offset);
-        assert_eq!(stream.buffer.bytes.as_slice()[offset as usize], byte);
+        assert_eq!(stream.buffer.upload_bytes().unwrap().as_ref()[offset as usize], byte);
     }
 
     // An empty draw still checks the pipeline's required instance inputs.
@@ -1421,7 +1426,7 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     assert_eq!(shifted.offset, second.offset);
     assert!(Rc::ptr_eq(&shifted.buffer, &second.buffer));
     assert_eq!(second.offset, 12);
-    assert_eq!(&second.buffer.bytes.as_slice()[12..16], &0.5f32.to_le_bytes());
+    assert_eq!(&second.buffer.upload_bytes().unwrap().as_ref()[12..16], &0.5f32.to_le_bytes());
 }
 
 /// Invalid ordinals consume one attempt without trusting a count. A valid
@@ -2417,7 +2422,7 @@ fn instance_spans_share_the_source_and_pin_only_recorded_inputs() {
         let start = 4 + 8 * usize::from(i);
         assert_eq!(binding.offset as usize, start);
         assert!(Rc::ptr_eq(first.get_or_insert_with(|| binding.buffer.clone()), &binding.buffer));
-        assert_eq!(&binding.buffer.bytes.as_slice()[start..start + 8], &[i; 8]);
+        assert_eq!(&binding.buffer.upload_bytes().unwrap().as_ref()[start..start + 8], &[i; 8]);
     }
 
     drop((first, block));

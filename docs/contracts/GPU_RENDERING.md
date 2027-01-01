@@ -213,10 +213,13 @@ reservation leaves the prior prefix usable.
 Capturing a pass pins its slices. Later passes can append disjoint ranges
 until submission validation freezes the prefix. An explicit copy can
 freeze it earlier. Cancelling preparation preserves the data for replay.
-Only the initialized prefix and required padding are uploaded.
+Only the initialized prefix and required padding are uploaded. Once
+the backend accepts the upload, the device clears the CPU vector and
+retains its capacity. The native allocation and the captured range
+continue to serve draws and copies. Clearing does not erase memory.
 
-The next stream reuses an idle pair, clears its vector and assigns a fresh
-content identity. A smaller pair grows to match the largest when selected.
+The next stream reuses an idle pair, clears any abandoned input and assigns
+a fresh content identity. A smaller pair grows to match the largest when selected.
 All three keep their capacity through idle periods. Each must be free of
 both logical and native users before reuse. Neither presentation nor the
 start of a recording invalidates a slice.
@@ -224,7 +227,9 @@ start of a recording invalidates a slice.
 A handle, geometry, pending transfer or replayable block can keep a whole
 allocation alive. If all three pairs are pinned, the renderer replaces
 the least recently selected pair. Its previous users keep the displaced
-allocation. The three slots bound reusable storage. Live older allocations
+native allocation. A displaced CPU vector is released immediately if
+already consumed. Otherwise it lives until the first successful upload
+or the last owner drops. The three slots bound reusable storage. Live older allocations
 can raise memory use beyond those slots. Use immutable buffers for long-lived
 assets. The device releases its scratch storage at shutdown.
 

@@ -134,7 +134,7 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
                 foreign.bind();
                 executor.reserve_buffer(&source).unwrap();
                 assert!(source.native.idle());
-                assert_eq!(source.dirty_range(), 0..source.bytes().len());
+                assert_eq!(source.dirty_range(), 0..source.byte_len());
             }
             foreign.bind();
             // SAFETY: this context owns the application VAO and copy destination.
@@ -207,7 +207,7 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
                 foreign.bind();
                 executor.reserve_buffer(&source).unwrap();
                 assert!(source.native.idle());
-                assert_eq!(source.dirty_range(), 0..source.bytes().len());
+                assert_eq!(source.dirty_range(), 0..source.byte_len());
             }
             foreign.bind();
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();

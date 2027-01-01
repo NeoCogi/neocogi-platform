@@ -108,12 +108,12 @@ fn failed_batch_add_preserves_indices_and_leaves_uploads_open() {
 
         if release_first {
             drop(mesh);
-            assert_eq!(original.bytes().as_slice(), &SETS[..8]);
+            assert_eq!(original.upload_bytes().unwrap().as_ref(), &SETS[..8]);
         } else {
             assert_eq!(add(&mut gpu, 1), Err(NC_E_INVALID_ARG));
             assert_eq!(calls.get(), 2);
             assert!(first.sealed.get().is_none() && second.sealed.get().is_none());
-            assert_eq!(original.bytes().as_slice(), &SETS[..8]);
+            assert_eq!(original.upload_bytes().unwrap().as_ref(), &SETS[..8]);
             gpu.append_indices_u16(mesh.as_com_mut(), NcCopyFromBufferOffset::new(0, &[1, 2, 0]))
                 .into_result()
                 .unwrap();
@@ -124,8 +124,8 @@ fn failed_batch_add_preserves_indices_and_leaves_uploads_open() {
         for ordinal in 0..2 {
             assert_eq!(add(&mut gpu, 2), Ok(ordinal));
             assert!(first.sealed.get().is_none() && second.sealed.get().is_none());
-            assert_eq!(index(&first, 0).bytes().as_slice(), &SETS[..8]);
-            assert_eq!(index(&second, 0).bytes().as_slice(), &SETS[8..]);
+            assert_eq!(index(&first, 0).upload_bytes().unwrap().as_ref(), &SETS[..8]);
+            assert_eq!(index(&second, 0).upload_bytes().unwrap().as_ref(), &SETS[8..]);
         }
         // This fixture rejects native preparation after validating the first pass.
         let receipt = gpu.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
@@ -148,5 +148,5 @@ fn mesh_release_preserves_indices_of_an_unfinished_view() {
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
     let block = gpu.resources().block_snapshot(handle.as_com_ref()).unwrap();
     assert!(block.sealed.get().is_none());
-    assert_eq!(index(&block, 0).bytes().as_slice(), &SETS[..8]);
+    assert_eq!(index(&block, 0).upload_bytes().unwrap().as_ref(), &SETS[..8]);
 }

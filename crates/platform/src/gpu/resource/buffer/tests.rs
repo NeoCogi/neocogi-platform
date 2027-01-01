@@ -27,7 +27,7 @@ fn growth_keeps_exact_extents_and_does_not_copy_older_appends() {
     }
     for (i, owner) in owners.iter().enumerate() {
         let version = gpu.input_snapshot(owner.as_com_ref()).unwrap();
-        assert_eq!(version.bytes.as_slice(), vec![i as u8; 4096 << i]);
+        assert_eq!(version.upload_bytes().unwrap().as_ref(), vec![i as u8; 4096 << i]);
         assert_eq!(owner.desc().into_result().unwrap().byte_len, 4096 << i);
     }
     let after = testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1]).unwrap();
@@ -51,7 +51,7 @@ fn alignment_gaps_and_failed_registration_are_private() {
     assert_eq!(gpu.resources().input(third.as_com_ref()).unwrap().read().base, 256);
     let version = gpu.input_snapshot(first.as_com_ref()).unwrap();
     assert!(Rc::ptr_eq(&version, &gpu.input_snapshot(third.as_com_ref()).unwrap()));
-    let bytes = version.bytes.as_slice();
+    let bytes = version.upload_bytes().unwrap();
     assert_eq!(&bytes[..5], &[1, 2, 3, 0, 4]);
     assert!(bytes[5..256].iter().all(|b| *b == 0));
     assert_eq!(&bytes[256..], &[5]);
@@ -94,7 +94,7 @@ fn native_reservation_and_mask_errors_leave_no_owner() {
     assert_eq!(gpu.resources().occupied::<IWritableGpuBufferAbi>(), 0);
     let buffer = gpu.create_writable_buffer(desc).into_result().unwrap();
     let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
-    assert_eq!(version.bytes.as_slice(), &[0; 4]);
+    assert_eq!(version.upload_bytes().unwrap().as_ref(), &[0; 4]);
     let core = gpu.core();
     core.fail_next();
     assert!(version.native(&mut Preparation::new(&core)).is_err());
@@ -213,7 +213,7 @@ fn only_the_last_growth_survives_and_restarts_with_a_fresh_identity() {
     }
     let last = snapshots.pop().unwrap();
     let capacity = last.capacity();
-    let pointer = last.bytes.as_slice().as_ptr();
+    let pointer = last.upload_bytes().unwrap().as_ref().as_ptr();
     let key = last.key;
     assert!(capacity >= 32768);
     drop((inputs, snapshots, last));
@@ -224,10 +224,10 @@ fn only_the_last_growth_survives_and_restarts_with_a_fresh_identity() {
     let version = gpu.input_snapshot(small.as_com_ref()).unwrap();
     assert!(Rc::ptr_eq(&version, &gpu.input_snapshot(large.as_com_ref()).unwrap()));
     assert_ne!(version.key, key);
-    assert_eq!(version.bytes.as_slice().as_ptr(), pointer);
+    assert_eq!(version.upload_bytes().unwrap().as_ref().as_ptr(), pointer);
     assert_eq!(version.dirty_range(), 0..capacity);
-    assert!(version.bytes.as_slice()[3..256].iter().all(|&x| x == 0));
-    assert!(version.bytes.as_slice()[256..].iter().all(|&x| x == 5));
+    assert!(version.upload_bytes().unwrap().as_ref()[3..256].iter().all(|&x| x == 0));
+    assert!(version.upload_bytes().unwrap().as_ref()[256..].iter().all(|&x| x == 5));
     drop(version.native(&mut prep).unwrap());
     assert_eq!(core.created(), 4);
     drop((version, small, large, gpu));
@@ -281,8 +281,46 @@ fn retained_slices_do_not_limit_new_recordings_or_extend_the_pool() {
         held.push(gpu.input_snapshot(owner.as_com_ref()).unwrap());
     }
     for (i, source) in held.iter().enumerate() {
-        assert_eq!(source.bytes.as_slice(), &[i as u8; 64]);
+        assert_eq!(source.upload_bytes().unwrap().as_ref(), &[i as u8; 64]);
         assert_eq!(Rc::strong_count(source), if i < 6 { 1 } else { 2 });
+    }
+}
+
+/// Acceptance clears pooled scratch without losing capacity or native length.
+/// Displacement releases consumed scratch immediately, and unconsumed
+/// scratch only when the earlier capture has successfully uploaded it.
+#[test]
+fn append_commit_and_displacement_release_only_consumed_prefixes() {
+    for upload_first in [false, true] {
+        let mut gpu = setup();
+        let first = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[42; 93]).unwrap();
+        let version = gpu.input_snapshot(first.as_com_ref()).unwrap();
+        let input = version.initial().unwrap();
+        let ptr = input.pin().unwrap().as_ptr();
+        // Cancelling a tentative upload leaves the entire prefix available.
+        drop(input.clone());
+        assert_eq!(version.upload_bytes().unwrap().as_ref(), &[42; 93]);
+        if upload_first {
+            input.commit();
+            let cleared = input.pin().unwrap();
+            assert!(cleared.is_empty());
+            assert!(cleared.capacity() >= version.capacity());
+            assert_eq!(cleared.as_ptr(), ptr);
+            assert!(version.input().is_none());
+        }
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let slice = testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[9; 4]).unwrap();
+            held.push(gpu.input_snapshot(slice.as_com_ref()).unwrap());
+        }
+        if !upload_first {
+            assert_eq!(version.upload_bytes().unwrap().as_ref(), &[42; 93]);
+            assert_eq!(input.pin().unwrap().as_ptr(), ptr);
+            input.commit();
+        }
+        assert!(input.pin().is_none());
+        assert!(version.input().is_none());
+        assert_eq!(version.byte_len(), 93);
     }
 }
 
@@ -298,7 +336,7 @@ fn failed_growth_preserves_the_cursor_and_all_three_reservations() {
     let b = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[3; 4]).unwrap();
     let source = gpu.input_snapshot(a.as_com_ref()).unwrap();
     assert!(Rc::ptr_eq(&source, &gpu.input_snapshot(b.as_com_ref()).unwrap()));
-    assert_eq!(source.bytes.as_slice(), &[1, 1, 1, 1, 3, 3, 3, 3]);
+    assert_eq!(source.upload_bytes().unwrap().as_ref(), &[1, 1, 1, 1, 3, 3, 3, 3]);
 }
 
 /// Assigning a new uniform to a field keeps the previous handle alive through
@@ -314,11 +352,11 @@ fn replacing_a_live_handle_reuses_both_overlapping_streams() {
         let next = testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[fill; 16]).unwrap();
         if let Some(old) = previous.replace(next) {
             let snapshot = gpu.input_snapshot(old.as_com_ref()).unwrap();
-            assert_eq!(snapshot.bytes.as_slice(), &[fill - 1; 16]);
+            assert_eq!(snapshot.upload_bytes().unwrap().as_ref(), &[fill - 1; 16]);
         }
         let source = gpu.input_snapshot(previous.as_ref().unwrap().as_com_ref()).unwrap();
         let native = source.native(&mut prep).unwrap();
-        let identity = (source.bytes.as_slice().as_ptr(), Rc::as_ptr(&native));
+        let identity = (source.upload_bytes().unwrap().as_ref().as_ptr(), Rc::as_ptr(&native));
         assert_eq!(*addresses[fill as usize % 2].get_or_insert(identity), identity);
         drop((source, native));
         gpu.maintain().unwrap();
@@ -346,8 +384,8 @@ fn captured_prefix_survives_restart_and_unused_uploads_clear() {
     let next = testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[2; 19]).unwrap();
     let version = gpu.input_snapshot(next.as_com_ref()).unwrap();
     assert_eq!(version.capacity(), capture.capacity());
-    assert_eq!(version.bytes.as_slice(), &[2; 19]);
-    assert_eq!(capture.bytes.as_slice(), &[1; 8192]);
+    assert_eq!(version.upload_bytes().unwrap().as_ref(), &[2; 19]);
+    assert_eq!(capture.upload_bytes().unwrap().as_ref(), &[1; 8192]);
     let mut prep = Preparation::new(&core);
     assert!(!Rc::ptr_eq(&capture.native(&mut prep).unwrap(), &version.native(&mut prep).unwrap()));
 }

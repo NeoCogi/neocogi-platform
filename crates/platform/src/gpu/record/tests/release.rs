@@ -155,7 +155,7 @@ fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
             let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
             gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
-            assert_eq!(block.draw_at(0).unwrap().uniforms[0].data.bytes(), &[42; 64]);
+            check_uniform(&block.draw_at(0).unwrap().uniforms[0].data, &[42; 64]);
         }
     }
 }

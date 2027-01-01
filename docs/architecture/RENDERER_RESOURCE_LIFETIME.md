@@ -84,8 +84,12 @@ belong to the device. Each keeps a CPU vector and a native allocation from
 startup through idle periods. The current slot holds the largest capacity.
 A smaller slot catches up when selected. Restart requires exclusive access
 to both the version and its native store. Growth or replacement releases
-the device's reference to the displaced pair. Other users keep that exact
-allocation through last use.
+the device's reference to the displaced pair. Other users keep the exact
+native allocation through last use. Accepted uploads clear the vector
+while pooled and release it when displaced. A slot displaced after upload
+releases the cleared vector immediately. A cancelled preparation leaves
+input available for replay. Neither clearing nor releasing input grants
+permission to overwrite the native allocation.
 
 | Boundary | Required behavior |
 | --- | --- |

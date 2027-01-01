@@ -344,7 +344,9 @@ impl NativeResources for Backend {
         image.size
     }
     fn buffer(source: &BufferVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Buffer>, String> {
-        preparation.executor.create_buffer(source)
+        let buffer = preparation.executor.create_buffer(source)?;
+        source.commit_input();
+        Ok(buffer)
     }
     /// Refresh a fixed store through an independent binding. The creation
     /// path has already classified WebGL index objects as element arrays.
@@ -359,7 +361,10 @@ impl NativeResources for Backend {
         // GL_FALSE from unmap can invalidate even bytes outside this range.
         executor
             .write_buffer(native, span.start as i32, &bytes[span], tail)
-            .inspect_err(|_| source.mark_dirty(0..bytes.len()))
+            .inspect_err(|_| source.mark_dirty(0..bytes.len()))?;
+        drop(bytes);
+        source.commit_input();
+        Ok(())
     }
     /// Pixel replacement writes existing image storage after earlier captures retire.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {

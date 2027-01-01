@@ -193,7 +193,7 @@ fn pass_capture_shares_an_open_upload_until_validation() {
     assert!(!Rc::ptr_eq(&a.buffer, &device.input_snapshot(later.as_com_ref()).unwrap()));
     for data in [a, b] {
         let start = data.offset() as usize;
-        assert_eq!(&data.buffer.bytes.as_slice()[start..start + 4], &1.0f32.to_ne_bytes());
+        assert_eq!(&data.buffer.upload_bytes().unwrap()[start..start + 4], &1.0f32.to_ne_bytes());
     }
 }
 

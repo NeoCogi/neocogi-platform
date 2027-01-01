@@ -258,26 +258,66 @@ pub(crate) fn sampler_desc(desc: GpuSamplerDesc) -> Result<(), NcStatus> {
     Ok(())
 }
 
-/// One-shot authoring input. Shared ownership is required because the
-/// issuing transaction can outlive the borrow of the logical version.
-/// A failed or cancelled plan drops only its handle and leaves bytes retryable.
+/// A pending upload can outlive the borrow used for its preparation.
+/// A transaction shares only this owner and drops its handle on cancellation.
 #[derive(Clone)]
-pub(crate) struct InitialData(Rc<RefCell<Option<Rc<Vec<u8>>>>>);
+pub(crate) struct InitialData(Rc<RefCell<PayloadState>>);
+
+/// Only a pooled vector survives successful upload. A displaced slot
+/// cannot return to the pool even if its last logical reader disappears.
+enum PayloadState {
+    /// An immutable input or a displaced append still awaiting upload.
+    Pending(Rc<Vec<u8>>),
+    /// Open or sealed prefix, or cleared scratch after native acceptance.
+    Pooled(Rc<Vec<u8>>),
+    /// An accepted one-shot upload no longer needs its host allocation.
+    Resident,
+}
 
 impl InitialData {
     /// Move in the exact provider allocation without copying its contents.
     fn new(bytes: Vec<u8>) -> Self {
-        Self(Rc::new(RefCell::new(Some(Rc::new(bytes)))))
+        Self(Rc::new(RefCell::new(PayloadState::Pending(Rc::new(bytes)))))
+    }
+
+    /// Reserve both owners once per capacity, independent of append count.
+    fn pooled(bytes: Vec<u8>) -> Self {
+        Self(Rc::new(RefCell::new(PayloadState::Pooled(Rc::new(bytes)))))
+    }
+
+    /// No other owner may borrow the bytes during append or restart.
+    fn cursor(&self) -> std::cell::RefMut<'_, Vec<u8>> {
+        std::cell::RefMut::map(self.0.borrow_mut(), |state| {
+            let PayloadState::Pooled(bytes) = state else { unreachable!("displaced append cursor") };
+            Rc::get_mut(bytes).expect("open append cannot be prepared")
+        })
     }
 
     /// End the borrow before entering any driver or provider code.
     pub(crate) fn pin(&self) -> Option<Rc<Vec<u8>>> {
-        self.0.borrow().clone()
+        match &*self.0.borrow() {
+            PayloadState::Pending(data) | PayloadState::Pooled(data) => Some(data.clone()),
+            PayloadState::Resident => None,
+        }
     }
 
-    /// Only a checked initialization can discard the original bytes.
+    /// Keep unsubmitted bytes for every earlier capture. Already consumed
+    /// storage needs no future upload and can return its capacity immediately.
+    fn displace(&self) {
+        let mut state = self.0.borrow_mut();
+        let PayloadState::Pooled(bytes) = &*state else { unreachable!("displaced twice") };
+        *state = if bytes.is_empty() { PayloadState::Resident } else { PayloadState::Pending(bytes.clone()) };
+    }
+
+    /// Preparation releases every temporary byte pin before publication.
+    /// Clear a pooled vector exactly once at commit and keep native lengths.
     pub(crate) fn commit(&self) {
-        self.0.borrow_mut().take();
+        let mut state = self.0.borrow_mut();
+        match &mut *state {
+            PayloadState::Pooled(bytes) => Rc::get_mut(bytes).expect("upload no longer borrows the prefix").clear(),
+            PayloadState::Pending(_) => *state = PayloadState::Resident,
+            PayloadState::Resident => {}
+        }
     }
 }
 
@@ -307,32 +347,33 @@ pub(crate) enum VersionBytes {
     Owned(Vec<u8>),
     /// Fixed initialized authoring/upload capacity reused after all captures end.
     Upload(buffer::UploadBytes),
-    /// A transient backing publishes its initialized prefix here once per generation.
-    Transient(std::cell::OnceCell<buffer::UploadBytes>),
+    /// The logical extent survives clearing or releasing the scratch vector.
+    Transient {
+        /// First-use data and reusable capacity while this is a pool member.
+        data: InitialData,
+        /// Valid native prefix, updated by a shared append before sealing.
+        len: Cell<usize>,
+        /// Logical reservation shared by CPU and GPU, excluding native padding.
+        capacity: usize,
+    },
 }
 impl VersionBytes {
     /// Admitted logical size, independent of upload retirement.
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Device { len, .. } => *len,
+            Self::Transient { len, .. } => len.get(),
             _ => self.as_slice().len(),
         }
     }
-    /// All buffer slots have initialized bytes; native imports have separate contents.
+    /// Only authored storage can be inspected without a scoped pin or native read.
     pub fn as_slice(&self) -> &[u8] {
         match self {
             Self::Device { .. } => unreachable!("only authored data has a permanent slice"),
             Self::Owned(bytes) => bytes,
             Self::Upload(bytes) => bytes.bytes(),
-            Self::Transient(sealed) => sealed.get().expect("upload must be sealed before native use").bytes(),
+            Self::Transient { .. } => unreachable!("append bytes require a scoped pin"),
         }
-    }
-    /// Reads a bounded byte interval without allocating another payload.
-    #[cfg(test)]
-    pub fn read(&self, offset: usize, output: &mut [u8]) -> Result<(), NcStatus> {
-        let end = offset.checked_add(output.len()).filter(|end| *end <= self.len()).ok_or(NC_E_OUT_OF_RANGE)?;
-        output.copy_from_slice(&self.as_slice()[offset..end]);
-        Ok(())
     }
 }
 
@@ -365,8 +406,8 @@ enum UploadState {
     Clean,
     /// Prepared writes remain dirty until the backend accepts them.
     Dirty(usize, usize),
-    /// Append-only CPU storage. Sealing moves this allocation into VersionBytes.
-    Open(buffer::UploadBytes),
+    /// The current append can accept disjoint writes until sealed.
+    Open,
 }
 
 /// Immutable buffer version owns its native realization, with no native-to-version back-reference.
@@ -552,7 +593,7 @@ impl<B: NativeResources> BufferVersion<B> {
         match *self.upload.borrow() {
             UploadState::Clean => None,
             UploadState::Dirty(start, end) => Some((start, end)),
-            UploadState::Open(_) => unreachable!("seal before native preparation"),
+            UploadState::Open => unreachable!("seal before native preparation"),
         }
     }
 
@@ -589,7 +630,6 @@ impl<B: NativeResources> BufferVersion<B> {
     pub(crate) fn commit_planned(&self, native: &Rc<B::Buffer>) {
         self.native.commit_planned(native);
         self.upload.replace(UploadState::Clean);
-        #[cfg(not(feature = "wgpu"))]
         self.commit_input();
     }
 
@@ -598,7 +638,6 @@ impl<B: NativeResources> BufferVersion<B> {
     pub(crate) fn publish_native(&self, native: &Rc<B::Buffer>) -> Result<(), String> {
         self.native.publish(native)?;
         self.upload.replace(UploadState::Clean);
-        #[cfg(not(feature = "wgpu"))]
         self.commit_input();
         Ok(())
     }
@@ -615,8 +654,6 @@ impl<B: NativeResources> BufferVersion<B> {
         }
         let native = self.native.realize(|| B::buffer(self, preparation))?;
         self.upload.replace(UploadState::Clean);
-        #[cfg(not(feature = "wgpu"))]
-        self.commit_input();
         Ok(native)
     }
 }
@@ -745,18 +782,13 @@ mod target_tests;
 impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     /// Identify shared appends independently of the binding mask.
     pub fn transient(&self) -> bool {
-        matches!(self.bytes, VersionBytes::Transient(_))
+        matches!(self.bytes, VersionBytes::Transient { .. })
     }
     /// Selects a native upload target independently of the public descriptor.
     pub fn role(&self) -> LinearRole {
         self.role
     }
 
-    /// The CPU fixture may inspect its simulated storage.
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> &VersionBytes {
-        &self.bytes
-    }
 }
 
 impl<B: crate::gpu::native::NativeResources> TextureVersion<B> {

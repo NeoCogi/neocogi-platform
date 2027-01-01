@@ -252,6 +252,7 @@ impl Plan {
                     executor
                         .write_buffer(native, span.start as i32, &bytes[span.clone()], *padding)
                         .inspect_err(|_| source.mark_dirty(0..bytes.len()))?;
+                    drop(bytes);
                     source.publish_native(native)?;
                 }
                 Step::Uniform { source, input, native, span, padding } => {

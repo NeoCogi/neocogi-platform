@@ -424,13 +424,17 @@ impl NativeResources for Backend {
         image.size
     }
     fn buffer(source: &BufferVersion, preparation: &mut Preparation<'_>) -> Result<Rc<Buffer>, String> {
-        preparation.executor.buffer(source)
+        let buffer = preparation.executor.buffer(source)?;
+        source.commit_input();
+        Ok(buffer)
     }
     /// Exclusive logical/native slot admission permits updating this mapped capacity.
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)?;
         let range = source.dirty_range();
-        native.allocation.patch(range.start, &source.upload_bytes()?[range], source.byte_len())
+        native.allocation.patch(range.start, &source.upload_bytes()?[range], source.byte_len())?;
+        source.commit_input();
+        Ok(())
     }
     /// Images retain their actual handle and reusable upload allocation.
     fn update_image(source: &TextureVersion, native: &Rc<Texture>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -1688,10 +1692,19 @@ impl Executor {
         })
     }
 
-    /// Vulkan initializes each mapped slot synchronously with no queue pins.
+    /// Reserve only capacity for append storage. Even a sealed prefix
+    /// belongs to its first consuming upload, which may still be cancelled.
+    /// Persistent inputs commit when their new mapping has been flushed.
     pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        source.native.realize(|| self.buffer(source))?;
-        source.commit_input();
+        source.native.realize(|| {
+            if source.transient() {
+                let allocation = Allocation::reserve(&self.core, source.capacity(), Self::buffer_usage(source))?;
+                return Ok(Rc::new(Buffer { allocation }));
+            }
+            let native = self.buffer(source)?;
+            source.commit_input();
+            Ok(native)
+        })?;
         Ok(())
     }
 

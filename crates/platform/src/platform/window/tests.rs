@@ -161,8 +161,8 @@ fn wait_transfer(window: &mut ComBox<IPlatformWindowAbi>, work: &ComBox<crate::r
 }
 
 /// Round-trip an aligned, nonzero append offset through all four copy directions.
-/// The odd width control forces a pitched fallback on wgpu. Native wgpu reads
-/// observe the actual buffer allocation, independent of the retained CPU mirror.
+/// The odd width uses per-row native copies on wgpu. The same append
+/// must also work after the first transfer has released its upload data.
 fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcCopyFromBufferOffset, NcOutputBuffer};
@@ -190,7 +190,7 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         let unpack = queue.copy_buffer_to_texture_result(input.query_ref::<IGpuBufferAbi>().unwrap(), layout, a.as_com_mut(), region).into_result().unwrap();
         let copy = queue.copy_texture_result(a.as_com_ref(), b.as_com_mut(), GpuTextureCopy { src: region, dst: region }).into_result().unwrap();
         let pack = queue.copy_texture_to_buffer_result(b.as_com_ref(), region, packed.as_com_mut(), layout).into_result().unwrap();
-        drop((input, a, b));
+        drop((a, b));
         for proof in [unpack, copy, pack] {
             wait_transfer(window, &proof, "direct image transfer");
         }
@@ -208,6 +208,22 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         ).into_result().unwrap();
         drop(out);
         wait_transfer(window, &read, "direct buffer read");
+        let mut bytes = NcOutputBuffer::new();
+        window.completion().into_result().unwrap().readback(read.as_com_ref(), bytes.output(0, len)).into_result().unwrap();
+        assert_eq!(bytes.as_slice(), data);
+
+        // Reuse this exact logical slice as a copy source after retirement.
+        let mut again = window.device().into_result().unwrap().create_writable_buffer(buffer).into_result().unwrap();
+        let replay = window.transfer().into_result().unwrap().copy_buffer_result(
+            input.query_ref::<IGpuBufferAbi>().unwrap(), again.as_com_mut(),
+            GpuBufferCopy { src_offset: 0, dst_offset: 0, byte_len: len as u64 },
+        ).into_result().unwrap();
+        drop(input);
+        wait_transfer(window, &replay, "resident append replay");
+        let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
+            again.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len as u64 },
+        ).into_result().unwrap();
+        wait_transfer(window, &read, "resident append snapshot");
         let mut bytes = NcOutputBuffer::new();
         window.completion().into_result().unwrap().readback(read.as_com_ref(), bytes.output(0, len)).into_result().unwrap();
         assert_eq!(bytes.as_slice(), data);
