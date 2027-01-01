@@ -190,8 +190,9 @@ Later index replacements and transient uploads can fail at native preparation.
 ### Shared upload storage
 
 Opening a device reserves three pairs of CPU vectors and native buffers
-on GLES, WebGL, Vulkan and wgpu. Each starts at 4 KiB, for a total of
-12 KiB on each side before driver overhead and staging. A failed reservation
+on GLES, WebGL, Vulkan and wgpu. Each starts at 4 KiB or the device's
+smaller word-aligned buffer limit. The usual total is 12 KiB on each
+side before driver overhead and staging. A failed reservation
 fails device creation. No application payload is uploaded at this point.
 
 One cursor serves all vertex and uniform appends across encoder borrows.

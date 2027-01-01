@@ -229,7 +229,9 @@ fn append_limit<B: NativeResources>(core: &B::Core) -> usize {
 }
 
 /// Initial byte capacity of each CPU vector and its matching native buffer.
-pub(super) const INITIAL_CAPACITY: usize = 4096;
+pub(super) fn initial_capacity<B: NativeResources>(core: &B::Core) -> usize {
+    4096.min(append_limit::<B>(core))
+}
 
 impl<B: NativeResources> BufferVersion<B> {
     /// Reserve empty storage. The empty published slice lets each backend

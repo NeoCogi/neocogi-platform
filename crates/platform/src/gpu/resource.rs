@@ -150,7 +150,8 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Reserve all three CPU buffers before the device reserves their native peers.
     pub(crate) fn new(core: &Rc<B::Core>) -> Result<Self, NcStatus> {
         let mut last_storage = 0;
-        let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, buffer::INITIAL_CAPACITY);
+        let initial = buffer::initial_capacity::<B>(core);
+        let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, initial);
         let appends = [slot()?, slot()?, slot()?];
         Ok(Self {
             last_storage,
