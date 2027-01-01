@@ -823,8 +823,16 @@ impl Allocation {
             let requirements = device.get_buffer_memory_requirements(*raw.get());
             let host = vk::MemoryPropertyFlags::HOST_VISIBLE;
             let coherent = vk::MemoryPropertyFlags::HOST_COHERENT;
+            // Only readback staging is a pure transfer destination. Reading
+            // uncached mappings can cost more than the entire GPU copy.
+            // Readback invalidates non-coherent memory after the fence.
+            let preferred = if usage == vk::BufferUsageFlags::TRANSFER_DST {
+                vk::MemoryPropertyFlags::HOST_CACHED
+            } else {
+                coherent
+            };
             let kind = core
-                .memory_type(requirements.memory_type_bits, host | coherent)
+                .memory_type(requirements.memory_type_bits, host | preferred)
                 .or_else(|_| core.memory_type(requirements.memory_type_bits, host))?;
             let memory = core.allocate(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(kind))?;
             device

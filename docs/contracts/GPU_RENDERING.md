@@ -691,8 +691,10 @@ be multiples of four. A valid but unsupported range returns an unaccepted
 This restriction applies only to device copies. An explicit readback may
 start or stop at any byte on every backend.
 
-All physical backends snapshot native storage. Vulkan copies the selected
-bytes to a private mapped allocation and invalidates it after the fence.
+All physical backends snapshot native storage. Vulkan prefers CPU-cached
+host-visible memory for buffer and pixel readback. It falls back to any
+compatible host-visible memory and invalidates noncoherent mappings after
+the fence signals, before reading the first byte.
 GLES and WebGL copy to a private buffer and restore the application's
 bindings before returning. GLES maps it after completion. WebGL polls
 and uses `getBufferSubData` only once the sync signals.
