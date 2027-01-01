@@ -14,7 +14,7 @@ use super::{
 use neocogi_platform_contracts::render::shader::{
     ast::{self, ProgramTables},
     ir::*,
-    IoLocation, IoShape, ShaderScalar, ShaderQualifier,
+    IoLocation, ShaderScalar, ShaderQualifier,
 };
 
 /// A declaration and its opaque helper argument use the same spelling.
@@ -714,9 +714,7 @@ impl Module {
     /// table. Only the selected program needs individual location records.
     fn io(&self, fields: &[Field], stage: GpuShaderStage, input: bool) -> Result<bool, Diagnostic> {
         let mut locations = 0u64;
-        let mut color = false;
         let mut builtins = [false; 8];
-        let mut position = false;
         let mut pending: Vec<_> = fields.iter().collect();
         while let Some(field) = pending.pop() {
             let error = |m: &str| Diagnostic { offset: field.offset, message: m.into() };
@@ -736,21 +734,13 @@ impl Module {
                         return Err(error("fragment colors must be scalars, vectors or arrays of either"));
                     }
                     locations |= mask;
-                    color |= value.shape
-                        == IoShape {
-                            kind: ShaderScalar::Float32,
-                            components: 4,
-                        };
                 }
                 Some(Binding::Builtin(b)) => {
                     if std::mem::replace(&mut builtins[*b as usize], true) {
                         return Err(error("duplicate builtin"));
                     }
                     let valid = match b {
-                        BuiltinIo::Position => {
-                            position = true;
-                            (stage == GpuShaderStage::Vertex && !input) || (stage == GpuShaderStage::Fragment && input)
-                        }
+                        BuiltinIo::Position => (stage == GpuShaderStage::Vertex && !input) || (stage == GpuShaderStage::Fragment && input),
                         BuiltinIo::VertexIndex | BuiltinIo::InstanceIndex => stage == GpuShaderStage::Vertex && input,
                         BuiltinIo::FrontFacing => stage == GpuShaderStage::Fragment && input,
                         BuiltinIo::PointSize => stage == GpuShaderStage::Vertex && !input,
@@ -777,15 +767,13 @@ impl Module {
                 },
             }
         }
-        Ok(input
-            || if stage == GpuShaderStage::Vertex {
-                position
-            } else {
-                if locations != 0 || builtins[BuiltinIo::FragDepth as usize] {
-                    return Ok(true);
-                }
-                locations == 1 && color && !position
-            })
+        if input {
+            Ok(true)
+        } else if stage == GpuShaderStage::Vertex {
+            Ok(builtins[BuiltinIo::Position as usize])
+        } else {
+            Ok(locations != 0 || builtins[BuiltinIo::FragDepth as usize])
+        }
     }
 
     /// Require vertex position and a supported fragment result.

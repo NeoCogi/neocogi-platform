@@ -158,6 +158,8 @@ represent the complete requested portable contract. User locations admit `f32`, 
 scalars or vectors, with no duplicate IDs in one stage and direction.
 Vertex attributes use locations 0–15. Vertex outputs and fragment
 inputs use logical IDs 0–63.
+Every non-void fragment result must write at least one color location,
+`frag_depth`, or both. A single `u32` at location 2 is a complete result.
 Fragment colors use independent locations 0–3. Float, signed
 and unsigned scalars and vectors each consume one location. Arrays of
 these types consume consecutive locations, one per element. Matrices

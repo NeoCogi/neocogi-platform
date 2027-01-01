@@ -1934,6 +1934,7 @@ fn sparse_fragment_colors_keep_types_components_and_location_holes() {
         (fragment fs () (returns (array ivec2 2) (location 2))
             (return ((array ivec2 2) (ivec2 -3) (ivec2 2)))))";
     let single = "(module (fragment fs () (returns vec3 (location 3)) (return (vec3 1.0))))";
+    let id = "(module (fragment fs () (returns u32 (location 2)) (return 7u)))";
     let stage = GpuShaderStage::Fragment;
     for target in targets() {
         let compiler = Compiler::new(target).unwrap();
@@ -1942,6 +1943,7 @@ fn sparse_fragment_colors_keep_types_components_and_location_holes() {
             (sparse, &[(0, S::Float32, 4), (2, S::Uint32, 1)][..]),
             (array, &[(2, S::Sint32, 2), (3, S::Sint32, 2)]),
             (single, &[(3, S::Float32, 3)][..]),
+            (id, &[(2, S::Uint32, 1)][..]),
         ] {
             let shader = compile_report(target, stage, "fs", source);
             assert_eq!(
