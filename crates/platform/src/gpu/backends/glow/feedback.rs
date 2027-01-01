@@ -3,6 +3,7 @@
 //! leaves no program, query or destination bound across unrelated commands.
 use super::{
     Core,
+    generic::Buffer,
     bindings::{TransferBuffer, save_feedback},
 };
 use crate::gpu::{
@@ -81,12 +82,12 @@ impl Varyings {
 /// One private feedback object per issued pass, one independent buffer
 /// per output slot, and one primitive counter per actual capture draw.
 pub(super) struct Buffers {
-    /// Original context including the mapping dispatch.
+    /// Original context for counter queries and object release.
     core: Rc<Core>,
     /// Never created for ordinary visibility queries.
     object: Option<glow::TransformFeedback>,
     /// Buffers in the same order as the submission result table.
-    buffers: Vec<glow::Buffer>,
+    buffers: Vec<Rc<Buffer>>,
     /// Segment counters in command order.
     counters: Vec<glow::Query>,
     /// Fixed capture ranges and native storage.
@@ -114,10 +115,10 @@ impl Buffers {
             result.object = Some(gl.create_transform_feedback()?);
             for slot in &result.batch.slots {
                 let buffer = gl.create_buffer()?;
-                result.buffers.push(buffer);
+                result.buffers.push(Rc::new(Buffer { core: result.core.clone(), raw: buffer }));
                 let restore = TransferBuffer::CopyWrite.save(&result.core)?;
                 gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(buffer));
-                gl.buffer_data_size(glow::COPY_WRITE_BUFFER, slot.capacity as i32, glow::STREAM_READ);
+                gl.buffer_data_size(glow::COPY_WRITE_BUFFER, slot.capacity as i32, glow::STATIC_COPY);
                 restore();
                 result.core.check_error("allocate transform feedback buffer")?;
             }
@@ -147,7 +148,7 @@ impl Buffers {
                     gl.bind_buffer_range(
                         target,
                         i as u32,
-                        Some(self.buffers[n]),
+                        Some(self.buffers[n].raw),
                         (write.segment.first * stride) as i32,
                         (write.segment.records * stride) as i32,
                     );
@@ -179,7 +180,7 @@ impl Buffers {
         }
     }
     /// WebGL may expose the counters later than the fence. No partial
-    /// output is visible until all counters and all copies have succeeded.
+    /// output is visible until every segment counter has been checked.
     pub(super) fn read(&self, outputs: &mut [Output]) -> Result<bool, String> {
         if self.batch.writes.is_empty() {
             return Ok(true);
@@ -201,53 +202,12 @@ impl Buffers {
             }
         }
         self.core.check_error("check transform feedback counts")?;
-        for (output, &buffer) in outputs.iter_mut().zip(&self.buffers) {
-            let bytes = Rc::get_mut(&mut output.data).ok_or("feedback output already shared")?;
-            if bytes.is_empty() {
-                continue;
-            }
-            // SAFETY: this completed buffer is detached from every active
-            // feedback binding. Copy only the validated written prefix.
-            unsafe {
-                let restore = TransferBuffer::CopyRead.save(&self.core)?;
-                gl.bind_buffer(glow::COPY_READ_BUFFER, Some(buffer));
-                let result = self.copy(bytes);
-                let cleanup = self.core.ensure_live().and_then(|()| {
-                    restore();
-                    self.core.check_error("read transform feedback")
-                });
-                result.and(cleanup)?;
+        for (output, buffer) in outputs.iter_mut().zip(&self.buffers) {
+            if output.info.byte_len != 0 {
+                output.storage = crate::gpu::feedback::Storage::Gl(buffer.clone());
             }
         }
         Ok(true)
-    }
-    /// Native mappings expose validity on unmap.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn copy(&self, bytes: &mut [u8]) -> Result<(), String> {
-        // SAFETY: the signalled buffer contains at least bytes.len() bytes.
-        unsafe {
-            let ptr = self
-                .core
-                .dispatch()
-                .map_buffer_range(glow::COPY_READ_BUFFER, 0, bytes.len() as i32, glow::MAP_READ_BIT);
-            if ptr.is_null() {
-                return Err("could not map transform feedback".into());
-            }
-            bytes.copy_from_slice(std::slice::from_raw_parts(ptr, bytes.len()));
-            if (self.core.unmap_buffer)(glow::COPY_READ_BUFFER) == 0 {
-                return Err("invalidated transform feedback".into());
-            }
-        }
-        Ok(())
-    }
-    /// Browser contexts copy the completed range through WebGL 2.
-    #[cfg(target_arch = "wasm32")]
-    fn copy(&self, bytes: &mut [u8]) -> Result<(), String> {
-        // SAFETY: this range is entirely within the currently bound buffer.
-        unsafe {
-            self.core.dispatch().get_buffer_sub_data(glow::COPY_READ_BUFFER, 0, bytes);
-        }
-        Ok(())
     }
 }
 impl Drop for Buffers {
@@ -264,12 +224,6 @@ impl Drop for Buffers {
                         return;
                     }
                     gl.delete_query(query);
-                }
-                for buffer in self.buffers.drain(..) {
-                    if self.core.ensure_live().is_err() {
-                        return;
-                    }
-                    gl.delete_buffer(buffer);
                 }
             }
         }

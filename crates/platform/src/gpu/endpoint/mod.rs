@@ -107,6 +107,11 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Reserve a fresh, fixed native allocation without pinning its first
     /// writer behind a pending queue upload. No handle has been published.
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
+    /// Export only a verified capture from the issuing device. Drivers
+    /// without transform feedback never publish a nonempty slot.
+    fn feedback_storage(_: &crate::gpu::feedback::Output) -> Result<Rc<B::Buffer>, NcStatus> {
+        Err(RENDER_E_UNSUPPORTED)
+    }
     /// Reclaim work only when completion is proven.
     fn retire(&mut self) -> Result<(), String>;
     /// Allocate and initialize an immutable native image.
@@ -143,13 +148,6 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn synchronize(&self, canvas: &web_sys::HtmlCanvasElement) -> Result<(), String>;
 }
 
-/// One-shot outcomes at the driver boundary of a native reservation test.
-#[cfg(all(test, feature = "glow", target_os = "linux"))]
-enum ReservationTest {
-    /// Simulate a recoverable allocation error before creating a GL store.
-    Fail,
-}
-
 #[com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive)]
 /// Own one renderer directly. Field order keeps the driver and extent alive
 /// until command payloads and surviving handles have released their references.
@@ -182,9 +180,6 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// Only a locally created test observer knows this allocation lifetime.
     #[cfg(any(test, feature = "test-support"))]
     alive: Rc<()>,
-    /// Only the next attempted reservation on this device consumes the injection.
-    #[cfg(all(test, feature = "glow", target_os = "linux"))]
-    next_reservation: Option<ReservationTest>,
     /// Native test readback before presentation.
     #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
     last_pixels: Vec<u8>,
@@ -200,6 +195,13 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Each export owns an independent logical version of the same captured
+    /// allocation. Queue authentication precedes this operation.
+    fn captured_buffer(&mut self, output: &crate::gpu::feedback::Output) -> Result<crate::gpu::resource::BufferObject<B>, NcStatus> {
+        let native = D::feedback_storage(output)?;
+        crate::gpu::resource::BufferObject::captured(self.driver.core_ref(), self.resources.content_key()?, output.info.byte_len, native)
+    }
+
     /// Discard abandoned recordings before checking for context loss.
     fn collect_result(&mut self) -> Result<(), RenderError> {
         self.finish_resource(Ok(()))
@@ -505,17 +507,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     fn feedback_buffer(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
-            let data = self.work.feedback(work, index, slot)?.data.clone();
-            if data.is_empty() {
+            let output = self.work.feedback(work, index, slot)?;
+            if output.info.byte_len == 0 {
                 return Err(NC_E_NOT_FOUND);
             }
-            self.allocate_buffer(
-                GpuBufferDesc {
-                    usage: GpuBufferUsage::VERTEX,
-                    byte_len: data.len() as u64,
-                },
-                Some(crate::gpu::resource::BufferSource::Feedback(&data)),
-            )
+            self.select_resource_storage().map_err(|error| error.status)?;
+            let buffer = self.captured_buffer(output)?;
+            let pending = self.resources.prepare::<IImmutableGpuBufferAbi>((self.identity.clone(), buffer.desc))?;
+            Ok(pending.commit(buffer))
         })
     }
     fn store_feedback_result(
@@ -668,10 +667,6 @@ impl NativeDevice {
 
 #[cfg(all(test, feature = "glow", target_os = "linux"))]
 impl NativeDevice {
-    /// Reject a single reservation without poisoning the device for retry.
-    pub(crate) fn fail_next_reservation(&mut self) {
-        self.next_reservation = Some(ReservationTest::Fail);
-    }
     /// Pin the revision a draw would capture without allocating a pipeline.
     pub(crate) fn pin_texture(&self, image: ComRef<'_, IGpuTextureAbi>) -> Rc<TextureVersion<execute::Backend>> {
         self.resources.get(image).unwrap().read().texture().unwrap().clone()

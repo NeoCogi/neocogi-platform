@@ -6,7 +6,7 @@ impl<B: NativeResources> BufferVersion<B> {
     /// A dependent CPU operation must observe successful completion first.
     pub(crate) fn ready(&self) -> Result<(), NcStatus> {
         match &self.contents {
-            Contents::Ready => Ok(()),
+            Contents::Ready | Contents::Captured => Ok(()),
             Contents::Submitted(outcome) => outcome.get().copied().unwrap_or(Err(RENDER_E_BUSY)),
         }
     }
@@ -40,15 +40,6 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
     }
 }
 
-/// Public immutable inputs, including read-only results already on the host.
-#[derive(Clone, Copy)]
-pub(crate) enum BufferSource<'a> {
-    /// Read each caller-supplied chunk once after admission.
-    Data(ComRef<'a, IGpuDataSourceAbi>),
-    /// Share a completed transform feedback readback until upload acceptance.
-    Feedback(&'a Rc<Vec<u8>>),
-}
-
 /// Logical slice and current storage. Only the writable projection can replace it.
 pub(crate) struct BufferObject<B: NativeResources> {
     /// Public length and permitted shader bindings.
@@ -60,13 +51,13 @@ pub(crate) struct BufferObject<B: NativeResources> {
 }
 impl<B: NativeResources> BufferObject<B> {
     /// Reserve all bytes before consulting an external provider.
-    pub(crate) fn create(core: &Rc<B::Core>, key: ContentKey, desc: GpuBufferDesc, source: Option<BufferSource<'_>>) -> Result<Self, NcStatus> {
+    pub(crate) fn create(core: &Rc<B::Core>, key: ContentKey, desc: GpuBufferDesc, source: Option<ComRef<'_, IGpuDataSourceAbi>>) -> Result<Self, NcStatus> {
         let len = desc.checked_len()?;
         if desc.byte_len > B::max_buffer_bytes(core) {
             return Err(NC_E_OUT_OF_RANGE);
         }
         let data = match source {
-            Some(BufferSource::Data(source)) => {
+            Some(source) => {
                 let mut bytes = zeroed(len)?;
                 if source.byte_count().into_result()? != desc.byte_len {
                     return Err(NC_E_INVALID_ARG);
@@ -74,8 +65,6 @@ impl<B: NativeResources> BufferObject<B> {
                 read_bytes(source, &mut bytes)?;
                 VersionBytes::initial(bytes)
             }
-            Some(BufferSource::Feedback(data)) if data.len() == len => VersionBytes::initial(data.clone()),
-            Some(BufferSource::Feedback(_)) => return Err(NC_E_INVALID_ARG),
             None => VersionBytes::Device { len, initial: None },
         };
         let current = Rc::new(BufferVersion::linear(core, key, LinearRole::Buffer(desc.usage), data));
@@ -101,11 +90,15 @@ impl<B: NativeResources> BufferObject<B> {
         Ok(Rc::new(version))
     }
 
-    /// Upload the completed capture directly from the receipt's shared allocation.
-    pub(crate) fn feedback(&self, bytes: Rc<Vec<u8>>) -> Rc<BufferVersion<B>> {
-        Rc::new(BufferVersion::linear(
-            &self.current.core, self.current.key, LinearRole::Buffer(GpuBufferUsage::NONE), VersionBytes::initial(bytes),
-        ))
+    /// Give the written prefix its own immutable identity. Sharing the
+    /// existing allocation bypasses initialization, even on the first draw.
+    pub(crate) fn captured(core: &Rc<B::Core>, key: ContentKey, byte_len: u64, native: Rc<B::Buffer>) -> Result<Self, NcStatus> {
+        let desc = GpuBufferDesc { byte_len, usage: GpuBufferUsage::VERTEX };
+        let bytes = VersionBytes::Device { len: desc.checked_len()?, initial: None };
+        let mut version = BufferVersion::linear(core, key, LinearRole::Buffer(desc.usage), bytes);
+        version.contents = Contents::Captured;
+        version.native.realize(|| Ok(native)).map_err(|_| RENDER_E_BACKEND)?;
+        Ok(Self { desc, base: 0, current: Rc::new(version) })
     }
 
     /// Publish only after successful issue. Existing consumers own their revisions.

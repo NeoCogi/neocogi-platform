@@ -400,9 +400,9 @@ impl NativeResources for Backend {
 /// One vertex, index or uniform store retained by every issued use.
 pub struct Buffer {
     /// Owns the exact physical generation needed by the destructor.
-    core: Rc<Core>,
+    pub(super) core: Rc<Core>,
     /// Buffer name in that generation.
-    raw: glow::Buffer,
+    pub(super) raw: glow::Buffer,
 }
 impl Drop for Buffer {
     fn drop(&mut self) {

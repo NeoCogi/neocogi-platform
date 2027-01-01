@@ -156,8 +156,9 @@ Drop an old block before transferring a committed view. If selecting
 the context during release fails, require `RENDER_E_BACKEND` on transfer
 and retry. Separately inject a registration failure with a healthy context.
 Require `NC_E_OUT_OF_MEMORY`, the committed view intact and a successful
-retry. A rejected feedback buffer must release any successfully reserved
-native store before the next device call.
+retry. A failed feedback registration must leave the capture available.
+Verify that retries, repeated exports and vertex replay after dropping the
+receipt allocate no additional vertex stores.
 
 Run the viewer inventory regression with 1,025 live geometries. Exercise
 257 operations against one target, retain completed receipts across later

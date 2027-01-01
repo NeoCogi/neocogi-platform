@@ -856,7 +856,7 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     let buffer = crate::gpu::resource::BufferObject::<Backend>::create(
         &executor.core, gpu.resources().content_key().unwrap(),
         GpuBufferDesc { byte_len: 5, usage: GpuBufferUsage::VERTEX },
-        Some(crate::gpu::resource::BufferSource::Data(source.as_com_ref())),
+        Some(source.as_com_ref()),
     ).unwrap();
     let version = buffer.current.clone();
     executor.reserve_buffer(&version).unwrap();

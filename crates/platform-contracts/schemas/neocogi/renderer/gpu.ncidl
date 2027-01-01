@@ -1175,9 +1175,9 @@ interface IRenderCompletion: IRenderDriverBound {
     /// Copy the written prefix into device storage, preserving other bytes.
     fn store_feedback_result(&mut self, work: &IGpuSubmission, index: GpuResultIndex, slot: u32,
                              dst: &mut IWritableGpuBuffer, dst_offset: u64) -> ComResult<ComBox<IGpuSubmission>, Status>;
-    /// Create an immutable device-local vertex buffer from the nonempty written prefix.
-    /// Reserve its full native capacity before returning. Reservation failure returns
-    /// RENDER_E_BACKEND without a handle and leaves the completed result intact.
+    /// Share the completed native capture as an immutable vertex buffer exposing
+    /// only the nonempty written prefix. The handle can outlive the receipt.
+    /// A failed registration leaves the completed result available for retry.
     fn feedback_buffer(&mut self, work: &IGpuSubmission, index: GpuResultIndex, slot: u32) -> ComResult<ComBox<IImmutableGpuBuffer>, Status>;
 }
 

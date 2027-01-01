@@ -1,5 +1,5 @@
 //! Completion is observed through the exclusive device. A public submission
-//! contains an immutable acceptance report and no native destruction authority.
+//! contains the acceptance report and can retain completed capture buffers.
 use super::*;
 use crate::gpu::native::Fence;
 use neocogi_com_sdk::INcStringAbi;
@@ -16,7 +16,7 @@ use neocogi_com_sdk::{ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBox
 use std::{cell::OnceCell, ffi::c_void, ptr::NonNull};
 
 /// A rejected receipt has no issuing queue. A live receipt owns its final
-/// CPU data and diagnostic independently of the lifetime of the device.
+/// readback, scalar results, native captures and diagnostic independently of the device.
 struct Receipt {
     /// Default acceptance or rejection report.
     immediate: ComArc<IRenderOutcomeAbi>,
@@ -35,11 +35,11 @@ struct Report {
     terminal: OnceCell<Result<Completed, ComArc<IRenderOutcomeAbi>>>,
 }
 
-/// No native reader survives query resolution. The last receipt frees these bytes.
+/// Native query pools retire at resolution. Captures may outlive the receipt through exported handles.
 struct Completed {
     /// Optional resolved bytes.
     result: Option<transfer::Readback>,
-    /// Fully resolved native-independent pass values.
+    /// Resolved scalars and native capture allocations.
     queries: query::Results,
 }
 

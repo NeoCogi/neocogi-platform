@@ -226,8 +226,6 @@ impl<B: NativeResources> TestDevice<B> {
             },
             work: completion::Queue::new(),
             alive: Rc::new(()),
-            #[cfg(all(test, feature = "glow", target_os = "linux"))]
-            next_reservation: None,
             sampled_formats,
             resources: ResourceManager::new(&core).expect("fixture append buffers"),
             driver: Cpu {

@@ -202,13 +202,26 @@ impl Plan {
 
 use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
+/// A completed receipt keeps only its nonempty GPU captures. Each build
+/// has at most one capture backend. No native owner exists before validation.
+pub(crate) enum Storage {
+    /// No records were written or the submission is still pending.
+    Empty,
+    /// GLES and WebGL share the buffer type and its context-aware destructor.
+    #[cfg(any(feature = "glow", feature = "webgl"))]
+    Gl(Rc<<super::backends::glow::Backend as NativeResources>::Buffer>),
+    /// The Vulkan allocation also supports vertex input and transfer reads.
+    #[cfg(all(feature = "vulkan", not(target_arch = "wasm32")))]
+    Vulkan(Rc<<super::backends::vulkan::Backend as NativeResources>::Buffer>),
+}
+
 /// Metadata is available even when an operation wrote zero vertices.
 pub(crate) struct Output {
-    /// Bytes and shape of the complete records.
+    /// Only this prefix is accessible to a vertex binding, copy or readback.
     pub(crate) info: GpuFeedbackInfo,
-    /// Completed prefix shared directly with later uploads. The driver
-    /// has exclusive access until the result becomes observable.
-    pub(crate) data: Rc<Vec<u8>>,
+    /// The driver publishes the allocation after checking the capture counts.
+    #[cfg_attr(feature = "wgpu", allow(dead_code))]
+    pub(crate) storage: Storage,
 }
 
 /// Native resources for a single occurrence never alias another occurrence.
@@ -238,7 +251,7 @@ pub(crate) struct Batch {
     pub(crate) writes: Vec<Write>,
 }
 impl Batch {
-    /// Reserve all capacities, native bytes and logical prefixes before
+    /// Check capacities and reserve the result metadata before
     /// exposing this layout to a backend. Each reservation rolls back on drop.
     pub(crate) fn push(&mut self, plan: &Plan, outputs: &mut Vec<Output>) -> Result<std::ops::Range<usize>, NcStatus> {
         let first = outputs.len();
@@ -256,7 +269,7 @@ impl Batch {
                     stride,
                     element_count: plan.records,
                 },
-                data: Rc::new(super::resource::zeroed(byte_len as usize)?),
+                storage: Storage::Empty,
             });
             self.slots.push(Slot { capacity: capacity as u32, stride });
         }

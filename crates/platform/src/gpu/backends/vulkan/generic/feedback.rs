@@ -1,8 +1,8 @@
 //! VK_EXT_transform_feedback on stream zero. A capture uses a fresh
-//! host-visible allocation per slot, disjoint offsets on subsequent draws
-//! and one host barrier after the render pass. No indirect draw, geometry
+//! shared vertex allocation per slot, disjoint offsets on subsequent draws
+//! and one device barrier after the render pass. No indirect draw, geometry
 //! streams or persistent counter buffer are required.
-use super::{Allocation, Core};
+use super::{Allocation, Buffer, Core};
 use ash::{ext::transform_feedback as xfb, vk};
 use crate::gpu::feedback::{Batch, Output};
 use std::{ffi::c_char, ptr, rc::Rc};
@@ -101,8 +101,8 @@ pub(super) struct Dispatch {
 pub(in crate::gpu::backends::vulkan) struct Buffers {
     /// Native commands and receipts may independently retain the device.
     core: Rc<Core>,
-    /// Dedicated mapped output for each slot of each block occurrence.
-    slots: Vec<Allocation>,
+    /// One allocation per slot, shared with completed captures.
+    slots: Vec<Rc<Buffer>>,
     /// A transform feedback stream query reports written and needed counts.
     counters: Option<vk::QueryPool>,
     /// Immutable segment layout and destination capacities.
@@ -117,11 +117,15 @@ impl Buffers {
             let dispatch = core.feedback.as_ref().ok_or("transform feedback extension unavailable")?;
             slots.try_reserve_exact(batch.slots.len()).map_err(|e| e.to_string())?;
             for slot in &batch.slots {
-                slots.push(Allocation::reserve(
+                let allocation = Allocation::reserve(
                     &core,
                     slot.capacity as usize,
-                    vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT | vk::BufferUsageFlags::TRANSFER_DST,
-                )?);
+                    vk::BufferUsageFlags::TRANSFORM_FEEDBACK_BUFFER_EXT
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::VERTEX_BUFFER,
+                )?;
+                slots.push(Rc::new(Buffer { allocation }));
             }
             if dispatch.queries {
                 let info = vk::QueryPoolCreateInfo::default()
@@ -142,7 +146,7 @@ impl Buffers {
             // write until command execution, after complete preflight.
             unsafe {
                 for buffer in &self.slots {
-                    self.core.device.cmd_fill_buffer(command, buffer.raw, 0, buffer.size, 0);
+                    self.core.device.cmd_fill_buffer(command, buffer.allocation.raw, 0, buffer.allocation.size, 0);
                 }
                 self.core.device.cmd_pipeline_barrier(
                     command,
@@ -174,7 +178,7 @@ impl Buffers {
         let mut sizes = [0; 4];
         for (i, slot) in write.slots.clone().enumerate() {
             let stride = u64::from(self.batch.slots[slot].stride);
-            buffers[i] = self.slots[slot].raw;
+            buffers[i] = self.slots[slot].allocation.raw;
             offsets[i] = stride * u64::from(write.segment.first);
             sizes[i] = stride * u64::from(write.segment.records);
         }
@@ -201,13 +205,13 @@ impl Buffers {
         }
         let barrier = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFORM_FEEDBACK_WRITE_EXT | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::HOST_READ);
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::VERTEX_ATTRIBUTE_READ);
         // SAFETY: all writes are on this queue and the device enables Xfb.
         unsafe {
             self.core.device.cmd_pipeline_barrier(
                 command,
                 vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT | vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::VERTEX_INPUT,
                 vk::DependencyFlags::empty(),
                 &[barrier],
                 &[],
@@ -240,14 +244,8 @@ impl Buffers {
             }
         }
         for (output, buffer) in outputs.iter_mut().zip(&self.slots) {
-            let dst = Rc::get_mut(&mut output.data).ok_or("feedback result already shared")?;
-            buffer.invalidate("invalidate transform feedback")?;
-            let memory = &buffer.memory;
-            // SAFETY: a dedicated whole mapping, visible after the host
-            // barrier and fence. The validated prefix fits this allocation.
-            unsafe {
-                let len = dst.len();
-                dst.copy_from_slice(std::slice::from_raw_parts(memory.pointer.as_ptr(), len));
+            if output.info.byte_len != 0 {
+                output.storage = crate::gpu::feedback::Storage::Vulkan(buffer.clone());
             }
         }
         Ok(true)

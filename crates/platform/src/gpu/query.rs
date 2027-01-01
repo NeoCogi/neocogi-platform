@@ -234,7 +234,7 @@ pub(crate) struct Binding<Q> {
 }
 
 /// The device owns unresolved readers until every pass is ready. The receipt
-/// then takes the detached CPU values. Command blocks own neither.
+/// then takes the scalar values and completed native capture buffers. Command blocks own neither.
 #[derive(Default)]
 pub(crate) struct Results {
     /// One pool per subsequent pass. Blits retain an empty position.
@@ -243,7 +243,7 @@ pub(crate) struct Results {
     occurrences: Vec<Occurrence>,
     /// Preallocated native result words, released with the receipt.
     words: Vec<u64>,
-    /// Canonical completed capture bytes, in pass slot order.
+    /// Capture metadata and completed allocations in pass slot order.
     outputs: Vec<feedback::Output>,
     /// Kept until all native values become available.
     reader: Option<Rc<dyn Reader>>,

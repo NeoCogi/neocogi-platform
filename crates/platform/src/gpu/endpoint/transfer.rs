@@ -369,36 +369,36 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let authorization = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
-            let data = self.work.feedback(work, index, slot)?.data.clone();
+            let output = self.work.feedback(work, index, slot)?;
             let target = self.resources.get(dst)?;
             let info = target.read().desc;
             if !offset.is_multiple_of(4) {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let end = offset
-                .checked_add(data.len() as u64)
+                .checked_add(output.info.byte_len)
                 .filter(|v| *v <= info.byte_len)
                 .ok_or(NC_E_OUT_OF_RANGE)?;
 
             self.select_resource_storage()?;
-            Ok((data, offset as usize..end as usize))
+            let source = (offset != end).then(|| self.captured_buffer(output)).transpose()?;
+            Ok((source, offset as usize..end as usize))
         })();
         self.work
             .issue_result(&self.success, |failed| {
-                let (data, range) = authorization?;
+                let (source, range) = authorization?;
 
                 self.driver.retire().map_err(failure)?;
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
+                let Some(source) = source else {
+                    let proof = issue(failed, &mut self.driver, |d, state| d.fence(state).map_err(failure))?;
+                    return Ok((SubmissionFence::standalone(proof), None));
+                };
+                let input = source.current;
                 let target = self.resources.get(dst)?;
                 let mut target = target.edit();
                 let previous = target.current.clone();
-                if range.is_empty() {
-                    let proof = issue(failed, &mut self.driver, |d, state| d.fence(state).map_err(failure))?;
-                    return Ok((SubmissionFence::standalone(proof), None));
-                }
-
                 let candidate = target.replacement(range.len())?;
-                let input = target.feedback(data);
                 let copy = DirectCopy {
                     src: CopyStorage::Buffer(&input),
                     dst: CopyStorage::Buffer(&candidate),

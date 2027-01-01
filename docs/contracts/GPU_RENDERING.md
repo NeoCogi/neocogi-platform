@@ -1719,16 +1719,18 @@ if info.element_count != 0 {
 }
 ```
 
-The immutable vertex buffer contains just the written prefix.
+The immutable vertex buffer exposes just the written prefix.
 Zero records still have a stride and return `NC_E_NOT_FOUND` for a buffer.
-Before returning a buffer, the device reserves its full native capacity.
-Three captured `vec4` positions reserve a 48-byte vertex store. The first
-draw may upload those bytes into that store. Native reservation failure
-returns `RENDER_E_BACKEND` without a handle. The completed stream remains available for retry
-through its receipt.
+After the fence and primitive-count checks succeed, the receipt keeps the
+original GPU capture. Each handle shares that allocation and can outlive
+the receipt. Three captured `vec4` positions expose 48 bytes even if the
+capture reserved more. Registering another handle and drawing from it
+perform no vertex readback or upload. A failed handle registration can
+be retried while the receipt is alive.
 
-Buffer creation and store currently copy the completed bytes through
-host memory. `store_feedback_result(work, index, slot, dst, dst_offset)`
+Use `read_immutable_buffer_result` for an explicit CPU readback.
+`store_feedback_result(work, index, slot, dst, dst_offset)` copies
+the written prefix directly from the GPU capture. The operation
 requires a same-device writable buffer. The offset must
 be four-byte aligned and the entire prefix must fit. It preserves other
 bytes, returns a separate submission and orders even an empty store.
@@ -1780,17 +1782,13 @@ before it returns an unaccepted receipt without a report or fallback
 marker. The error code alone cannot identify this boundary. A pixel
 read that may have issued retains its source and staging storage
 until completion or terminal teardown. A fallback fence only proves
-retirement. It cannot turn a failed read into usable pixels. Private
-import reads and export strips reserve their owners independently
-before issue and never create a public completion report. A different
-source version or rectangle cancels eligibility for the previous read
-even while its fence is pending. Maintenance can release that staging
-as soon as the read completes.
+retirement. It cannot turn a failed read into usable pixels.
 
 The device retains pending proofs, mappings and unresolved query readers
 even if the application drops its receipt. Once all results resolve, the
-receipt owns the CPU bytes and query answers. Its final release frees them
-immediately, except for data independently retained by a later transfer.
+receipt owns explicit readback bytes, query answers and any nonempty
+native feedback buffers. Exported handles and in-flight work independently
+retain the allocations they use. Dropping the last owner releases them.
 Maintenance and further submissions poll only outstanding work. A failed
 wait preserves its first diagnostic while the device continues to seek
 proof of retirement. Shutdown retires or safely abandons native work.

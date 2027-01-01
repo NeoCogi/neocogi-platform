@@ -20,13 +20,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Reserve all physical backings before publishing the handle.
     fn reserve_slots(&mut self, slots: &[Rc<BufferVersion<B>>]) -> Result<(), NcStatus> {
         for slot in slots {
-            #[cfg(not(all(test, feature = "glow", target_os = "linux")))]
             let result = self.driver.reserve_buffer(slot);
-            #[cfg(all(test, feature = "glow", target_os = "linux"))]
-            let result = match self.next_reservation.take() {
-                None => self.driver.reserve_buffer(slot),
-                Some(ReservationTest::Fail) => Err("injected buffer reservation failure".into()),
-            };
             // A context provider can abandon the current recording during selection.
             self.finish_local(result.map_err(|_| RENDER_E_BACKEND))?;
         }
@@ -35,7 +29,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Authorize storage before allocating or reading data. The final check
     /// follows the last source callback and precedes registration of any bytes.
-    pub(super) fn allocate_buffer<I>(&mut self, desc: GpuBufferDesc, source: Option<BufferSource<'_>>) -> Result<ComBox<I>, NcStatus>
+    fn allocate_buffer<I>(&mut self, desc: GpuBufferDesc, source: Option<ComRef<'_, IGpuDataSourceAbi>>) -> Result<ComBox<I>, NcStatus>
     where I: handle::Class<B, Data = BufferObject<B>, Metadata = (DriverIdentity, GpuBufferDesc), Object = ComBox<I>> {
         self.render.discard_dropped_frame();
         desc.checked_len()?;
@@ -47,7 +41,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let buffer = BufferObject::create(&core, key, desc, source).inspect_err(|_| {
             self.render.discard_dropped_frame();
         })?;
-        if matches!(source, Some(BufferSource::Data(_))) {
+        if source.is_some() {
             self.select_storage()?;
         }
         #[cfg(any(test, feature = "test-support"))]
@@ -353,7 +347,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         capabilities::export(self.limits, self.sampled_formats.clone()).into()
     }
     fn create_immutable_buffer(&mut self, desc: GpuBufferDesc, source: ComRef<'_, IGpuDataSourceAbi>) -> ComResult<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
-        self.allocate_buffer(desc, Some(BufferSource::Data(source))).into()
+        self.allocate_buffer(desc, Some(source)).into()
     }
     fn create_writable_buffer(&mut self, desc: GpuBufferDesc) -> ComResult<ComBox<IWritableGpuBufferAbi>, NcStatus> {
         self.allocate_buffer(desc, None).into()

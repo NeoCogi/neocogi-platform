@@ -213,8 +213,8 @@ fn capture_triangle(device: &mut Device, resources: &Resources) -> (ComArc<IRend
 #[cfg(all(test, feature = "glow", target_os = "linux"))]
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
-fn feedback_buffer_reserves_before_return_and_retries() {
-    use crate::{gpu::endpoint::NativeDevice, platform::testing::calls};
+fn feedback_buffer_reuses_the_capture_after_registration_retry_and_receipt_drop() {
+    use crate::platform::testing::calls;
     use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
     let _session = native_session();
@@ -257,20 +257,16 @@ fn feedback_buffer_reserves_before_return_and_retries() {
     assert_eq!(register(device, 2).err(), Some(NC_E_OUT_OF_RANGE));
     assert_eq!(calls::take().vertex_stores_48(), 0);
 
-    for (inject, status, stores) in [
-        (NativeDevice::fail_next_reservation as fn(&mut NativeDevice), RENDER_E_BACKEND, 0),
-        (NativeDevice::fail_next_buffer_registration, NC_E_OUT_OF_MEMORY, 1),
-    ] {
-        inject(native.probe.local(device.as_com_mut()).unwrap());
-        assert_eq!(register(device, 1).err(), Some(status));
-        assert_eq!(calls::take().vertex_stores_48(), stores);
-        // Even an allocated store has no submitted use. Failure must
-        // release it before returning, without any maintenance call.
-        assert_eq!(info(device), Ok(positions));
-    }
-
+    // A failed handle allocation leaves the receipt available. Retrying or
+    // exporting a second handle must never allocate another GPU store.
+    native.probe.local(device.as_com_mut()).unwrap().fail_next_buffer_registration();
+    assert_eq!(register(device, 1).err(), Some(NC_E_OUT_OF_MEMORY));
+    assert_eq!(calls::take().vertex_stores_48(), 0);
+    assert_eq!(info(device), Ok(positions));
     let buffer = register(device, 1).unwrap();
-    assert_eq!(calls::take().vertex_stores_48(), 1);
+    drop(register(device, 1).unwrap());
+    drop(work);
+    assert_eq!(calls::take().vertex_stores_48(), 0);
     let replay = replay_positions(device, &resources, buffer.upcast::<IGpuBufferAbi>(), true, positions.element_count);
     submit(device, &target, pass(1, 0), vec![replay], NC_OK);
     assert_eq!(calls::take().vertex_stores_48(), 0);

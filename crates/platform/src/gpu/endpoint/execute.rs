@@ -155,8 +155,6 @@ impl NativeDevice {
             work: completion::Queue::new(),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
-            #[cfg(all(test, feature = "glow", target_os = "linux"))]
-            next_reservation: None,
             render: RenderState::new(),
             resources: ResourceManager::new(driver.core_ref())?,
             driver,
@@ -382,6 +380,17 @@ impl Driver<Backend> for Renderer {
     }
     fn window_info(&self, size: Size) -> Result<GpuTargetInfo, NcStatus> {
         self.presentation_info(size)
+    }
+    #[cfg(not(feature = "wgpu"))]
+    fn feedback_storage(output: &crate::gpu::feedback::Output) -> Result<Rc<<Backend as NativeResources>::Buffer>, NcStatus> {
+        use crate::gpu::feedback::Storage;
+        match &output.storage {
+            Storage::Empty => Err(RENDER_E_BACKEND),
+            #[cfg(any(feature = "glow", feature = "webgl"))]
+            Storage::Gl(buffer) => Ok(buffer.clone()),
+            #[cfg(feature = "vulkan")]
+            Storage::Vulkan(buffer) => Ok(buffer.clone()),
+        }
     }
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.reserve_linear(buffer)

@@ -22,7 +22,7 @@ pub(crate) use geometry::{primitive_list, Ramp};
 pub(crate) mod attachment;
 pub(crate) mod batch;
 
-pub(crate) use buffer::{BufferObject, BufferSource};
+pub(crate) use buffer::BufferObject;
 
 use crate::gpu::{abi::*};
 use crate::render::shader::Shader;
@@ -339,8 +339,8 @@ impl VersionBytes {
     }
 
     /// Bind the initial allocation to native upload acceptance, including private indices.
-    fn initial(bytes: impl Into<Rc<Vec<u8>>>) -> Self {
-        let bytes = bytes.into();
+    fn initial(bytes: Vec<u8>) -> Self {
+        let bytes = Rc::new(bytes);
         Self::Device { len: bytes.len(), initial: Some(InitialData::new(bytes)) }
     }
 }
@@ -358,8 +358,10 @@ pub enum LinearRole {
 /// terminal outcome shared by the submitted proof and any recorded snapshots.
 /// A later successful retirement cannot turn an inconclusive wait into data.
 enum Contents {
-    /// Initialized by the CPU before exposure.
+    /// Fresh storage with either upload bytes or initial zeros.
     Ready,
+    /// An existing GPU capture that has already passed its completion checks.
+    Captured,
     /// Exclusive access ends before the asynchronous queue signals, so
     /// publication of the outcome through a shared version is write-once.
     Submitted(std::cell::OnceCell<Result<(), NcStatus>>),
