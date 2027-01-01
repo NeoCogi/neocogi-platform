@@ -67,17 +67,15 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     {
         use neocogi_render_gallery::Probe;
         use neocogi_platform_examples::sdk::render::app::Application as _;
-        // A rejected window never issues the offscreen prefix. The first
-        // Print attempt alone has two independent, accepted setup reports.
+        // A rejected window never issues the offscreen prefix.
         for scene in [Scene::Garden, Scene::Glitter, Scene::Print, Scene::Picking, Scene::Meadow, Scene::Occlusion] {
             let mut app = open();
             app.inspect(|g, _| g.select(scene));
-            for attempt in 0..6 {
+            for _ in 0..6 {
                 assert!(app.inspect(|g, window| g.tick_stale_window(window, 0.1)).unwrap());
                 assert!(!app.detail().contains("UNAVAILABLE"), "{}", app.detail());
-                let setup = scene == Scene::Print && attempt == 0;
-                assert_eq!(app.inspect(|g, _| g.outstanding_attempts()), usize::from(setup));
-                assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 2 * usize::from(setup));
+                assert_eq!(app.inspect(|g, _| g.outstanding_attempts()), 0);
+                assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 0);
                 assert!(app.finish().unwrap().is_none());
             }
             advance(&mut app, 0.1, false);
@@ -112,11 +110,10 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         drop(stalled);
 
         // BUSY is only retryable before issue. Simulate immediate failure,
-        // unknown acceptance and an abandoned constructor after a real copy.
+        // and unknown acceptance after a real presentation.
         for (probe, diagnostic) in [
             (Probe::FailAccepted, "accepted"),
             (Probe::FailClassification, "classification"),
-            (Probe::AbortPoster, "constructor"),
         ] {
             let mut app = open();
             app.inspect(|g, _| g.select(Scene::Print));
@@ -136,17 +133,17 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
             assert_eq!(app.tick(0., false).unwrap_err().message, diagnostic);
             assert_eq!(app.tick(0., false).unwrap_err().status, RENDER_E_STATE);
         }
-        // An old-generation upload failure wins even if a later capture
+        // A previous presentation failure wins even if a later capture
         // succeeds. A timeout must retain its report until a subsequent wait.
         let mut app = open();
         app.inspect(|g, _| g.select(Scene::Print));
-        assert!(app.inspect(|g, window| g.tick_stale_window(window, 0.)).unwrap());
-        app.inspect(|g, _| g.select(Scene::Garden));
         app.inspect(|g, _| g.set_probe(Probe::Pending));
+        advance(&mut app, 0., false);
+        app.inspect(|g, _| g.select(Scene::Garden));
         advance(&mut app, 0., true);
-        assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 3);
-        app.inspect(|g, _| g.set_probe(Probe::FailUpload));
-        assert_eq!(app.finish().unwrap_err().message, "delayed upload");
+        assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 2);
+        app.inspect(|g, _| g.set_probe(Probe::FailPresent));
+        assert_eq!(app.finish().unwrap_err().message, "delayed presentation");
         assert_eq!(app.inspect(|g, _| g.outstanding_reports()), 0);
         drop(app);
         let mut app = open();

@@ -94,7 +94,8 @@ fn native_reservation_and_mask_errors_leave_no_owner() {
     assert_eq!(gpu.resources().occupied::<IWritableGpuBufferAbi>(), 0);
     let buffer = gpu.create_writable_buffer(desc).into_result().unwrap();
     let version = gpu.buffer_snapshot(buffer.as_com_ref()).unwrap();
-    assert_eq!(version.upload_bytes().unwrap().as_ref(), &[0; 4]);
+    assert!(version.zero_initial());
+    assert!(version.input().is_none());
     let core = gpu.core();
     core.fail_next();
     assert!(version.native(&mut Preparation::new(&core)).is_err());

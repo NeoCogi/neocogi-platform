@@ -1602,8 +1602,8 @@ fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
     assert!(!Rc::ptr_eq(captures[0], captures[2]));
     assert_eq!(
         captures[2]
-            .bytes
-            .as_slice()
+            .input()
+            .unwrap()
             .as_chunks::<4>()
             .0
             .iter()
@@ -2024,6 +2024,16 @@ fn texture_view_validation_at_bind() {
         assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(expected), "{selection:?}");
         device.abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
+    let desc = GpuTextureDesc { width: 2, mip_count: 2, update: GpuTextureUpdate::Static, ..desc };
+    let initial = crate::gpu::source::Bytes::source(vec![0; 12]);
+    let image = device.create_texture(desc, Some(initial.as_com_ref()).into()).into_result().unwrap();
+    let mut frame = device.begin_frame().into_result().unwrap();
+    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    for (selection, expected) in [(desc.view(), Ok(())), (GpuTextureView::level(1), Err(RENDER_E_UNSUPPORTED))] {
+        let result = device.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, image.as_com_ref(), selection, sampler.as_com_ref());
+        assert_eq!(result.into_result(), expected);
+    }
+    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
 /// Repeated draws share a single mip selection and capture only visible canonical bytes.

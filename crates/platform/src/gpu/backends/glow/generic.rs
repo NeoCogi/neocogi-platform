@@ -970,10 +970,6 @@ impl Executor {
         }
         result
     }
-    /// A fresh copy destination follows the normal native upload path.
-    pub(in crate::gpu::backends::glow) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        self.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))
-    }
     /// Common typed atlas preparation uses the exact version's own image slot without target work.
     pub(in crate::gpu::backends::glow) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
         self.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))

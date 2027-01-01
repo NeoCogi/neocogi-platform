@@ -32,10 +32,10 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Standalone fence, GPU wait, positive CPU wait and retirement after early release | Native | Native | Native | Poll, zero timeout, GPU wait and early drop. Positive CPU wait unsupported |
 | `rejected_and_failed_submissions_have_distinct_lifetimes` and `abandoned_fences_survive_until_retirement` | CPU fixture | CPU fixture | CPU fixture | Pending |
 | Uncertain native submit and terminal window failure | Failed swap tested | Queue submit and presentation lifecycle tested | Pending | Pending |
-| Ordered linear copy, disjoint self-copy and retained readback | Emulated | Emulated | Emulated | Pending |
+| Ordered linear copy, disjoint self-copy and retained readback | Native | Native | Native, aligned copies | Native copy and readback |
 | Typed appends and ordered persistent readback | Emulated | Emulated | Emulated | Pending |
-| Texture copy, linear-light mip generation and offset pack with readback after owner release | Emulated | Emulated | Emulated | Pitched upload and mip generation only |
-| `three_queued_texture_revisions_keep_their_pitched_readbacks`, reverse order after owner drop | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified | Emulated, bytes verified |
+| Single-level RGBA8 texture copy and pack with readback after owner release | Native | Native | Native | Native |
+| `three_queued_texture_revisions_keep_their_pitched_readbacks`, reverse order after owner drop | Native, bytes verified | Native, bytes verified | Native, bytes verified | Native, bytes verified |
 | Seven modes, U8/U16/U32 strip restart, flat triangle values, disabled restart with record 65535 | Native pixels | Native pixels | Native pixels | Native pixels |
 | [Direct layouts](../architecture/RENDERER_LIMITS.md#portable-vertex-layouts), including slots 0 and 7, location 15, 252-byte records and per-instance stepping | GLES pixels | Vulkan pixels | Vulkan and GL pixels | WebGL pixels |
 | All [40 direct formats](../architecture/RENDERER_LIMITS.md#direct-vertex-formats) with typed readback or pixels and no CPU repacking | GLES pixels | Vulkan pixels | Vulkan and GL pixels | WebGL pixels |
@@ -57,8 +57,8 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Cropped window capture retained past the next present, red/blue corners, midtone and alpha | Native RGBA, read and pack state restored | Native BGRA linear and sRGB, render-only RGBA fallback and rejection without matching storage | Native BGRA and render-only RGBA fallback, verified depth and cropped bytes | Pending |
 | Explicit window pass, depth clear, format inspection and receipt exhaustion | Native pixels and swap count | Native, format change and pre-submit retry | Native | Framebuffer selection and depth requirement only |
 | Offscreen RGBA8 blits, both flips, scaling, partial writes and disjoint copies through aliased surfaces | Emulated, verified pixels | Emulated, verified pixels | Emulated, verified pixels | Gallery scaled flip only |
-| Render and export array layers, cube faces and shrinking volume slices, sample old mip, discard and replace one layer | Pass | Pass | Pass on Vulkan | Pending |
-| Immutable image import, usage restrictions, pitched pack, array mip copy and read after overwrite | Pass | Pass | Pass on Vulkan | Pending |
+| Render and read individual layers, cube faces and shrinking volume slices, discard and replace one layer | Pass | Pass | Pass on Vulkan | Pending |
+| Immutable image import, usage restrictions, pitched RGBA8 pack, native copy and read after overwrite | Pass | Pass | Pass on Vulkan | Pending |
 | Typed clear, load, export and pitched pixel reads for all advertised color formats | 27 formats | 27 formats | 24 formats on Vulkan | Pending |
 | Blend color at slot 0, write signed and unsigned IDs at slots 3 and 2 and sample a previous ID after replacement | Native pixels | Native pixels | Vulkan pixels | RGBA8 and R32Uint picking only |
 | Typed offscreen blits, channel expansion, signed and unsigned narrowing, integer filter rejection, partial preservation and one-pixel nearest at x = 4096 | Emulated, verified pixels | Emulated, verified pixels | Emulated on Vulkan, verified pixels | Pending |
@@ -71,7 +71,7 @@ The reference is native ES 3.0. Each row identifies a minimum distinguishing tes
 | Repeated block visibility, clear exclusion, query lifetimes and shared window capture | GLES 3.2 | Vulkan 1.1 path with validation | Vulkan adapter | Discarded geometry visibility only |
 | Interleaved and separate feedback, pause, clipped and instanced draws, repeated blocks, stores and vertex reuse | Native counters and bytes | EXT counters and bytes | Unsupported | Interleaved replay, separate bytes, pause and counters only |
 | Canonical position with all 64 varying components live, one primitive, one visibility result, one blend and stencil update | Pass | Pass | Unsupported | Pending |
-| `TextureSwizzle`, full image and selected mip interval | Shader | Native image views | Shader | Shader |
+| `TextureSwizzle`, full image and mutable texture mip interval | Shader | Native image views | Shader | Shader |
 | [Interactive gallery](../../examples/gallery/README.md), eleven scenes, two modes, public API | All eleven | All eleven | Eleven scenes, Trails omits the feedback echo | All eleven in both modes |
 
 ## GPU handle release
@@ -179,7 +179,7 @@ same fence. Require a real completion and verify the callback ran.
 
 The linked-window test sends two unequal rows through buffer → texture →
 texture → buffer → buffer. Drop source handles before waiting. Require
-four native submissions and zero host conversion bytes for both 63- and
+four native submissions and verify the destination bytes for both 63- and
 64-pixel RGBA8 rows. A 64-pixel row has 256-byte pitch. wgpu uses separate
 single-row commands when the pitch is unaligned. The source begins after
 a separate append in the same backing. Verify the actual final allocation
@@ -209,12 +209,12 @@ observes all four WebGL calls, checks the physical pack bytes after the
 fence and verifies foreign bindings and pixel store state. The GLES
 fixture verifies the texture-to-vertex draw on the native adapter.
 
-Verify a cold zero read, a partial image copy, a disjoint self-copy
-and an array-layer round trip in one call sequence. Observe the three
-receipts in reverse order and check the zero prefix and pitch gaps.
-The two array crossings serve as a positive control for the conversion
-counter. Also check arbitrary byte patches against a CPU reference for
-all four public buffer usages. Report mixed support as `Emulated`.
+Verify a cold zero read, a partial image copy and a disjoint self-copy
+in one sequence. Observe the three receipts in reverse order and check
+the zero prefix and pitch gaps. Check preserved bytes after partial buffer
+copies for every public usage. On wgpu require four-byte copy alignment
+and check rejection before issue. All drivers must support odd readbacks.
+Check unsupported array and compressed copy requests at creation.
 
 ## Same-frame buffer updates
 

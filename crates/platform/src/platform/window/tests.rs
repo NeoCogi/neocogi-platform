@@ -186,7 +186,6 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         let mut out = device.create_writable_buffer(buffer).into_result().unwrap();
         let mut queue = window.transfer().into_result().unwrap();
         let before = crate::gpu::endpoint::DIRECT_COPIES.get();
-        let converted = crate::gpu::endpoint::CONVERSION_BYTES.get();
         let unpack = queue.copy_buffer_to_texture_result(input.query_ref::<IGpuBufferAbi>().unwrap(), layout, a.as_com_mut(), region).into_result().unwrap();
         let copy = queue.copy_texture_result(a.as_com_ref(), b.as_com_mut(), GpuTextureCopy { src: region, dst: region }).into_result().unwrap();
         let pack = queue.copy_texture_to_buffer_result(b.as_com_ref(), region, packed.as_com_mut(), layout).into_result().unwrap();
@@ -202,7 +201,6 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         wait_transfer(window, &linear, "direct buffer transfer");
         let count = crate::gpu::endpoint::DIRECT_COPIES.get() - before;
         assert_eq!(count, 4, "all four commands must stay on the device");
-        assert_eq!(crate::gpu::endpoint::CONVERSION_BYTES.get(), converted);
         let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
             out.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len as u64 },
         ).into_result().unwrap();
@@ -252,12 +250,23 @@ fn linear_revisions(window: &mut ComBox<IPlatformWindowAbi>) {
                 let len = match iteration { 1 => 37, 2 => 1, _ => 1 + next(36) };
                 let from = next(38 - len);
                 let at = if iteration == 2 { 36 } else { next(38 - len) };
+                let (from, at, len) = if cfg!(feature = "wgpu") && iteration > 2 {
+                    (from / 4 * 4, at / 4 * 4, len / 4 * 4)
+                } else {
+                    (from, at, len)
+                };
+                let len = if len == 0 { 1 } else { len };
                 let work = window.transfer().into_result().unwrap().copy_buffer_result(
                     input.query_ref::<IGpuBufferAbi>().unwrap(), dst.as_com_mut(),
                     GpuBufferCopy { src_offset: from as u64, dst_offset: at as u64, byte_len: len as u64 },
                 ).into_result().unwrap();
-                wait_transfer(window, &work, "linear patch");
-                expected[at..at + len].copy_from_slice(&data[from..from + len]);
+                if cfg!(feature = "wgpu") && len % 4 != 0 {
+                    assert_eq!(work.status().into_result(), Ok(RENDER_E_UNSUPPORTED.code()));
+                    assert!(!work.accepted().into_result().unwrap());
+                } else {
+                    wait_transfer(window, &work, "linear patch");
+                    expected[at..at + len].copy_from_slice(&data[from..from + len]);
+                }
             }
             let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
                 dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 37 },
@@ -277,7 +286,7 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
     use neocogi_com_sdk::{ComOption, NcOutputBuffer};
     let desc = GpuTextureDesc {
         usage: GpuTextureUsage::COPY_SRC,
-        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 1 }, GpuTextureFormat::Rgba8Srgb, GpuTextureUpdate::Static)
+        ..GpuTextureDesc::sampled_2d(Size { width: 2, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static)
     };
     let data = crate::render::source::Bytes::source(vec![0, 0, 0, 0, 255, 255, 255, 255]);
     let source = window
@@ -295,7 +304,6 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
             GpuTextureDesc {
                 update: GpuTextureUpdate::Device,
                 usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
-                mip_count: 2,
                 ..desc
             },
             ComOption::None,
@@ -322,20 +330,22 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
         height: 1,
         depth: 1,
     };
-    let last = GpuTextureRegion { mip: 1, width: 1, ..base };
+    let last = GpuTextureRegion { x: 1, width: 1, ..base };
     let layout = GpuImageLayout { offset: 1, row_bytes: 4, slice_bytes: 4 };
     let copy = queue
         .copy_texture_result(source.as_com_ref(), texture.as_com_mut(), GpuTextureCopy { src: base, dst: base })
         .into_result()
         .unwrap();
-    let mips = queue.generate_mipmaps_result(texture.as_com_mut(), 0, 1).into_result().unwrap();
+    let rejected = queue.copy_texture_to_buffer_result(texture.as_com_ref(), last, packed.as_com_mut(), layout).into_result().unwrap();
+    assert_eq!(rejected.status().into_result(), Ok(RENDER_E_UNSUPPORTED.code()));
+    assert!(!rejected.accepted().into_result().unwrap());
     let pack = queue
-        .copy_texture_to_buffer_result(texture.as_com_ref(), last, packed.as_com_mut(), layout)
+        .copy_texture_to_buffer_result(texture.as_com_ref(), last, packed.as_com_mut(), GpuImageLayout { offset: 0, ..layout })
         .into_result()
         .unwrap();
     let pixels = queue.read_texture_result(texture.as_com_ref(), last, layout).into_result().unwrap();
     drop((source, texture));
-    for work in [&copy, &mips, &pack] {
+    for work in [&copy, &pack] {
         wait_transfer(window, work, "texture transfer");
     }
     let buffer = window
@@ -353,7 +363,7 @@ fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
     for (read, count) in [(&pixels, 5), (&buffer, 7)] {
         let mut bytes = NcOutputBuffer::new();
         completion.readback(read.as_com_ref(), bytes.output(0, count)).into_result().unwrap();
-        assert_eq!(bytes.as_slice(), &[0, 188, 188, 188, 128, 0, 0][..count]);
+        assert_eq!(bytes.as_slice(), if count == 5 { &[0, 255, 255, 255, 255][..] } else { &[255, 255, 255, 255, 0, 0, 0] });
     }
 }
 
@@ -458,8 +468,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(identity(&extent.driver_identity().into_result().unwrap()), identity(&first));
     assert!(extent.query::<IRenderEncoderAbi>().is_err());
     assert!(extent.query::<IRenderTransferAbi>().is_err());
-    assert_eq!(report.feature(GpuFeature::BufferCopy).into_result().unwrap(), GpuSupport::Emulated);
-    assert_eq!(report.feature(GpuFeature::TextureCopy).into_result().unwrap(), GpuSupport::Emulated);
+    assert_eq!(report.feature(GpuFeature::BufferCopy).into_result().unwrap(), GpuSupport::Native);
+    assert_eq!(report.feature(GpuFeature::TextureCopy).into_result().unwrap(), GpuSupport::Native);
     {
         assert_eq!(
             support,
@@ -500,17 +510,15 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         let mut inputs = Vec::new();
         for value in 1..=3 {
             let mut input = [0; 16];
-            input[6..9].fill(value);
+            input[4..7].fill(value);
             inputs.push(encoder.append_buffer(GpuBufferUsage::UNIFORM, NcCopyFromBufferOffset::new(0, &input)).into_result().unwrap());
         }
         let buffer = inputs.pop().unwrap().upcast::<IGpuBufferAbi>();
         texture_transfers(&mut window);
         direct_transfers(&mut window);
         linear_revisions(&mut window);
-        let converted = crate::gpu::endpoint::CONVERSION_BYTES.get();
         let issue = crate::gpu::testing::transfers::rectangles(&mut window.device().into_result().unwrap());
         let reads = issue(&mut window.transfer().into_result().unwrap());
-        assert_eq!(crate::gpu::endpoint::CONVERSION_BYTES.get() - converted, 64);
         for (read, expected) in reads {
             wait_transfer(&mut window, &read, "rectangular image snapshot");
             let mut out = NcOutputBuffer::new();
@@ -518,7 +526,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 .readback(read.as_com_ref(), out.output(0, expected.len())).into_result().unwrap();
             assert_eq!(out.as_slice(), expected);
         }
-        // Submit an unaligned copy and a disjoint self-copy through the
+        // Submit a partial copy and a disjoint self-copy through the
         // selected physical device. Retiring the input cannot affect the read.
         use crate::render::abi::GpuBufferCopy;
         let desc = GpuBufferDesc {
@@ -539,15 +547,18 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 buffer.as_com_ref(),
                 dst.as_com_mut(),
                 GpuBufferCopy {
-                    src_offset: 6,
-                    dst_offset: 1,
-                    byte_len: 3,
+                    src_offset: 4,
+                    dst_offset: 0,
+                    byte_len: 4,
                 },
             )
             .into_result()
             .unwrap();
         drop(buffer);
-        wait_transfer(&mut window, &first, "unaligned copy");
+        wait_transfer(&mut window, &first, "partial copy");
+        let prior = window.transfer().into_result().unwrap()
+            .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 1, byte_len: 11 })
+            .into_result().unwrap();
         let second = window
             .transfer()
             .into_result()
@@ -555,9 +566,9 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .copy_within_buffer_result(
                 dst.as_com_mut(),
                 GpuBufferCopy {
-                    src_offset: 1,
-                    dst_offset: 9,
-                    byte_len: 3,
+                    src_offset: 0,
+                    dst_offset: 8,
+                    byte_len: 4,
                 },
             )
             .into_result()
@@ -573,10 +584,13 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .unwrap();
         drop(current);
         wait_transfer(&mut window, &read, "linear readback");
+        wait_transfer(&mut window, &prior, "prior revision");
         let mut completion = window.completion().into_result().unwrap();
         let mut bytes = NcOutputBuffer::new();
         completion.readback(read.as_com_ref(), bytes.output(0, 13)).into_result().unwrap();
-        assert_eq!(bytes.as_slice(), &[0, 3, 3, 3, 0, 0, 0, 0, 0, 3, 3, 3, 0]);
+        assert_eq!(bytes.as_slice(), &[3, 3, 3, 0, 0, 0, 0, 0, 3, 3, 3, 0, 0]);
+        completion.readback(prior.as_com_ref(), bytes.output(0, 11)).into_result().unwrap();
+        assert_eq!(bytes.as_slice(), &[3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         // Repeated copies rotate the existing device storage.
         let mut small = window

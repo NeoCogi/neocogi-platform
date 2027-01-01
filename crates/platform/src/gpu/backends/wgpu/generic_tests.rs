@@ -687,7 +687,7 @@ fn import_native_image(
 ) -> ComBox<IGpuTextureAbi> {
     let source = gpu.texture_snapshot(pixel.as_com_ref()).unwrap();
     let image = executor
-        .image(source.desc().size(), wgpu::TextureFormat::Rgba8Unorm, Some(source.pixels().unwrap()), false)
+        .image(source.desc().size(), wgpu::TextureFormat::Rgba8Unorm, Some(&source.upload_pixels().unwrap().1), false)
         .unwrap();
     gpu.import_native(image).unwrap()
 }
@@ -853,12 +853,10 @@ fn immutable_creation_zeroes_padding_and_ready_aliases_do_not_submit() {
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let source = Bytes::source(vec![1, 2, 3, 4, 5]);
 
-    // Use the physical initialization policy even though this test
-    // drives the executor separately from the COM reference device.
     let buffer = crate::gpu::resource::BufferObject::<Backend>::create(
         &executor.core, gpu.resources().content_key().unwrap(),
         GpuBufferDesc { byte_len: 5, usage: GpuBufferUsage::VERTEX },
-        Some(crate::gpu::resource::BufferSource::Data(source.as_com_ref())), true,
+        Some(crate::gpu::resource::BufferSource::Data(source.as_com_ref())),
     ).unwrap();
     let version = buffer.current.clone();
     executor.reserve_buffer(&version).unwrap();
@@ -1493,23 +1491,8 @@ fn odd_readbacks_use_independent_mappings() {
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
-    let mut dst = gpu.create_writable_buffer(GpuBufferDesc { byte_len: 7, usage: GpuBufferUsage::NONE }).into_result().unwrap();
     let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1, 2, 3, 4, 5, 6, 7]).unwrap();
-    let proof = gpu
-        .transfer()
-        .copy_buffer_result(
-            page.as_com_ref(),
-            dst.as_com_mut(),
-            GpuBufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                byte_len: 7,
-            },
-        )
-        .into_result()
-        .unwrap();
-    assert_eq!(gpu.completion().wait(proof.as_com_ref(), 1).into_result().unwrap(), GpuCompletion::Complete);
-    let value = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
+    let value = gpu.input_snapshot(page.as_com_ref()).unwrap();
     executor.reserve_buffer(&value).unwrap();
     for _ in 0..2 {
         let mut read = executor.read_linear(&value, 1, 5).unwrap();
@@ -1571,12 +1554,12 @@ fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
     executor.reserve_buffer(&source).unwrap();
     executor.begin_batch(crate::gpu::backends::Delivery::Synchronous).unwrap();
-    executor.prepare_transfer_buffer(&source).unwrap();
+    executor.preflight(|executor| source.native(&mut executor.test_preparation())).unwrap();
     assert!(executor.end_batch(None, Vec::new(), Vec::new()).unwrap().is_none());
     assert!(!executor.upload_state.attempted());
     assert!(source.native.idle());
     assert!(source.native.inspect(false).unwrap().unwrap().mapped_staging().is_none());
-    executor.prepare_transfer_buffer(&source).unwrap();
+    executor.preflight(|executor| source.native(&mut executor.test_preparation())).unwrap();
     assert_eq!(executor.upload_status, None);
     assert!(executor.upload_state.attempted());
     let readback = native.create_buffer(&wgpu::BufferDescriptor {

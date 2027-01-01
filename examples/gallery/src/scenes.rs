@@ -156,7 +156,7 @@ pub(super) enum Exhibit {
     Garden(garden::Garden),
     /// MRT and asynchronous pixel selection.
     Picking(picking::Picking),
-    /// Image transfers, multisampling and blits.
+    /// Mip filtering, multisampling and blits.
     Print(print::Print),
     /// Occlusion-mapped billboard particles.
     Glitter(glitter::Glitter),
@@ -174,7 +174,7 @@ pub(super) enum Exhibit {
 }
 impl Exhibit {
     /// Select a live technique using the particular device's reported support.
-    pub(super) fn new(d: &mut Window, surface: &Surface, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene, attempt: &mut Attempt) -> Result<Self> {
+    pub(super) fn new(d: &mut Window, surface: &Surface, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
         let supports = |feature| caps.feature(feature).into_result().map(|v| v != GpuSupport::Unsupported);
         Ok(match scene {
             Scene::Orbit if supports(GpuFeature::PrimitiveRestart)? => Self::Orbit(orbit::Orbit::new(d, surface)?),
@@ -187,7 +187,7 @@ impl Exhibit {
             Scene::Garden => Self::Unavailable("DEPTH COMPARISON OR BIAS UNAVAILABLE"),
             Scene::Picking if picking::Picking::supported(caps)? => Self::Picking(picking::Picking::new(d, surface)?),
             Scene::Picking => Self::Unavailable("INTEGER MRT OR STENCIL UNAVAILABLE"),
-            Scene::Print if print::Print::supported(caps)? => Self::Print(print::Print::new(d, surface, attempt)?),
+            Scene::Print if print::Print::supported(caps)? => Self::Print(print::Print::new(d, surface)?),
             Scene::Print => Self::Unavailable("RGBA8 MIPMAPS OR 4X RESOLVE UNAVAILABLE"),
             Scene::Glitter => Self::Glitter(glitter::Glitter::new(d, surface)?),
             Scene::Meadow if meadow::Meadow::supported(caps)? => Self::Meadow(Box::new(meadow::Meadow::new(d, surface)?)),
@@ -206,7 +206,7 @@ impl Exhibit {
             Self::Materials(_) => "SIX REFLECTION LEVELS / DRAG TO MOVE LIGHTS",
             Self::Garden(_) => "1024 X 1024 DEPTH / ENTER TO INSPECT SHADOW MAP",
             Self::Picking(s) => &s.label,
-            Self::Print(_) => "PITCHED UPLOAD / 4X RESOLVE / DRAG TO TILT",
+            Self::Print(_) => "MIP CHAIN / 4X RESOLVE / DRAG TO TILT",
             Self::Glitter(_) => "1360 SPRITES / ENTER TO BYPASS OCCLUSION",
             Self::Meadow(_) => "DRAG X TO COMPARE / Y TO LIFT CAMERA / ENTER MODES",
             Self::Skinning(_) => "DRAG TO ORBIT / ENTER FOR JOINT WEIGHTS",

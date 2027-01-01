@@ -133,7 +133,7 @@ impl<F: Fence> State<F> {
                             return GpuCompletion::Failed;
                         }
                     }
-                    if let Some(bytes) = result.and_then(transfer::Readback::staging)
+                    if let Some(transfer::Readback(bytes)) = result
                         && let Err(error) = fence.resolve_pixels(bytes)
                     {
                         // The GPU has finished. No further wait can repair
@@ -539,7 +539,7 @@ mod tests {
         let mut queue = Queue::new();
         let token = Rc::new(());
         let receipt = queue
-            .issue_result(&success, |_| Ok((InvalidMap(token.clone()), Some(transfer::Readback::Native(vec![0; 4])))))
+            .issue_result(&success, |_| Ok((InvalidMap(token.clone()), Some(transfer::Readback(vec![0; 4])))))
             .unwrap();
         let work = receipt.as_com_ref();
         assert_eq!(queue.wait(work, 0), Ok(GpuCompletion::Failed));
@@ -566,6 +566,9 @@ mod tests {
     fn completed_bytes_are_owned_only_by_the_receipt() {
         struct Ready;
         impl Fence for Ready {
+            fn resolve_pixels(&mut self, _: &mut [u8]) -> Result<(), String> {
+                Ok(())
+            }
             fn wait(&mut self, _: u64) -> Result<bool, String> {
                 Ok(true)
             }
@@ -578,7 +581,7 @@ mod tests {
         let mut held = Vec::new();
         for byte in 0..64u8 {
             let receipt = queue
-                .issue_result(&success, |_| Ok((Ready, Some(transfer::Readback::Ready(vec![byte; 17])))))
+                .issue_result(&success, |_| Ok((Ready, Some(transfer::Readback(vec![byte; 17])))))
                 .unwrap();
             if byte % 2 == 0 {
                 queue.maintain();
@@ -590,7 +593,7 @@ mod tests {
         for (byte, receipt) in held.into_iter().enumerate() {
             let report = queue.report(receipt.as_com_ref()).unwrap();
             let witness = Rc::downgrade(report);
-            let Some(transfer::Readback::Ready(bytes)) = &report.completed().unwrap().result else {
+            let Some(transfer::Readback(bytes)) = &report.completed().unwrap().result else {
                 panic!()
             };
             assert_eq!(bytes, &[byte as u8; 17]);
@@ -618,7 +621,7 @@ mod tests {
         let failed = queue.failed(
             reservation,
             RENDER_E_WINDOW_RETRY.into(),
-            (Delayed(held.clone()), Some(transfer::Readback::Native(vec![0; 32]))),
+            (Delayed(held.clone()), Some(transfer::Readback(vec![0; 32]))),
         );
         assert_eq!(failed.accepted().into_result(), Ok(true));
         assert_eq!(failed.status().into_result(), Ok(RENDER_E_BACKEND.code()));

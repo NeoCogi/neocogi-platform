@@ -428,7 +428,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         Destination::Window(rect) => {
                             if let Some(rect) = rect {
                                 let read = PixelRead::window(pass.size, *rect)?;
-                                result = Some(transfer::Readback::Native(crate::gpu::resource::zeroed(read.len)?));
+                                result = Some(transfer::Readback(crate::gpu::resource::zeroed(read.len)?));
                                 capture = Some(WindowCapture { read, fence: None });
                             }
                             continue;

@@ -11,6 +11,8 @@ pub mod app;
 pub mod backend;
 mod color;
 mod image;
+/// Application-side filtering of texture mip chains.
+pub mod mip;
 mod texture;
 
 pub use backend::{FrameError, FrameInfo, FrameInfoError, RendererBackend, RendererFrame};

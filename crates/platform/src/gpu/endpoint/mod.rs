@@ -29,7 +29,7 @@ pub(crate) use transfer::{CopyStorage, DirectCopy};
 #[cfg(not(feature = "vulkan"))]
 pub(crate) use transfer::ImageArea;
 #[cfg(test)]
-pub(crate) use transfer::{DIRECT_COPIES, CONVERSION_BYTES};
+pub(crate) use transfer::DIRECT_COPIES;
 use prepared::{ValidatedBlocks, Submission};
 use crate::gpu::{
     blit::{ColorInit, Colors, Images, PassInit, PassImages, DepthInit},
@@ -73,45 +73,20 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     type Fence: crate::gpu::native::Fence;
     /// Record completion of all preceding work on this device.
     fn fence(&mut self, state: &mut IssueState) -> Result<Self::Fence, String>;
-    /// A CPU fixture can use real native resource types while exercising
-    /// its own byte-exact transfer algorithm. Only physical drivers opt in.
-    const DEVICE_STORAGE: bool = false;
-    /// The driver must support all three roles on one RGBA8 allocation.
-    fn exact_rgba(&self, _desc: GpuTextureDesc) -> bool {
-        Self::DEVICE_STORAGE
-    }
     /// Byte-copy granularity, independent of uniform and vertex alignment.
     const LINEAR_ALIGNMENT: usize = 1;
-    /// Only an already qualified request reaches native issue. A failure
-    /// here cannot fall back to a second attempt.
-    fn direct_copy(&mut self, _state: &mut IssueState, _copy: DirectCopy<'_, B>) -> Result<Self::Fence, RenderError> {
-        Err(RENDER_E_UNSUPPORTED.into())
-    }
-    /// A staged native copy may briefly wait for the source pixels.
-    /// Browser calls must yield to the event loop before polling again.
-    const COPY_WAIT_NS: u64 = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };
-    /// Backend footprint used to select a readback strip size.
-    fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
-        Ok(read.packed_len())
-    }
+    /// Execute a validated native transfer exactly once.
+    fn direct_copy(&mut self, state: &mut IssueState, copy: DirectCopy<'_, B>) -> Result<Self::Fence, RenderError>;
     /// Copy a stored image rectangle into private native staging.
     fn read_pixels(&mut self, state: &mut IssueState, image: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String>;
-    /// A browser conversion can synchronously extract an already issued store.
-    #[cfg(target_arch = "wasm32")]
-    fn extract(&self, source: &crate::gpu::resource::BufferVersion<B>, offset: usize, dst: &mut [u8]) -> Result<(), RenderError>;
-    /// Read an exact interval from a persistent buffer. Drivers with exact CPU mirrors may
-    /// return None and let the host stage the canonical interval directly.
+    /// Read an exact byte interval from the native allocation.
     fn read_linear(
         &mut self,
-        _state: &mut IssueState,
-        _source: &crate::gpu::resource::BufferVersion<B>,
-        _offset: usize,
-        _len: usize,
-    ) -> Result<Option<Self::Fence>, RenderError> {
-        Ok(None)
-    }
-    /// Initialize a new destination before accepting its copy.
-    fn prepare_buffer(&mut self, state: &mut IssueState, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), RenderError>;
+        state: &mut IssueState,
+        source: &crate::gpu::resource::BufferVersion<B>,
+        offset: usize,
+        len: usize,
+    ) -> Result<Self::Fence, RenderError>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
     /// Select the owning context before destruction, including early failure.
@@ -189,12 +164,6 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     resources: ResourceManager<B>,
     /// Submitted operations outlive their public handles and retire before the driver.
     work: completion::Queue<transfer::SubmissionFence<B, D::Fence>>,
-    /// At most one pending import read for copies into device storage.
-    /// It cannot hold a destination borrow across a caller retry.
-    staging: Option<transfer::Staging<B, D::Fence>>,
-    /// At most one in-progress multi-plane attachment export.
-    export: Option<targets::Export<B, D::Fence>>,
-
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
     /// Stable child metadata, minted only by this device.
@@ -231,12 +200,8 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
 }
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
-    /// Release abandoned recordings, staging and exports, including their native owners.
+    /// Discard abandoned recordings before checking for context loss.
     fn collect_result(&mut self) -> Result<(), RenderError> {
-        self.render.discard_dropped_frame();
-        transfer::Staging::collect(&mut self.staging);
-        targets::Export::collect(&mut self.export, &self.resources);
-        // A final native release during either collection can abandon the frame.
         self.finish_resource(Ok(()))
     }
 
@@ -541,15 +506,15 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
         ComResult::from_fn(|| {
             self.render.discard_dropped_frame();
             let data = self.work.feedback(work, index, slot)?.data.clone();
-            if data.bytes.is_empty() {
+            if data.is_empty() {
                 return Err(NC_E_NOT_FOUND);
             }
             self.allocate_buffer(
                 GpuBufferDesc {
                     usage: GpuBufferUsage::VERTEX,
-                    byte_len: data.bytes.len() as u64,
+                    byte_len: data.len() as u64,
                 },
-                Some(crate::gpu::resource::BufferSource::Feedback(&data.bytes)),
+                Some(crate::gpu::resource::BufferSource::Feedback(&data)),
             )
         })
     }
@@ -769,7 +734,7 @@ impl NativeDevice {
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]
     pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {
-        self.resources.texture_record(handle)?.native()
+        Ok(self.resources.texture_record(handle)?.image.clone())
     }
 
     /// Simulate a permanent surface failure through the real Vulkan observer.

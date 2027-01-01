@@ -120,9 +120,13 @@ it recorded, even after an edit or release of the mesh. A replayable block can k
 alive even after every submission using it has completed. Release the
 block as well when unloading the scene.
 
-An initialization payload and a native buffer have separate lifetimes.
-A successful initialization consumes the original bytes. Only a cancelled
-first upload can retry them. GPU copies retain the exact source, the new
+Immutable buffers, private indices, shader metadata and static textures
+release their initialization payload once the backend accepts the upload.
+Before first use the device may hold the input for lazy initialization.
+A cancelled preparation leaves the payload available for retry. Native
+staging can outlive that acceptance until the GPU finishes with it.
+Mutable texture authoring and explicit readback results have independent
+lifetimes. GPU copies retain the exact source, the new
 destination and any preserved prior generation through their queue proof.
 A host snapshot has its own staging and independent completion.
 

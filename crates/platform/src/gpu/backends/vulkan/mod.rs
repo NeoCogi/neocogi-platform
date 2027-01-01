@@ -581,12 +581,6 @@ impl VulkanRenderer {
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
         &mut self.generic.upload_state
     }
-    /// Prepare the exact destination version, retaining uploads under the
-    /// same completion rules as ordinary resource initialization.
-    pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
-        self.ensure_usable()?;
-        self.generic.prepare_transfer_buffer(source)
-    }
     /// Trusted UI resource preparation never acquires or clears a rendering target.
     pub fn prepare_texture(&mut self, texture: Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<()> {
         self.ensure_usable()?;

@@ -153,7 +153,6 @@ The following constraints come from the operation shape, storage lifetime or bac
 | Explicit batch | Nonempty, at most one window pass, final if present | Each operation has a representable ordinal |
 | Query and capture processing | Backend dependent | A wgpu pass must fit one native query set. Vulkan checks the maximum byte size of each transform feedback range |
 | Host results and receipts | Application controlled | Outstanding work owns its inputs. A live receipt can retain completed results |
-| Private asynchronous helpers | 1 import read and 1 multi-plane export per device | Separate from public receipts. Export issues strips in groups of up to 16, with a 4 MiB allowance each |
 | GL uniform copies | 16 per native buffer | Bounded cache of padded ranges |
 | Pipeline variants | 64 per pipeline | The direct vertex profile removes the separate converted-stream cache. Eviction of a variant preserves references held by existing work |
 | Backend clear pipelines | 64 per Vulkan stencil cache or wgpu clear cache | Clear corresponding lookup on a miss at capacity |

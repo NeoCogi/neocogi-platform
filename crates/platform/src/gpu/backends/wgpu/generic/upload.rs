@@ -132,6 +132,8 @@ fn regions(desc: GpuTextureDesc, limit: u64, mut visit: impl FnMut(Region) -> Re
 /// to glCompressedTexSubImage. A padded buffer copy gives GL the wrong
 /// compressed byte count. Keep checked tight regions until queue issue.
 pub(super) struct CompressedCopy {
+    /// Release the application payload only after the queue accepts every band.
+    pub(super) input: Option<crate::gpu::resource::InitialData>,
     /// One contiguous payload for all bands and layers.
     data: Vec<u8>,
     /// Offsets index the tight payload. Rows are adjacent.
@@ -143,8 +145,11 @@ pub(super) struct CompressedCopy {
 impl CompressedCopy {
     /// Called inside the submission error scopes after installing all owners.
     /// No validation or retryable failure may intervene before queue.submit.
-    pub(super) fn write(&self, queue: &wgpu::Queue) {
-        for region in &self.regions {
+    pub(super) fn write(&mut self, queue: &wgpu::Queue) {
+        // write_texture takes its own copy immediately. Only the image and
+        // tentative upload owner need to cross the queue acceptance boundary.
+        let data = std::mem::take(&mut self.data);
+        for region in std::mem::take(&mut self.regions) {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.image._texture,
@@ -152,7 +157,7 @@ impl CompressedCopy {
                     origin: region.origin,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &self.data[region.offset..region.offset + region.size],
+                &data[region.offset..region.offset + region.size],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(region.active as u32),
@@ -255,6 +260,7 @@ impl Executor {
             self.uploads.push(Upload::Compressed(CompressedCopy {
                 data,
                 regions: pending,
+                input,
                 image: image.clone(),
             }));
             image.retry.set(false);

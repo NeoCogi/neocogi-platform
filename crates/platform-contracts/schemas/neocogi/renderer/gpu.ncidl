@@ -21,7 +21,7 @@ struct GpuTextureUsage {
 
 /// Texture update policy. Textures retain region and mip updates.
 enum GpuTextureUpdate: u8 {
-    /// Complete initial data, immutable thereafter.
+    /// Complete initial data, immutable thereafter. Bind all levels together.
     Static,
     /// Preserve pixels outside the edited region.
     Dynamic,
@@ -1124,7 +1124,9 @@ struct GpuTextureCopy {
     dst: GpuTextureRegion,
 }
 
-/// Host-only transfers on the same exclusive device as recording and completion.
+/// Ordered transfers on the same exclusive device as recording and completion.
+/// Native copies require valid backend alignment. Use four-byte offsets, lengths
+/// and row strides for portability. Explicit reads accept byte granularity.
 /// Observe accepted work through IRenderCompletion on the issuing device.
 interface IRenderTransfer: IRenderDriverBound {
     /// Copy between distinct buffers on the same device, preserving all other bytes.
@@ -1133,15 +1135,15 @@ interface IRenderTransfer: IRenderDriverBound {
     fn copy_within_buffer_result(&mut self, buffer: &mut IWritableGpuBuffer, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Copy equally sized regions with the same format between distinct textures.
     fn copy_texture_result(&mut self, src: &IGpuTexture, dst: &mut IGpuTexture, region: GpuTextureCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
-    /// Copy between disjoint boxes or different mips of one texture.
+    /// Copy between disjoint boxes of one supported texture.
     fn copy_within_texture_result(&mut self, texture: &mut IGpuTexture, region: GpuTextureCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
-    /// Pack raw texels or blocks into a buffer while preserving its other bytes.
+    /// Pack supported texels into a buffer while preserving its other bytes.
     fn copy_texture_to_buffer_result(&mut self, src: &IGpuTexture, region: GpuTextureRegion, dst: &mut IWritableGpuBuffer, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Unpack active rows from a linear buffer into one mip of a texture.
     fn copy_buffer_to_texture_result(&mut self, src: &IGpuBuffer, layout: GpuImageLayout, dst: &mut IGpuTexture, region: GpuTextureRegion) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Stage a texture region with zero prefix and padding through the last active byte.
     fn read_texture_result(&mut self, src: &IGpuTexture, region: GpuTextureRegion, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
-    /// Generate the levels after base_mip through last_mip inclusive in one replacement.
+    /// Requires mip_generation support. Current backends report unsupported. See render::mip::generate for application-owned data.
     fn generate_mipmaps_result(&mut self, texture: &mut IGpuTexture, base_mip: u32, last_mip: u32) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Read the selected immutable interval through IRenderCompletion.
     fn read_immutable_buffer_result(&mut self, src: &IImmutableGpuBuffer, range: GpuBufferRange)
@@ -1356,7 +1358,7 @@ interface IRenderTargets: IRenderDriverBound {
     fn create_target(&mut self, source: &IRenderTargetSource) -> ComResult<ComArc<IRenderSurface>, Status>;
     /// Inspect the selected target without acquiring it.
     fn target_info(&mut self, target: &IRenderSurface) -> ComResult<GpuTargetInfo, Status>;
-    /// Retain the last accepted, stored version with its export rights.
+    /// Retain the last stored single-level D2 image with its export rights. Multi-plane attachments are render-only.
     fn completed_attachment(&mut self, attachment: &IRenderAttachment) -> ComResult<ComArc<ITexture>, Status>;
     /// Inspect the immutable snapshot and its exportable usages.
     fn image_info(&mut self, image: &ITexture) -> ComResult<GpuTextureDesc, Status>;

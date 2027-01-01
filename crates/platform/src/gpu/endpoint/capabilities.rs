@@ -278,6 +278,9 @@ impl IGpuCapabilities for Capabilities {
                 GpuSupport::Native
             });
         }
+        if matches!(feature, GpuFeature::BufferCopy | GpuFeature::TextureCopy) {
+            return ComResult::Ok(GpuSupport::Native);
+        }
         if feature == GpuFeature::BufferAppend && cfg!(any(feature = "glow", feature = "vulkan")) {
             return ComResult::Ok(GpuSupport::Native);
         }
@@ -288,7 +291,7 @@ impl IGpuCapabilities for Capabilities {
         }
         if matches!(
             feature,
-            GpuFeature::BufferAppend | GpuFeature::BufferCopy | GpuFeature::TextureCopy | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray
+            GpuFeature::BufferAppend | GpuFeature::PrimitiveRestart | GpuFeature::SamplerArray
         ) {
             return ComResult::Ok(GpuSupport::Emulated);
         }
@@ -403,11 +406,7 @@ impl IGpuCapabilities for Capabilities {
                     && bytes as u64 <= self.limits.max_texture_bytes
                     && check_texture_extent(&self.limits, desc).is_ok() =>
             {
-                ComResult::Ok(if desc.usage == GpuTextureUsage::SAMPLED {
-                    crate::gpu::resource::sampled_support(desc.format)
-                } else {
-                    GpuSupport::Emulated
-                })
+                ComResult::Ok(crate::gpu::resource::sampled_support(desc.format))
             }
             Ok(_) | Err(RENDER_E_UNSUPPORTED) => ComResult::Ok(GpuSupport::Unsupported),
             Err(e) => ComResult::Err(e),
@@ -427,8 +426,11 @@ impl IGpuCapabilities for Capabilities {
         } else {
             no
         };
-        let copy = if sampled != no { GpuSupport::Emulated } else { no };
-        let mip = if crate::gpu::resource::mip::supported(format) { copy } else { no };
+        let copy = if sampled != no && dimension == GpuTextureDimension::D2 && format == GpuTextureFormat::Rgba8Unorm {
+            GpuSupport::Native
+        } else {
+            no
+        };
         let attachment = if self.limits.max_render_width > 0
             && self.limits.max_render_height > 0
             && self.sampled_formats.attachment(format).is_some_and(|c| {
@@ -443,7 +445,7 @@ impl IGpuCapabilities for Capabilities {
             } else if dimension == GpuTextureDimension::D2 {
                 GpuSupport::Native
             } else {
-                copy
+                GpuSupport::Emulated
             }
         } else {
             no
@@ -471,7 +473,7 @@ impl IGpuCapabilities for Capabilities {
                 blit
             },
             blit_dst: if samples == 1 { blit } else { no },
-            mip_generation: mip,
+            mip_generation: no,
             comparison: if format
                 .info()
                 .is_ok_and(|i| matches!(i.class, GpuTextureClass::Depth | GpuTextureClass::DepthStencil))
@@ -482,7 +484,7 @@ impl IGpuCapabilities for Capabilities {
             },
             copy_src: copy,
             copy_dst: copy,
-            readback: copy,
+            readback: if samples == 1 && attachment != no && format.info().is_ok_and(|i| i.color_renderable) { attachment } else { copy },
         })
     }
 }

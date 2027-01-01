@@ -4,7 +4,7 @@ use super::*;
 impl<B: NativeResources> TextureRecord<B> {
     /// A single-level native output permits sampling and copying.
     pub(super) fn output(image: Rc<B::Image>) -> Self {
-        Self::Native {
+        Self {
             image,
             usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
         }

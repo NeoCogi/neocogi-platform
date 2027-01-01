@@ -240,7 +240,7 @@ impl Buffers {
             }
         }
         for (output, buffer) in outputs.iter_mut().zip(&self.slots) {
-            let dst = &mut Rc::get_mut(&mut output.data).ok_or("feedback result already shared")?.bytes;
+            let dst = Rc::get_mut(&mut output.data).ok_or("feedback result already shared")?;
             buffer.invalidate("invalidate transform feedback")?;
             let memory = &buffer.memory;
             // SAFETY: a dedicated whole mapping, visible after the host

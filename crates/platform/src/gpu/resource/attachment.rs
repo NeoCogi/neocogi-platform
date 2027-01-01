@@ -43,24 +43,11 @@ impl Images {
 pub(crate) struct Plane<I> {
     /// Selected dimensions, including the reduced dimensions at this mip.
     pub(crate) size: Size,
-    /// First byte of this plane in the tightly packed texture.
-    pub(crate) offset: usize,
     /// None before initialization or after a discard.
     pub(crate) image: Option<Rc<I>>,
     /// Packed images can stay live for only one of their two aspects.
     /// Color images use image presence alone.
     pub(crate) stored: crate::gpu::blit::Aspects,
-}
-
-/// Canonical payload shared by all exports of a complete multi-plane revision.
-/// Single-level D2 continues to carry the native image without a download.
-pub(crate) struct Snapshot {
-    /// Storage identity and revision. A write to any plane advances this key.
-    pub(crate) key: ContentKey,
-    /// Logical descriptor with only the requested export usages.
-    pub(crate) desc: GpuTextureDesc,
-    /// Mips in ascending order, then slices in ascending layer or face order.
-    pub(crate) bytes: Vec<u8>,
 }
 
 /// The mutable head belongs only to the device. Disjoint writes into a
@@ -72,8 +59,7 @@ pub(crate) struct Contents<B: NativeResources> {
     pub(crate) key: ContentKey,
     /// Dense metadata only. Native allocation waits until the first write.
     pub(crate) planes: Vec<Plane<B::Image>>,
-    /// Repeated exports of the current revision can share the same packed pixels.
-    pub(crate) snapshot: Weak<Snapshot>,
+
 }
 
 /// A selected subresource can share its storage with another color.
@@ -108,19 +94,18 @@ impl<B: NativeResources> Contents<B> {
         for level in layout(desc.texture).levels()? {
             let [width, height, depth] = level.extent;
             planes.try_reserve_exact(depth as usize).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-            for z in 0..depth {
+            for _ in 0..depth {
                 planes.push(Plane {
                     size: Size {
                         width: width as i32,
                         height: height as i32,
                     },
-                    offset: (level.offset + level.slice * u64::from(z)) as usize,
                     image: None,
                     stored: Default::default(),
                 });
             }
         }
-        Ok(Self { desc, key, planes, snapshot: Weak::new() })
+        Ok(Self { desc, key, planes })
     }
 
     /// A volume shrinks in all three dimensions. Cubes and arrays keep
@@ -207,7 +192,7 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
     if desc.samples == 0 || !d.usage.valid() || d.update != GpuTextureUpdate::Device || !d.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
         return Err(NC_E_INVALID_ARG);
     }
-    let bytes = layout(d).texture_bytes(limits.max_texture_bytes)?;
+    layout(d).texture_bytes(limits.max_texture_bytes)?;
     let color = color.ok_or(RENDER_E_UNSUPPORTED)?;
     if desc.samples != 1 {
         let info = d.format.info()?;
@@ -229,15 +214,10 @@ pub(crate) fn validate(desc: GpuAttachmentDesc, limits: &GpuLimits, color: Optio
         || d.height > limits.max_2d
         || d.width > color.extent[0]
         || d.height > color.extent[1]
+        || ((d.dimension != GpuTextureDimension::D2 || d.mip_count != 1) && d.usage != GpuTextureUsage::RENDER_ATTACHMENT)
         || d.usage.contains(GpuTextureUsage::COPY_DST)
     {
         return Err(RENDER_E_UNSUPPORTED);
-    }
-    // Packed exports use the ordinary upload path on import.
-    if (d.dimension != GpuTextureDimension::D2 || d.mip_count != 1)
-        && (d.usage.contains(GpuTextureUsage::SAMPLED) || d.usage.contains(GpuTextureUsage::COPY_SRC))
-    {
-        texture::validate_upload(d, bytes as usize)?;
     }
     Ok(())
 }
@@ -493,7 +473,6 @@ impl<B: NativeResources> StagedHeads<B> {
         planes.try_reserve_exact(old.planes.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         planes.extend(old.planes.iter().map(|p| Plane {
             size: p.size,
-            offset: p.offset,
             image: p.image.clone(),
             stored: p.stored,
         }));
@@ -505,7 +484,6 @@ impl<B: NativeResources> StagedHeads<B> {
                 key: old.key,
                 desc: old.desc,
                 planes,
-                snapshot: old.snapshot.clone(),
             },
         });
         Ok(&mut self.rows[i].contents)

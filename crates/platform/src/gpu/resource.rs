@@ -10,7 +10,7 @@ mod texture;
 pub(crate) use texture::depth::planes;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
 pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
-pub(crate) use texture::{depth, mip, partial_blocks, physical_format};
+pub(crate) use texture::{partial_blocks, physical_format};
 mod storage;
 pub(crate) use storage::ContentKey;
 mod geometry;
@@ -80,45 +80,25 @@ pub(crate) struct ResourceManager<B: NativeResources> {
 }
 
 /// Public texture registration has a lifetime independent of native image captures.
-pub(crate) enum TextureRecord<B: NativeResources> {
-    /// A native, single-level image. Keep export usage on this registration
-    /// independently of any internal use of the physical image.
-    Native {
-        /// Actual native allocation and physical lifetime.
-        image: Rc<B::Image>,
-        /// Only the usages explicitly authorized by the host.
-        usage: GpuTextureUsage,
-    },
-    /// Canonical multi-plane payload, shared by imports of this revision.
-    Packed(Rc<attachment::Snapshot>),
+pub(crate) struct TextureRecord<B: NativeResources> {
+    /// Retains the physical allocation independently of the render target.
+    pub(crate) image: Rc<B::Image>,
+    /// Only the usages explicitly authorized by the host.
+    pub(crate) usage: GpuTextureUsage,
 }
 
 impl<B: NativeResources> TextureRecord<B> {
     /// Exports are immutable and never include a writer usage.
     pub(crate) fn desc(&self) -> GpuTextureDesc {
-        match self {
-            Self::Native { image, usage } => GpuTextureDesc {
-                usage: *usage,
-                ..GpuTextureDesc::sampled_2d(B::image_size(image), B::image_format(image), GpuTextureUpdate::Device)
-            },
-            Self::Packed(snapshot) => snapshot.desc,
-        }
-    }
-    /// The device authenticated this registration before inspecting it.
-    /// Packed snapshots own only bytes. Native images also bind a physical core.
-    pub(crate) fn compatible(&self, core: &Rc<B::Core>) -> bool {
-        match self {
-            Self::Native { image, .. } => crate::gpu::native::physical::Image::belongs_to(&**image, core),
-            Self::Packed(_) => true,
+        GpuTextureDesc {
+            usage: self.usage,
+            ..GpuTextureDesc::sampled_2d(B::image_size(&self.image), B::image_format(&self.image), GpuTextureUpdate::Device)
         }
     }
 
-    /// A convenience image surface always holds one native D2 image.
-    pub(crate) fn native(&self) -> Result<Rc<B::Image>, NcStatus> {
-        match self {
-            Self::Native { image, .. } => Ok(image.clone()),
-            Self::Packed(_) => Err(RENDER_E_UNSUPPORTED),
-        }
+    /// Exports may only be used on the core that owns their native image.
+    pub(crate) fn compatible(&self, core: &Rc<B::Core>) -> bool {
+        crate::gpu::native::physical::Image::belongs_to(&*self.image, core)
     }
 }
 
@@ -195,11 +175,7 @@ impl<B: NativeResources> ResourceManager<B> {
             return Err(RENDER_E_PERMISSION);
         }
         desc.texture_bytes(MAX_IMAGE_BYTES as u64)?;
-        let contents = match record {
-            TextureRecord::Native { image, .. } => TextureContents::Imported { image: image.clone() },
-            TextureRecord::Packed(snapshot) => TextureContents::Packed(snapshot.clone()),
-        };
-
+        let contents = TextureContents::Imported { image: record.image.clone() };
         let current = Rc::new(TextureVersion::<B> {
             key: self.content_key()?,
             core: core.clone(),
@@ -276,8 +252,8 @@ enum PayloadState {
 
 impl InitialData {
     /// Move in the exact provider allocation without copying its contents.
-    fn new(bytes: Vec<u8>) -> Self {
-        Self(Rc::new(RefCell::new(PayloadState::Pending(Rc::new(bytes)))))
+    fn new(bytes: Rc<Vec<u8>>) -> Self {
+        Self(Rc::new(RefCell::new(PayloadState::Pending(bytes))))
     }
 
     /// Reserve both owners once per capacity, independent of append count.
@@ -338,15 +314,11 @@ impl std::ops::Deref for InputBytes<'_> {
     }
 }
 
-/// Storage for authored inputs, private geometry and the CPU reference backend.
+/// Logical length plus optional unconsumed input for each linear version.
 pub(crate) enum VersionBytes {
     /// Public physical version. No payload is needed for an initial zero
     /// allocation or a private destination written entirely by native commands.
     Device { len: usize, initial: Option<InitialData> },
-    /// Static initial data; this allocation is never writable after publication.
-    Owned(Vec<u8>),
-    /// Fixed initialized authoring/upload capacity reused after all captures end.
-    Upload(buffer::UploadBytes),
     /// The logical extent survives clearing or releasing the scratch vector.
     Transient {
         /// First-use data and reusable capacity while this is a pool member.
@@ -363,17 +335,13 @@ impl VersionBytes {
         match self {
             Self::Device { len, .. } => *len,
             Self::Transient { len, .. } => len.get(),
-            _ => self.as_slice().len(),
         }
     }
-    /// Only authored storage can be inspected without a scoped pin or native read.
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Device { .. } => unreachable!("only authored data has a permanent slice"),
-            Self::Owned(bytes) => bytes,
-            Self::Upload(bytes) => bytes.bytes(),
-            Self::Transient { .. } => unreachable!("append bytes require a scoped pin"),
-        }
+
+    /// Bind the initial allocation to native upload acceptance, including private indices.
+    fn initial(bytes: impl Into<Rc<Vec<u8>>>) -> Self {
+        let bytes = bytes.into();
+        Self::Device { len: bytes.len(), initial: Some(InitialData::new(bytes)) }
     }
 }
 
@@ -447,8 +415,8 @@ pub struct TextureVersion<B: NativeResources> {
     pub(crate) native: NativeSlot<B::Image>,
 }
 
-/// How to initialize a fixed image before its first native use.
-enum FixedImage {
+/// Captures freeze the selected version. Only mutable uploads retain authoring pixels.
+enum TextureContents<B: NativeResources> {
     /// No allocation until a draw, preservation or a read needs it.
     Zero,
     /// Discardable input. Cancelled preparation leaves it retryable.
@@ -456,17 +424,8 @@ enum FixedImage {
     /// Only a copy encoder may initialize the private destination.
     /// Its native slot must be present before the head is published.
     Copy,
-}
-
-/// Authoritative slot contents; captures freeze pixel storage and imports are always read-only.
-enum TextureContents<B: NativeResources> {
-    /// A single-level exact physical image. All consumer roles share one
-    /// immutable native slot, including the revision produced by a copy.
-    Fixed(FixedImage),
-    /// Immutable pixels assembled from separate attachment images.
-    Packed(Rc<attachment::Snapshot>),
     /// Complete initialized pixels; writes require exclusive idle-slot ownership.
-    Pixels(VersionBytes),
+    Pixels(Vec<u8>),
     /// A selected interval of a single authored revision. A view never
     /// points to another view. Only direct registrations can be selected.
     Levels {
@@ -486,21 +445,19 @@ enum TextureContents<B: NativeResources> {
     },
 }
 impl<B: NativeResources> TextureVersion<B> {
-    /// Imported images have no CPU contents and reject uploads and CPU reads.
+    /// Only editable textures and their sampled intervals have durable host bytes.
     pub(crate) fn pixels(&self) -> Option<&[u8]> {
         match &self.contents {
             TextureContents::Pixels(bytes) => Some(bytes.as_slice()),
-            TextureContents::Packed(snapshot) => Some(&snapshot.bytes),
             TextureContents::Levels { source, bytes, .. } => source.pixels()?.get(bytes.clone()),
-            TextureContents::Imported { .. } | TextureContents::Fixed(_) => None,
+            TextureContents::Imported { .. } | TextureContents::Zero | TextureContents::Copy | TextureContents::Initial(_) => None,
         }
     }
     /// Backend-only realization input after trusted ordinary-image authentication.
     pub fn imported_image(&self) -> Option<&Rc<B::Image>> {
         match &self.contents {
             TextureContents::Imported { image } => Some(image),
-            TextureContents::Pixels(_) | TextureContents::Fixed(_) => None,
-            TextureContents::Levels { .. } | TextureContents::Packed(_) => None,
+            TextureContents::Pixels(_) | TextureContents::Levels { .. } | TextureContents::Zero | TextureContents::Copy | TextureContents::Initial(_) => None,
         }
     }
 }

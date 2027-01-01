@@ -5,7 +5,7 @@ use super::super::{CompletionFence, VulkanRenderer, completion::ReservedFence};
 use crate::gpu::endpoint::{CopyStorage, DirectCopy};
 use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
-/// No index storage, imported surface or subresource can enter these commands.
+/// Only public buffers and complete single-sample color images enter these commands.
 enum Storage {
     /// Public, word-aligned linear span.
     Buffer(Rc<Buffer>),
@@ -35,14 +35,6 @@ impl DeviceCopy {
 }
 
 impl VulkanRenderer {
-    /// The exact combination must support sampling and both transfer roles.
-    pub(crate) fn supports_rgba_transfer(&self, desc: GpuTextureDesc) -> bool {
-        let core = &self.generic.core;
-        let format = vk::Format::R8G8B8A8_UNORM;
-        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-        core.copy_source(format) && core.image_levels(format, ImageShape::from_desc(desc), usage).is_ok_and(|levels| levels != 0)
-    }
-
     /// Order a private snapshot after every earlier writer on the graphics queue.
     pub(crate) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<CompletionFence, String> {
         self.ensure_usable()?;
@@ -66,7 +58,11 @@ impl VulkanRenderer {
         let src = match copy.src {
             CopyStorage::Buffer(buffer) => Storage::Buffer(buffer.native(&mut preparation)?),
             CopyStorage::Image(texture) => {
-                let image = match texture.plan_native()? {
+                let existing = match texture.imported_image() {
+                    Some(image) => (Some(image.clone()), false),
+                    None => texture.plan_native()?,
+                };
+                let image = match existing {
                     (Some(image), false) => image,
                     (None, false) => {
                         // Keep this image private until the copy submission

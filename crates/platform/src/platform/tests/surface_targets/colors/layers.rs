@@ -30,7 +30,7 @@ fn target(device: &mut Device, attachment: &Attachment, rows: &[(u32, u32, u32)]
         .into_result()
 }
 
-/// Repeated exports of one revision must share the same bounded storage.
+/// A collection of independent planes cannot be exported as one native image.
 fn export(device: &mut Device, attachment: &Attachment) -> Result<ComArc<ITextureAbi>, NcStatus> {
     device
         .query_mut::<IRenderTargetsAbi>()
@@ -44,44 +44,9 @@ fn texel(mip: u32, layer: u32) -> [u8; 4] {
     [mip as u8 * 47 + 11, layer as u8 * 31 + 3, 219, 99]
 }
 
-/// Read every layer of one mip using the normal imported texture path.
-fn check(device: &mut Device, image: &ComBox<IGpuTextureAbi>, mip: u32, expected: &[[u8; 4]]) {
-    let desc = image.as_com_ref().desc().into_result().unwrap();
-    let [width, height, depth] = desc.level_extent(mip).unwrap();
-    assert_eq!(expected.len(), depth as usize);
-    let region = GpuTextureRegion {
-        mip,
-        x: 0,
-        y: 0,
-        z: 0,
-        width,
-        height,
-        depth,
-    };
-    let layout = GpuImageLayout::tightly_packed(4 * u64::from(width), height).unwrap();
-    let work = device
-        .query_mut::<IRenderTransferAbi>()
-        .unwrap()
-        .read_texture_result(image.as_com_ref(), region, layout)
-        .into_result()
-        .unwrap();
-    wait(device, &work, NC_OK);
-    let mut out = NcOutputBuffer::new();
-    let len = (width * height * 4) as usize;
-    device
-        .query_mut::<IRenderCompletionAbi>()
-        .unwrap()
-        .readback(work.as_com_ref(), out.output(0, len * expected.len()))
-        .into_result()
-        .unwrap();
-    for (slice, bytes) in expected.iter().zip(out.as_slice().chunks_exact(len)) {
-        assert_eq!(bytes, slice.repeat(len / 4));
-    }
-}
-
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
-fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
+fn individual_mips_faces_and_slices_keep_their_own_extents_and_pixels() {
     let _session = native_session();
     let mut native = window();
     let device = &mut native.window.device;
@@ -92,7 +57,8 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
         desc.texture.dimension = dimension;
         desc.texture.depth_or_layers = depth_or_layers;
         desc.texture.mip_count = 3;
-        desc.texture.usage = desc.texture.usage | GpuTextureUsage::COPY_SRC;
+        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Unsupported));
+        desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
         assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Emulated));
         let attachment = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
         assert_eq!(target(device, &attachment, &[(0, 1, 0), (1, 1, 0)]).err(), Some(NC_E_INVALID_ARG));
@@ -100,12 +66,11 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
         if dimension == D::D3 {
             assert_eq!(target(device, &attachment, &[(0, 2, 1)]).err(), Some(NC_E_OUT_OF_RANGE));
         }
-        // Initialize in reverse order. No uninitialized snapshot may escape.
+        // Read the selected native plane directly at each reduced extent.
         for mip in (0..3).rev() {
             let [w, h, z] = desc.texture.level_extent(mip).unwrap();
             let size = Size { width: w as i32, height: h as i32 };
             for layer in (0..z).rev() {
-                assert_eq!(export(device, &attachment).err(), Some(NC_E_NOT_FOUND));
                 let selected = target(device, &attachment, &[(0, mip, layer)]).unwrap();
                 let info = device
                     .query_mut::<IRenderTargetsAbi>()
@@ -116,45 +81,18 @@ fn exported_mips_faces_and_slices_keep_their_own_extents_and_revisions() {
                 assert_eq!(info.size, size);
                 let pass = GpuPassInfo::color(size, 1, 0, texel(mip, layer).map(|b| f32::from(b) / 255.));
                 submit(device, &selected, pass, vec![], NC_OK);
+                let rect = Rect { x: 0, y: 0, width: size.width, height: size.height };
+                let layout = GpuImageLayout::tightly_packed(u64::from(w) * 4, h).unwrap();
+                let work = device.query_mut::<IRenderTargetsAbi>().unwrap()
+                    .read_pixels_result(selected.as_com_ref(), GpuAttachmentPoint::Color(0), rect, layout).into_result().unwrap();
+                wait(device, &work, NC_OK);
+                let mut out = NcOutputBuffer::new();
+                let n = (w * h) as usize;
+                device.query_mut::<IRenderCompletionAbi>().unwrap().readback(work.as_com_ref(), out.output(0, n * 4)).into_result().unwrap();
+                assert_eq!(out.as_slice(), texel(mip, layer).repeat(n));
             }
         }
-        let snapshot = export(device, &attachment).unwrap();
-        assert_eq!(snapshot.size().into_result(), Ok(desc.texture.size()));
-        let expected = GpuTextureDesc {
-            usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
-            ..desc.texture
-        };
-        assert_eq!(
-            device
-                .query_mut::<IRenderTargetsAbi>()
-                .unwrap()
-                .image_info(snapshot.as_com_ref())
-                .into_result()
-                .unwrap(),
-            expected
-        );
-        let old = device.import_texture(snapshot.as_com_ref()).unwrap();
-        let previous = snapshot;
-        device.prepare_texture(old.as_com_ref()).unwrap();
-        let selected = target(device, &attachment, &[(0, 1, 0)]).unwrap();
-        let size = Size { width: 2, height: 2 };
-        let replacement = GpuPassInfo::color(size, 1, 0, [0., 0., 1., 1.]);
-        submit(device, &selected, replacement, vec![], NC_OK);
-        let snapshot = export(device, &attachment).unwrap();
-        if dimension == D::D2Array {
-            sample(device, &previous, texel(1, 0));
-            sample(device, &snapshot, BLUE);
-        }
-        let new = device.import_texture(snapshot.as_com_ref()).unwrap();
-        for mip in 0..3 {
-            let depth = desc.texture.level_extent(mip).unwrap()[2];
-            let mut colors: Vec<_> = (0..depth).map(|layer| texel(mip, layer)).collect();
-            check(device, &old, mip, &colors);
-            if mip == 1 {
-                colors[0] = BLUE;
-            }
-            check(device, &new, mip, &colors);
-        }
+        assert_eq!(export(device, &attachment).err(), Some(RENDER_E_PERMISSION));
     }
 }
 
@@ -172,6 +110,7 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
     let mut desc = GpuAttachmentDesc::color(EXTENT);
     desc.texture.dimension = D::D2Array;
     desc.texture.depth_or_layers = 2;
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
     let attachment = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
     let both = target(device, &attachment, &[(2, 0, 0), (0, 0, 1)]).unwrap();
     let first = target(device, &attachment, &[(0, 0, 0)]).unwrap();
@@ -179,13 +118,12 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
     submit(device, &both, pass(5, 0), vec![], NC_OK);
     assert_eq!(read(device, &first, 0, NC_OK), [BLUE; 8]);
     assert_eq!(read(device, &second, 0, NC_OK), [RED; 8]);
-    let held: Vec<_> = (0..5).map(|_| export(device, &attachment).unwrap()).collect();
     let mut update = pass(5, 1);
     let ComOption::Some(op) = &mut update.colors[2] else { unreachable!() };
     op.store = GpuStore::Discard;
     submit(device, &both, update, vec![], NC_OK);
     read(device, &first, 0, NC_E_NOT_FOUND);
-    assert_eq!(export(device, &attachment).err(), Some(NC_E_NOT_FOUND));
+    assert_eq!(export(device, &attachment).err(), Some(RENDER_E_PERMISSION));
     let mut rejected = pass(5, 4);
     let ComOption::Some(op) = &mut rejected.colors[0] else { unreachable!() };
     op.clear = GpuClearColor::Float([1.; 4]);
@@ -195,14 +133,10 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
     // Same storage, different planes. A full blit defines the first one.
     blit(device, &second, &first, SCALED, NC_OK);
     assert_eq!(read(device, &first, 0, NC_OK), [RED; 8]);
-    let b = export(device, &attachment).unwrap();
     submit(device, &both, pass(5, 4), vec![], NC_OK);
-    let c = export(device, &attachment).unwrap();
+    assert_eq!(read(device, &first, 0, NC_OK), [RED; 8]);
     submit(device, &both, pass(5, 0), vec![], NC_OK);
-    let _next = export(device, &attachment).unwrap();
-    drop(held);
-    export(device, &attachment).unwrap();
-    drop((b, c));
+    assert_eq!(read(device, &first, 0, NC_OK), [BLUE; 8]);
 }
 
 /// Both blits write distinct planes of one array. A rejected second blit
@@ -216,6 +150,7 @@ fn ordered_blits_share_one_array_and_publish_both_layers_atomically() {
     let mut desc = GpuAttachmentDesc::color(EXTENT);
     desc.texture.dimension = D::D2Array;
     desc.texture.depth_or_layers = 2;
+    desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
     let attachment = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
     let first = target(device, &attachment, &[(0, 0, 0)]).unwrap();
     let second = target(device, &attachment, &[(0, 0, 1)]).unwrap();
@@ -256,16 +191,6 @@ fn ordered_blits_share_one_array_and_publish_both_layers_atomically() {
             assert_eq!(read(device, &second, 0, NC_OK), [BLUE, BLUE, RED, RED, BLUE, BLUE, RED, RED]);
         }
     }
-}
-
-/// Sample an array through a view starting at mip one. Level zero in
-/// the shader must see this mip even after we replace the original plane.
-fn sample(host: &mut Device, snapshot: &ComArc<ITextureAbi>, expected: [u8; 4]) {
-    let surface = color_target(host, F::Rgba8Unorm);
-    let source = host.import_texture(snapshot.as_com_ref()).unwrap();
-    let block = layer_block(host, &surface, &source, 1);
-    submit(host, &surface, pass(1, 0), vec![block], NC_OK);
-    assert_eq!(read(host, &surface, 0, NC_OK), [expected; 8]);
 }
 
 /// A recorded view exposes the selected mip at shader level zero.

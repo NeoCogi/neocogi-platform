@@ -265,10 +265,9 @@ fn integer_clears_reject_wrong_classes_and_out_of_range_components() {
     assert_eq!(clear_color(F::R32Uint, ops(id)), Ok(id));
 }
 
-/// The public chain may fit while its expanded native import cannot.
-/// The last layer would overflow the signed native transfer size.
+/// A multi-plane render target cannot expose one native image for sampling or copying.
 #[test]
-fn layered_exports_require_room_for_the_physical_upload() {
+fn layered_targets_reject_export_usages_at_creation() {
     let mut gpu = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
     let caps = gpu.encoder().capabilities().into_result().unwrap();
     let mut desc = GpuAttachmentDesc::color(Size { width: 8192, height: 8192 });
@@ -281,11 +280,8 @@ fn layered_exports_require_room_for_the_physical_upload() {
     ] {
         desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT | usage;
         desc.texture.depth_or_layers = 8;
-        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Err(NC_E_OUT_OF_RANGE));
-        assert_eq!(gpu.targets().create_attachment(desc).into_result().err(), Some(NC_E_OUT_OF_RANGE));
-        desc.texture.depth_or_layers = 7;
-        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Emulated));
-        gpu.targets().create_attachment(desc).into_result().unwrap();
+        assert_eq!(caps.texture_support(desc.texture, 1).into_result(), Ok(GpuSupport::Unsupported));
+        assert_eq!(gpu.targets().create_attachment(desc).into_result().err(), Some(RENDER_E_UNSUPPORTED));
     }
     // A private render target never needs a packed texture upload.
     desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;

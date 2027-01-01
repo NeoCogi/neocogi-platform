@@ -788,7 +788,7 @@ async fn canonical_browser_derivatives() {
     for len in [32, 17, 4000] {
         let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![7; len]).unwrap();
         let version = gpu.input_snapshot(input.as_com_ref()).unwrap();
-        renderer.prepare_transfer_buffer(&version).unwrap();
+        renderer.upload_test_append(&version).unwrap();
         renderer.maintain().unwrap();
         for _ in 0..200 {
             if version.native.idle() {

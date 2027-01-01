@@ -2,35 +2,6 @@
 
 use super::*;
 
-/// Fixed CPU storage for texture authoring and refresh.
-pub(crate) struct UploadBytes {
-    /// Logical bytes, initialized prefix within a fixed allocation.
-    pub(super) bytes: Vec<u8>,
-}
-impl UploadBytes {
-    /// Reserves and initializes the complete logical capacity before publication.
-    pub(crate) fn new(len: usize) -> Result<Self, NcStatus> {
-        Ok(Self { bytes: zeroed(len)? })
-    }
-    /// Borrows the published CPU representation.
-    pub(crate) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-    /// Exclusivity follows from having no logical or concrete native owners.
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
-    }
-}
-
-impl VersionBytes {
-    /// Only CPU-updatable allocations carry authoring storage.
-    pub(super) fn writable(&mut self) -> Result<&mut [u8], NcStatus> {
-        match self {
-            Self::Upload(data) => Ok(data.bytes_mut()),
-            Self::Device { .. } | Self::Owned(_) | Self::Transient { .. } => Err(RENDER_E_PERMISSION),
-        }
-    }
-}
 impl<B: NativeResources> BufferVersion<B> {
     /// A dependent CPU operation must observe successful completion first.
     pub(crate) fn ready(&self) -> Result<(), NcStatus> {
@@ -60,26 +31,6 @@ impl<B: NativeResources> BufferVersion<B> {
         }
     }
 }
-/// Reserve the full slot before invoking any provider. Only the logical
-/// bytes are read, even for expanded native images. A mutable allocation
-/// may start from a complete payload or entirely initialized zeroes.
-pub(super) fn initial_bytes(len: usize, update: GpuTextureUpdate, source: Option<ComRef<'_, IGpuDataSourceAbi>>) -> Result<VersionBytes, NcStatus> {
-    let mut data = UploadBytes::new(len)?;
-    if let Some(source) = source {
-        let actual = source.byte_count().into_result()?;
-        if actual != len as u64 {
-            return Err(NC_E_INVALID_ARG);
-        }
-        read_bytes(source, data.bytes_mut())?;
-    }
-    let bytes = if matches!(update, GpuTextureUpdate::Static | GpuTextureUpdate::Device) {
-        VersionBytes::Owned(data.bytes)
-    } else {
-        VersionBytes::Upload(data)
-    };
-    Ok(bytes)
-}
-
 /// Validate the initialization policy before external callbacks.
 pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<(), NcStatus> {
     match (update, supplied) {
@@ -94,8 +45,8 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
 pub(crate) enum BufferSource<'a> {
     /// Read each caller-supplied chunk once after admission.
     Data(ComRef<'a, IGpuDataSourceAbi>),
-    /// Completed transform feedback copied to its own immutable allocation.
-    Feedback(&'a [u8]),
+    /// Share a completed transform feedback readback until upload acceptance.
+    Feedback(&'a Rc<Vec<u8>>),
 }
 
 /// Logical slice and current storage. Only the writable projection can replace it.
@@ -109,31 +60,23 @@ pub(crate) struct BufferObject<B: NativeResources> {
 }
 impl<B: NativeResources> BufferObject<B> {
     /// Reserve all bytes before consulting an external provider.
-    pub(crate) fn create(core: &Rc<B::Core>, key: ContentKey, desc: GpuBufferDesc, source: Option<BufferSource<'_>>, device: bool) -> Result<Self, NcStatus> {
+    pub(crate) fn create(core: &Rc<B::Core>, key: ContentKey, desc: GpuBufferDesc, source: Option<BufferSource<'_>>) -> Result<Self, NcStatus> {
         let len = desc.checked_len()?;
         if desc.byte_len > B::max_buffer_bytes(core) {
             return Err(NC_E_OUT_OF_RANGE);
         }
-        if device && source.is_none() {
-            let version = BufferVersion::linear(core, key, LinearRole::Buffer(desc.usage), VersionBytes::Device { len, initial: None });
-            return Ok(Self { desc, base: 0, current: Rc::new(version) });
-        }
-        let mut bytes = zeroed(len)?;
-        match source {
+        let data = match source {
             Some(BufferSource::Data(source)) => {
+                let mut bytes = zeroed(len)?;
                 if source.byte_count().into_result()? != desc.byte_len {
                     return Err(NC_E_INVALID_ARG);
                 }
                 read_bytes(source, &mut bytes)?;
+                VersionBytes::initial(bytes)
             }
-            Some(BufferSource::Feedback(data)) if data.len() == len => bytes.copy_from_slice(data),
+            Some(BufferSource::Feedback(data)) if data.len() == len => VersionBytes::initial(data.clone()),
             Some(BufferSource::Feedback(_)) => return Err(NC_E_INVALID_ARG),
-            None => {}
-        }
-        let data = if device {
-            VersionBytes::Device { len, initial: Some(InitialData::new(bytes)) }
-        } else {
-            VersionBytes::Owned(bytes)
+            None => VersionBytes::Device { len, initial: None },
         };
         let current = Rc::new(BufferVersion::linear(core, key, LinearRole::Buffer(desc.usage), data));
         Ok(Self { desc, base: 0, current })
@@ -158,56 +101,20 @@ impl<B: NativeResources> BufferObject<B> {
         Ok(Rc::new(version))
     }
 
-    /// Make a private, narrowly scoped patch available to a native copy.
-    pub(crate) fn patch(&self, bytes: Vec<u8>) -> Rc<BufferVersion<B>> {
-        BufferVersion::patch(&self.current.core, self.current.key, bytes)
+    /// Upload the completed capture directly from the receipt's shared allocation.
+    pub(crate) fn feedback(&self, bytes: Rc<Vec<u8>>) -> Rc<BufferVersion<B>> {
+        Rc::new(BufferVersion::linear(
+            &self.current.core, self.current.key, LinearRole::Buffer(GpuBufferUsage::NONE), VersionBytes::initial(bytes),
+        ))
     }
 
-    /// Build an independent version. A full overwrite never needs to read the
-    /// previous generation and can recover a failed or still pending buffer.
-    pub(crate) fn copy_candidate(&self, written: usize, preserved: Option<Vec<u8>>, write: impl FnOnce(&mut [u8]) -> Result<(), NcStatus>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
-        let old = &self.current;
-        let key = old.key.next()?;
-        let len = self.desc.byte_len as usize;
-        if written != len {
-            old.ready()?;
-        }
-        let mut data = match preserved {
-            Some(data) => data,
-            None => {
-                let mut bytes = zeroed(len)?;
-                if written != len {
-                    bytes.copy_from_slice(old.bytes.as_slice());
-                }
-                bytes
-            }
-        };
-        write(&mut data)?;
-        let bytes = if matches!(old.bytes, VersionBytes::Device { .. }) {
-            VersionBytes::Device { len, initial: Some(InitialData::new(data)) }
-        } else {
-            VersionBytes::Owned(data)
-        };
-        let mut version = BufferVersion::linear(&old.core, key, old.role, bytes);
-        version.contents = Contents::Submitted(Default::default());
-        Ok(Rc::new(version))
-    }
     /// Publish only after successful issue. Existing consumers own their revisions.
     pub(crate) fn install_copy(&mut self, value: Rc<BufferVersion<B>>) {
-        // An accepted image pack can bypass a tentative host upload entirely.
-        if let Some(initial) = value.initial() {
-            initial.commit();
-        }
         self.current = value;
     }
 }
 
 impl<B: NativeResources> BufferVersion<B> {
-    /// An encoded patch never enters resource registration or binding caches.
-    pub(crate) fn patch(core: &Rc<B::Core>, key: ContentKey, bytes: Vec<u8>) -> Rc<Self> {
-        Rc::new(Self::linear(core, key, LinearRole::Buffer(GpuBufferUsage::NONE), VersionBytes::Owned(bytes)))
-    }
-
     /// Initialized logical extent of this backing, excluding spare append
     /// capacity and driver padding. Individual bindings can be smaller.
     pub fn byte_len(&self) -> usize {
@@ -223,7 +130,6 @@ impl<B: NativeResources> BufferVersion<B> {
                 (pin.len() == len.get()).then_some(InputBytes::Pinned(pin))
             }
             VersionBytes::Device { initial, .. } => Some(InputBytes::Pinned(initial.as_ref()?.pin()?)),
-            _ => Some(InputBytes::Borrowed(self.bytes.as_slice())),
         }
     }
 
@@ -242,7 +148,6 @@ impl<B: NativeResources> BufferVersion<B> {
         match &self.bytes {
             VersionBytes::Device { initial, .. } => initial.as_ref(),
             VersionBytes::Transient { data, .. } => Some(data),
-            _ => None,
         }
     }
 
@@ -254,22 +159,10 @@ impl<B: NativeResources> BufferVersion<B> {
         }
     }
 
-    /// Use available input before considering a private read. Open append
-    /// bytes stay editable if validation subsequently rejects the operation.
-    pub(crate) fn copy_input(&self, range: std::ops::Range<usize>, dst: &mut [u8]) -> bool {
-        if self.zero_initial() {
-            dst.fill(0);
-        } else if let Some(data) = self.input() {
-            dst.copy_from_slice(&data[range]);
-        } else {
-            return false;
-        }
-        true
-    }
-
     /// Local reads of an initialized prefix cannot keep a borrowed slice.
+    #[cfg(test)]
     pub(crate) fn with_prefix<R>(&self, read: impl FnOnce(&[u8]) -> R) -> R {
-        let bytes = self.input().expect("reference storage has authored bytes");
+        let bytes = self.input().expect("expected a pending upload");
         read(&bytes)
     }
 

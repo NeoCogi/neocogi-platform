@@ -180,8 +180,8 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     let second = snapshot(&mut gpu, &a);
     assert_eq!(second.key.storage, before.key.storage);
     assert_eq!(second.key.revision, 1);
-    assert_eq!(second.bytes.as_slice(), &[2, 0, 1, 0, 2, 0, 3, 0]);
-    assert_eq!(before.bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
+    assert_eq!(second.input().unwrap().as_ref(), &[2, 0, 1, 0, 2, 0, 3, 0]);
+    assert_eq!(before.input().unwrap().as_ref(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     assert_eq!(
         gpu.append_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(4, &[])),
         ComResult::Err(NC_E_INVALID_ARG)
@@ -214,12 +214,12 @@ fn sparse_shared_streams_bound_all_indices_and_dynamic_writes_are_atomic() {
     );
     assert_eq!(snapshot(&mut gpu, &a).bytes.len(), 8);
     assert_eq!(snapshot(&mut gpu, &a).key.revision, 4);
-    assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
+    assert_eq!(snapshot(&mut gpu, &a).input().unwrap().as_ref(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     gpu.append_indices_u16(a.as_com_mut(), NcCopyFromBufferOffset::new(0, &[0, 3, 0, 3]))
         .into_result()
         .unwrap();
-    assert_eq!(snapshot(&mut gpu, &a).bytes.as_slice(), &[0, 0, 3, 0, 0, 0, 3, 0]);
-    assert_eq!(snapshot(&mut gpu, &b).bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 3, 0]);
+    assert_eq!(snapshot(&mut gpu, &a).input().unwrap().as_ref(), &[0, 0, 3, 0, 0, 0, 3, 0]);
+    assert_eq!(snapshot(&mut gpu, &b).input().unwrap().as_ref(), &[0, 0, 1, 0, 2, 0, 3, 0]);
     drop((a, b));
 }
 
@@ -256,8 +256,8 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
         append(&mut gpu, &mut mesh, &[i, i + 1, i + 2]).unwrap();
         assert_eq!(physical(&mut gpu, &mesh, 0), [u32::from(i), u32::from(i + 1), u32::from(i + 2)]);
     }
-    assert_eq!(&retained[0].bytes.as_slice()[..6], &[0, 0, 1, 0, 2, 0]);
-    assert_eq!(&retained[1].bytes.as_slice()[..6], &[2, 0, 1, 0, 0, 0]);
+    assert_eq!(&retained[0].input().unwrap().as_ref()[..6], &[0, 0, 1, 0, 2, 0]);
+    assert_eq!(&retained[1].input().unwrap().as_ref()[..6], &[2, 0, 1, 0, 0, 0]);
 
 }
 
@@ -574,8 +574,8 @@ fn byte_indices_and_sparse_metadata_use_source_units() {
     assert_eq!(append_indices(&mut gpu.encoder(), &mut mesh, GpuIndexData::U8(&[])), Err(NC_E_INVALID_ARG));
     assert!(Rc::ptr_eq(&previous, &snapshot(&mut gpu, &mesh)));
     append_indices(&mut gpu.encoder(), &mut mesh, GpuIndexData::U8(&[255, 1, 255, 3])).unwrap();
-    assert_eq!(snapshot(&mut gpu, &mesh).bytes.as_slice(), &[255, 0, 1, 0, 255, 0, 3, 0]);
-    assert_eq!(previous.bytes.as_slice(), &[255, 0, 1, 0, 2, 0, 3, 0]);
+    assert_eq!(snapshot(&mut gpu, &mesh).input().unwrap().as_ref(), &[255, 0, 1, 0, 255, 0, 3, 0]);
+    assert_eq!(previous.input().unwrap().as_ref(), &[255, 0, 1, 0, 2, 0, 3, 0]);
     let mut foreign = setup();
     assert_eq!(foreign.geometry_info(mesh.as_com_ref()).into_result().err(), Some(RENDER_E_OWNER));
 }
@@ -774,7 +774,7 @@ fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
         assert_eq!(physical(&mut gpu, &mesh, 0), [0, 1, 2, 2, 1, 3, 4, 5, 6]);
         assert_eq!(physical(&mut gpu, &mesh, 1), [1, 2, 3, 4, 5, 6]);
         let old = snapshot(&mut gpu, &mesh);
-        let old_bytes = old.bytes.as_slice().to_vec();
+        let old_bytes = old.input().unwrap().as_ref().to_vec();
         assert_eq!(
             append_indices(&mut gpu.encoder(), &mut mesh, GpuIndexData::U8(&[0, 1, 2, 3, 7, 4, 5, 6])),
             Err(NC_E_OUT_OF_RANGE)
@@ -792,7 +792,7 @@ fn restart_patches_preserve_prior_versions_and_recompile_intersections() {
         append_indices(&mut gpu.encoder(), &mut mesh, GpuIndexData::U8(&[0, 1, 2, 3, 255, 4, 5, 6])).unwrap();
         assert_eq!(physical(&mut gpu, &mesh, 0), [0, 1, 2, 2, 1, 3, 4, 5, 6]);
         drop(current);
-        assert_eq!(old.bytes.as_slice(), old_bytes);
+        assert_eq!(old.input().unwrap().as_ref(), old_bytes);
     }
 }
 
@@ -851,5 +851,5 @@ fn index_snapshot_survives_mesh_release() {
     .unwrap();
     let version = snapshot(&mut gpu, &mesh);
     drop(mesh);
-    assert_eq!(version.bytes.as_slice(), &[0, 0, 1, 0, 2, 0, 0, 0]);
+    assert_eq!(version.input().unwrap().as_ref(), &[0, 0, 1, 0, 2, 0, 0, 0]);
 }

@@ -202,19 +202,13 @@ impl Plan {
 
 use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
-/// Ready CPU bytes are shared across an ordered store, even when the
-/// original receipt disappears during submission.
-pub(crate) struct Data {
-    /// Exact written prefix, in original vertex order.
-    pub(crate) bytes: Vec<u8>,
-}
-
 /// Metadata is available even when an operation wrote zero vertices.
 pub(crate) struct Output {
     /// Bytes and shape of the complete records.
     pub(crate) info: GpuFeedbackInfo,
-    /// Not cloned until successful completion.
-    pub(crate) data: Rc<Data>,
+    /// Completed prefix shared directly with later uploads. The driver
+    /// has exclusive access until the result becomes observable.
+    pub(crate) data: Rc<Vec<u8>>,
 }
 
 /// Native resources for a single occurrence never alias another occurrence.
@@ -262,9 +256,7 @@ impl Batch {
                     stride,
                     element_count: plan.records,
                 },
-                data: Rc::new(Data {
-                    bytes: super::resource::zeroed(byte_len as usize)?,
-                }),
+                data: Rc::new(super::resource::zeroed(byte_len as usize)?),
             });
             self.slots.push(Slot { capacity: capacity as u32, stride });
         }

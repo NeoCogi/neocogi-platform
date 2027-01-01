@@ -950,6 +950,11 @@ impl<B: NativeResources> Recorder<'_, B> {
         if !desc.usage.contains(GpuTextureUsage::SAMPLED) {
             return Err(RENDER_E_PERMISSION);
         }
+        // A restricted interval needs independently uploadable levels.
+        // Static images release their only input after the first upload.
+        if desc.update == GpuTextureUpdate::Static && selection.mip_count != desc.mip_count {
+            return Err(RENDER_E_UNSUPPORTED);
+        }
         self.set_texture(state.read().current.desc(), stage, slot, Source::Texture(texture), desc, selection, sampler)
     }
     /// Describe an exact earlier single-sample producer. No image is imported

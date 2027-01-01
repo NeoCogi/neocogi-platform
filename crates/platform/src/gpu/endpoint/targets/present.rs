@@ -176,7 +176,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let imported = self.resources.import_texture(
             self.identity.clone(),
             self.driver.core_ref(),
-            &TextureRecord::Native {
+            &TextureRecord {
                 image: blit.source,
                 usage: GpuTextureUsage::SAMPLED,
             },

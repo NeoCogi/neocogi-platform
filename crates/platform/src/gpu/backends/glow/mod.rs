@@ -425,11 +425,6 @@ impl GLRenderer {
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
         &mut self.generic.upload_state
     }
-    /// Prepare the exact destination version, retaining uploads under the
-    /// same completion rules as ordinary resource initialization.
-    pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
-        self.generic.prepare_transfer_buffer(source)
-    }
     /// Prepares an owned imported image without acquiring or clearing any target.
     pub fn prepare_texture(&mut self, source: Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<(), String> {
         self.generic.prepare_texture(source)

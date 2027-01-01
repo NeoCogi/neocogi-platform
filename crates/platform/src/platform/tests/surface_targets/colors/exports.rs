@@ -28,8 +28,7 @@ const PITCH: GpuImageLayout = GpuImageLayout {
     slice_bytes: 22,
 };
 
-/// Exercise both read paths and the different destination byte offsets.
-/// The texture copy writes an interior mip and a nonzero array layer.
+/// Host reads accept odd layout. Native GPU copies require whole RGBA texels.
 fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuTextureAbi>, format: F, pixels: &[u8]) {
     let mut pitched = vec![0u8; 20];
     pitched[1..9].copy_from_slice(&pixels[4..12]);
@@ -40,70 +39,36 @@ fn copy_snapshot(device: &mut ComBox<IRenderDeviceAbi>, source: &ComBox<IGpuText
         .read_texture_result(source.as_com_ref(), SLICE, PITCH)
         .into_result()
         .unwrap();
-    let mut buffer = device
-        .create_writable_buffer(GpuBufferDesc {
-                byte_len: 23,
-                usage: GpuBufferUsage::NONE,
-            })
-        .into_result()
-        .unwrap();
-    let copy = device
-        .query_mut::<IRenderTransferAbi>()
-        .unwrap()
-        .copy_texture_to_buffer_result(source.as_com_ref(), SLICE, buffer.as_com_mut(), PITCH)
-        .into_result()
-        .unwrap();
+    verify(device, read, &pitched);
+    let mut buffer = device.create_writable_buffer(GpuBufferDesc { byte_len: 28, usage: GpuBufferUsage::NONE }).into_result().unwrap();
+    let aligned = GpuImageLayout { offset: 4, row_bytes: 12, slice_bytes: 24 };
+    let copy = device.query_mut::<IRenderTransferAbi>().unwrap()
+        .copy_texture_to_buffer_result(source.as_com_ref(), SLICE, buffer.as_com_mut(), aligned).into_result().unwrap();
+    if format != F::Rgba8Unorm {
+        assert_eq!(copy.status().into_result(), Ok(RENDER_E_UNSUPPORTED.code()));
+        assert!(!copy.accepted().into_result().unwrap());
+        return;
+    }
     wait(device, &copy, NC_OK);
-    let packed = device
-        .query_mut::<IRenderTransferAbi>()
-        .unwrap()
-        .read_writable_buffer_result(buffer.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 23 })
-        .into_result()
-        .unwrap();
+    let packed = device.query_mut::<IRenderTransferAbi>().unwrap()
+        .read_writable_buffer_result(buffer.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 28 }).into_result().unwrap();
     drop(buffer);
+    let mut expected = [0u8; 28];
+    expected[4..12].copy_from_slice(&pixels[4..12]);
+    expected[16..24].copy_from_slice(&pixels[20..28]);
+    verify(device, packed, &expected);
     let desc = GpuTextureDesc {
-        dimension: GpuTextureDimension::D2Array,
-        depth_or_layers: 2,
-        mip_count: 2,
         usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
-        ..GpuTextureDesc::sampled_2d(Size { width: 8, height: 4 }, format, GpuTextureUpdate::Device)
+        ..GpuTextureDesc::sampled_2d(EXTENT, format, GpuTextureUpdate::Device)
     };
     let mut texture = device.create_texture(desc, ComOption::None).into_result().unwrap();
-    let region = GpuTextureCopy {
-        src: SLICE,
-        dst: GpuTextureRegion { mip: 1, z: 1, ..SLICE },
-    };
-    let copy = device
-        .query_mut::<IRenderTransferAbi>()
-        .unwrap()
-        .copy_texture_result(source.as_com_ref(), texture.as_com_mut(), region)
-        .into_result()
-        .unwrap();
+    let copy = device.query_mut::<IRenderTransferAbi>().unwrap()
+        .copy_texture_result(source.as_com_ref(), texture.as_com_mut(), GpuTextureCopy { src: SLICE, dst: SLICE }).into_result().unwrap();
     wait(device, &copy, NC_OK);
-    let result = device
-        .query_mut::<IRenderTransferAbi>()
-        .unwrap()
-        .read_texture_result(
-            texture.as_com_ref(),
-            GpuTextureRegion {
-                mip: 1,
-                x: 0,
-                width: 4,
-                depth: 2,
-                ..SLICE
-            },
-            GpuImageLayout::tightly_packed(16, 2).unwrap(),
-        )
-        .into_result()
-        .unwrap();
+    let result = device.query_mut::<IRenderTransferAbi>().unwrap()
+        .read_texture_result(texture.as_com_ref(), SLICE, PITCH).into_result().unwrap();
     drop(texture);
-    verify(device, read, &pitched);
-    pitched.resize(23, 0);
-    verify(device, packed, &pitched);
-    let mut expected = vec![0u8; 64];
-    expected[36..44].copy_from_slice(&pixels[4..12]);
-    expected[52..60].copy_from_slice(&pixels[20..28]);
-    verify(device, result, &expected);
+    verify(device, result, &pitched);
 }
 
 #[test]

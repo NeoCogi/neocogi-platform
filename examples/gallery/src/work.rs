@@ -3,8 +3,8 @@
 use super::*;
 use neocogi_com_sdk::NC_E_OUT_OF_MEMORY;
 
-/// At most two independent transfers and one final presentation.
-const REPORTS: usize = 3;
+/// At most one picking read and one presentation.
+const REPORTS: usize = 2;
 
 /// Simulate delayed or failed observation without manipulating driver state.
 #[cfg(feature = "test-support")]
@@ -15,10 +15,8 @@ pub enum Probe {
     Normal,
     /// Hold all work at the front, including waits.
     Pending,
-    /// Abort construction after a real successful first transfer.
-    AbortPoster,
-    /// Report a delayed failure when draining the next upload.
-    FailUpload,
+    /// Report a delayed failure when draining the next presentation.
+    FailPresent,
     /// Fail on the acceptance query. The real query must run on drain.
     FailClassification,
     /// Simulate a retry-shaped status after accepting a real submission.
@@ -28,10 +26,6 @@ pub enum Probe {
 /// A result's role determines how to consume its successful completion.
 #[derive(Clone, Copy)]
 pub(super) enum Purpose {
-    /// Print's initial pitched copy.
-    PosterUpload,
-    /// The remaining poster levels.
-    PosterMips,
     /// One pixel on the most recently accepted Picking surface.
     PickRead,
     /// The batch's only presentation. Queries refer to its actual ordinal.
@@ -41,8 +35,6 @@ impl Purpose {
     /// Name the operation even after the corresponding scene has gone.
     fn name(self) -> &'static str {
         match self {
-            Self::PosterUpload => "unpack poster",
-            Self::PosterMips => "generate poster mipmaps",
             Self::PickRead => "read picked ID",
             Self::Present { .. } => "present gallery",
         }
@@ -70,7 +62,7 @@ struct Tracked {
     /// Unclassified reports stay live until drain can query acceptance.
     state: State,
 }
-/// One tick can submit setup or a read even without a presentation.
+/// One tick can submit a read even without a presentation.
 pub(super) struct Attempt {
     /// Results affect scene state only within this generation.
     generation: u64,
@@ -81,7 +73,7 @@ pub(super) struct Attempt {
     pending: VecDeque<Tracked>,
 }
 impl Attempt {
-    /// A failed constructor can safely restart only before it issues work.
+    /// Only attempts with no accepted work can be retried.
     pub(super) fn empty(&self) -> bool {
         self.pending.is_empty()
     }
@@ -115,17 +107,7 @@ impl Attempt {
             return Err(RenderError::new(RENDER_E_BUSY, "accepted"));
         }
         entry.state = State::Pending;
-        #[cfg(feature = "test-support")]
-        if self.probe == Probe::AbortPoster && matches!(purpose, Purpose::PosterUpload) {
-            return Err(RenderError::new(RENDER_E_BUSY, "constructor"));
-        }
         Ok(())
-    }
-    /// Once the device accepts a presentation, even a failed export is terminal.
-    pub(super) fn can_retry(&self) -> bool {
-        self.pending
-            .iter()
-            .all(|entry| entry.state == State::Pending && matches!(entry.purpose, Purpose::PosterUpload | Purpose::PosterMips))
     }
 }
 /// Terminal delivery still validates results but must not prepare more work.
@@ -227,8 +209,8 @@ impl GalleryWork {
                     return Err(RENDER_E_BACKEND.into());
                 }
                 #[cfg(feature = "test-support")]
-                if self.probe == Probe::FailUpload && matches!(entry.purpose, Purpose::PosterUpload) {
-                    return Err(RenderError::new(RENDER_E_BACKEND, "delayed upload"));
+                if self.probe == Probe::FailPresent && matches!(entry.purpose, Purpose::Present { .. }) {
+                    return Err(RenderError::new(RENDER_E_BACKEND, "delayed presentation"));
                 }
                 let scene = active.as_mut().filter(|(g, _)| *g == attempt.generation).map(|(_, s)| s);
                 match entry.purpose {
@@ -245,7 +227,6 @@ impl GalleryWork {
                             scene.picked(d, &entry.work, delivery)?;
                         }
                     }
-                    Purpose::PosterUpload | Purpose::PosterMips => {}
                 }
                 Ok(())
             });
@@ -296,7 +277,7 @@ impl GalleryWork {
     pub(super) fn take_capture(&mut self) -> Option<(Size, Vec<u8>)> {
         self.image.take()
     }
-    /// Include setup-only and read-only attempts in the test count.
+    /// Include read-only attempts in the test count.
     #[cfg(feature = "test-support")]
     pub(super) fn reports(&self) -> usize {
         self.attempts.iter().map(|a| a.pending.len()).sum()

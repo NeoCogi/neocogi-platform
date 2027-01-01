@@ -6,8 +6,6 @@ use crate::gpu::{blit::Aspects, resource::attachment};
 use neocogi_com_sdk::ComOption;
 pub(super) mod depth;
 mod present;
-mod snapshot;
-pub(super) use snapshot::Export;
 
 /// All input images are snapshots. No head is overwritten while recording
 /// and load validity is checked before invoking any stream provider.
@@ -256,7 +254,7 @@ fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRe
     let image = record
         .completed
         .as_ref()
-        .map(|handle| resources.texture_record(handle.as_com_ref())?.native())
+        .map(|handle| resources.texture_record(handle.as_com_ref()).map(|record| record.image.clone()))
         .transpose()?;
     if image.as_ref().is_some_and(|image| B::image_size(image) != size) {
         return Err(RENDER_E_STATE);
@@ -309,10 +307,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     }
     fn completed_attachment(&mut self, attachment: ComRef<'_, IRenderAttachmentAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
         let record = (|| {
-            Export::collect(&mut self.export, &self.resources);
             let id = self.resources.get(attachment)?;
             let id = id.read().clone();
-            let mut contents = self.resources.images.contents_mut(&id)?;
+            let contents = self.resources.images.contents(&id)?;
             if contents.desc.samples != 1 || contents.desc.texture.format == GpuTextureFormat::Stencil8 {
                 return Err(RENDER_E_UNSUPPORTED);
             }
@@ -322,23 +319,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             if !usage.valid() {
                 return Err(RENDER_E_PERMISSION);
             }
-            let desc = GpuTextureDesc { usage, ..contents.desc.texture };
-            let record = if desc.dimension == GpuTextureDimension::D2 && desc.mip_count == 1 {
-                // Packed exports expose only depth, even when stencil alone was stored.
-                if desc.format.info()?.class == GpuTextureClass::DepthStencil && !contents.planes[0].stored.depth {
-                    return Err(NC_E_NOT_FOUND);
-                }
-                let image = contents.planes[0].image.clone().ok_or(NC_E_NOT_FOUND)?;
-                TextureRecord::Native { image, usage }
-            } else {
-                self.render.require_idle()?;
-                let owner = self.resources.observe(attachment)?;
-                // Reclaim old exports before allocating a new packed snapshot.
-
-                self.driver.retire().map_err(|_| RENDER_E_BACKEND)?;
-                TextureRecord::Packed(Export::complete(&mut self.export, &mut self.driver, &mut contents, owner, desc)?)
-            };
-            Ok(record)
+            let desc = contents.desc.texture;
+            if desc.format.info()?.class == GpuTextureClass::DepthStencil && !contents.planes[0].stored.depth {
+                return Err(NC_E_NOT_FOUND);
+            }
+            let image = contents.planes[0].image.clone().ok_or(NC_E_NOT_FOUND)?;
+            Ok(TextureRecord { image, usage })
         })();
         self.finish_export(record.map_err(Into::into)).map_err(|error| error.status).into()
     }
@@ -503,7 +489,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 }
                 let image = stored(&self.resources, &surface.read(), point)?.ok_or(NC_E_NOT_FOUND)?;
                 let read = crate::gpu::readback::PixelRead::color(B::image_size(&image), B::image_format(&image), rect, layout)?;
-                let result = transfer::Readback::Native(crate::gpu::resource::zeroed(read.len)?);
+                let result = transfer::Readback(crate::gpu::resource::zeroed(read.len)?);
                 self.driver.retire().map_err(failure)?;
                 let fence = transfer::issue(failed, &mut self.driver, |d, state| d.read_pixels(state, &image, read).map_err(failure));
                 transfer::finish_read(failed, fence, image, result)

@@ -15,26 +15,12 @@ enum Destination {
 }
 
 impl GLRenderer {
-    /// Browser-only CPU conversions must complete in this JavaScript turn.
-    /// The source has already been issued, so no upload or retry is possible.
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn extract_buffer(&self, source: &BufferVersion, offset: usize, dst: &mut [u8]) -> Result<(), String> {
-        let core = &self.generic.core;
-        core.current()?;
-        let (Some(native), false) = source.plan_native()? else { return Err("buffer is not resident".into()) };
-        let restore = TransferBuffer::CopyRead.save(core)?;
-        let gl = core.dispatch();
-        // SAFETY: the validated interval fits this exact non-index store.
-        unsafe {
-            gl.bind_buffer(glow::COPY_READ_BUFFER, Some(native.raw));
-            let result = core.check_error("bind conversion source").map(|()| {
-                gl.get_buffer_sub_data(glow::COPY_READ_BUFFER, offset as i32, dst);
-            });
-            restore();
-            result?;
-        }
-        core.check_error("extract conversion source")
+    /// Materialize the append alone so the browser can count its actual GL allocations.
+    #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
+    pub(crate) fn upload_test_append(&mut self, source: &BufferVersion) -> Result<(), String> {
+        self.generic.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))
     }
+
 
     /// Count a lazy source upload and its ordered snapshot as one issue attempt.
     pub(crate) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<CompletionFence, String> {

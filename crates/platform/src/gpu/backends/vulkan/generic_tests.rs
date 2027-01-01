@@ -61,7 +61,7 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
             .unwrap();
         let source = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         executor.upload_failure = Some(failure);
-        let error = match executor.upload_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap())) {
+        let error = match executor.upload_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(&source.upload_pixels().unwrap().1)) {
             Ok(_) => panic!("injected observation failure must reject the upload"),
             Err(error) => error,
         };
@@ -1051,7 +1051,7 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
 fn import_native_image(gpu: &mut Fixture, executor: &mut Executor, pixel: ComBox<IGpuTextureAbi>) -> ComBox<IGpuTextureAbi> {
     let source = gpu.texture_snapshot(pixel.as_com_ref()).unwrap();
     let native = executor
-        .create_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(source.pixels().unwrap()))
+        .create_image(source.desc().size(), vk::Format::R8G8B8A8_UNORM, Some(&source.upload_pixels().unwrap().1))
         .unwrap();
     gpu.import_native(native).unwrap()
 }

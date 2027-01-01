@@ -298,7 +298,7 @@ bits in depth and stencil words must be zero. A malformed active texel
 rejects the entire write before selecting a storage slot. Padding bytes
 are ignored. `encode_pixels` clamps finite inputs during conversion.
 
-The canonical bytes stay available through recording. GLES and WebGL
+The driver converts upload bytes during preparation. GLES and WebGL
 expand 24-bit depth to a normalized 32-bit transfer word. Vulkan copies
 the two aspects of a packed image from separate planes and transitions
 them together. Each depth or stencil plane starts at a four-byte boundary,
@@ -493,6 +493,16 @@ short data, failed selection and allocation failure leave the texture intact.
 
 ### Selecting a mip interval
 
+A `Static` image releases its initialization bytes when the driver accepts
+the upload, including compressed, converted and multi-level images.
+A cancelled preparation keeps the source for retry. Use `desc.view()`
+to sample the complete chain. A restricted static interval returns
+`RENDER_E_UNSUPPORTED` at bind time. Upload an independent image if the
+application needs a different base level.
+
+Dynamic and streamed textures keep editable authoring data to apply
+rectangular uploads and create independent mip intervals.
+
 Pass a `GpuTextureView` value in each `bind_texture` call. The default
 exposes only level zero. Use `desc.view()` for the complete chain,
 `GpuTextureView::level(2)` for the blue pixel above or an explicit
@@ -586,7 +596,7 @@ Use `UniformData::offset()` and `byte_len()` for a binding. Keep authored
 input or request a permitted ordered snapshot to inspect contents. The
 typed COM methods and layouts are unchanged.
 
-Public persistent buffers release their initialization payload on a
+Persistent buffers, including private index and metadata uploads, release their initialization payload on a
 successful mapped write (Vulkan), checked upload (GLES and WebGL) or
 accepted scoped submission (wgpu). A fresh writable buffer starts with
 zero bits, without a matching host vector. A cancelled initialization
@@ -631,10 +641,10 @@ copy immediately. A ready alias needs no work. Cancellation issues no queue comm
 ## Ordered buffer transfers
 
 The host queries `IRenderTransfer` and `IRenderCompletion` on the same
-exclusive device. Check `GpuFeature::BufferCopy` first. The provider
-reports `Emulated` for linear transfers because arbitrary byte ranges
-can require alignment repair. A small patch may still copy most of the
-old allocation on the GPU to preserve a recorded revision.
+exclusive device. Check `GpuFeature::BufferCopy` first. The driver copies
+between native allocations. Choose four-byte offsets and lengths for
+portability. A small patch may still copy most of the old allocation on
+the GPU to preserve a recorded revision.
 Transfers require an idle recorder and same-device operands. All buffer
 types can supply a copy. Only an exclusive writable borrow may receive
 one. Transient sources remain open when validation rejects a copy.
@@ -647,11 +657,11 @@ one. Transient sources remain open when validation rejects a copy.
 | `read_writable_buffer_result(src, range)` | A positive bounded interval of the current writable revision |
 | `IRenderCompletion::readback(work, output)` | A completed read, with output offset relative to the result |
 
-For example, issue a copy from bytes 4 through 6 into bytes 1 through 3,
+For example, copy bytes 4 through 7 into bytes 0 through 3,
 then keep the submission until its final status is known.
 
 ```rust
-let region = GpuBufferCopy { src_offset: 4, dst_offset: 1, byte_len: 3 };
+let region = GpuBufferCopy { src_offset: 4, dst_offset: 0, byte_len: 4 };
 let work = device.query_mut::<IRenderTransferAbi>()?
     .copy_buffer_result(src.query_ref::<IGpuBufferAbi>()?, dst.as_com_mut(), region)
     .into_result()?;
@@ -674,15 +684,12 @@ bytes. Submit a read before overwriting or copy into another persistent
 buffer to keep an independently addressable version.
 
 Buffer copies and feedback stores target a new native allocation. The
-GPU preserves the unaffected prefix and suffix. GLES and Vulkan copy
-arbitrary byte intervals. wgpu copies whole words, packs mismatched
-offsets on the host, and merges boundary words once. A needed private
-read can stall up to five seconds per prerequisite on native drivers.
-A timeout rejects the write with `RENDER_E_BUSY`. A later attempt
-recaptures the current operands. WebGL conversions can synchronously
-extract resident bytes, without blocking on a future event-loop turn.
-Explicit host snapshots remain asynchronous. Texture conversions can
-still require temporary host bytes while their formats are migrated.
+GPU preserves the unaffected prefix and suffix. GLES, WebGL and Vulkan copy
+arbitrary byte intervals. wgpu requires both offsets and the byte count to
+be multiples of four. A valid but unsupported range returns an unaccepted
+`RENDER_E_UNSUPPORTED` receipt. No private read or CPU merge occurs.
+This restriction applies only to device copies. An explicit readback may
+start or stop at any byte on every backend.
 
 All physical backends snapshot native storage. Vulkan copies the selected
 bytes to a private mapped allocation and invalidates it after the fence.
@@ -703,106 +710,70 @@ same bytes repeatedly without issuing new work.
 
 ## Ordered texture transfers
 
-The same host interfaces and usage checks apply to textures. Device texture
-writes allocate independent versions. Providers report `Emulated` for
-`GpuFeature::TextureCopy` because only [qualified copies](RENDERER_QUALIFICATION.md#ordered-device-copies)
-use native commands. Read the per-format `copy_src`, `copy_dst`,
-`readback` and `mip_generation` results and check `texture_support` for
-the actual usage combination. Copy-only textures cannot be bound to a
-shader. A `Device` texture created by `create_texture` must have `COPY_DST`, starts fully zeroed and
-rejects provider bytes, maps and CPU uploads. CPU-authored textures can
-include `COPY_SRC` alongside `SAMPLED` or use `COPY_SRC` alone.
+Check `GpuFeature::TextureCopy`, the per-format `copy_src`, `copy_dst` and
+`readback` results, then `texture_support` for the exact descriptor. The
+[driver commands](RENDERER_QUALIFICATION.md#ordered-device-copies) support
+single-level 2D `Rgba8Unorm` images with these roles.
+
+| Image | Creation and rights |
+|---|---|
+| `Static` | Supply the exact initial bytes once. Add `COPY_SRC` to permit a GPU copy or an explicit readback. |
+| `Device` | Supply no initial bytes. Include `COPY_DST`. The initial contents are zero. Add `COPY_SRC` to permit reads. |
+| Imported attachment | Keep the stored native revision and its declared `SAMPLED` and `COPY_SRC` rights. Always read-only. |
+
+`SAMPLED` is required for shader access. Dynamic and streamed images
+support application uploads and sampling. Additional levels, arrays,
+cubes, volumes, compressed textures and other formats still support their
+advertised sampling and upload operations. Ordinary textures with unsupported
+copy usages fail creation before reading the provider.
 
 | Method on `IRenderTransfer` | Operation |
 |---|---|
-| `copy_texture_result(src, dst, region)` | Copy equally sized boxes in the same format between distinct textures |
-| `copy_within_texture_result(texture, region)` | Use the old revision for both boxes. Require disjoint boxes on the same level or different mip levels |
-| `copy_texture_to_buffer_result(src, region, dst, layout)` | Pack active rows, preserving all other bytes of the destination |
-| `copy_buffer_to_texture_result(src, layout, dst, region)` | Unpack active rows after validating both strides, the last byte and any depth encodings |
-| `read_texture_result(src, region, layout)` | Return the prefix and intermediate padding as zeroes. The result ends at the final active byte |
-| `generate_mipmaps_result(texture, base_mip, last_mip)` | Filter from the base through the inclusive last level, preserving the base and any levels outside the interval |
+| `copy_texture_result` | Copy an equal-sized rectangle between distinct textures of the same format. |
+| `copy_within_texture_result` | Copy between disjoint rectangles of one texture. |
+| `copy_texture_to_buffer_result` | Pack active rows and preserve the rest of the writable buffer. |
+| `copy_buffer_to_texture_result` | Unpack active rows into a new image revision. |
+| `read_texture_result` | Request a GPU readback with zero prefix and padding through the last active byte. |
 
-Copies use `GpuTextureCopy { src, dst }` with a `GpuTextureRegion` for
-each box. Buffer transfers and reads use the same `GpuImageLayout`
-and block rules as a CPU upload. For example, a 6×6 mip of ETC2 RGB8
-has two rows of two blocks. Selecting its rightmost two columns selects
-one complete eight-byte block from each row. With `offset = 1`,
-`row_bytes = 12` and `slice_bytes = 24`, the read result occupies
-21 bytes. The two active intervals are `1..9` and `13..21`.
-A copy to an existing buffer preserves the other bytes.
-A readback exposes all 21 bytes.
-
-Single-level 2D `Rgba8Unorm` textures with `Static` or `Device` updates
-use a native image when the device supports the combined physical roles.
-Linear endpoints with four-byte aligned origins and row pitches can
-transfer rectangles directly, including pitched rows. A partial replacement
-preserves the old level or buffer before applying the patch. Explicit reads
-capture the selected physical rectangle and expose only the requested rows.
-Vulkan checks sampled and both transfer roles together. A cold source upload
-and its dependent image copy share the same Vulkan command buffer.
-
-The low-level Rust methods `TextureVersion::pixels()` and
-`SampleSource::pixels()` are no longer public. Keep original provider
-data or request an authorized snapshot. The COM ABI is unchanged.
-
-Dynamic and streamed textures, additional levels, arrays, cubes, volumes
-and other formats still use canonical CPU storage. This preserves exact
-packed bits for compressed and combined depth/stencil formats. Transfers
-between representations and misaligned pack or unpack layouts can require
-a temporary conversion. A partial emulated pack can read and rebuild the
-previous destination to preserve gaps. On native drivers these private
-reads have the same bounded wait as buffer conversions. WebGL may stall
-during synchronous extraction. Only imported images use the browser retry
-slot. Raw copies do no color conversion or swizzling.
-
-Failed validation, allocation, preparation or issue leaves the old contents
-and selected views intact.
+A GPU pack or unpack requires four-byte alignment of the linear offset
+and every used row stride. A one-row rectangle never advances the pitch.
+A rejected copy leaves the current revision intact. A partial write preserves
+all untouched texels or bytes on the GPU, including row gaps. Queue acceptance
+publishes the replacement. Earlier captures keep the previous native allocation.
+Vulkan checks sampling and transfer usage together and can upload a cold
+source in the same command buffer as the copy.
 
 ### Copying an imported image
 
-The renderer retains the imported revision. A shader
-binding requires `SAMPLED`. A read or copy requires `COPY_SRC`. A destination
-must belong to the same device and support the requested write.
-The image always identifies the exact stored version, even if the host
-renders to the attachment again or drops the surface.
-
-For a single native image `read_texture_result` stages the requested
-rectangle on the native queue. A [multi-plane snapshot](#render-into-a-color-mip-or-layer)
-already has canonical bytes and follows the ordinary texture copy path. Poll or wait for its submission before asking for the bytes.
-A copy to a texture or buffer needs the source pixels to prepare the
-canonical bytes. The renderer reads just that rectangle and uses the ordinary
-private destination path. Native staging depends on the backend. Vulkan packs
-rows tightly. wgpu rounds each row up to 256 bytes. GL reads four
-channels of one byte each for normalized formats or four bytes each
-for integer formats. WebGL also needs a CPU copy of that pack buffer.
-A failed wait retains staging until completion is proven. Native drivers
-wait up to five seconds for the source. Browser calls only poll.
-
-If the source is still pending the operation returns `RENDER_E_BUSY`
-without changing the destination. Retry the call on a later event loop
-turn. There is one pending rectangle per device. The same source and
-rectangle reuse that read. Another request for a
-different imported rectangle can replace it once the read completes.
-No destination handle survives the call. Dropping the import releases
-an abandoned read's storage once the device observes completion.
+The image identifies the exact stored revision even after another render
+or the release of the surface. The normal GPU copy rules apply to RGBA8.
+Color attachments with `COPY_SRC` also support explicit readback in the
+advertised format, including `R32Uint` for picking. Readback accepts byte
+offsets and padded rows. Poll or wait for completion before requesting the
+bytes. A GPU copy never triggers a hidden download and re-upload.
 
 ### Generating mipmaps
 
-Set `SAMPLED | COPY_DST` and `GpuTextureUpdate::Device`. Copy the desired
-base level from a `COPY_SRC` resource and then generate at least one
-lower-resolution level. Generation needs no export permission on this
-texture. It reads the base internally and changes only the requested
-levels. The host can submit the two operations consecutively on the same
-queue. It must check both submission outcomes.
+Build levels in application memory before sending an immutable texture.
+The optional SDK helper validates the descriptor, the inclusive interval
+and the full tightly packed storage before writing. It preserves the base
+and all levels outside the requested range. Current backends report
+`mip_generation` as `Unsupported` and reject `generate_mipmaps_result`.
 
-The staging path supports R8, RG8, RGB8 and RGBA8 unsigned normalized
-color, both eight-bit sRGB formats and the four normalized packed
-formats 565, 4444, 5551 and 10/10/10/2 where supported. It averages
-each texel by its covered area or volume, in linear light, and encodes
-the next level once. Alpha stays linear. A five-wide source reduced to
-two texels contributes weights (2,2,1) and (1,2,2) over the respective
-three source texels. Array layers and cube faces stay independent.
-Volumes shrink in Z. Unsupported formats fail before allocating a slot.
+```rust
+let mut pixels = vec![0; desc.texture_bytes(usize::MAX as u64)? as usize];
+// Fill level zero here. The descriptor includes at least two levels.
+neocogi_platform_contracts::render::mip::generate(
+    desc, 0, desc.mip_count - 1, &mut pixels,
+)?;
+```
+
+The helper averages normalized R8, RG8, RGB8, RGBA8, both eight-bit
+sRGB formats and packed 565, 4444, 5551 and 10/10/10/2. It weights
+source texels by covered area or volume and averages RGB in linear light.
+Alpha stays linear. Layers and cube faces stay independent. Volumes shrink
+in Z. The [Print example](../../examples/gallery/src/scenes/print.rs)
+uploads the completed chain once.
 
 ## Device capabilities
 
@@ -995,8 +966,7 @@ Query `format` for a single-sample `D2` depth format. Native GLES and
 Vulkan can render to `Depth16Unorm`, `Depth24Unorm` and `Depth32Float`
 when supported by the device. wgpu currently exposes `Depth16Unorm`
 on devices with depth copies and comparison samplers. Use one level
-and layer. Omit `COPY_SRC`. Depth transfer support for CPU-authored
-textures does not imply raw readback from a rendered depth image.
+and layer. Omit `COPY_SRC`. Depth textures support sampling. Raw depth copies and readback are unavailable.
 
 ```rust
 let mut desc = GpuAttachmentDesc::color(info.size);
@@ -1109,6 +1079,7 @@ let mut desc = GpuAttachmentDesc::color(Size { width: 256, height: 128 });
 desc.texture.dimension = GpuTextureDimension::D2Array;
 desc.texture.depth_or_layers = 2;
 desc.texture.mip_count = 2;
+desc.texture.usage = GpuTextureUsage::RENDER_ATTACHMENT;
 let array = targets.create_attachment(desc).into_result()?;
 let select = |slot, layer| GpuAttachmentInfo {
     point: GpuAttachmentPoint::Color(slot), mip: 1, layer,
@@ -1127,23 +1098,11 @@ pass leaves both layers unchanged. `Load` and `Discard` apply separately
 to each plane. Unselected planes survive an edit. Reading or blitting a
 single stored plane does not require initializing the rest of the texture.
 
-`texture_support` reports `Emulated` for a multi-level or non-D2
-attachment. An exportable chain must fit both canonical and expanded native
-representations. A private render target avoids that upload. A single-level
-D2 export retains its native image. To
-export the complete array above, also store both layers of mip zero.
-`completed_attachment` returns `NC_E_NOT_FOUND` while any plane remains
-undefined. Export outside a recording frame. The first export of a
-multi-plane revision copies the planes into a canonical mip chain.
-The device reserves one pending export and up to sixteen 4 MiB native
-transfers. Finish one uncached export before starting another. A pending
-read or another uncached request returns `RENDER_E_BUSY`. Retry the
-original request after servicing completion, on a later event-loop turn
-in a browser. A newer store or releasing the attachment handle cancels
-the pending export. Device maintenance retires its in-flight copies. A repeated export shares the complete
-revision while any copy is held. Importing it supports ordinary mip
-views and authorized source transfers. All published snapshots remain
-immutable after subsequent writes.
+Each plane is a separate native image. Set `usage` to `RENDER_ATTACHMENT`
+alone for multi-level and non-D2 targets. The aggregate attachment reports
+`Emulated`. Render, read or blit a selected plane through its surface.
+`completed_attachment` can export a single-level D2 image. The renderer
+never reads back a set of planes to assemble another texture.
 
 ### Route color outputs
 

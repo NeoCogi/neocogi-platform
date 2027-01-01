@@ -116,7 +116,7 @@ impl StageMetadata {
                 core,
                 resources.content_key()?,
                 LinearRole::Buffer(GpuBufferUsage::UNIFORM),
-                VersionBytes::Owned(owned),
+                VersionBytes::initial(owned),
             ));
             #[cfg(any(test, feature = "test-support"))]
             crate::gpu::testing::derived::record(|work| work.metadata_bytes += BYTES as u64);

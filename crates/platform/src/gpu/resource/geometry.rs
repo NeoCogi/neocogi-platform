@@ -414,7 +414,7 @@ impl<B: NativeResources> IndexBuffer<B> {
             format,
             capacity,
             editable,
-            storage: Rc::new(BufferVersion::linear(core, key, LinearRole::Index, VersionBytes::Owned(bytes))),
+            storage: Rc::new(BufferVersion::linear(core, key, LinearRole::Index, VersionBytes::initial(bytes))),
         })
     }
     /// Complete all fallible steps before replacing physical ranges and bytes.
@@ -426,7 +426,7 @@ impl<B: NativeResources> IndexBuffer<B> {
         } else {
             data.copy_to(self.format, &mut bytes);
         }
-        let next = Rc::new(BufferVersion::linear(&self.storage.core, key, LinearRole::Index, VersionBytes::Owned(bytes)));
+        let next = Rc::new(BufferVersion::linear(&self.storage.core, key, LinearRole::Index, VersionBytes::initial(bytes)));
         Ok(std::mem::replace(&mut self.storage, next))
     }
     /// Capture exactly the version visible at draw admission.

@@ -712,10 +712,6 @@ impl Executor {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.preflight(|executor| executor.prepare_inner(block, signature, outputs))
     }
-    /// A fresh copy destination follows the normal native upload path.
-    pub(in crate::gpu::backends::wgpu) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        self.preflight(|executor| source.native(&mut Preparation { executor }).map(|_| ()))
-    }
     /// Reserve space for the eventual owner before acquisition, without
     /// scheduling any map or taking ownership of the capture prematurely.
     pub(super) fn reserve_uploads(&mut self, additional: usize) -> Result<(), String> {
@@ -800,7 +796,7 @@ impl Executor {
     }
     /// Explicit preparation has its own proof. Within a render batch,
     /// all prepared operations remain tentative until the common submit.
-    fn preflight<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+    pub(super) fn preflight<T>(&mut self, operation: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         if self.batch {
             return self.core.clone().scoped(|| operation(self));
         }
@@ -865,7 +861,7 @@ impl Executor {
             crate::gpu::testing::submitting();
             issued = true;
             self.upload_state.begin();
-            for upload in &self.submitted[index]._uploads {
+            for upload in &mut self.submitted[index]._uploads {
                 if let Upload::Compressed(copy) = upload {
                     copy.write(&self.queue);
                 }
@@ -913,6 +909,7 @@ impl Executor {
                 let input = match upload {
                     Upload::Copy(copy) => copy.input.take(),
                     Upload::Image(copy) => copy.input.take(),
+                    Upload::Compressed(copy) => copy.input.take(),
                     _ => None,
                 };
                 if let Some(input) = input {
@@ -1855,19 +1852,7 @@ impl super::WgpuRenderer {
                                 }
                             }
                         }
-                        if let Some((original, from, span)) = copy.middle {
-                            let middle = original.native(&mut Preparation { executor })?;
-                            let prefix = (span.start - copy.target) as u64;
-                            if prefix != 0 {
-                                encoder.copy_buffer_to_buffer(&src.raw, 0, &dst.raw, copy.target as u64, prefix);
-                            }
-                            encoder.copy_buffer_to_buffer(&middle.raw, from as u64, &dst.raw, span.start as u64, span.len() as u64);
-                            if span.end != copy.target + copy.len {
-                                encoder.copy_buffer_to_buffer(&src.raw, prefix, &dst.raw, span.end as u64, 4);
-                            }
-                        } else {
-                            encoder.copy_buffer_to_buffer(&src.raw, offset, &dst.raw, copy.target as u64, copy.len as u64);
-                        }
+                        encoder.copy_buffer_to_buffer(&src.raw, offset, &dst.raw, copy.target as u64, copy.len as u64);
                     }
                     (Buffer(input), Image(output)) => {
                         let src = input.native(&mut Preparation { executor })?;

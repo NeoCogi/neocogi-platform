@@ -202,7 +202,7 @@ impl Buffers {
         }
         self.core.check_error("check transform feedback counts")?;
         for (output, &buffer) in outputs.iter_mut().zip(&self.buffers) {
-            let bytes = &mut Rc::get_mut(&mut output.data).ok_or("feedback output already shared")?.bytes;
+            let bytes = Rc::get_mut(&mut output.data).ok_or("feedback output already shared")?;
             if bytes.is_empty() {
                 continue;
             }

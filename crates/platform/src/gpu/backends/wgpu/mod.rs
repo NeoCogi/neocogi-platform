@@ -609,11 +609,6 @@ impl WgpuRenderer {
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
         &mut self.generic.upload_state
     }
-    /// Prepare the exact destination version, retaining uploads under the
-    /// same completion rules as ordinary resource initialization.
-    pub(crate) fn prepare_transfer_buffer(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
-        self.generic.prepare_transfer_buffer(source)
-    }
     /// Stage a request-local aligned interval and retain it until mapping completes.
     pub(crate) fn read_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>, offset: usize, len: usize) -> Result<CompletionFence, String> {
         self.generic.read_linear(source, offset, len)

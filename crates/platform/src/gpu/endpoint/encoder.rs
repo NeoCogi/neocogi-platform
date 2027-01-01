@@ -44,7 +44,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let key = self.resources.content_key()?;
         let core = self.driver.core_ref().clone();
         // A failed source read skips the second storage selection.
-        let buffer = BufferObject::create(&core, key, desc, source, D::DEVICE_STORAGE).inspect_err(|_| {
+        let buffer = BufferObject::create(&core, key, desc, source).inspect_err(|_| {
             self.render.discard_dropped_frame();
         })?;
         if matches!(source, Some(BufferSource::Data(_))) {
@@ -391,10 +391,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             }
             self.select_storage()?;
             self.collect_storage()?;
-            let fixed = matches!(desc.update, GpuTextureUpdate::Static | GpuTextureUpdate::Device)
-                && desc.dimension == GpuTextureDimension::D2 && desc.depth_or_layers == 1 && desc.mip_count == 1
-                && desc.format == GpuTextureFormat::Rgba8Unorm && self.driver.exact_rgba(desc);
-            let value = TextureObject::create(self.driver.core_ref(), self.resources.content_key()?, desc, len, source, fixed).inspect_err(|_| {
+            let value = TextureObject::create(self.driver.core_ref(), self.resources.content_key()?, desc, len, source).inspect_err(|_| {
                 self.render.discard_dropped_frame();
             })?;
             if source.is_some() {

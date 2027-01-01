@@ -207,7 +207,7 @@ pub(super) fn build<B: NativeResources>(
         format,
         capacity,
         editable,
-        storage: Rc::new(BufferVersion::linear(core, key, LinearRole::Index, VersionBytes::Owned(bytes))),
+        storage: Rc::new(BufferVersion::linear(core, key, LinearRole::Index, VersionBytes::initial(bytes))),
     })
 }
 

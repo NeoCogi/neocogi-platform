@@ -1,12 +1,10 @@
-//! A screen print packed into rows with padding and a nonzero byte offset.
+//! A screen print with an immutable mip chain.
 //! Draw the sheet onto a multisample surface, resolve, then crop and flip
 //! the resulting image into a separately sampled single-sample attachment.
 use super::*;
 const SIZE: Size = Size { width: 512, height: 320 };
 const COLOR: GpuAttachmentPoint = GpuAttachmentPoint::Color(0);
 const RGBA: GpuTextureFormat = GpuTextureFormat::Rgba8Unorm;
-const OFFSET: usize = 16;
-const PITCH: usize = SIZE.width as usize * 4 + 32;
 const SHEET: &str = r#"(module
   (struct Frame (controls vec4))
   (uniform frame Frame vertex 0)
@@ -32,10 +30,8 @@ const SHOW: &str = r#"
   (let r (length (- uv (vec2 0.5))))
   (return (vec4 (* (. pixel rgb) (- 1.0 (* (* r r) (+ 0.18 (* 0.07 (. (. settings params) y)))))) 1.0)))"#;
 
-/// Layered ridges, striped sky and a reflected sun. Padding deliberately
-/// contains unrelated values so an incorrect unpack pitch is visible.
-fn artwork() -> Vec<u8> {
-    let mut data = vec![0x55; OFFSET + PITCH * SIZE.height as usize];
+/// Fill level zero of the application-owned poster.
+fn artwork(data: &mut [u8]) {
     for y in 0..SIZE.height as usize {
         for x in 0..SIZE.width as usize {
             let u = x as f32 / 512.;
@@ -70,20 +66,19 @@ fn artwork() -> Vec<u8> {
             if !(15..497).contains(&x) || !(15..305).contains(&y) {
                 pixel = [255, 237, 206, 255];
             }
-            let start = OFFSET + PITCH * y + x * 4;
+            let start = (SIZE.width as usize * y + x) * 4;
             data[start..start + 4].copy_from_slice(&pixel);
         }
     }
-    data
 }
 
-/// The original image stays immutable after two startup transfers.
+/// Sample a prefiltered image while tilting the printed sheet.
 pub(crate) struct Print {
     /// Tilt the sheet in the vertex stage.
     pipeline: Pipeline,
     /// Rotation and LOD control.
     params: Params,
-    /// Device-authored image and mip chain.
+    /// Immutable image and mip chain.
     ink: Texture,
     /// Smooth minification between levels.
     trilinear: Sampler,
@@ -105,49 +100,21 @@ impl Print {
     pub(super) fn supported(caps: &ComArc<IGpuCapabilitiesAbi>) -> Result<bool> {
         let row = caps.format(RGBA, GpuTextureDimension::D2, 1).into_result()?;
         let ms = caps.format(RGBA, GpuTextureDimension::D2, 4).into_result()?;
-        Ok([row.blit_src, row.blit_dst, row.mip_generation, row.copy_dst, ms.attachment, ms.blit_src]
+        Ok([row.blit_src, row.blit_dst, row.sampled, row.linear_filter, ms.attachment, ms.blit_src]
             .into_iter()
             .all(|s| s != GpuSupport::Unsupported))
     }
-    /// Queue the pitched unpack, then generate the rest of the mip pyramid.
-    pub(super) fn new(d: &mut Window, surface: &Surface, attempt: &mut Attempt) -> Result<Self> {
+    /// Build the entire mip chain locally and upload it once.
+    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
         let paper = Target::new(d, SIZE, &[(COLOR, RGBA)], 4)?;
-
-        let data = artwork();
-        let buffer = gpu::buffer(
-            &mut d.encoder().into_result()?,
-            GpuBufferUsage::NONE,
-            data)?;
         let texture = GpuTextureDesc {
             mip_count: 5,
-            usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
-            ..GpuTextureDesc::sampled_2d(SIZE, RGBA, GpuTextureUpdate::Device)
+            ..GpuTextureDesc::sampled_2d(SIZE, RGBA, GpuTextureUpdate::Static)
         };
-        let mut ink = gpu::texture(&mut d.encoder().into_result()?, texture, None)?;
-        let layout = GpuImageLayout {
-            offset: OFFSET as u64,
-            ..GpuImageLayout::tightly_packed(PITCH as u64, SIZE.height as u32)?
-        };
-        let region = GpuTextureRegion {
-            mip: 0,
-            x: 0,
-            y: 0,
-            z: 0,
-            width: SIZE.width as u32,
-            height: SIZE.height as u32,
-            depth: 1,
-        };
-        let mut transfer = d.transfer().into_result()?;
-        // The queue orders the two writes. Register each receipt before
-        // the next call, even if a later step fails to construct this scene.
-        attempt.submit(Purpose::PosterUpload, || {
-            Ok(transfer
-                .copy_buffer_to_texture_result(buffer.query_ref::<IGpuBufferAbi>()?, layout, ink.as_com_mut(), region)
-                .into_result()?)
-        })?;
-        attempt.submit(Purpose::PosterMips, || {
-            Ok(transfer.generate_mipmaps_result(ink.as_com_mut(), 0, 4).into_result()?)
-        })?;
+        let mut data = vec![0; texture.texture_bytes(usize::MAX as u64)? as usize];
+        artwork(&mut data);
+        neocogi_platform_contracts::render::mip::generate(texture, 0, texture.mip_count - 1, &mut data)?;
+        let ink = gpu::texture(&mut d.encoder().into_result()?, texture, Some(data))?;
         let params = Params::new(GpuShaderStage::Vertex);
         let sampler = GpuShaderBinding {
             stage: GpuShaderStage::Fragment,

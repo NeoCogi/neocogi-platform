@@ -9,7 +9,7 @@ pub(crate) struct Revision {
     /// An independent receipt for a pitched read of this exact texture.
     pub(crate) read: ComBox<IGpuSubmissionAbi>,
     /// Active texels interspersed with the zero prefix and padding.
-    expected: [u8; 8],
+    expected: [u8; 16],
 }
 
 impl Revision {
@@ -20,21 +20,18 @@ impl Revision {
         device
             .query_mut::<IRenderCompletionAbi>()
             .unwrap()
-            .readback(self.read.as_com_ref(), out.output(0, 8))
+            .readback(self.read.as_com_ref(), out.output(0, 16))
             .into_result()
             .unwrap();
         assert_eq!(out.as_slice(), self.expected);
     }
 }
 
-/// Three unpolled transfers through the same two-layer array. No CPU
-/// mapping of the device texture can supply the expected result.
+/// Three unpolled native revisions of the same color image.
 pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
     let desc = GpuTextureDesc {
-        dimension: GpuTextureDimension::D2Array,
-        depth_or_layers: 2,
         usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
-        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Device)
+        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
     };
     let mut image = device.create_texture(desc, ComOption::None).into_result().unwrap();
     let region = GpuTextureRegion {
@@ -44,15 +41,18 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
         z: 0,
         width: 1,
         height: 2,
-        depth: 2,
+        depth: 1,
     };
-    let layout = GpuImageLayout { offset: 1, row_bytes: 2, slice_bytes: 4 };
+    let layout = GpuImageLayout { offset: 4, row_bytes: 8, slice_bytes: 16 };
     // Retain the original and both subsequent revisions until all reads are queued.
     [None, Some(21), Some(41)].map(|first| {
-        let mut expected = [0; 8];
+        let mut expected = [0; 16];
         let copy = first.map(|x| {
-            let input = [71, x, 72, x + 1, 73, x + 2, 74, x + 3];
-            expected = [0, x, 0, x + 1, 0, x + 2, 0, x + 3];
+            let mut input = [71; 16];
+            input[4..8].fill(x);
+            input[12..].fill(x + 1);
+            expected[4..8].fill(x);
+            expected[12..].fill(x + 1);
             let src = super::upload(device, GpuBufferUsage::NONE, &input).unwrap();
             let copy = device
                 .query_mut::<IRenderTransferAbi>()
@@ -74,8 +74,7 @@ pub(crate) fn issue(device: &mut ComBox<IRenderDeviceAbi>) -> [Revision; 3] {
     })
 }
 
-/// Issue all operations consecutively, including a round trip through an
-/// array layer. Retain only independent reads, in reverse observation order.
+/// Observe disjoint copies in reverse order after dropping their handles.
 pub(crate) fn rectangles(device: &mut IRenderDeviceWrapper) -> impl FnOnce(&mut IRenderTransferWrapper) -> Vec<(ComBox<IGpuSubmissionAbi>, Vec<u8>)> + use<> {
     let size = Size { width: 4, height: 2 };
     let desc = GpuTextureDesc {
@@ -88,13 +87,9 @@ pub(crate) fn rectangles(device: &mut IRenderDeviceWrapper) -> impl FnOnce(&mut 
         usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::SAMPLED, update: GpuTextureUpdate::Static, ..desc
     }, ComOption::Some(input.as_com_ref())).into_result().unwrap();
     let mut dst = device.create_texture(desc, ComOption::None).into_result().unwrap();
-    let mut array = device.create_texture(GpuTextureDesc {
-        dimension: GpuTextureDimension::D2Array, depth_or_layers: 2, ..desc
-    }, ComOption::None).into_result().unwrap();
     let whole = GpuTextureRegion { x: 0, y: 0, z: 0, mip: 0, width: 4, height: 2, depth: 1 };
     let left = GpuTextureRegion { width: 2, ..whole };
     let right = GpuTextureRegion { x: 2, ..left };
-    let layer = GpuTextureRegion { z: 1, ..whole };
     let tight = GpuImageLayout::tightly_packed(16, 2).unwrap();
     let padded = GpuImageLayout { offset: 3, row_bytes: 19, slice_bytes: 38 };
     move |queue| {
@@ -102,9 +97,7 @@ pub(crate) fn rectangles(device: &mut IRenderDeviceWrapper) -> impl FnOnce(&mut 
         let first = queue.copy_texture_result(src.as_com_ref(), dst.as_com_mut(), GpuTextureCopy { src: right, dst: left }).into_result().unwrap();
         let old = queue.read_texture_result(dst.as_com_ref(), whole, padded).into_result().unwrap();
         let second = queue.copy_within_texture_result(dst.as_com_mut(), GpuTextureCopy { src: left, dst: right }).into_result().unwrap();
-        let export = queue.copy_texture_result(dst.as_com_ref(), array.as_com_mut(), GpuTextureCopy { src: whole, dst: layer }).into_result().unwrap();
-        let import = queue.copy_texture_result(array.as_com_ref(), dst.as_com_mut(), GpuTextureCopy { src: layer, dst: whole }).into_result().unwrap();
-        for work in [first, second, export, import] {
+        for work in [first, second] {
             assert!(work.accepted().into_result().unwrap());
             assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
         }

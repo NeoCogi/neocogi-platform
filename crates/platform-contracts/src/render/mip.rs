@@ -1,11 +1,11 @@
-//! Box-filter canonical texels while the new version is still private.
-//! Generation and normal transfers share one submission and retirement path.
-use super::*;
+//! Build mip levels in application-owned memory before an immutable upload.
+use super::abi::*;
+use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_RANGE};
 use GpuTextureFormat as F;
 
 /// The ten normalized color formats have exact public encoders. Both
 /// RGB and RGBA sRGB can be averaged in linear light on the staging path.
-pub(crate) fn supported(format: F) -> bool {
+fn supported(format: F) -> bool {
     matches!(
         format,
         F::R8Unorm
@@ -22,7 +22,7 @@ pub(crate) fn supported(format: F) -> bool {
 }
 
 /// Validate the requested nonempty interval of generated levels.
-pub(crate) fn validate(desc: GpuTextureDesc, base: u32, last: u32) -> Result<(), NcStatus> {
+fn validate(desc: GpuTextureDesc, base: u32, last: u32) -> Result<(), NcStatus> {
     if last <= base {
         return Err(NC_E_INVALID_ARG);
     }
@@ -98,7 +98,13 @@ fn average(format: F, src: GpuTextureLevel, dst: GpuTextureLevel, pixels: &[u8],
 
 /// Read the previous, already quantized level and write only the
 /// requested destination range. Axis weights never cross a face.
-pub(crate) fn generate(desc: GpuTextureDesc, base: u32, last: u32, bytes: &mut [u8]) -> Result<(), NcStatus> {
+/// The caller supplies the complete tightly packed mip chain. This validates
+/// the full descriptor and buffer length before changing any bytes. Supported
+/// formats are normalized 8-bit colors (including sRGB), RGB565, RGBA4,
+/// RGB5_A1 and RGB10_A2. The base is excluded and the last level is inclusive.
+pub fn generate(desc: GpuTextureDesc, base: u32, last: u32, bytes: &mut [u8]) -> Result<(), NcStatus> {
+    validate(desc, base, last)?;
+    desc.texture_bytes(bytes.len() as u64)?;
     let mut prev = desc.level(base)?;
     for level in base + 1..=last {
         let dst = desc.level(level)?;
@@ -134,6 +140,17 @@ mod tests {
             mip_count,
             ..GpuTextureDesc::sampled_2d(Size { width, height }, format, GpuTextureUpdate::Device)
         }
+    }
+
+    #[test]
+    fn malformed_chain_leaves_application_bytes_untouched() {
+        let mut data = [71; 7];
+        let image = desc(F::R8Unorm, 5, 1, 3);
+        for (base, last) in [(0, 2), (2, 1), (1, 1), (0, 3), (u32::MAX, 0)] {
+            assert!(generate(image, base, last, &mut data).is_err());
+            assert_eq!(data, [71; 7]);
+        }
+        assert_eq!(generate(desc(F::Depth16Unorm, 2, 2, 2), 0, 1, &mut data), Err(RENDER_E_UNSUPPORTED));
     }
 
     /// sRGB uses linear light for RGB and linear coverage for alpha.

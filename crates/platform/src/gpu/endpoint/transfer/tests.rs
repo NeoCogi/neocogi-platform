@@ -68,14 +68,13 @@ fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
     rejected(&mut gpu, refused, RENDER_E_BUSY);
     let current = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     assert_eq!(current.key, before.key);
-    assert_eq!(current.bytes.as_slice(), &[1; 8]);
+    assert!(Rc::ptr_eq(&before, &current));
     gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
     let retry = copy(&mut gpu, &src, &mut dst);
     wait(&mut gpu, &retry);
     let after = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     assert_eq!(after.key.revision, before.key.revision + 1);
-    assert_eq!(after.bytes.as_slice(), &[2; 8]);
-    assert_eq!(before.bytes.as_slice(), &[1; 8]);
+    assert!(!Rc::ptr_eq(&before, &after));
 }
 
 #[test]
@@ -96,7 +95,6 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
     assert_eq!(first.status().into_result(), Ok(NC_OK.code()));
     let old = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     assert_eq!(old.key.revision, 1);
-    assert_eq!(old.bytes.as_slice(), &[0, 0, 1, 2, 3, 0, 0, 0]);
     let early = {
         gpu.transfer()
             .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 8 })
@@ -136,7 +134,6 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
             .into_result()
             .unwrap()
     };
-    assert_eq!(old.bytes.as_slice(), &[0, 0, 1, 2, 3, 0, 0, 0]);
     drop((src, dst, old));
     wait(&mut gpu, &prior);
     wait(&mut gpu, &latest);
@@ -144,9 +141,9 @@ fn exact_copy_and_readback_retain_the_submitted_revisions() {
     assert_eq!(queue.readback(first.as_com_ref(), bytes.output(0, 0)).into_result(), Err(RENDER_E_STATE));
     for _ in 0..2 {
         queue.readback(prior.as_com_ref(), bytes.output(1, 5)).into_result().unwrap();
-        assert_eq!(bytes.as_slice(), &[1, 2, 3, 0, 0]);
+        assert_eq!(bytes.as_slice(), &[1; 5]);
         queue.readback(latest.as_com_ref(), bytes.output(0, 8)).into_result().unwrap();
-        assert_eq!(bytes.as_slice(), &[0, 0, 1, 2, 3, 1, 2, 3]);
+        assert_eq!(bytes.as_slice(), &[0; 8]);
     }
     for base in [7, u64::MAX] {
         assert_eq!(queue.readback(latest.as_com_ref(), bytes.output(base, 2)).into_result(), Err(NC_E_OUT_OF_RANGE));
@@ -221,7 +218,7 @@ fn rejected_copy_leaves_the_open_input_and_destination_unchanged() {
     assert!(Rc::ptr_eq(&gpu.input_snapshot(input).unwrap(), &gpu.input_snapshot(next.as_com_ref()).unwrap()));
     let work = gpu.transfer().copy_buffer_result(next.as_com_ref(), dst.as_com_mut(), region).into_result().unwrap();
     wait(&mut gpu, &work);
-    assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().bytes.as_slice(), &[9, 10, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().key.revision, 1);
 }
 
 #[test]
@@ -263,90 +260,6 @@ fn completed_reads_and_pinned_buffer_revisions_do_not_limit_writes() {
     drop(dst);
 }
 
-/// A pitched pair of small array layers. The four holes in the source
-/// are deliberately distinguishable from the destination padding.
-#[test]
-fn pitched_array_pack_unpack_and_readback_preserve_distinct_padding() {
-    let mut gpu = setup();
-    let desc = GpuTextureDesc {
-        dimension: GpuTextureDimension::D2Array,
-        depth_or_layers: 2,
-        usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
-        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 2 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Device)
-    };
-    let mut image = gpu.create_texture(desc, ComOption::None).into_result().unwrap();
-    let mut dst = destination(&mut gpu);
-    let src = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[71, 1, 72, 2, 73, 3, 74, 4]).unwrap();
-    let full = GpuBufferCopy {
-        src_offset: 0,
-        dst_offset: 0,
-        byte_len: 8,
-    };
-    let seed = gpu
-        .transfer()
-        .copy_buffer_result(src.as_com_ref(), dst.as_com_mut(), full)
-        .into_result()
-        .unwrap();
-    wait(&mut gpu, &seed);
-    let region = GpuTextureRegion {
-        mip: 0,
-        x: 0,
-        y: 0,
-        z: 0,
-        width: 1,
-        height: 2,
-        depth: 2,
-    };
-    let layout = GpuImageLayout { offset: 1, row_bytes: 2, slice_bytes: 4 };
-    let too_long = GpuImageLayout { offset: 2, ..layout };
-    let bad = gpu
-        .transfer()
-        .copy_buffer_to_texture_result(src.as_com_ref(), too_long, image.as_com_mut(), region)
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, bad, NC_E_OUT_OF_RANGE);
-    let work = gpu
-        .transfer()
-        .copy_buffer_to_texture_result(src.as_com_ref(), layout, image.as_com_mut(), region)
-        .into_result()
-        .unwrap();
-    wait(&mut gpu, &work);
-    let initial = gpu.texture_snapshot(image.as_com_ref()).unwrap();
-    assert_eq!(initial.pixels().unwrap(), [1, 2, 3, 4]);
-    let bad = gpu
-        .transfer()
-        .copy_texture_to_buffer_result(image.as_com_ref(), region, dst.as_com_mut(), too_long)
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, bad, NC_E_OUT_OF_RANGE);
-    let work = gpu
-        .transfer()
-        .copy_texture_to_buffer_result(image.as_com_ref(), region, dst.as_com_mut(), GpuImageLayout { offset: 0, ..layout })
-        .into_result()
-        .unwrap();
-    wait(&mut gpu, &work);
-    assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().bytes.as_slice(), [1, 1, 2, 2, 3, 3, 4, 4]);
-    let before = gpu.transfer().read_texture_result(image.as_com_ref(), region, layout).into_result().unwrap();
-    let mut out = NcOutputBuffer::new();
-    assert_eq!(
-        gpu.completion().readback(before.as_com_ref(), out.output(0, 8)).into_result(),
-        Err(RENDER_E_BUSY)
-    );
-    let layer = GpuTextureRegion { depth: 1, ..region };
-    let copy = GpuTextureCopy {
-        src: layer,
-        dst: GpuTextureRegion { z: 1, ..layer },
-    };
-    let work = gpu.transfer().copy_within_texture_result(image.as_com_mut(), copy).into_result().unwrap();
-    wait(&mut gpu, &work);
-    assert_eq!(gpu.texture_snapshot(image.as_com_ref()).unwrap().pixels().unwrap(), [1, 2, 1, 2]);
-    assert_eq!(initial.pixels().unwrap(), [1, 2, 3, 4]);
-    drop(image);
-    wait(&mut gpu, &before);
-    gpu.completion().readback(before.as_com_ref(), out.output(0, 8)).into_result().unwrap();
-    assert_eq!(out.as_slice(), [0, 1, 0, 2, 0, 3, 0, 4]);
-}
-
 /// Two failed native markers pin two different private texture versions
 /// beside the unchanged committed image. Neither one can be reused early.
 #[test]
@@ -354,9 +267,9 @@ fn failed_texture_uploads_leave_the_destination_available() {
     let mut gpu = setup();
     let source = GpuTextureDesc {
         usage: GpuTextureUsage::COPY_SRC,
-        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Static)
+        ..GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static)
     };
-    let data = crate::gpu::source::Bytes::source(vec![42]);
+    let data = crate::gpu::source::Bytes::source(vec![42; 4]);
     let src = gpu.create_texture(source, Some(data.as_com_ref()).into()).into_result().unwrap();
     let mut dst = gpu
         .create_texture(
@@ -398,327 +311,22 @@ fn failed_texture_uploads_leave_the_destination_available() {
     assert_eq!(gpu.texture_snapshot(dst.as_com_ref()).unwrap().key.revision, 1);
 }
 
-/// Generation is an internal read. Its output is visible for sampling
-/// even when the destination grants no permission to export texels.
+/// A transfer without a native encoding must never consult application data.
 #[test]
-fn texture_copies_and_generation_are_atomic_and_obey_usage() {
+fn no_cpu_emulation_for_unsupported_image_copies() {
     let mut gpu = setup();
-    let source = GpuTextureDesc {
-        usage: GpuTextureUsage::COPY_SRC,
-        ..GpuTextureDesc::sampled_2d(Size { width: 5, height: 1 }, GpuTextureFormat::R8Unorm, GpuTextureUpdate::Static)
-    };
-    let data = crate::gpu::source::Bytes::source(vec![0, 0, 255, 255, 255]);
-    let src = gpu.create_texture(source, Some(data.as_com_ref()).into()).into_result().unwrap();
     let desc = GpuTextureDesc {
-        usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST,
-        update: GpuTextureUpdate::Device,
-        mip_count: 3,
-        ..source
+        usage: GpuTextureUsage::COPY_DST,
+        ..GpuTextureDesc::sampled_2d(Size { width: 4, height: 4 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Device)
     };
-    assert_eq!(
-        gpu.create_texture(desc, Some(data.as_com_ref()).into()).into_result().err(),
-        Some(NC_E_INVALID_ARG)
-    );
-    let mut dst = gpu.create_texture(desc, ComOption::None).into_result().unwrap();
-    let old = gpu.texture_snapshot(dst.as_com_ref()).unwrap();
-    let region = GpuTextureRegion {
-        mip: 0,
-        x: 0,
-        y: 0,
-        z: 0,
-        width: 5,
-        height: 1,
-        depth: 1,
-    };
-    let copy = GpuTextureCopy { src: region, dst: region };
-    let bad = gpu
-        .transfer()
-        .copy_texture_result(
-            src.as_com_ref(),
-            dst.as_com_mut(),
-            GpuTextureCopy {
-                dst: GpuTextureRegion { width: 4, ..region },
-                ..copy
-            },
-        )
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, bad, NC_E_INVALID_ARG);
-    gpu.reject_next_submission();
-    let bad = gpu
-        .transfer()
-        .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
-        .into_result()
-        .unwrap();
-    failed_issue(&mut gpu, bad);
-    assert!(Rc::ptr_eq(&old, &gpu.texture_snapshot(dst.as_com_ref()).unwrap()));
-    let work = gpu
-        .transfer()
-        .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
-        .into_result()
-        .unwrap();
-    wait(&mut gpu, &work);
-    let middle = gpu.texture_snapshot(dst.as_com_ref()).unwrap();
-    for (base, last, status) in [(0, 0, NC_E_INVALID_ARG), (2, 1, NC_E_INVALID_ARG), (0, 3, NC_E_OUT_OF_RANGE)] {
-        let bad = gpu.transfer().generate_mipmaps_result(dst.as_com_mut(), base, last).into_result().unwrap();
-        rejected(&mut gpu, bad, status);
-    }
-    let work = gpu.transfer().generate_mipmaps_result(dst.as_com_mut(), 0, 2).into_result().unwrap();
-    wait(&mut gpu, &work);
-    let latest = gpu.texture_snapshot(dst.as_com_ref()).unwrap();
-    assert_eq!(latest.key.revision, 2);
-    assert_eq!(latest.pixels().unwrap(), [0, 0, 255, 255, 255, 51, 255, 153]);
-    assert_eq!(old.pixels().unwrap(), [0; 8]);
-    assert_eq!(middle.pixels().unwrap(), [0, 0, 255, 255, 255, 0, 0, 0]);
-    let busy = gpu.transfer().generate_mipmaps_result(dst.as_com_mut(), 0, 1).into_result().unwrap();
-    wait(&mut gpu, &busy);
-    let bad = gpu
-        .transfer()
-        .read_texture_result(dst.as_com_ref(), region, GpuImageLayout::tightly_packed(5, 1).unwrap())
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, bad, RENDER_E_PERMISSION);
-    drop(old);
-    let work = gpu.transfer().generate_mipmaps_result(dst.as_com_mut(), 1, 2).into_result().unwrap();
-    wait(&mut gpu, &work);
-}
-
-/// A malformed depth word hidden in a byte buffer cannot bypass the
-/// upload rules. Stage before commit and reject self-copy overlap.
-#[cfg(target_endian = "little")]
-#[test]
-fn invalid_depth_unpack_and_overlapping_copies_leave_revision_zero() {
-    let mut gpu = setup();
-    let src = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[[0; 4], f32::NAN.to_le_bytes()].concat()).unwrap();
-    let desc = GpuTextureDesc {
-        usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
-        mip_count: 2,
-        ..GpuTextureDesc::sampled_2d(Size { width: 4, height: 1 }, GpuTextureFormat::Depth32Float, GpuTextureUpdate::Device)
-    };
-    let mut image = gpu.create_texture(desc, ComOption::None).into_result().unwrap();
-    let r0 = GpuTextureRegion {
-        mip: 0,
-        x: 0,
-        y: 0,
-        z: 0,
-        width: 2,
-        height: 1,
-        depth: 1,
-    };
-    let layout = GpuImageLayout::tightly_packed(8, 1).unwrap();
-    let bad = gpu
-        .transfer()
-        .copy_buffer_to_texture_result(src.as_com_ref(), layout, image.as_com_mut(), r0)
-        .into_result()
-        .unwrap();
-    rejected(&mut gpu, bad, NC_E_INVALID_ARG);
-    let bad = gpu.transfer().generate_mipmaps_result(image.as_com_mut(), 0, 1).into_result().unwrap();
-    rejected(&mut gpu, bad, RENDER_E_UNSUPPORTED);
-    for x in 0..2 {
-        let bad = gpu
-            .transfer()
-            .copy_within_texture_result(
-                image.as_com_mut(),
-                GpuTextureCopy {
-                    src: r0,
-                    dst: GpuTextureRegion { x, ..r0 },
-                },
-            )
-            .into_result()
-            .unwrap();
-        rejected(&mut gpu, bad, NC_E_INVALID_ARG);
-    }
-    assert_eq!(gpu.texture_snapshot(image.as_com_ref()).unwrap().key.revision, 0);
-    for dst in [GpuTextureRegion { x: 2, ..r0 }, GpuTextureRegion { mip: 1, ..r0 }] {
-        let work = gpu
-            .transfer()
-            .copy_within_texture_result(image.as_com_mut(), GpuTextureCopy { src: r0, dst })
-            .into_result()
-            .unwrap();
-        wait(&mut gpu, &work);
-    }
-}
-
-/// Compressed copies move canonical blocks, including every final
-/// short row at a mip edge. Reject a partial block in the interior.
-#[test]
-fn compressed_edge_copies_preserve_exact_blocks_and_bound_readback() {
-    let mut gpu = setup();
-    for format in (0..=GpuTextureFormat::Stencil8.0)
-        .map(GpuTextureFormat)
-        .filter(|f| f.info().unwrap().compressed())
-    {
-        let n = usize::from(format.info().unwrap().bytes);
-        let desc = GpuTextureDesc {
-            usage: GpuTextureUsage::COPY_SRC,
-            mip_count: 2,
-            ..GpuTextureDesc::sampled_2d(Size { width: 12, height: 12 }, format, GpuTextureUpdate::Static)
-        };
-        let payload = (0..13 * n).map(|i| i as u8).collect::<Vec<_>>();
-        let data = crate::gpu::source::Bytes::source(payload.clone());
-        let src = gpu.create_texture(desc, Some(data.as_com_ref()).into()).into_result().unwrap();
-        let mut dst = gpu
-            .create_texture(
-                GpuTextureDesc {
-                    update: GpuTextureUpdate::Device,
-                    usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
-                    ..desc
-                },
-                ComOption::None,
-            )
-            .into_result()
-            .unwrap();
-        let edge = GpuTextureRegion {
-            mip: 1,
-            x: 4,
-            y: 0,
-            z: 0,
-            width: 2,
-            height: 6,
-            depth: 1,
-        };
-        let copy = GpuTextureCopy { src: edge, dst: edge };
-        let bad = gpu
-            .transfer()
-            .copy_texture_result(
-                src.as_com_ref(),
-                dst.as_com_mut(),
-                GpuTextureCopy {
-                    src: GpuTextureRegion { x: 0, ..edge },
-                    ..copy
-                },
-            )
-            .into_result()
-            .unwrap();
-        rejected(&mut gpu, bad, NC_E_OUT_OF_RANGE);
-        let work = gpu
-            .transfer()
-            .copy_texture_result(src.as_com_ref(), dst.as_com_mut(), copy)
-            .into_result()
-            .unwrap();
-        wait(&mut gpu, &work);
-        let mut expected = vec![0; 13 * n];
-        for i in [10, 12] {
-            expected[i * n..(i + 1) * n].copy_from_slice(&payload[i * n..(i + 1) * n]);
-        }
-        assert_eq!(gpu.texture_snapshot(dst.as_com_ref()).unwrap().pixels().unwrap(), expected);
-        let layout = GpuImageLayout::tightly_packed(n as u64, 2).unwrap();
-        for offset in [MAX_IMAGE_BYTES as u64 + 1 - 2 * n as u64, u64::MAX] {
-            let bad = gpu
-                .transfer()
-                .read_texture_result(dst.as_com_ref(), edge, GpuImageLayout { offset, ..layout })
-                .into_result()
-                .unwrap();
-            rejected(&mut gpu, bad, NC_E_OUT_OF_RANGE);
-        }
-        let read = gpu.transfer().read_texture_result(dst.as_com_ref(), edge, layout).into_result().unwrap();
-        wait(&mut gpu, &read);
-        let mut out = NcOutputBuffer::new();
-        gpu.completion().readback(read.as_com_ref(), out.output(0, 2 * n)).into_result().unwrap();
-        assert_eq!(out.as_slice(), [&payload[10 * n..11 * n], &payload[12 * n..]].concat());
-    }
-}
-
-/// Imported transfers must yield on nonblocking drivers. Retrying with
-/// another box or buffer must never leak an old position or a future write.
-#[test]
-fn imported_copy_retry_is_scoped_to_one_source_box_and_reauthorizes_the_destination() {
-    use crate::gpu::testing::Image;
-    let mut gpu = setup();
-    let image = Image::ordinary(gpu.core(), Size { width: 4, height: 1 }, 1);
-    let source = gpu.import_native(image.clone()).unwrap();
-    let mut first = destination(&mut gpu);
-    let mut second = destination(&mut gpu);
-    let request = |gpu: &mut DeviceFixture, source: &ComBox<IGpuTextureAbi>, x, dst: &mut Buffer, offset| {
-        let region = GpuTextureRegion {
-            mip: 0,
-            x,
-            y: 0,
-            z: 0,
-            width: 1,
-            height: 1,
-            depth: 1,
-        };
-        let layout = GpuImageLayout { offset, row_bytes: 4, slice_bytes: 4 };
-        gpu.transfer()
-            .copy_texture_to_buffer_result(source.as_com_ref(), region, dst.as_com_mut(), layout)
-            .into_result()
-            .unwrap()
-    };
-    // A failed observation retains all eight bytes of staging (the
-    // private buffer plus the canonical scratch) until actual completion.
-    // Never reuse that failed read on a later successful observation.
-
-    // Both calls return the same status. Only the attempted native read
-    // owns staging and needs a fallback proof. Neither owns a destination.
-    for attempted in [false, true] {
-        gpu.fail_read_issue(attempted);
-        let work = request(&mut gpu, &source, 1, &mut first, 0);
-        rejected(&mut gpu, work, RENDER_E_BACKEND);
-
-        assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 0);
-    }
-    // The old request times out again when a new rectangle supersedes it.
-    // Keep its source alive. Maintenance alone must release the allowance.
-    gpu.maintain_result().into_result().unwrap();
-
-    gpu.delay_read();
-    for x in [1, 2] {
-        let denied = request(&mut gpu, &source, x, &mut first, 0);
-        rejected(&mut gpu, denied, RENDER_E_BUSY);
-    }
-
-    gpu.maintain_result().into_result().unwrap();
-
-    gpu.fail_next_read_wait();
-    let uncertain = request(&mut gpu, &source, 1, &mut first, 0);
-    rejected(&mut gpu, uncertain, RENDER_E_BACKEND);
-
-    let pending = request(&mut gpu, &source, 1, &mut first, 0);
-    rejected(&mut gpu, pending, RENDER_E_BUSY);
-    let replaced = request(&mut gpu, &source, 2, &mut first, 0);
-    rejected(&mut gpu, replaced, RENDER_E_BUSY);
-    let accepted = request(&mut gpu, &source, 2, &mut second, 3);
-    wait(&mut gpu, &accepted);
-    assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 0);
-    assert_eq!(gpu.buffer_snapshot(second.as_com_ref()).unwrap().bytes.as_slice(), &[0, 0, 0, 2, 2, 2, 2, 0]);
-    drop(accepted);
-
-    // Dropping the import can abandon an in-flight read.
-    let other = gpu.import_native(image).unwrap();
-    // An existing recorded draw can retain the source independently.
-    let sealed_draw = gpu.texture_snapshot(source.as_com_ref()).unwrap();
-    let owners = Rc::strong_count(&sealed_draw);
-    let abandoned = request(&mut gpu, &source, 1, &mut first, 0);
-    rejected(&mut gpu, abandoned, RENDER_E_BUSY);
-    assert_eq!(Rc::strong_count(&sealed_draw), owners + 1);
-    drop(source);
-    let read = {
-        gpu.transfer()
-            .read_writable_buffer_result(first.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 })
-            .into_result()
-            .unwrap()
-    };
-    wait(&mut gpu, &read);
-    assert_eq!(Rc::strong_count(&sealed_draw), 1);
-    drop(read);
-    let pending = request(&mut gpu, &other, 1, &mut first, 0);
-    rejected(&mut gpu, pending, RENDER_E_BUSY);
-    let completed = request(&mut gpu, &other, 1, &mut first, 0);
-    wait(&mut gpu, &completed);
-    assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 1);
-    drop(completed);
-
-    // No proof for the private read. Its staging must stay protected and
-    // the failed read can never be used to complete a different copy.
-
-    gpu.fail_read_issue(true);
-    gpu.reject_next_submission();
-    for _ in 0..3 {
-        let denied = request(&mut gpu, &other, 1, &mut first, 0);
-        rejected(&mut gpu, denied, RENDER_E_BACKEND);
-
-        assert_eq!(gpu.buffer_snapshot(first.as_com_ref()).unwrap().key.revision, 1);
+    for unsupported in [
+        GpuTextureDesc { mip_count: 2, ..desc },
+        GpuTextureDesc { dimension: GpuTextureDimension::D2Array, depth_or_layers: 2, ..desc },
+        GpuTextureDesc { format: GpuTextureFormat::Depth24Unorm, ..desc },
+        GpuTextureDesc { format: GpuTextureFormat::Etc2Rgb8Unorm, ..desc },
+    ] {
+        assert_eq!(gpu.capabilities().into_result().unwrap().texture_support(unsupported, 1).into_result(), Ok(GpuSupport::Unsupported));
+        assert!(matches!(gpu.create_texture(unsupported, ComOption::None).into_result(), Err(RENDER_E_UNSUPPORTED)));
     }
 }
 
@@ -832,7 +440,7 @@ fn failed_write_denies_partial_preservation_and_all_reads_until_replaced() {
     wait(&mut gpu, &read);
     let mut out = NcOutputBuffer::new();
     gpu.completion().readback(read.as_com_ref(), out.output(0, 8)).into_result().unwrap();
-    assert_eq!(out.as_slice(), &[42; 8]);
+    assert_eq!(out.as_slice(), &[0; 8]);
 }
 
 /// A transfer-only destination can be read after its owner is gone.
@@ -858,5 +466,5 @@ fn odd_read_survives_owner_release() {
     drop((readback, input));
     wait(&mut gpu, &read);
     gpu.completion().readback(read.as_com_ref(), bytes.output(0, 5)).into_result().unwrap();
-    assert_eq!(bytes.as_slice(), [0, 8, 9, 10, 0]);
+    assert_eq!(bytes.as_slice(), [1; 5]);
 }

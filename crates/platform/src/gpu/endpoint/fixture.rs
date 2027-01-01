@@ -34,21 +34,10 @@ struct Cpu<B: NativeResources> {
     /// Fail one wait after accepting an ordered transfer.
     #[cfg(test)]
     fail_transfer_wait: bool,
-    /// Inject an error either before or after the first native read.
-    #[cfg(test)]
-    read_error: Option<(usize, bool)>,
-    /// Keep the next read pending through an additional poll.
-    #[cfg(test)]
-    delay_read: bool,
-    /// One observation error before an otherwise ordinary readback.
-    #[cfg(test)]
-    fail_read_wait: bool,
+
 }
 /// Deterministic stand-in for a device that needs one maintenance pass before signalling.
 struct CpuFence {
-    /// Consume an extra timeout before normal progress.
-    #[cfg(test)]
-    delay: bool,
     /// The second ordinary poll always succeeds.
     signaled: bool,
     /// For a readback, repeat the source X coordinate in every byte.
@@ -62,10 +51,6 @@ impl crate::gpu::native::Fence for CpuFence {
         #[cfg(test)]
         if std::mem::take(&mut self.fail_wait) {
             return Err("fixture could not observe completion".into());
-        }
-        #[cfg(test)]
-        if std::mem::take(&mut self.delay) {
-            return Ok(false);
         }
         Ok(std::mem::replace(&mut self.signaled, true) || timeout_ns != 0)
     }
@@ -81,33 +66,13 @@ impl crate::gpu::native::Fence for CpuFence {
 impl<B: NativeResources> Driver<B> for Cpu<B> {
     type Prepared = ();
     type Fence = CpuFence;
-    const COPY_WAIT_NS: u64 = 0;
-    #[cfg(target_arch = "wasm32")]
-    fn extract(&self, _: &crate::gpu::resource::BufferVersion<B>, _: usize, _: &mut [u8]) -> Result<(), RenderError> {
-        Err(RENDER_E_UNSUPPORTED.into())
-    }
     fn read_pixels(&mut self, state: &mut IssueState, _: &Rc<B::Image>, read: crate::gpu::readback::PixelRead) -> Result<Self::Fence, String> {
-        #[cfg(test)]
-        if let Some((remaining, attempted)) = &mut self.read_error {
-            if *remaining != 0 {
-                *remaining -= 1;
-            } else {
-                let attempted = *attempted;
-                self.read_error = None;
-                if attempted {
-                    state.begin();
-                }
-                return Err("fixture pixel read failure".into());
-            }
-        }
         state.begin();
         Ok(CpuFence {
             signaled: false,
             pixels: Some(read.rect.x as u8),
             #[cfg(test)]
-            delay: std::mem::take(&mut self.delay_read),
-            #[cfg(test)]
-            fail_wait: std::mem::take(&mut self.fail_read_wait),
+            fail_wait: false,
         })
     }
     fn fence(&mut self, state: &mut IssueState) -> Result<CpuFence, String> {
@@ -119,8 +84,6 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         Ok(CpuFence {
             signaled: false,
             pixels: None,
-            #[cfg(test)]
-            delay: false,
             #[cfg(test)]
             fail_wait: std::mem::take(&mut self.fail_transfer_wait),
         })
@@ -156,10 +119,17 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     fn upload_image(&mut self, _: Size, _: Option<&[u8]>) -> Result<Rc<B::Image>, RenderError> {
         Err(failure("CPU fixture".into()))
     }
-    fn prepare_buffer(&mut self, state: &mut IssueState, _: &crate::gpu::resource::BufferVersion<B>) -> Result<(), RenderError> {
+    /// Exercise acceptance, failure and retirement without mirroring GPU contents.
+    fn direct_copy(&mut self, state: &mut IssueState, _: DirectCopy<'_, B>) -> Result<Self::Fence, RenderError> {
         crate::gpu::native::physical::Device::storage_available(&*self.core).map_err(failure)?;
         state.begin();
-        Ok(())
+        self.fence(state).map_err(failure)
+    }
+    /// Mark the request by its offset. Only native tests assert actual payloads.
+    fn read_linear(&mut self, state: &mut IssueState, _: &crate::gpu::resource::BufferVersion<B>, offset: usize, _: usize) -> Result<Self::Fence, RenderError> {
+        let mut fence = self.fence(state).map_err(failure)?;
+        fence.pixels = Some(offset as u8);
+        Ok(fence)
     }
     fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<B>>) -> Result<(), RenderError> {
         if texture.desc.update == GpuTextureUpdate::Device {
@@ -255,8 +225,6 @@ impl<B: NativeResources> TestDevice<B> {
                 ..capabilities::limits(16_384)
             },
             work: completion::Queue::new(),
-            staging: None,
-            export: None,
             alive: Rc::new(()),
             #[cfg(all(test, feature = "glow", target_os = "linux"))]
             next_reservation: None,
@@ -270,12 +238,6 @@ impl<B: NativeResources> TestDevice<B> {
                 reject_next: false,
                 #[cfg(test)]
                 remaining_slots: None,
-                #[cfg(test)]
-                fail_read_wait: false,
-                #[cfg(test)]
-                read_error: None,
-                #[cfg(test)]
-                delay_read: false,
                 #[cfg(test)]
                 fail_transfer_wait: false,
             },
@@ -324,21 +286,6 @@ impl<B: NativeResources> TestDevice<B> {
     #[cfg(test)]
     pub(crate) fn fail_next_transfer_wait(&mut self) {
         self.local().unwrap().driver.fail_transfer_wait = true;
-    }
-    /// Keep the native source pending when the caller changes rectangles.
-    #[cfg(test)]
-    pub(crate) fn delay_read(&mut self) {
-        self.local().unwrap().driver.delay_read = true;
-    }
-    /// Fail one native read before or after issue.
-    #[cfg(test)]
-    pub(crate) fn fail_read_issue(&mut self, attempted: bool) {
-        self.local().unwrap().driver.read_error = Some((0, attempted));
-    }
-    /// Fail one private readback wait.
-    #[cfg(test)]
-    pub(crate) fn fail_next_read_wait(&mut self) {
-        self.local().unwrap().driver.fail_read_wait = true;
     }
     /// Test target setup through the same exclusive COM projection as a host.
     #[cfg(test)]
@@ -649,14 +596,14 @@ fn initial_capabilities_distinguish_unsupported_operations_from_invalid_tags() {
             || (cfg!(feature = "wgpu") && i == GpuFeature::RasterizerDiscard.0)
             || i == GpuFeature::Blit.0
             || i == GpuFeature::PrimitiveQuery.0
-            || i == GpuFeature::BufferCopy.0
-            || i == GpuFeature::TextureCopy.0
             || i == GpuFeature::PrimitiveRestart.0
             || i == GpuFeature::SamplerArray.0
             || (!cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0)
         {
             GpuSupport::Emulated
         } else if i == GpuFeature::Fence.0
+            || i == GpuFeature::BufferCopy.0
+            || i == GpuFeature::TextureCopy.0
             || i == GpuFeature::BufferAppend.0
             || (cfg!(feature = "vulkan") && i == GpuFeature::TextureSwizzle.0)
             || i == GpuFeature::Occlusion.0
@@ -765,20 +712,14 @@ fn resource_capabilities_are_detached_and_bound_to_the_active_profile() {
                 );
                 assert_eq!(row.comparison, if depth { row.sampled } else { GpuSupport::Unsupported });
                 assert_eq!((row.color_bytes_per_sample, row.color_alignment), (0, 1));
-                let copy = if row.sampled != GpuSupport::Unsupported {
-                    GpuSupport::Emulated
+                let copy = if row.sampled != GpuSupport::Unsupported && dimension == D::D2 && format == F::Rgba8Unorm {
+                    GpuSupport::Native
                 } else {
                     GpuSupport::Unsupported
                 };
-                assert_eq!([row.copy_src, row.copy_dst, row.readback], [copy; 3]);
-                assert_eq!(
-                    row.mip_generation,
-                    if info.filterable && (info.color_renderable || format == F::Rgb8Srgb) {
-                        copy
-                    } else {
-                        GpuSupport::Unsupported
-                    }
-                );
+                assert_eq!([row.copy_src, row.copy_dst], [copy; 2]);
+                assert_eq!(row.mip_generation, GpuSupport::Unsupported);
+                assert_eq!(row.readback, if info.color_renderable && samples == 1 { row.attachment } else { copy });
                 let color = info.color_renderable && samples == 1 && (yes || expanded);
                 let supported = |active: bool| {
                     if !active {
@@ -933,7 +874,10 @@ fn static_texture_data_covers_exactly_the_declared_levels() {
                     let texture = result.unwrap();
 
                     let image = device.texture_snapshot(texture.as_com_ref()).unwrap();
-                    assert_eq!(image.pixels().unwrap(), vec![5; n]);
+                    assert_eq!(image.upload_pixels().unwrap().1.as_ref(), vec![5; n]);
+                    image.initial().unwrap().commit();
+                    assert!(image.upload_pixels().is_err());
+                    assert!(image.pixels().is_none());
                 }
             }
         }
@@ -1180,107 +1124,6 @@ fn render_target_dimensions_are_distinct_from_texture_limits() {
     };
     assert_eq!(row(&reduced), GpuSupport::Unsupported);
     assert_eq!(row(&caps), GpuSupport::Native);
-}
-
-/// A call on a nonblocking driver can span event-loop turns. An intervening
-/// store changes the key, and a failed proof must never finish as a snapshot.
-#[cfg(test)]
-#[test]
-fn pending_layer_exports_recheck_the_revision_and_keep_failed_proofs() {
-    use crate::gpu::{
-        testing::{Backend, Core, Image},
-        resource::attachment::Heads,
-    };
-    let mut gpu = TestDevice::<Backend>::new(Core::new()).unwrap();
-    let mut desc = GpuAttachmentDesc::color(Size { width: 2, height: 1 });
-    desc.texture.mip_count = 2;
-    let handle = gpu.targets().create_attachment(desc).into_result().unwrap();
-    let write = |gpu: &mut TestDevice<Backend>, handle: &ComArc<IRenderAttachmentAbi>, plane: usize| {
-        let d = gpu.local().unwrap();
-        let storage = d.resources.get(handle.as_com_ref()).unwrap().read().clone();
-        let size = d.resources.images.contents(&storage).unwrap().planes[plane].size;
-        let image = Image::ordinary(d.driver.core.clone(), size, plane);
-        let images = [Some(image.clone()), None, None, None];
-        d.resources
-            .images
-            .contents_mut(&storage)
-            .unwrap()
-            .write([Some(plane), None, None, None])
-            .unwrap()
-            .accept(&images, [GpuStore::Store; 4]);
-        Rc::downgrade(&image)
-    };
-    let first = write(&mut gpu, &handle, 0);
-    write(&mut gpu, &handle, 1);
-    let export = |gpu: &mut TestDevice<Backend>| gpu.targets().completed_attachment(handle.as_com_ref()).into_result();
-    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
-    write(&mut gpu, &handle, 0);
-    assert_eq!(first.strong_count(), 1);
-    // Maintenance of the superseded mip must keep it while the poll
-    // remains inconclusive. The new export can then start afresh.
-    gpu.maintain_result().into_result().unwrap();
-    assert_eq!(first.strong_count(), 1);
-    gpu.maintain_result().into_result().unwrap();
-    assert_eq!(first.strong_count(), 0);
-    assert!(gpu.local().unwrap().export.is_none());
-    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
-    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
-    let old = export(&mut gpu).unwrap();
-    let repeated = export(&mut gpu).unwrap();
-    let old_record = gpu.resources().texture_record(old.as_com_ref()).unwrap();
-    let repeated_record = gpu.resources().texture_record(repeated.as_com_ref()).unwrap();
-    let (TextureRecord::Packed(a), TextureRecord::Packed(b)) = (&*old_record, &*repeated_record) else {
-        panic!("missing complete mip snapshot")
-    };
-    assert!(Rc::ptr_eq(a, b));
-    assert_eq!(a.key.revision, 3);
-    assert_eq!(a.bytes.len(), 12);
-
-    // A cached result, an incomplete target and a second ready target
-    // cannot cancel a pending read. The original finishes on schedule.
-    let second = gpu.targets().create_attachment(desc).into_result().unwrap();
-    let other = gpu.targets().create_attachment(desc).into_result().unwrap();
-    write(&mut gpu, &second, 0);
-    write(&mut gpu, &second, 1);
-    let next = |gpu: &mut TestDevice<Backend>| gpu.targets().completed_attachment(second.as_com_ref()).into_result();
-    assert_eq!(next(&mut gpu).err(), Some(RENDER_E_BUSY));
-    export(&mut gpu).unwrap();
-    assert_eq!(gpu.targets().completed_attachment(other.as_com_ref()).into_result().err(), Some(NC_E_NOT_FOUND));
-    write(&mut gpu, &other, 0);
-    write(&mut gpu, &other, 1);
-    assert_eq!(gpu.targets().completed_attachment(other.as_com_ref()).into_result().err(), Some(RENDER_E_BUSY));
-    assert_eq!(next(&mut gpu).err(), Some(RENDER_E_BUSY));
-    next(&mut gpu).unwrap();
-
-    write(&mut gpu, &handle, 0);
-    gpu.fail_next_read_wait();
-    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
-    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BACKEND));
-    assert_eq!(export(&mut gpu).err(), Some(RENDER_E_BUSY));
-    assert!(gpu.local().unwrap().export.is_some());
-    drop(handle);
-    gpu.local().unwrap().collect();
-    assert!(gpu.local().unwrap().export.is_none());
-
-    // If the second strip may have issued, both referenced mips survive
-    // invalidation. Only the first has a proof and can retire normally.
-    let first = write(&mut gpu, &other, 0);
-    let last = write(&mut gpu, &other, 1);
-    gpu.local().unwrap().driver.read_error = Some((1, true));
-    gpu.reject_next_submission();
-    assert_eq!(
-        gpu.targets().completed_attachment(other.as_com_ref()).into_result().err(),
-        Some(RENDER_E_BACKEND)
-    );
-    write(&mut gpu, &other, 0);
-    write(&mut gpu, &other, 1);
-    assert_eq!((first.strong_count(), last.strong_count()), (1, 1));
-    for _ in 0..3 {
-        gpu.local().unwrap().collect();
-    }
-    assert_eq!((first.strong_count(), last.strong_count()), (0, 1));
-    drop(gpu);
-    assert_eq!(last.strong_count(), 0);
 }
 
 /// Export-only workloads reclaim stale entries on the next export. A live

@@ -328,7 +328,13 @@ impl NativeResources for Backend {
         }
         let linear = info.filterable;
         let format = sampled_format(format)?;
-        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let mut usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        if format == vk::Format::R8G8B8A8_UNORM && dimension == GpuTextureDimension::D2 {
+            usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            if !core.copy_source(format) {
+                return None;
+            }
+        }
         // SAFETY: Both read-only queries use the physical device of
         // the live instance. Probe exactly the flags used for allocation.
         let (flags, properties) = unsafe {
@@ -982,13 +988,11 @@ impl Image {
         let device = &core.device;
         let ImageShape { dimension, extent, layers, mips, samples } = shape;
         let (kind, view_type, flags) = ImageShape::layout(dimension);
-        // Optional copy acceleration must preserve the original allocation contract.
-        let extended = usage | vk::ImageUsageFlags::TRANSFER_SRC;
-        let usage = if format == vk::Format::R8G8B8A8_UNORM && mips == 1 && dimension == GpuTextureDimension::D2
+        // Match the exact combined usage frozen by sampled_limits at device creation.
+        let usage = if format == vk::Format::R8G8B8A8_UNORM && dimension == GpuTextureDimension::D2
             && usage == (vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
-            && core.copy_source(format) && core.image_levels(format, shape, extended).is_ok_and(|levels| levels > 0)
         {
-            extended
+            usage | vk::ImageUsageFlags::TRANSFER_SRC
         } else {
             usage
         };
@@ -1760,16 +1764,6 @@ impl Executor {
         };
         let native = self.core.sampler(&info)?;
         Ok(Rc::new(Sampler { native }))
-    }
-    /// A fresh copy destination follows the normal native upload path.
-    pub(in crate::gpu::backends::vulkan) fn prepare_transfer_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        self.collect()?;
-        source
-            .native(&mut Preparation {
-                executor: self,
-                pass: vk::RenderPass::null(),
-            })
-            .map(|_| ())
     }
     /// Private UI uploads share the exact same immutable version-owned slot and completion path.
     pub(in crate::gpu::backends::vulkan) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {

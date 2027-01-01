@@ -95,7 +95,7 @@ impl Picking {
         let ids = caps.format(GpuTextureFormat::R32Uint, GpuTextureDimension::D2, 1).into_result()?;
         let mask = caps.format(GpuTextureFormat::Stencil8, GpuTextureDimension::D2, 1).into_result()?;
         Ok(caps.limits().into_result()?.max_color_targets >= 2
-            && [ids.attachment, ids.readback, ids.copy_src, ids.sampled, mask.attachment]
+            && [ids.attachment, ids.readback, ids.sampled, mask.attachment]
                 .into_iter()
                 .all(|v| v != GpuSupport::Unsupported))
     }

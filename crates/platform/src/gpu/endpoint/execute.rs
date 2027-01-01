@@ -153,8 +153,6 @@ impl NativeDevice {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
             work: completion::Queue::new(),
-            staging: None,
-            export: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             #[cfg(all(test, feature = "glow", target_os = "linux"))]
@@ -204,8 +202,6 @@ impl NativeDevice {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
             work: completion::Queue::new(),
-            staging: None,
-            export: None,
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -339,11 +335,6 @@ impl Renderer {
     }
 }
 impl Driver<Backend> for Renderer {
-    const DEVICE_STORAGE: bool = true;
-    #[cfg(feature = "vulkan")]
-    fn exact_rgba(&self, desc: GpuTextureDesc) -> bool {
-        self.supports_rgba_transfer(desc)
-    }
     type Prepared = Prepared;
 
     type Fence = CompletionFence;
@@ -354,10 +345,6 @@ impl Driver<Backend> for Renderer {
         return self.issue_fence(state);
         #[cfg(any(feature = "glow", feature = "webgl"))]
         CompletionFence::insert(self.core_ref().clone(), state)
-    }
-    #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
-    fn readback_bytes(read: crate::gpu::readback::PixelRead) -> Result<usize, NcStatus> {
-        read.staging_bytes()
     }
     fn read_pixels(
         &mut self,
@@ -420,18 +407,14 @@ impl Driver<Backend> for Renderer {
         #[cfg(not(feature = "wgpu"))]
         self.create_texture(size, pixels).map_err(|e| failure(e.to_string()))
     }
-    #[cfg(target_arch = "wasm32")]
-    fn extract(&self, source: &crate::gpu::resource::BufferVersion<Backend>, offset: usize, dst: &mut [u8]) -> Result<(), RenderError> {
-        self.extract_buffer(source, offset, dst).map_err(failure)
-    }
     fn read_linear(
         &mut self,
         state: &mut IssueState,
         source: &crate::gpu::resource::BufferVersion<Backend>,
         offset: usize,
         len: usize,
-    ) -> Result<Option<Self::Fence>, RenderError> {
-        self.track_upload(state, |renderer| renderer.read_linear(source, offset, len)).map(Some)
+    ) -> Result<Self::Fence, RenderError> {
+        self.track_upload(state, |renderer| renderer.read_linear(source, offset, len))
     }
     #[cfg(feature = "wgpu")]
     const LINEAR_ALIGNMENT: usize = 4;
@@ -440,9 +423,6 @@ impl Driver<Backend> for Renderer {
         #[cfg(test)]
         DIRECT_COPIES.update(|n| n + 1);
         Ok(proof)
-    }
-    fn prepare_buffer(&mut self, state: &mut IssueState, source: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), RenderError> {
-        self.track_upload(state, |renderer| renderer.prepare_transfer_buffer(source))
     }
     fn prepare_image(&mut self, state: &mut IssueState, texture: Rc<TextureVersion<Backend>>) -> Result<(), RenderError> {
         // The caller already authenticated the texture and selected its context.

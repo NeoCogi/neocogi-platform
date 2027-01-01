@@ -159,7 +159,7 @@ impl Gallery {
         self.work.outstanding()
     }
 
-    /// Receipts still waiting for terminal observation, including setup.
+    /// Receipts still waiting for terminal observation, including picking.
     #[cfg(feature = "test-support")]
     pub fn outstanding_reports(&self) -> usize {
         self.work.reports()
@@ -227,7 +227,7 @@ impl Gallery {
         self.render(device, size, layout, seconds, capture).map(Update::Continue)
     }
 
-    /// Submit at most one visible frame, tracking setup and readback separately.
+    /// Submit at most one visible frame, tracking picking and readback separately.
     fn render(&mut self, device: &mut Window, size: Size, layout: Layout, seconds: f32, capture: bool) -> Result<Frame> {
         let generation = self.controls.generation;
         if size.width < 2 || size.height < 2 || self.work.blocked(generation, self.controls.scene == Scene::Picking) {
@@ -238,7 +238,7 @@ impl Gallery {
 
         let result = (|| -> Result<Frame> {
             if self.active.is_none() {
-                let exhibit = Exhibit::new(device, &self.surface, &self.caps, self.controls.scene, attempt)?;
+                let exhibit = Exhibit::new(device, &self.surface, &self.caps, self.controls.scene)?;
                 self.active = Some((generation, exhibit));
             }
             let (_, scene) = self.active.as_mut().ok_or(RENDER_E_STATE)?;
@@ -288,9 +288,8 @@ impl Gallery {
             scene.window_accepted(device)?;
             Ok(Frame::Presented)
         })();
-        // An unfinished constructor that already issued setup must never be
-        // replayed. A completed one stays resident after a rejected frame.
-        let retryable = attempt.can_retry() && (self.active.is_some() || attempt.empty());
+        // An accepted read or presentation must never be replayed.
+        let retryable = attempt.empty();
         self.work.discard_empty();
         match result {
             Ok(step) => Ok(step),

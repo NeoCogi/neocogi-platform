@@ -2,10 +2,7 @@
 //! preserve untouched intervals on the GPU. The native command and queue
 //! proof must both succeed before changing the logical destination.
 use super::*;
-mod import;
 mod layout;
-mod linear;
-pub(super) use import::Staging;
 use crate::gpu::{
     native::Fence,
     resource::{BufferVersion, zeroed},
@@ -13,30 +10,14 @@ use crate::gpu::{
 use neocogi_com_sdk::{ComMut, NcOutputWriter, NC_E_OUT_OF_RANGE};
 use std::ops::Range;
 
-/// Ordered snapshots of native buffers and imported images are resolved
-/// only after queue completion. Fixture and authored reads own ready bytes.
-pub(super) enum Readback {
-    /// Canonical payload from immutable staging.
-    Ready(Vec<u8>),
-    /// Zeroed destination for native transfer resolution.
-    Native(Vec<u8>),
-}
-
+/// An explicit readback belongs to its receipt after the native map resolves.
+pub(super) struct Readback(pub(super) Vec<u8>);
 impl Readback {
-    /// Resolve only transfers backed by a native copy.
-    pub(super) fn staging(&mut self) -> Option<&mut [u8]> {
-        match self {
-            Self::Native(bytes) => Some(bytes),
-            Self::Ready(_) => None,
-        }
-    }
     /// Validate even empty reads at the end before writing to the caller.
     pub(super) fn read(&self, mut out: NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
         let start = usize::try_from(out.offset()).map_err(|_| NC_E_OUT_OF_RANGE)?;
         let end = start.checked_add(out.capacity()).ok_or(NC_E_OUT_OF_RANGE)?;
-        let bytes = match self {
-            Self::Ready(bytes) | Self::Native(bytes) => bytes,
-        };
+        let bytes = &self.0;
         out.extend_from_slice(bytes.get(start..end).ok_or(NC_E_OUT_OF_RANGE)?)
     }
 }
@@ -68,15 +49,6 @@ enum Inputs<B: NativeResources> {
     Read {
         /// Exact submitted revision.
         _source: Capture<B>,
-    },
-    /// Both sides of an accepted feedback export survive early handle release.
-    Feedback {
-        /// Published destination awaiting this proof.
-        written: Rc<BufferVersion<B>>,
-        /// The completed immutable prefix.
-        _data: Rc<crate::gpu::feedback::Data>,
-        /// Prior contents supplying any untouched bytes.
-        _previous: Rc<BufferVersion<B>>,
     },
     /// The previous destination supplies all bytes outside the edited interval.
     Copy {
@@ -117,7 +89,7 @@ impl<B: NativeResources, F: Fence> Fence for SubmissionFence<B, F> {
         let result = fence.wait(timeout_ns);
         if !matches!(result, Ok(false)) {
             match &self._inputs {
-                Inputs::Feedback { written, .. } | Inputs::Copy { written: Capture::Buffer(written, _), .. } => {
+                Inputs::Copy { written: Capture::Buffer(written, _), .. } => {
                     written.complete_write(result.as_ref().map(|_| ()).map_err(|_| RENDER_E_BACKEND))
                 }
                 _ => {}
@@ -154,8 +126,7 @@ enum Operation<'a> {
     Pack(ComRef<'a, IGpuTextureAbi>, GpuTextureRegion, ComMut<'a, IWritableGpuBufferAbi>, GpuImageLayout),
     /// Consume only active bytes in a source buffer.
     Unpack(ComRef<'a, IGpuBufferAbi>, GpuImageLayout, ComMut<'a, IGpuTextureAbi>, GpuTextureRegion),
-    /// Read the base mip internally without authorizing export.
-    Generate(ComMut<'a, IGpuTextureAbi>, u32, u32),
+
 }
 
 /// An authenticated registration can be looked up again after driver
@@ -206,11 +177,8 @@ pub(crate) struct DirectCopy<'a, B: NativeResources> {
     pub(crate) offset: usize,
     /// Physical start of the new bytes in the private destination.
     pub(crate) target: usize,
-    /// Active byte count. wgpu includes a final, explicitly zeroed partial word.
+    /// Bytes written, excluding row and allocation padding.
     pub(crate) len: usize,
-    /// Matching wgpu residues can bypass staging for all interior words.
-    #[cfg(feature = "wgpu")]
-    pub(crate) middle: Option<(&'a BufferVersion<B>, usize, Range<usize>)>,
     /// None for a pure buffer copy.
     pub(crate) area: Option<ImageArea>,
     /// Read the old level only when there are untouched texels.
@@ -223,8 +191,7 @@ pub(crate) struct DirectCopy<'a, B: NativeResources> {
 thread_local! {
     /// Successful direct submissions on this device test thread.
     pub(crate) static DIRECT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Private host conversion bytes, excluding requested public reads.
-    pub(crate) static CONVERSION_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
 }
 
 /// Pin exactly the submitted version until the queue proof retires.
@@ -240,13 +207,6 @@ impl<B: NativeResources> Capture<B> {
         match self {
             Self::Buffer(version, _) => CopyStorage::Buffer(version),
             Self::Texture(version) => CopyStorage::Image(version),
-        }
-    }
-    /// Retain the selected revision without retaining public write access.
-    fn retain(&self) -> Self {
-        match self {
-            Self::Buffer(version, span) => Self::Buffer(version.clone(), span.clone()),
-            Self::Texture(version) => Self::Texture(version.clone()),
         }
     }
     /// Pin a logical interval without closing the append cursor.
@@ -287,7 +247,6 @@ impl Operation<'_> {
             }
             Self::Pack(t, _, b, _) => (Texture(*t), Some(Writable(b.as_com_ref()))),
             Self::Unpack(b, _, t, _) => (Input(*b), Some(Texture(t.as_com_ref()))),
-            Self::Generate(t, ..) => (Texture(t.as_com_ref()), Some(Texture(t.as_com_ref()))),
         }
     }
     /// Distinct-root entry points must never stand in for self-copy.
@@ -300,20 +259,16 @@ impl Operation<'_> {
     }
 }
 
-/// Source reads need explicit export rights. A mip reduction has
-/// internal read access only. Both endpoints must register on the issuing device.
+/// Both endpoints must register on the issuing device.
 enum Access {
     /// Export a version to another resource or to the host.
     Read,
-    /// Filter one sampled texture without exposing its contents.
-    Generate,
     /// Preserve unrelated bytes on a device-authored destination.
     Write,
 }
 
 impl Handle<'_> {
-    /// Check the usage against this exact registration. Mip generation
-    /// reads a sampled level internally and cannot export bytes.
+    /// Check usage against this exact registration before capturing any input.
     fn check<B: NativeResources>(self, resources: &ResourceManager<B>, access: Access) -> Result<(), NcStatus> {
         let allowed = match self {
             Self::Input(handle) => {
@@ -326,31 +281,18 @@ impl Handle<'_> {
             }
             Self::Writable(handle) => {
                 resources.get(handle)?;
-                !matches!(access, Access::Generate)
+                true
             }
             Self::Texture(handle) => {
                 let desc = resources.get(handle)?.read().texture()?.desc;
                 match access {
                     Access::Read => desc.usage.contains(GpuTextureUsage::COPY_SRC),
-                    Access::Generate => desc.usage.contains(GpuTextureUsage::SAMPLED),
                     Access::Write => desc.update == GpuTextureUpdate::Device && desc.usage.contains(GpuTextureUsage::COPY_DST),
                 }
             }
         };
         if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) }
     }
-    /// Reauthorize after external work. A private read conveys no right
-    /// to apply its stale contents to a newer public revision.
-    fn verify<B: NativeResources>(self, resources: &mut ResourceManager<B>, expected: &Capture<B>, access: Access) -> Result<(), NcStatus> {
-        self.check(resources, access)?;
-        let unchanged = match (expected, self.capture(resources)?) {
-            (Capture::Buffer(a, left), Capture::Buffer(b, right)) => Rc::ptr_eq(a, &b) && *left == right,
-            (Capture::Texture(a), Capture::Texture(b)) => Rc::ptr_eq(a, &b),
-            _ => false,
-        };
-        if unchanged { Ok(()) } else { Err(RENDER_E_BUSY) }
-    }
-
     /// Lookup occurs after storage selection and retirement callbacks.
     fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
         Ok(match self {
@@ -384,21 +326,6 @@ pub(super) fn issue<B: NativeResources, D: Driver<B>, T>(
     })
 }
 
-/// A private read has no public submission. If the read itself fails after
-/// issue, an independent marker can retire the source, never deliver pixels.
-pub(super) fn private_read<B: NativeResources, D: Driver<B>>(
-    driver: &mut D,
-    image: &Rc<B::Image>,
-    read: crate::gpu::readback::PixelRead,
-) -> batch::Issue<D::Fence> {
-    let mut state = IssueState::default();
-    match driver.read_pixels(&mut state, image, read) {
-        Ok(proof) => batch::Issue::Submitted(proof),
-        Err(e) if state.attempted() => batch::Issue::Failed(failure(e), driver.fence(&mut state).ok()),
-        Err(e) => batch::Issue::Rejected(failure(e)),
-    }
-}
-
 /// On either outcome the submitted allocations follow the proof.
 fn finish<B: NativeResources, F>(
     failed: &mut Option<completion::Payload<SubmissionFence<B, F>>>,
@@ -417,7 +344,7 @@ fn finish<B: NativeResources, F>(
         }
     }
 }
-/// Retain a pixel source and its counted staging through a late failure.
+/// Retain a pixel source and its staging through a late failure.
 pub(super) fn finish_read<B: NativeResources, F>(
     failed: &mut Option<completion::Payload<SubmissionFence<B, F>>>,
     proof: Result<F, RenderError>,
@@ -449,7 +376,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 return Err(NC_E_INVALID_ARG.into());
             }
             let end = offset
-                .checked_add(data.bytes.len() as u64)
+                .checked_add(data.len() as u64)
                 .filter(|v| *v <= info.byte_len)
                 .ok_or(NC_E_OUT_OF_RANGE)?;
 
@@ -470,34 +397,24 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     return Ok((SubmissionFence::standalone(proof), None));
                 }
 
-                let (candidate, fence) = if D::DEVICE_STORAGE {
-                    let candidate = target.replacement(range.len())?;
-                    // Feedback is already on the host and consists of complete
-                    // words. Only the completed output needs to be staged.
-                    let mut patch = zeroed(range.len())?;
-                    patch.copy_from_slice(&data.bytes);
-                    let input = target.patch(patch);
-                    let copy = linear::request(&input, 0, &previous, &candidate, range);
-                    let proof = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
-                    (candidate, proof)
-                } else {
-                    let candidate = target.copy_candidate(range.len(), None, |bytes| {
-                        bytes[range].copy_from_slice(&data.bytes);
-                        Ok(())
-                    })?;
-                    let proof = issue(failed, &mut self.driver, |d, state| {
-                        d.prepare_buffer(state, &candidate)?;
-                        d.fence(state).map_err(failure)
-                    });
-                    (candidate, proof)
+                let candidate = target.replacement(range.len())?;
+                let input = target.feedback(data);
+                let copy = DirectCopy {
+                    src: CopyStorage::Buffer(&input),
+                    dst: CopyStorage::Buffer(&candidate),
+                    offset: 0, target: range.start, len: range.len(), area: None,
+                    previous: (range.len() != previous.byte_len()).then_some(previous.as_ref()),
+                    previous_image: None,
                 };
+                let fence = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
                 if fence.is_ok() {
                     target.install_copy(candidate.clone());
                 }
-                let inputs = Inputs::Feedback {
-                    written: candidate,
-                    _data: data,
-                    _previous: previous,
+                let len = previous.byte_len();
+                let inputs = Inputs::Copy {
+                    written: Capture::Buffer(candidate, 0..len),
+                    _source: Capture::Buffer(input, 0..range.len()),
+                    _previous: Capture::Buffer(previous, 0..len),
                 };
                 finish(failed, fence, inputs, None)
             })
@@ -509,12 +426,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let (from, to) = op.endpoints();
         let authorization = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
-            let access = if matches!(op, Operation::Generate(..)) {
-                Access::Generate
-            } else {
-                Access::Read
-            };
-            from.check(&self.resources, access)?;
+            from.check(&self.resources, Access::Read)?;
             if let Some(dest) = to {
                 dest.check(&self.resources, Access::Write)?;
                 if op.aliases() {
@@ -531,242 +443,78 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 // Observe completed uploads before reserving a new allocation.
                 self.driver.retire().map_err(failure)?;
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
-                Staging::collect(&mut self.staging);
                 let source = from.capture(&mut self.resources)?;
                 if let Capture::Buffer(version, _) = &source {
                     version.ready()?;
                 }
-                let previous = to.map(|target| target.capture(&mut self.resources)).transpose()?;
-                let mut edit = op.edit(&source, previous.as_ref())?;
-                // Native snapshots have no canonical shadow. Issue a normal
-                // asynchronous readback for a host read. For a staged device
-                // copy fetch only the selected source rectangle.
-                let mut staged = None;
-                if let Capture::Texture(version) = &source
-                    && let Some(image) = version.imported_image()
-                {
-                    let read = op.import_read(version.desc, &mut edit)?;
-                    if to.is_none() {
-                        let result = Readback::Native(zeroed(edit.read_len()?)?);
-                        let fence = issue(failed, &mut self.driver, |d, state| d.read_pixels(state, image, read).map_err(failure));
-                        return finish(failed, fence, Inputs::Read { _source: source }, Some(result));
-                    }
-                    let Handle::Texture(handle) = from else {
-                        return Err(RENDER_E_PERMISSION.into());
+                let Some(dst) = to else {
+                    let (proof, result) = match (&op, &source) {
+                        (Operation::Read(_, start, len), Capture::Buffer(buffer, span)) => {
+                            let range = interval(*start, *len, span.len() as u64)?;
+                            let bytes = zeroed(range.len())?;
+                            let proof = issue(failed, &mut self.driver, |driver, state| {
+                                driver.read_linear(state, buffer, span.start + range.start, range.len())
+                            });
+                            (proof, Readback(bytes))
+                        }
+                        (Operation::ReadTexture(_, region, layout), Capture::Texture(version)) => {
+                            version.desc.footprint(*region, *layout)?;
+                            let rect = Rect { x: region.x as i32, y: region.y as i32, width: region.width as i32, height: region.height as i32 };
+                            let read = crate::gpu::readback::PixelRead::color(version.desc.size(), version.desc.format, rect, *layout)?;
+                            let result = Readback(zeroed(read.len)?);
+                            let proof = issue(failed, &mut self.driver, |driver, state| {
+                                if let Some(image) = version.imported_image() {
+                                    return driver.read_pixels(state, image, read).map_err(failure);
+                                }
+                                driver.prepare_image(state, version.clone())?;
+                                driver.read_pixels(state, &version.physical().map_err(failure)?, read).map_err(failure)
+                            });
+                            (proof, result)
+                        }
+                        _ => unreachable!("read operation matches the registered source"),
                     };
-                    let binding = self.resources.observe(handle)?;
-                    staged = Some(Staging::copy(&mut self.staging, &mut self.driver, version, binding, read)?);
-                }
-                // Native linear writes never allocate a host destination.
-                // Materialize only an unrepresentable patch and its edge bytes.
-                if D::DEVICE_STORAGE && let (
-                    Operation::Copy(_, _, region), Capture::Buffer(input, span),
-                    Some(Handle::Writable(handle)), Some(Capture::Buffer(old, _)),
-                ) = (&op, &source, to, &previous) {
-                    let offset = span.start + region.src_offset as usize;
-                    let first = region.dst_offset as usize;
-                    let range = first..first + region.byte_len as usize;
-                    let candidate = self.resources.get(handle)?.read().replacement(range.len())?;
-                    let patch = linear::patch(&mut self.staging, &mut self.driver, input, offset, old, range.clone())?;
-                    from.verify(&mut self.resources, &source, Access::Read)?;
-                    let target = self.resources.get(handle)?;
-                    let mut target = target.edit();
-                    if !Rc::ptr_eq(old, &target.current) {
-                        return Err(RENDER_E_BUSY.into());
-                    }
-                    #[cfg(feature = "wgpu")]
-                    let middle = patch.as_ref().and_then(|p| p.middle.clone());
-                    let patch = patch.map(|p| (p.span, target.patch(p.bytes)));
-                    let copy = match &patch {
-                        Some((range, bytes)) => linear::request(bytes, 0, old, &candidate, range.clone()),
-                        None => linear::request(input, offset, old, &candidate, range),
-                    };
-                    #[cfg(feature = "wgpu")]
-                    let copy = DirectCopy { middle: middle.map(|(at, span)| (input.as_ref(), at, span)), ..copy };
-                    input.seal();
-                    let proof = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
-                    if proof.is_ok() {
-                        target.install_copy(candidate.clone());
-                    }
-                    let inputs = Inputs::Copy {
-                        written: Capture::Buffer(candidate, 0..old.byte_len()),
-                        _source: source,
-                        _previous: previous.expect("captured previous version"),
-                    };
-                    return finish(failed, proof, inputs, None);
-                }
-                // A read of a physical revision owns the native staging and
-                // receipt independently of the private conversion slot.
-                if let Capture::Texture(version) = &source && version.fixed() && to.is_none() {
-                    let read = op.import_read(version.desc, &mut edit)?;
-                    let result = Readback::Native(zeroed(read.len)?);
-                    let proof = issue(failed, &mut self.driver, |driver, state| {
-                        driver.prepare_image(state, version.clone())?;
-                        let image = version.physical().map_err(failure)?;
-                        driver.read_pixels(state, &image, read).map_err(failure)
-                    });
                     return finish(failed, proof, Inputs::Read { _source: source }, Some(result));
-                }
-                // Decide before encoding. A legal pitched copy must never
-                // build the CPU destination just to test driver eligibility.
-                let direct = previous.as_ref().and_then(|dst| edit.area(&source, dst));
-                if direct.is_none() && let Capture::Texture(version) = &source && version.fixed() {
-                    let read = op.import_read(version.desc, &mut edit)?;
-                    staged = Some(Staging::pixels(&mut self.staging, &mut self.driver, version, read)?);
-                }
-                // A legacy texture conversion consumes just the selected source
-                // interval. Validate depth before freezing an open append.
-                let mut converted = None;
-                let mut conversion = edit;
-                if direct.is_none() && D::DEVICE_STORAGE && matches!(op, Operation::Unpack(..))
-                    && let Capture::Buffer(buffer, span) = &source
-                {
-                    let interval = conversion.rebase_linear(span.start)?;
-                    converted = Some(Staging::linear(&mut self.staging, &mut self.driver, buffer, interval)?);
-                }
-                let mut preserve = None;
-                if direct.is_none() && D::DEVICE_STORAGE && let Some(Capture::Buffer(old, span)) = &previous
-                    && edit.buffer_write_len()? != span.len()
-                {
-                    old.ready()?;
-                    preserve = Some(Staging::linear(&mut self.staging, &mut self.driver, old, span.clone())?);
-                }
-                if converted.is_some() || preserve.is_some() || staged.is_some() {
-                    from.verify(&mut self.resources, &source, Access::Read)?;
-                    if let (Some(handle), Some(capture)) = (to, &previous) {
-                        handle.verify(&mut self.resources, capture, Access::Write)?;
-                    }
-                }
-                if let (Some(dst), Some(previous)) = (to, previous.as_ref())
-                    && (direct.is_some() || matches!(previous, Capture::Texture(t) if t.fixed()))
-                {
-                    let patch;
-                    let (input, area, offset, target) = if let Some((area, offset, target)) = direct {
-                        (source.storage(), area, offset, target)
-                    } else {
-                        let Capture::Texture(old) = previous else { unreachable!("fixed image") };
-                        let bytes = converted.as_deref()
-                            .or_else(|| staged.as_ref().map(|s| s.bytes.as_slice()))
-                            .or_else(|| match &source { Capture::Texture(t) => t.pixels(), _ => None })
-                            .ok_or(RENDER_E_UNSUPPORTED)?;
-                        let (area, bytes) = conversion.image_patch(old.desc, bytes)?;
-                        patch = BufferVersion::patch(&old.core, old.key, bytes);
-                        (CopyStorage::Buffer(&patch), area, 0, 0)
-                    };
-                    let preserve = !edit.complete(previous)?;
-                    let len = edit.buffer_write_len()?;
-                    let written = match dst {
-                        Handle::Texture(handle) => Capture::Texture(self.resources.get(handle)?.read().replacement()?),
-                        Handle::Writable(handle) => {
-                            let next = self.resources.get(handle)?.read().replacement(len)?;
-                            let extent = next.byte_len();
-                            Capture::Buffer(next, 0..extent)
-                        }
-                        _ => unreachable!("authorized write"),
-                    };
-                    let copy = DirectCopy {
-                        src: input, dst: written.storage(), offset, target, len, area: Some(area),
-                        previous: match previous { Capture::Buffer(old, _) if preserve => Some(old), _ => None },
-                        previous_image: match previous { Capture::Texture(old) if preserve => Some(old), _ => None },
-                        #[cfg(feature = "wgpu")]
-                        middle: None,
-                    };
-                    if let Capture::Buffer(input, _) = &source {
-                        input.seal();
-                    }
-                    // Secure the destination before the first effect. No
-                    // registration or other fallible work follows acceptance.
-                    let proof = match (dst, &written) {
-                        (Handle::Texture(handle), Capture::Texture(next)) => {
-                            let record = self.resources.get(handle)?;
-                            let mut head = record.edit();
-                            let result = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
-                            if result.is_ok() { head.install_copy(next.clone()); }
-                            result
-                        }
-                        (Handle::Writable(handle), Capture::Buffer(next, _)) => {
-                            let record = self.resources.get(handle)?;
-                            let mut head = record.edit();
-                            let result = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
-                            if result.is_ok() { head.install_copy(next.clone()); }
-                            result
-                        }
-                        _ => unreachable!("same destination kind"),
-                    };
-                    return finish(failed, proof, Inputs::Copy { written, _source: source, _previous: previous.retain() }, None);
-                }
-                // Depth validation may still reject the copy. Read open bytes
-                // in a scoped borrow and freeze only once preparation begins.
-                let write = |target: &mut [u8]| match &source {
-                    Capture::Buffer(version, range) => match &converted {
-                        Some(bytes) => conversion.apply(bytes, target),
-                        None => version.with_prefix(|bytes| edit.apply(&bytes[range.clone()], target)),
-                    },
-                    Capture::Texture(version) => {
-                        let bytes = staged.as_ref().map(|s| s.bytes.as_slice()).or_else(|| version.pixels()).ok_or(RENDER_E_UNSUPPORTED)?;
-                        edit.apply(bytes, target)
-                    }
                 };
-                let fence = |driver: &mut D, state: &mut IssueState| driver.fence(state).map_err(failure);
-                let (accepted, written) = match (to, &previous) {
-                    (None, None) => {
-                        let mut bytes = zeroed(edit.read_len()?)?;
-                        let native = match (&op, &source) {
-                            (Operation::Read(_, start, _), Capture::Buffer(buffer, _)) => {
-                                issue(failed, &mut self.driver, |d, state| d.read_linear(state, buffer, *start as usize, bytes.len()))
-                            }
-                            _ => Ok(None),
-                        };
-                        let (proof, result) = match native {
-                            Ok(None) => {
-                                write(&mut bytes)?;
-                                (issue(failed, &mut self.driver, fence), Readback::Ready(bytes))
-                            }
-                            Ok(Some(proof)) => (Ok(proof), Readback::Native(bytes)),
-                            Err(error) => (Err(error), Readback::Native(bytes)),
-                        };
-                        return finish(failed, proof, Inputs::Read { _source: source }, Some(result));
+                let previous = dst.capture(&mut self.resources)?;
+                let (offset, target, len, area) = op.layout(&source, &previous, D::LINEAR_ALIGNMENT)?;
+                let preserve = len != previous.len()?;
+                let written = match dst {
+                    Handle::Texture(handle) => Capture::Texture(self.resources.get(handle)?.read().replacement()?),
+                    Handle::Writable(handle) => {
+                        let next = self.resources.get(handle)?.read().replacement(len)?;
+                        let extent = next.byte_len();
+                        Capture::Buffer(next, 0..extent)
                     }
-                    (Some(Handle::Writable(handle)), Some(Capture::Buffer(..))) => {
-                        let target = self.resources.get(handle)?;
-                        let mut target = target.edit();
-                        let candidate = target.copy_candidate(edit.buffer_write_len()?, preserve, write)?;
-                        if let Capture::Buffer(input, _) = &source {
-                            input.seal();
-                        }
-                        let proof = issue(failed, &mut self.driver, |d, state| {
-                            d.prepare_buffer(state, &candidate)?;
-                            fence(d, state)
-                        });
-                        if proof.is_ok() {
-                            target.install_copy(candidate.clone());
-                        }
-                        (proof, Capture::Buffer(candidate, 0..target.desc.byte_len as usize))
-                    }
-                    (Some(Handle::Texture(handle)), Some(Capture::Texture(_))) => {
-                        let target = self.resources.get(handle)?;
-                        let mut target = target.edit();
-                        let candidate = target.copy_candidate(write)?;
-                        if let Capture::Buffer(input, _) = &source {
-                            input.seal();
-                        }
-                        let proof = issue(failed, &mut self.driver, |d, state| {
-                            d.prepare_image(state, candidate.clone())?;
-                            fence(d, state)
-                        });
-                        if proof.is_ok() {
-                            target.install_copy(candidate.clone());
-                        }
-                        (proof, Capture::Texture(candidate))
-                    }
-                    _ => unreachable!("capture uses the exact destination handle"),
+                    _ => unreachable!("authorized write"),
                 };
-                let inputs = Inputs::Copy {
-                    written,
-                    _source: source,
-                    _previous: previous.expect("accepted copy has a destination"),
+                let copy = DirectCopy {
+                    src: source.storage(), dst: written.storage(), offset, target, len, area,
+                    previous: match &previous { Capture::Buffer(old, _) if preserve => Some(old), _ => None },
+                    previous_image: match &previous { Capture::Texture(old) if preserve => Some(old), _ => None },
                 };
-                finish(failed, accepted, inputs, None)
+                if let Capture::Buffer(input, _) = &source {
+                    input.seal();
+                }
+                // Secure the destination before the first effect. No
+                // registration or other fallible work follows acceptance.
+                let proof = match (dst, &written) {
+                    (Handle::Texture(handle), Capture::Texture(next)) => {
+                        let record = self.resources.get(handle)?;
+                        let mut head = record.edit();
+                        let result = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
+                        if result.is_ok() { head.install_copy(next.clone()); }
+                        result
+                    }
+                    (Handle::Writable(handle), Capture::Buffer(next, _)) => {
+                        let record = self.resources.get(handle)?;
+                        let mut head = record.edit();
+                        let result = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
+                        if result.is_ok() { head.install_copy(next.clone()); }
+                        result
+                    }
+                    _ => unreachable!("same destination kind"),
+                };
+                finish(failed, proof, Inputs::Copy { written, _source: source, _previous: previous }, None)
             })
             .into()
     }
@@ -810,8 +558,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderTransfer for Device<B, D> {
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.transfer(Operation::ReadTexture(src, region, layout))
     }
-    fn generate_mipmaps_result(&mut self, texture: ComMut<'_, IGpuTextureAbi>, base_mip: u32, last_mip: u32) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.transfer(Operation::Generate(texture, base_mip, last_mip))
+    fn generate_mipmaps_result(&mut self, _: ComMut<'_, IGpuTextureAbi>, _: u32, _: u32) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.work.issue_result(&self.success, |_| Err(RENDER_E_UNSUPPORTED.into())).into()
     }
     fn copy_buffer_result(
         &mut self,
