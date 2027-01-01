@@ -534,7 +534,6 @@ impl Target {
             let mut view = encoder
                 .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
                 .into_result()?;
-            encoder.clear_depth(view.as_com_mut(), 1.0).into_result()?;
             record(encoder.as_com_mut(), view.as_com_mut())?;
             encoder.end_view(view.as_com_mut()).into_result()?;
             let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {

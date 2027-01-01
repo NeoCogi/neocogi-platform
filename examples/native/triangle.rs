@@ -131,7 +131,6 @@ impl Triangle {
             let mut view = device
                 .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
                 .into_result()?;
-            device.clear_depth(view.as_com_mut(), 1.0).into_result()?;
             device.bind_pipeline(view.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
             device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
             device.end_view(view.as_com_mut()).into_result()?;

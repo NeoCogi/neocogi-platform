@@ -33,6 +33,10 @@ struct ObservedWindow {
     roots: Rc<RefCell<Vec<RenderViewRoot>>>,
 }
 impl observer::Observe for ObservedWindow {
+    /// The pass initializes depth. Reject an extra clear even if the pixels would match.
+    fn before(&mut self, name: &'static str) -> Result<(), NcStatus> {
+        if name == "clear_depth" { Err(RENDER_E_STATE) } else { Ok(()) }
+    }
     /// Drive close at known points around the real rendering loop.
     fn poll(&self, window: &IPlatformWindowWrapper, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
         if let Some(start) = self.pause.take()

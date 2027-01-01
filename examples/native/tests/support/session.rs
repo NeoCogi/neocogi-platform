@@ -155,6 +155,10 @@ struct Capture {
 }
 #[cfg(all(feature = "test-support", feature = "glow"))]
 impl observer::Observe for Capture {
+    /// This single full-window view must use the pass's initial depth.
+    fn before(&mut self, name: &'static str) -> Result<(), NcStatus> {
+        if name == "clear_depth" { Err(RENDER_E_STATE) } else { Ok(()) }
+    }
     fn submitted(&mut self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) {
         self.pixels.set(self.probe.pixels(device).unwrap());
     }

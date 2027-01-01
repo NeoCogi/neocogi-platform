@@ -289,12 +289,14 @@ mode, format support, attachment presence and export usage remain enforced.
 Private presentation resources confer no application access to
 unexported attachments.
 
-Beginning a view records no commands. A window pass initializes its whole
-depth attachment. Explicit passes specify load and clear values. For a
-regional reset immediately after opening a view, call
-`clear_depth(view.as_com_mut(), 1.0)`. It obeys the active clip and consumes
-one draw and three elements. To preserve depth for an overlay, omit this
-clear and use an always-pass pipeline with depth writes disabled. The
+Beginning a view records no commands. A window pass initializes the whole
+depth attachment to 1.0 before the first draw. Triangle and the glTF viewer
+use that initial value directly in their single full-window view.
+
+Explicit passes specify their own load and clear values. To reset depth in
+a region, call `clear_depth(view.as_com_mut(), 1.0)`. The command respects
+the active clip. To preserve depth for an overlay, omit the clear and use
+an always-pass pipeline with depth writes disabled. The
 pipeline controls masks, comparisons, stencil operations and bias.
 Clear commands separately validate the target aspect, including a
 zero-mask stencil clear. Color clear selects float-class slot zero.
