@@ -1603,6 +1603,10 @@ struct GpuLimits {
     max_buffer_bytes: u64,
     /// Maximum logical bytes of one texture.
     max_texture_bytes: u64,
+    /// Reusable append buffers reserved at device creation. Older slices can outlive a slot.
+    append_buffers: u32,
+    /// Window and offscreen graphics submissions share this many slots. Each batch uses one.
+    max_graphics_submissions_in_flight: u32,
 }
 
 /// Per-operation support for the requested format, dimension and sample count.

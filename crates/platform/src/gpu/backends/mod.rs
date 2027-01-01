@@ -4,6 +4,15 @@
 //! families retain distinct concrete resource types and driver identities. The builtin platform
 //! selects one family per build; Glow is the default. Audio and window hosting share that build.
 
+/// Delivery policy for one graphics submission, independent of pass count.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// Reject saturation before issue. The caller can poll earlier receipts.
+    Receipt,
+    /// Native callers can wait for space. WebGL must yield to the browser.
+    Synchronous,
+}
+
 /// Shared OpenGL ES/WebGL executor, including resource-owned physical context lifetime.
 #[cfg(any(feature = "glow", feature = "webgl"))]
 pub mod glow;

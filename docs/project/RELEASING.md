@@ -33,8 +33,10 @@ See the [release history](HISTORY.md) for previous COM baselines.
 ## Renderer ABI transition
 
 Rebuild the provider, contracts, generated consumers and all examples together.
-Removing the renderer budget and changing resource constructors changed signatures
-without changing the COM runtime ABI. Verify the digest pins in
+Removing the renderer budget, changing resource constructors and extending
+`GpuLimits` with the append buffer and graphics submission counts changed the
+generated signatures. The nominal interface IDs and COM runtime ABI remain
+unchanged. Verify the digest pins in
 `crates/platform-contracts/tests/application_identity.rs`, require rejection
 of older providers (see [acceptance checks](../contracts/RENDER_SURFACES.md#acceptance-checks))
 and run the independently generated and mixed canonical archive consumers.

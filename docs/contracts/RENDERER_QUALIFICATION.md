@@ -280,9 +280,12 @@ current checks. Native Windows execution still requires a Windows runner.
 To repeat the recording measurements, use the generated device in the
 thread-local allocation fixture. Keep tracing disabled inside the counted
 interval. Run each native backend separately and serialize the graphics
-fixtures. The two-slot test deliberately holds retirement even after a
-report is dropped. It checks a third receipt request before allowing
-completion and reuse. The browser fixture separately checks transient
+fixtures. `two_graphics_submissions_share_slots_until_native_completion`
+holds retirement after a receipt drops, fills both slots with clear-only
+windows and checks rejection and recovery. WebGL's
+`browser_surface_targets` fills the same slots with image and window work,
+checks both synchronous and receipt rejection, then yields and retries.
+The browser fixture separately checks transient
 bindings and byte-for-byte upload results after reuse of dynamic and
 streamed textures.
 

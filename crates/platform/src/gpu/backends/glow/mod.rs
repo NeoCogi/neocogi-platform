@@ -229,7 +229,8 @@ pub struct GLRenderer {
 impl GLRenderer {
     /// Check the presentation target before any immediate draw, preserving
     /// host bindings even on an incomplete default framebuffer.
-    pub(crate) fn begin_batch(&mut self, window: bool) -> Result<(), String> {
+    pub(crate) fn begin_batch(&mut self, window: bool, delivery: crate::gpu::backends::Delivery) -> Result<(), FrameError> {
+        self.generic.admit_graphics(delivery)?;
         self.core.current()?;
         if window {
             let restore = bindings::Framebuffer::Draw.save(&self.core)?;
@@ -248,6 +249,13 @@ impl GLRenderer {
         self.generic.batching = true;
         Ok(())
     }
+    /// Let browser fixtures yield between direct frames without losing
+    /// the single-use output they are about to submit.
+    #[cfg(all(any(test, feature = "test-support"), target_arch = "wasm32"))]
+    pub(crate) fn check_graphics_slot(&mut self) -> Result<(), crate::gpu::abi::RenderError> {
+        self.generic.admit_graphics(crate::gpu::backends::Delivery::Receipt).map_err(Into::into)
+    }
+
     /// Seal both success and partial work before releasing its last owners.
     pub(crate) fn end_batch(&mut self) -> Result<(), String> {
         self.generic.batching = false;
@@ -398,6 +406,15 @@ impl GLRenderer {
     pub(crate) fn shutdown(&mut self) {
         self.generic.shutdown();
         self.target = DrawTarget::Window;
+    }
+
+    /// Reserve all startup stores while the newly acquired context is
+    /// still current. No provider callback occurs between allocations.
+    pub(crate) fn reserve_appends(&mut self, slots: &[Rc<crate::gpu::resource::BufferVersion<Backend>>]) -> Result<(), String> {
+        for slot in slots {
+            self.generic.reserve_current_buffer(slot)?;
+        }
+        Ok(())
     }
 
     /// Reserve capacity before publishing a new buffer or geometry.
@@ -587,7 +604,7 @@ impl GLRenderer {
                 self.bind_target(self.full_clip());
                 // Every valid attachment set has a color or depth operation
                 // below. There are no fallible calls until its clear or copy.
-                self.generic.upload_state.begin();
+                self.generic.begin_graphics();
                 for (i, init) in colors.set.init.iter().enumerate() {
                     let Some(init) = init else { continue };
                     self.gl.draw_buffers(&draw_buffers(1 << i));
@@ -663,7 +680,7 @@ impl GLRenderer {
                 self.gl.clear_depth_f32(info.clear_depth());
                 attachments |= glow::DEPTH_BUFFER_BIT;
             }
-            self.generic.upload_state.begin();
+            self.generic.begin_graphics();
             self.gl.clear(attachments);
         }
         self.generic.check().map_err(FrameError::new)
@@ -856,7 +873,7 @@ impl RendererFrame for GlFrame<'_> {
         if output.is_none() && backend.core.drawable_size()? != direct::size(info) {
             return Err(FrameError::window_retry("GL drawable changed before issue"));
         }
-        backend.begin_batch(output.is_none())?;
+        backend.begin_batch(output.is_none(), crate::gpu::backends::Delivery::Synchronous)?;
         let result = (|| {
             let commands = backend.prepare_plan(1, &mut Default::default(), |renderer| {
                 replay

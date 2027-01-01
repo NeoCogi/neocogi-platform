@@ -149,7 +149,7 @@ async fn browser_pixel_readback() {
 
 /// Actual WebGL COM submission distinguishes framebuffer views from exact image targets.
 /// Pixel readback verifies that a view's regional clear preserves the rest of the parent frame.
-fn browser_surface_targets() {
+async fn browser_surface_targets() {
     use glow::HasContext;
     let size = Size { width: 8, height: 8 };
     let platform = PlatformObject::new();
@@ -231,18 +231,15 @@ fn browser_surface_targets() {
     assert_eq!(inside, [255, 0, 0, 255]);
     assert_eq!(outside, [0, 255, 0, 255]);
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: vec![] });
-    device
-        .render_image(
-            image.as_com_ref(),
-            RenderInfo {
-                block_count: 0,
-                clear: 0xff00ffff,
-                ..info
-            },
-            empty.as_com_ref(),
-        )
-        .map_err(|error| error.status)
-        .unwrap();
+    // Both earlier submissions are still pending in this browser task.
+    // Saturation cannot publish a new image or wait on the browser thread.
+    let next = RenderInfo { block_count: 0, clear: 0xff00ffff, ..info };
+    assert_eq!(device.render_image(image.as_com_ref(), next, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
+    assert_eq!(identity(&old), identity(&device.completed_image(image.as_com_ref()).into_result().unwrap()));
+    let busy = device.submit_window_result(GpuPassInfo::window(drawable, 3, 0, [0.; 4]), empty.as_com_ref(), neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    assert_eq!(busy.status().into_result(), Ok(RENDER_E_BUSY.code()));
+    assert_eq!(busy.accepted().into_result(), Ok(false));
+    submit_when_ready(|| device.render_image(image.as_com_ref(), next, empty.as_com_ref())).await;
     assert_ne!(identity(&old), identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     let imported = device.import_texture(old.as_com_ref()).unwrap();
     device.prepare_texture(imported.as_com_ref()).unwrap();
@@ -682,6 +679,7 @@ async fn browser_texture_refresh(
             let root = Rect { x: 0, y: 0, width: 8, height: 8 };
             let owner = sampled::buffer_block(gpu, resources, root, buffer.as_com_ref());
             let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            graphics_slot(renderer).await;
             let mut frame = renderer.frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap()).unwrap();
             frame.draw_block(&block).unwrap();
             frame.finish().unwrap();
@@ -737,6 +735,26 @@ async fn browser_texture_refresh(
     native.pixel_storei(WebGl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
 }
 
+/// Direct pixel tests submit many small frames in a single async fixture.
+/// Yield only when the shared two-slot queue has no room for the next.
+async fn graphics_slot(renderer: &mut crate::gpu::backends::glow::GLRenderer) {
+    submit_when_ready(|| renderer.check_graphics_slot()).await;
+}
+
+/// These fixtures can retry admission with their original blocks. After
+/// success the same browser task must still be able to read window pixels.
+pub(in crate::platform) async fn submit_when_ready(mut submit: impl FnMut() -> Result<(), RenderError>) {
+    for attempt in 0..200 {
+        match submit() {
+            Ok(()) => return,
+            Err(error) if attempt < 199 && error.status == RENDER_E_BUSY => {
+                wasm_bindgen_futures::JsFuture::from(next_test_task()).await.unwrap();
+            }
+            Err(error) => panic!("WebGL graphics submission failed: {error}"),
+        }
+    }
+}
+
 /// Exercises actual browser WebGL target adaptation and the delegated safe upload boundary.
 async fn canonical_browser_derivatives() {
     use neocogi_platform::render::abi::GpuTextureFormat;
@@ -784,15 +802,17 @@ async fn canonical_browser_derivatives() {
     }
     browser_texture_refresh(&mut gpu, &resources, &mut renderer, &gl, &native).await;
     use crate::gpu::testing::uniforms;
-    uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
-        uniforms::center_pixel(gpu, &mut renderer, owner.as_com_ref())
-    });
+    for (owner, expected) in uniforms::separate_stages(&mut gpu, &resources) {
+        graphics_slot(&mut renderer).await;
+        assert_eq!(uniforms::center_pixel(&mut gpu, &mut renderer, owner.as_com_ref()), expected);
+    }
     // Strict WebGL validates the complete native std140 block, unlike lenient native drivers.
     // Exercise the real compiler, COM buffer/pipeline/recording and actual renderer path.
     for update in [false, true] {
         for members in 1..=8 {
             for offset in [0, 256] {
                 let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, update);
+                graphics_slot(&mut renderer).await;
                 let pixel = uniforms::center_pixel(&mut gpu, &mut renderer, fixture.block.as_com_ref());
                 assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, update={update:?}");
             }
@@ -806,6 +826,7 @@ async fn canonical_browser_derivatives() {
             let owner = derivatives::block(&mut gpu, surface.as_ref().unwrap_or(&resources), &case.source);
             let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
             let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
+            graphics_slot(&mut renderer).await;
             let mut frame = match output {
                 Some(output) => renderer.texture_frame(info, output).unwrap(),
                 None => renderer.frame(info).unwrap(),
@@ -836,16 +857,19 @@ async fn canonical_browser_derivatives() {
         let output = renderer.create_render_texture(size).unwrap();
         let resources = output.recording(&mut gpu);
         let owner = crate::gpu::testing::optimization::block(&mut gpu, &resources, &case);
+        graphics_slot(&mut renderer).await;
         crate::gpu::testing::optimization::assert_pixels(&case, &render(&mut renderer, &mut gpu, output, owner, 0));
     }
     {
         let output = renderer.create_render_texture(size).unwrap();
         let resources = output.recording(&mut gpu);
         let owner = sampled::primitive_block(&mut gpu, &resources, false);
+        graphics_slot(&mut renderer).await;
         sampled::assert_primitive_pixels(&render(&mut renderer, &mut gpu, output, owner, 255), false);
         let output = renderer.create_render_texture(size).unwrap();
         let resources = output.recording(&mut gpu);
         if let Some(owner) = sampled::point_block(&mut gpu, &resources) {
+            graphics_slot(&mut renderer).await;
             sampled::assert_point_pixels(&render(&mut renderer, &mut gpu, output, owner, 0), false);
         }
     }
@@ -869,6 +893,7 @@ async fn canonical_browser_derivatives() {
                 }
             };
             let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            graphics_slot(&mut renderer).await;
             let mut frame = renderer
                 .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
                 .unwrap();
@@ -891,6 +916,7 @@ async fn canonical_browser_derivatives() {
     let solid: sampled::StorageCase = (white, |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255; 4])));
     let cases = sampled::storage_cases_on(&mut gpu, [&surfaces[1], &surfaces[2], &surfaces[3]]);
     for ((owner, check_pixels), output) in std::iter::once(solid).chain(cases).zip(outputs) {
+        graphics_slot(&mut renderer).await;
         check_pixels(&render(&mut renderer, &mut gpu, output, owner, 255));
     }
     let mut image = gpu
@@ -1182,6 +1208,7 @@ extern "C" {
     fn keyboard_test_event(target: &EventTarget, key: &str, code: &str, flags: u8) -> bool;
     /// Drives either actual textarea composition or full-value paste events using browser strings.
     fn boundary_text(target: &EventTarget, mode: &str, limit: u32);
+    /// Let WebGL report completion in a subsequent browser task.
     fn next_test_task() -> js_sys::Promise;
 }
 
@@ -1640,7 +1667,7 @@ pub async fn run_platform_input_tests() {
     browser_text_commit_limit_through_com();
     browser_text_backlog_recovers_through_com();
     canonical_browser_derivatives().await;
-    browser_surface_targets();
+    browser_surface_targets().await;
     browser_pixel_readback().await;
     browser_direct_copies().await;
     feedback_tests::run().await;
@@ -1651,7 +1678,7 @@ pub async fn run_platform_input_tests() {
     explicit_finish_latches_webgl_loss().await;
     buffer_publication_requires_live_storage();
     crate::platform::extent_tests::run();
-    crate::platform::extent_tests::run_window_depth();
+    crate::platform::extent_tests::run_window_depth().await;
     let _scale = geometry_tests::double_density();
     let document = web_sys::window().unwrap().document().unwrap();
     let canvas = document.create_element("canvas").unwrap().dyn_into::<HtmlCanvasElement>().unwrap();

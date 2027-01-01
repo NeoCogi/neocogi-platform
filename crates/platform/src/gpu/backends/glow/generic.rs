@@ -4,7 +4,8 @@ use crate::gpu::{command::IndexFormat, resource::LinearRole};
 use glow::HasContext;
 use crate::gpu::{abi::*, command::DrawRange, native::NativeResources, scope::physical_rect};
 use std::rc::Rc;
-use super::{Core, Image, OutputState};
+use super::{Core, FrameError, Image, OutputState};
+use crate::gpu::backends::Delivery;
 mod plan;
 mod copy;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
@@ -493,6 +494,8 @@ struct PreparedData {
 struct Submitted {
     /// None marks a completed sync until the separate owner-release phase.
     fence: Option<glow::Fence>,
+    /// A graphics batch consumes one slot, including a clear-only window.
+    graphics: bool,
     /// Actual native resources for every issued draw.
     _blocks: Vec<PreparedBlock>,
     /// Actual unpublished/native initialization owners, not CPU sources.
@@ -624,6 +627,8 @@ pub(in crate::gpu::backends::glow) struct Executor {
     pending_targets: Vec<Rc<OutputState>>,
     /// The enclosing ordered replay seals all pending parents together.
     pub(super) batching: bool,
+    /// Latched at the first graphics command until fence creation succeeds.
+    graphics: bool,
     /// Real native fence/completion ownership.
     submitted: Vec<Submitted>,
 }
@@ -645,6 +650,7 @@ impl Executor {
             uploads: Vec::new(),
             pending_targets: Vec::new(),
             batching: false,
+            graphics: false,
             submitted: Vec::new(),
         }
     }
@@ -703,6 +709,48 @@ impl Executor {
         }
         self.maintain()
     }
+    /// Mark the first clear or load even if no draw resources are bound.
+    pub(super) fn begin_graphics(&mut self) {
+        self.upload_state.begin();
+        self.graphics = true;
+    }
+
+    /// Standalone uploads have their own fences and never consume a slot.
+    fn oldest_if_full(&self) -> Option<glow::Fence> {
+        let mut pending = self.submitted.iter().filter(|batch| batch.graphics).filter_map(|batch| batch.fence);
+        let oldest = pending.next()?;
+        (pending.count() + 1 >= MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT).then_some(oldest)
+    }
+
+    /// Retry any missing fence before starting a new batch. WebGL can
+    /// observe completion only after yielding to a later browser task.
+    pub(super) fn admit_graphics(&mut self, delivery: Delivery) -> Result<(), FrameError> {
+        if self.graphics || self.oldest_if_full().is_some() {
+            self.poll()?;
+        }
+        if let Some(oldest) = self.oldest_if_full() {
+            if delivery == Delivery::Receipt || cfg!(target_arch = "wasm32") {
+                return Err(RenderError::from(RENDER_E_BUSY).into());
+            }
+            self.core.current()?;
+            // SAFETY: the live submission retains this flushed sync. A
+            // timeout leaves every owner in place for a later attempt.
+            let status = unsafe { self.gl.client_wait_sync(oldest, 0, i32::MAX) };
+            self.core.check_error("wait for graphics slot")?;
+            match status {
+                glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {
+                    self.poll()?;
+                    if self.oldest_if_full().is_some() {
+                        return Err(RenderError::from(RENDER_E_BUSY).into());
+                    }
+                }
+                glow::TIMEOUT_EXPIRED => return Err(RenderError::from(RENDER_E_BUSY).into()),
+                _ => return Err(FrameError::new("failed to wait for graphics slot")),
+            }
+        }
+        Ok(())
+    }
+
     /// Observes actual completion; no reference count or frame return substitutes for a fence.
     fn poll(&mut self) -> Result<(), String> {
         self.core.current()?;
@@ -755,7 +803,7 @@ impl Executor {
         if self.pending_targets.is_empty() {
             drop(std::mem::take(&mut self.pending_targets));
         }
-        if self.pending.is_empty() && self.uploads.is_empty() && self.pending_targets.is_empty() {
+        if !self.graphics && self.pending.is_empty() && self.uploads.is_empty() && self.pending_targets.is_empty() {
             return Ok(());
         }
         self.submitted.try_reserve(1).map_err(|error| error.to_string())?;
@@ -764,6 +812,7 @@ impl Executor {
         unsafe { self.gl.flush() };
         self.submitted.push(Submitted {
             fence: Some(fence),
+            graphics: std::mem::take(&mut self.graphics),
             _blocks: std::mem::take(&mut self.pending),
             _uploads: std::mem::take(&mut self.uploads),
             _targets: std::mem::take(&mut self.pending_targets),
@@ -922,6 +971,11 @@ impl Executor {
     /// first upload avoids pinning every slot during the same WebGL task.
     pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         self.core.current()?;
+        self.reserve_current_buffer(source)
+    }
+
+    /// Called immediately after selecting or acquiring the owning context.
+    pub(super) fn reserve_current_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         let (target, hint, len) = buffer_layout(source)?;
         source.native.realize(|| self.allocate_buffer(None, target, hint, len))?;
         source.mark_dirty(0..source.bytes().len());

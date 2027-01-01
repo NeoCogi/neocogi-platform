@@ -599,20 +599,9 @@ impl VulkanRenderer {
     }
 }
 
-/// Both graphics slots can record a window, an offscreen batch or a mix.
-const SLOTS: usize = 2;
-
-use crate::gpu::abi::{RENDER_E_BACKEND, RENDER_E_BUSY};
+use crate::gpu::abi::{MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT as SLOTS, RENDER_E_BACKEND, RENDER_E_BUSY};
+use crate::gpu::backends::Delivery;
 use crate::gpu::endpoint::{batch::Issue, execute::Prepared};
-
-/// Explicit public calls cannot block waiting for a graphics slot.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum Delivery {
-    /// The caller will poll an accepted receipt.
-    Receipt,
-    /// An ordinary frame may wait for space. An image must be complete on return.
-    Synchronous,
-}
 
 /// A direct Rust frame does not have to allocate a second pass vector.
 enum Passes {

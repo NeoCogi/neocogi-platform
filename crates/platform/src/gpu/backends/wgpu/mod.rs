@@ -633,7 +633,7 @@ impl WgpuRenderer {
     /// occurrence first, then acquire and submit the copies and draws together.
     fn finish(&mut self, output: Option<Output>, replay: &Replay<Backend>) -> Result<Option<Rc<Image>>, FrameError> {
         replay.check()?;
-        self.generic.begin_batch()?;
+        self.generic.begin_batch(crate::gpu::backends::Delivery::Synchronous)?;
         let mut attachments = Vec::new();
         let encoded = (|| -> Result<_, FrameError> {
             attachments = crate::gpu::resource::batch::reserve(14).map_err(crate::gpu::abi::RenderError::from)?;
@@ -799,12 +799,13 @@ impl WgpuRenderer {
         mut passes: Vec<crate::gpu::endpoint::execute::Prepared>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
         capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
+        delivery: crate::gpu::backends::Delivery,
     ) -> crate::gpu::endpoint::batch::Issue<CompletionFence> {
         use crate::gpu::endpoint::batch::Issue;
         let mut attachments = Vec::new();
         let mut blocks = Vec::new();
         let start = (|| -> Result<_, crate::gpu::abi::RenderError> {
-            self.generic.begin_batch().map_err(FrameError::new)?;
+            self.generic.begin_batch(delivery)?;
             let last = passes.last().ok_or_else(|| FrameError::new("empty render batch"))?;
             let size = last.frame_info.dimensions();
 

@@ -10,8 +10,11 @@ use neocogi_com_sdk::{NC_E_INVALID_ARG, NcStatus};
 pub const MAX_IMAGE_BYTES: usize = i32::MAX as usize;
 /// The GL buffer API takes a signed byte extent. Leave room for uniform padding.
 pub const MAX_BUFFER_BYTES: usize = (i32::MAX as usize) & !15;
-/// Reusable CPU and native append buffer pairs reserved when a device opens.
-pub const APPEND_BUFFER_COUNT: usize = 3;
+/// Maximum number of unfinished graphics submissions on one device.
+/// Standalone transfers and already completed receipts occupy no graphics slots.
+pub const MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT: usize = 2;
+/// Reusable CPU and GPU pairs, including one for the next recording.
+pub const APPEND_BUFFER_COUNT: usize = MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT + 1;
 /// Number of attribute locations in the portable vertex layout.
 pub const MAX_VERTEX_ATTRIBUTES: u32 = 16;
 /// Highest portable non-restart vertex index.

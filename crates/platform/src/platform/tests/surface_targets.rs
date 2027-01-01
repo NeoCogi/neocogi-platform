@@ -40,8 +40,10 @@ fn window() -> Fixture {
 fn append_buffers_are_reserved_at_device_creation() {
     let _session = native_session();
     let mut fixture = window();
+    let limits = fixture.window.device.capabilities().into_result().unwrap().limits().into_result().unwrap();
+    assert_eq!((limits.append_buffers, limits.max_graphics_submissions_in_flight), (3, 2));
     let device = fixture.probe.local(fixture.window.device.as_com_mut()).unwrap();
-    assert_eq!(device.reserved_appends(), 3);
+    assert_eq!(device.reserved_appends(), limits.append_buffers as usize);
 }
 
 #[cfg(feature = "glow")]
@@ -1729,6 +1731,54 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     assert_eq!(queue.wait(emulated.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
     queue.readback(emulated.as_com_ref(), fallback.output(0, 4)).into_result().unwrap();
     assert_eq!(fallback.as_slice(), bytes);
+}
+
+/// Hold native retirement independently of the public receipts. Even
+/// clear-only windows occupy graphics slots. Fences do not consume them.
+#[test]
+#[ignore = "requires a real native renderer and window"]
+fn two_graphics_submissions_share_slots_until_native_completion() {
+    use crate::render::abi::*;
+    use neocogi_com_sdk::{ComOption, NC_OK};
+    let _session = native_session();
+    let mut host = window();
+    let device = &mut host.window.device;
+    let empty = stream(Vec::new());
+    let submit = |device: &mut ComBox<IRenderDeviceAbi>| {
+        device.submit_window_result(GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), empty.as_com_ref(), ComOption::None).into_result().unwrap()
+    };
+    #[cfg(feature = "glow")]
+    let hold = crate::gpu::backends::glow::WaitOverride::pending();
+    #[cfg(feature = "vulkan")]
+    let hold = {
+        use crate::gpu::backends::vulkan::surface_tests::{WindowScope, WINDOW_PROBE};
+        let scope = WindowScope::start();
+        WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = true);
+        scope
+    };
+    #[cfg(feature = "wgpu")]
+    host.probe.local(device.as_com_mut()).unwrap().hold_graphics(true);
+
+    let first = submit(device);
+    assert_eq!(first.status().into_result(), Ok(NC_OK.code()));
+    drop(first);
+    let marker = device.query_mut::<IRenderCompletionAbi>().unwrap().fence_result().into_result().unwrap();
+    assert_eq!(marker.accepted().into_result(), Ok(true));
+    let second = submit(device);
+    assert_eq!(second.status().into_result(), Ok(NC_OK.code()));
+    let busy = submit(device);
+    assert_eq!(busy.status().into_result(), Ok(RENDER_E_BUSY.code()));
+    assert_eq!(busy.accepted().into_result(), Ok(false));
+
+    #[cfg(any(feature = "glow", feature = "vulkan"))]
+    drop(hold);
+    #[cfg(feature = "wgpu")]
+    host.probe.local(device.as_com_mut()).unwrap().hold_graphics(false);
+    let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
+    assert_eq!(queue.poll(busy.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
+    assert_eq!(queue.wait(second.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
+    device.maintain().unwrap();
+    assert_eq!(submit(device).status().into_result(), Ok(NC_OK.code()));
 }
 
 /// Two frames can overlap, each with more than two blocks. Wait for both

@@ -248,6 +248,11 @@ impl NativeDevice {
             crate::render::compiler::variant::component_limits(target, Backend::interstage_components(core));
         // The device cannot escape with a partial set of physical stores.
         // Device drop unwinds earlier reservations on any failure.
+        // GL import already selected the context. Only local construction
+        // and capability reads separate that selection from this reservation.
+        #[cfg(any(feature = "glow", feature = "webgl"))]
+        self.driver.reserve_appends(&self.resources.appends)?;
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
         for slot in &self.resources.appends {
             self.driver.reserve_buffer(slot)?;
         }
@@ -498,16 +503,14 @@ impl Driver<Backend> for Renderer {
     }
     fn issue_batch(
         &mut self,
-        #[cfg(feature = "vulkan")] delivery: crate::gpu::backends::vulkan::Delivery,
+        delivery: crate::gpu::backends::Delivery,
         passes: Vec<Self::Prepared>,
         outputs: &[PassImages<<Backend as NativeResources>::Image>],
         mut capture: Option<&mut WindowCapture<Self::Fence>>,
         #[cfg(all(feature = "glow", any(test, feature = "test-support")))] pixels: &mut Vec<u8>,
     ) -> batch::Issue<Self::Fence> {
-        #[cfg(feature = "vulkan")]
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
         return self.render_batch(passes, outputs, capture.take(), delivery);
-        #[cfg(feature = "wgpu")]
-        return self.render_batch(passes, outputs, capture.take());
         #[cfg(any(feature = "glow", feature = "webgl"))]
         {
             use batch::Issue;
@@ -521,8 +524,8 @@ impl Driver<Backend> for Renderer {
                 Ok(copy) => copy,
                 Err(e) => return Issue::Rejected(e.into()),
             };
-            if let Err(e) = self.begin_batch(window) {
-                return Issue::Rejected(failure(e));
+            if let Err(e) = self.begin_batch(window, delivery) {
+                return Issue::Rejected(e.into());
             }
             // Finish every pass's admission before initializing any payload.
             // A definite rejection never manufactures an empty marker.

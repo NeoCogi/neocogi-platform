@@ -124,11 +124,10 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurface
 
 /// Link two independently compiled modules with the first uniform in slot zero in
 /// each. A fresh command must respond to each binding without aliasing the other.
-pub fn verify_separate_stages<B: crate::gpu::native::NativeResources>(
+pub fn separate_stages<B: crate::gpu::native::NativeResources>(
     gpu: &mut super::TestDevice<B>,
     resources: &ComArc<IRenderSurfaceAbi>,
-    mut pixel: impl FnMut(&mut super::TestDevice<B>, ComBox<IRenderViewBlockAbi>) -> [u8; 4],
-) {
+) -> [(ComBox<IRenderViewBlockAbi>, [u8; 4]); 3] {
     let vertex = Bytes::source(
         br#"(module
       (struct U (delta vec4)) (uniform shift U vertex 0)
@@ -167,11 +166,11 @@ pub fn verify_separate_stages<B: crate::gpu::native::NativeResources>(
         .into_result()
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    for (x, color, expected) in [
+    [
         (0., [1., 0., 0., 1.], [255, 0, 0, 255]),
         (4., [1., 0., 0., 1.], [0, 0, 0, 255]),
         (0., [0., 1., 0., 1.], [0, 255, 0, 255]),
-    ] {
+    ].map(|(x, color, expected)| {
         let mut frame = gpu.begin_frame().into_result().unwrap();
         let mut view = gpu
             .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
@@ -185,8 +184,8 @@ pub fn verify_separate_stages<B: crate::gpu::native::NativeResources>(
         gpu.end_view(view.as_com_mut()).into_result().unwrap();
         let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
         gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-        assert_eq!(pixel(gpu, block), expected);
-    }
+        (block, expected)
+    })
 }
 
 /// Execute one uniform fixture in the same 8x8 window target on native GL and WebGL.

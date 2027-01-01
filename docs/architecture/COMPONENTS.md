@@ -174,12 +174,12 @@ Four lifetimes matter when changing the renderer.
 1. A public handle owns its state until final release or device destruction.
    Bindings expire as soon as the last public owner releases that state.
 2. A sealed block owns immutable revisions and compact draw ranges. Those
-   ranges address arrays in that same block. Device scratch is empty between
-   recordings and cannot keep a handle or a revision live.
+   ranges address arrays in that same block. Three reusable append buffers
+   retain capacity between recordings without keeping public handles alive.
 3. Each use of the block reserves execution storage. Native preparation is
    private to one submission. The executor retains issued work until a
    completion observation permits release, even when a report disappears.
-   Vulkan shares two graphics slots across window and image submissions.
+   Every backend shares two graphics slots across window and image submissions.
    Each slot can execute a batch with multiple targets.
 4. A native allocation retains only the physical dependencies needed to
    destroy it. Execution authority ends with the device. Vulkan shutdown

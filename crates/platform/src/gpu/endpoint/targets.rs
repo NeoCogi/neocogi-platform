@@ -452,8 +452,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             passes.push(prepared);
             outputs.push(images);
             let issued = self.driver.issue_batch(
-                #[cfg(feature = "vulkan")]
-                crate::gpu::backends::vulkan::Delivery::Receipt,
+                crate::gpu::backends::Delivery::Receipt,
                 passes,
                 &outputs,
                 None,

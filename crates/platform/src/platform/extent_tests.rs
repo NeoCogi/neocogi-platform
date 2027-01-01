@@ -357,7 +357,7 @@ fn depth_block(host: &mut IRenderDeviceWrapper, surface: &ComArc<IRenderSurfaceA
 
 /// Independent views share near depth within a frame. The next frame starts at
 /// one even when the last pipeline of the previous frame disabled depth writes.
-pub(super) fn run_window_depth() {
+pub(super) async fn run_window_depth() {
     let mut object = PlatformObject::new()
         .window("window depth initialization", Size { width: 8, height: 8 })
         .unwrap();
@@ -368,7 +368,7 @@ pub(super) fn run_window_depth() {
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let size = device.synchronize_size().into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let submit = |layers: &[Layer], invocation, device: &mut ComBox<IRenderDeviceAbi>| {
+    let submit = async |layers: &[Layer], invocation, device: &mut ComBox<IRenderDeviceAbi>| {
         let blocks: Vec<_> = layers.iter().map(|&layer| depth_block(device, &surface, size, layer)).collect();
         let info = RenderInfo {
             size,
@@ -377,6 +377,11 @@ pub(super) fn run_window_depth() {
             block_count: blocks.len() as u32,
         };
         let stream = ComArc::<IRenderStreamAbi>::new(DepthBlocks { blocks });
+        // The third frame can require a browser task boundary. Keep the same
+        // sealed blocks until admission and sample pixels before yielding again.
+        #[cfg(target_arch = "wasm32")]
+        super::input::tests::submit_when_ready(|| device.render_window(info, stream.as_com_ref())).await;
+        #[cfg(not(target_arch = "wasm32"))]
         device.render_window(info, stream.as_com_ref()).unwrap();
         let pixels = rendered_pixels(&probe, device);
         let center = pixels[(size.height as usize / 2) * size.width as usize + size.width as usize / 2];
@@ -386,11 +391,11 @@ pub(super) fn run_window_depth() {
     let red = [255, 0, 0, 255];
     let green = [0, 255, 0, 255];
     let blue = [0, 0, 255, 255];
-    assert_eq!(submit(&[Near, Far], 1, device), (red, red));
+    assert_eq!(submit(&[Near, Far], 1, device).await, (red, red));
     // Clearing depth at a view boundary or writing the overlay depth would
     // make Far turn the center green. The clip must also leave the corner red.
-    assert_eq!(submit(&[Near, Overlay, Far], 2, device), (blue, red));
-    assert_eq!(submit(&[Far], 3, device), (green, green));
+    assert_eq!(submit(&[Near, Overlay, Far], 2, device).await, (blue, red));
+    assert_eq!(submit(&[Far], 3, device).await, (green, green));
 }
 
 /// Runs through SDL GLES and observes the real backbuffer before swap.
@@ -399,5 +404,7 @@ pub(super) fn run_window_depth() {
 #[ignore = "requires SDL GL; run with SDL_VIDEODRIVER=offscreen"]
 fn window_depth_initialization_is_per_frame_through_com() {
     let _session = super::tests::native_session();
-    run_window_depth();
+    // Native synchronous submission waits for a slot on the calling thread.
+    let mut test = std::pin::pin!(run_window_depth());
+    assert!(test.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready());
 }

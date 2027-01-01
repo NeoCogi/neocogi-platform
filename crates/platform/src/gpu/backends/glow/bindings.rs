@@ -185,7 +185,9 @@ pub(super) fn save_texture(core: &Core, target: u32) -> Result<impl FnOnce() + '
     #[cfg(target_arch = "wasm32")]
     {
         let gl = core.webgl()?;
-        let value = binding::<web_sys::WebGlTexture>(&gl, name)?;
+        // Chromium can still report a deleted array texture after a completed
+        // submission releases it. Rebinding that object is INVALID_OPERATION.
+        let value = binding::<web_sys::WebGlTexture>(&gl, name)?.filter(|texture| gl.is_texture(Some(texture)));
         core.check_error("save texture binding")?;
         Ok(only_live(core, move || gl.bind_texture(target, value.as_ref())))
     }

@@ -1,7 +1,8 @@
 //! Native WGPU realization of the shared immutable command vocabulary.
 //! No drawing callbacks or COM owners enter a render pass or completion collection.
 
-use crate::gpu::{command::IndexFormat, resource::LinearRole};
+use crate::gpu::{backends::Delivery, command::IndexFormat, resource::LinearRole};
+use crate::render::FrameError;
 use crate::gpu::{abi::*, command::DrawRange, native::NativeResources, scope::physical_rect};
 use std::{
     collections::HashMap,
@@ -605,6 +606,9 @@ enum Completion {
 struct Submitted {
     /// Actual submission outcome controls when its native owners may be collected.
     completion: Completion,
+    /// Only an issued graphics batch occupies a slot. The queue index
+    /// allows waiting for the oldest one without draining later work.
+    graphics: Option<wgpu::SubmissionIndex>,
     /// Exact snapshots used by the submitted encoder.
     _blocks: Vec<PreparedBlock>,
     /// Copies and their consumers share one queue submission.
@@ -661,14 +665,18 @@ impl Executor {
     /// Poll actual completion and release proven owners even when polling reports failure.
     pub(in crate::gpu::backends::wgpu) fn collect(&mut self) -> Result<(), String> {
         let result = self.core.device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string());
-        self.submitted.retain(|entry| {
+        self.submitted.retain_mut(|entry| {
             #[cfg(test)]
             if self.hold_graphics {
                 return true;
             }
             let Completion::Pending(done) = &entry.completion else { return true };
-            if done.load(Ordering::Acquire) != 0
-                || entry._blocks.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
+            if done.load(Ordering::Acquire) != 0 {
+                return true;
+            }
+            // Mapping callbacks can outlive the graphics work they report.
+            entry.graphics = None;
+            if entry._blocks.iter().filter_map(PreparedBlock::query_pool).any(super::QueryPool::pending)
                 || entry._uploads.iter().any(Upload::pending)
             {
                 return true;
@@ -742,11 +750,33 @@ impl Executor {
     pub(in crate::gpu::backends::wgpu) fn prepare_texture(&mut self, source: Rc<TextureVersion>) -> Result<(), String> {
         self.preflight(|executor| source.native(&mut Preparation { executor }).map(|_| ()))
     }
-    /// Compile all snapshots before acquisition. No upload issues until submit.
-    pub(super) fn begin_batch(&mut self) -> Result<(), String> {
+    /// Graphics and standalone work share the queue. Only an unfinished
+    /// graphics batch counts, even if the application dropped its receipt.
+    fn oldest_if_full(&self) -> Option<&wgpu::SubmissionIndex> {
+        let mut pending = self.submitted.iter().filter_map(|entry| entry.graphics.as_ref());
+        let oldest = pending.next()?;
+        (pending.count() + 1 >= MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT).then_some(oldest)
+    }
+
+    /// Admit before compilation, acquisition or queue writes. Only native
+    /// synchronous callers wait for the oldest occupied graphics slot.
+    pub(super) fn begin_batch(&mut self, delivery: Delivery) -> Result<(), FrameError> {
         self.upload_status = None;
         self.upload_state = Default::default();
         self.collect()?;
+        if let Some(oldest) = self.oldest_if_full() {
+            if delivery == Delivery::Receipt {
+                return Err(RenderError::from(RENDER_E_BUSY).into());
+            }
+            self.core.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(oldest.clone()),
+                timeout: None,
+            }).map_err(|error| FrameError::new(error.to_string()))?;
+            self.collect()?;
+            if self.oldest_if_full().is_some() {
+                return Err(RenderError::from(RENDER_E_BUSY).into());
+            }
+        }
         self.reserve_submission()?;
         self.batch = true;
         Ok(())
@@ -763,7 +793,9 @@ impl Executor {
             return Ok(None);
         }
         assert!(std::mem::take(&mut self.batch), "paired batch");
-        self.submit(command, blocks, attachments).map(Some)
+        let index = self.submit(command, blocks, attachments)?;
+        self.submitted.last_mut().expect("accepted graphics batch").graphics = Some(index.clone());
+        Ok(Some(index))
     }
     /// Explicit preparation has its own proof. Within a render batch,
     /// all prepared operations remain tentative until the common submit.
@@ -816,6 +848,7 @@ impl Executor {
         let index = self.submitted.len();
         self.submitted.push(Submitted {
             completion: Completion::Pending(done),
+            graphics: None,
             _blocks: blocks,
             _uploads: std::mem::take(&mut self.uploads),
 
@@ -1541,6 +1574,7 @@ impl Executor {
         });
         self.submitted.push(Submitted {
             completion: Completion::Pending(done),
+            graphics: None,
             _blocks: blocks,
             _uploads: Vec::new(),
 

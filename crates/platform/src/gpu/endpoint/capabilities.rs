@@ -41,6 +41,8 @@ pub(super) fn limits(max_2d: u32) -> GpuLimits {
         max_samples: 1,
         max_buffer_bytes: MAX_BUFFER_BYTES as u64,
         max_texture_bytes: MAX_IMAGE_BYTES as u64,
+        append_buffers: APPEND_BUFFER_COUNT as u32,
+        max_graphics_submissions_in_flight: MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT as u32,
     }
 }
 

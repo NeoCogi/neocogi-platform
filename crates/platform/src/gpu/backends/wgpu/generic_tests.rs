@@ -636,7 +636,7 @@ fn partial_preparation_failure_discards_tentative_uploads() {
         gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         executor.upload_state = Default::default();
-        executor.begin_batch().unwrap();
+        executor.begin_batch(crate::gpu::backends::Delivery::Synchronous).unwrap();
         let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
         let oversized = GpuBufferDesc {
             byte_len: 516,
@@ -1563,7 +1563,7 @@ fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1, 2, 3, 4, 5]).unwrap();
     let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
     executor.reserve_buffer(&source).unwrap();
-    executor.begin_batch().unwrap();
+    executor.begin_batch(crate::gpu::backends::Delivery::Synchronous).unwrap();
     executor.prepare_transfer_buffer(&source).unwrap();
     assert!(executor.end_batch(None, Vec::new(), Vec::new()).unwrap().is_none());
     assert!(!executor.upload_state.attempted());
@@ -1615,7 +1615,7 @@ fn texture_staging_splits_both_uploads_and_preserves_the_last_layer() {
         };
         let first = create();
         let second = create();
-        executor.begin_batch().unwrap();
+        executor.begin_batch(crate::gpu::backends::Delivery::Synchronous).unwrap();
         executor.prepare_texture(first.clone()).unwrap();
         executor.prepare_texture(first.clone()).unwrap();
 

@@ -279,9 +279,9 @@ fn logical_uniform_spans_use_private_native_extents() {
     let resources = gpu.framebuffer().unwrap();
     use crate::gpu::testing::uniforms;
     verify_shared_uniform(&mut gpu, &mut renderer, &resources, &gl);
-    uniforms::verify_separate_stages(&mut gpu, &resources, |gpu, owner| {
-        uniforms::center_pixel(gpu, &mut renderer, owner.as_com_ref())
-    });
+    for (owner, expected) in uniforms::separate_stages(&mut gpu, &resources) {
+        assert_eq!(uniforms::center_pixel(&mut gpu, &mut renderer, owner.as_com_ref()), expected);
+    }
     for usage in [false, true] {
         for members in 1..=8 {
             for offset in [0, 256] {

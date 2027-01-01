@@ -8,13 +8,14 @@ Three kinds of number answer different questions.
 
 1. **Shape** determines the size of a fixed table, for example four color selections in a target.
 2. **Capability** determines whether a particular operation works on this device, for example the sample counts for an RGBA8 target at a given size.
-3. **Occupancy** determines whether a particular physical slot is available, for example a Vulkan window command slot still in flight.
+3. **Occupancy** determines whether a particular physical slot is available, for example a graphics submission slot still in flight.
 
 A standard's minimum value for a maximum specifies what a conforming implementation must support in that dimension. Use the tightest applicable limit when several APIs constrain a field. A maximum alignment requirement works in the other direction. The standards do not set an application frame count, number of cached pipelines, GPU memory budget or submission queue length.
 
 ## 1. Common graphics limits
 
-All 32 fields of [`GpuLimits`](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform-contracts/schemas/neocogi/renderer/gpu.ncidl#L1592) appear below. The last column follows [initial limits](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/endpoint/capabilities.rs#L8), [device negotiation](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/endpoint/execute.rs#L236) and [the shader writer](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/render/compiler/variant.rs#L121). Values are inclusive unless indicated. A KiB is 1024 bytes and a MiB is 1,048,576 bytes.
+The [current `GpuLimits`](../../crates/platform-contracts/schemas/neocogi/renderer/gpu.ncidl)
+has 32 hardware and representation fields below and two [device lifetime limits](#2-object-counts-and-lifetime-limits). The last column follows [initial limits](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/endpoint/capabilities.rs#L8), [device negotiation](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/gpu/endpoint/execute.rs#L236) and [the shader writer](https://github.com/NeoCogi/neocogi-platform/blob/73b7f06938d2bb2edf6c5a7602570b555225b096/crates/platform/src/render/compiler/variant.rs#L121). Values are inclusive unless indicated. A KiB is 1024 bytes and a MiB is 1,048,576 bytes.
 
 ### Vertex input, varyings and capture
 
@@ -120,6 +121,21 @@ Four outputs can require identical blend state or fewer active outputs depending
 
 ## 2. Object counts and lifetime limits
 
+GLES, WebGL, Vulkan and wgpu report the same two device limits. The
+[constants](../../crates/platform-contracts/src/render/abi/helpers.rs)
+define renderer policy. The driver still negotiates swapchain image count
+and physical memory limits independently.
+
+| `GpuLimits` field | Constant | Value | Scope |
+| --- | --- | ---: | --- |
+| `append_buffers` | `APPEND_BUFFER_COUNT` | 3 | Reusable CPU vectors with matching GPU buffers, reserved at device creation. Each starts at 4 KiB or the smaller word-aligned device limit. A smaller peer catches up to the largest when selected. [Retained slices](../contracts/GPU_RENDERING.md#shared-upload-storage) can keep displaced allocations alive |
+| `max_graphics_submissions_in_flight` | `MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT` | 2 | Shared by window and offscreen graphics. A batch occupies one slot until the backend observes completion. [Admission and retry](../contracts/GPU_RENDERING.md#graphics-submissions-in-flight) apply before issue |
+
+The third buffer lets the CPU record while two submissions are outstanding.
+An individual submission can use several buffers, for example after growth.
+Standalone transfers, fences, receipt handles and recording scopes consume
+no graphics slots.
+
 The following constraints come from the operation shape, storage lifetime or backend implementation.
 
 | Scope | Set value | What consumes it and how capacity returns |
@@ -129,7 +145,6 @@ The following constraints come from the operation shape, storage lifetime or bac
 | View | One root | The stack grows fallibly. Reset restores the root and clip |
 | Geometry | 8 stream positions, 1 optional private index store | Geometry owns vertex references and private indices. Instance data comes from the view and shares the eight-slot limit. Final release drops mesh ownership immediately. Device shutdown revokes surviving meshes. Draws retain the versions they captured |
 | Immutable buffer | One version | Exact initialization at creation |
-| Device append storage | `APPEND_BUFFER_COUNT` = 3 | Reserve three 4 KiB CPU and GPU pairs at startup. Each grows to the largest capacity on reuse. [Pinned older allocations](../contracts/GPU_RENDERING.md#shared-upload-storage) live through their last use |
 | Transient buffer | One logical interval | Appends share an open backing. Growth starts a fresh allocation as often as needed |
 | Writable buffer | One current version | Initially zero. Successful writes publish a new version while consumers retain older versions |
 | Private geometry indices | One current set | Full replacements validate the original width and count, including any physical expansion |
@@ -139,8 +154,6 @@ The following constraints come from the operation shape, storage lifetime or bac
 | Query and capture processing | Backend dependent | A wgpu pass must fit one native query set. Vulkan checks the maximum byte size of each transform feedback range |
 | Host results and receipts | Application controlled | Outstanding work owns its inputs. A live receipt can retain completed results |
 | Private asynchronous helpers | 1 import read and 1 multi-plane export per device | Separate from public receipts. Export issues strips in groups of up to 16, with a 4 MiB allowance each |
-| Vulkan window path | 2 in-flight command slots | A slot can be reused after its own completion. Presentation image count is negotiated independently |
-| Vulkan standalone offscreen path | 1 command buffer and fence per lazy session | Shared across successive standalone jobs. No bound of one on the number of color outputs or passes |
 | GL uniform copies | 16 per native buffer | Bounded cache of padded ranges |
 | Pipeline variants | 64 per pipeline | The direct vertex profile removes the separate converted-stream cache. Eviction of a variant preserves references held by existing work |
 | Backend clear pipelines | 64 per Vulkan stencil cache or wgpu clear cache | Clear corresponding lookup on a miss at capacity |

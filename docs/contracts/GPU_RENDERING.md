@@ -192,7 +192,9 @@ Later index replacements and transient uploads can fail at native preparation.
 Opening a device reserves three pairs of CPU vectors and native buffers
 on GLES, WebGL, Vulkan and wgpu. Each starts at 4 KiB or the device's
 smaller word-aligned buffer limit. The usual total is 12 KiB on each
-side before driver overhead and staging. A failed reservation
+side before driver overhead and staging. The CPU vector batches borrowed
+input into one upload and supplies bytes for buffer and texture copies
+and GL uniform padding. A failed reservation
 fails device creation. No application payload is uploaded at this point.
 
 One cursor serves all vertex and uniform appends across encoder borrows.
@@ -1292,17 +1294,34 @@ publishes none of these new heads.
 A stale window at add returns `RENDER_E_WINDOW_RETRY` before any draw.
 A stale window at submit rejects the whole list. Only a device size or
 acquisition check can produce this retry. A stream returning the same
-code yields `RENDER_E_STATE`. Vulkan records the ordered passes into
-one command buffer with a generation-specific proof for one of two
-graphics slots. An offscreen-only submission skips acquire and present.
-A receipt call can return `RENDER_E_BUSY` before submission if both
-slots are occupied. A synchronous call can wait for the oldest slot.
-Only the synchronous image convenience waits for its own new graphics
-submission before publishing the image.
-wgpu submits staging copies and the encoded passes together and tracks
-the returned queue index. GLES and WebGL replay in order and retain the
-work through graphics completion. Once immediate rendering has begun,
-a later error cannot undo visible effects.
+code yields `RENDER_E_STATE`.
+
+### Graphics submissions in flight
+
+Every device reports `GpuLimits::max_graphics_submissions_in_flight = 2`
+and `GpuLimits::append_buffers = 3`. Two graphics submissions can overlap
+while the CPU records into another [append buffer](#shared-upload-storage).
+A window, an image or a mixed batch shares the same two slots. Each batch
+counts once, even with multiple passes, a presentation blit or no draws.
+Standalone transfers, completion markers and readbacks use independent
+tracking. Recording a frame or dropping a receipt never frees a slot.
+
+When both slots are occupied, the backend checks completion before
+issuing new work. A receipt request that still cannot proceed returns
+`accepted() == false` and status `RENDER_E_BUSY`. A native synchronous
+call can wait for the oldest submission. WebGL returns `RENDER_E_BUSY`
+even for synchronous calls. Yield to the browser before retrying.
+Rebuild any consumed batch from the retained blocks. Never retry work
+that may already have issued.
+
+Vulkan records ordered passes in one command buffer. Offscreen-only
+work skips acquisition and presentation. A synchronous Vulkan image
+call waits for its own new graphics submission before publication.
+wgpu submits staging copies with the passes and tracks their queue
+index. GLES and WebGL fence all graphics operations in the batch
+together. A later failure cannot undo commands already issued.
+Completion releases a graphics slot even when another owner still needs
+the submission's data, such as a query or pending staging map.
 
 One receipt covers every operation. Read `accepted()` even when `status()`
 reports an error. A preflight rejection has no pollable entry. An

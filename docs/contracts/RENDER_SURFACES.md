@@ -256,8 +256,9 @@ The application decides how many objects, recorded draws, queries and
 outstanding results to keep, and how much host and device memory to use.
 The renderer has no configurable quotas. Query the device's limits and
 format support before allocating. The [portable constants](../../crates/platform-contracts/src/render/abi/helpers.rs)
-describe common hardware and representation constraints. Specific adapters
-can impose tighter limits. A supported descriptor does not guarantee a
+describe hardware and representation constraints and the fixed
+[three append buffers and two graphics slots](GPU_RENDERING.md#graphics-submissions-in-flight)
+shared by all backends. The driver can impose tighter hardware limits. A supported descriptor does not guarantee a
 successful native allocation.
 
 A trusted application should bound its own queued work and account for

@@ -173,7 +173,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
     }
     fn issue_batch(
         &mut self,
-        #[cfg(feature = "vulkan")] _delivery: crate::gpu::backends::vulkan::Delivery,
+        _delivery: crate::gpu::backends::Delivery,
         _passes: Vec<Self::Prepared>,
         _outputs: &[PassImages<B::Image>],
         _capture: Option<&mut WindowCapture<Self::Fence>>,
