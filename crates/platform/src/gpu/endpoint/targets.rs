@@ -296,10 +296,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             if let Some(size) = record.image_size {
                 return Ok(attachment::color_info(size));
             }
+            let window = record.target.clone();
             drop(record);
+            self.select_window(&window).map_err(|e| e.status)?;
             let result = self
-                .driver
-                .window_size(&self.extent)
+                .selected_size()
                 .map_err(|e| e.status)
                 .and_then(|size| self.driver.window_info(size));
             self.finish_local(result)

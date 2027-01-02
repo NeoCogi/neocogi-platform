@@ -20,7 +20,7 @@ fn reads_exact_earlier_output_across_alias_rewrite_and_blit() {
     // No producer exists. An invalid addition cannot consume the window position.
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), camera, consumer.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, consumer.as_com_ref(), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );
@@ -52,13 +52,13 @@ fn reads_exact_earlier_output_across_alias_rewrite_and_blit() {
     stale.size.width -= 1;
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), stale, consumer.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), stale, consumer.as_com_ref(), ComOption::None)
             .into_result(),
         Err(RENDER_E_WINDOW_RETRY)
     );
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), camera, consumer.as_com_ref(), ComOption::Some(FULL))
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, consumer.as_com_ref(), ComOption::Some(FULL))
             .into_result(),
         Ok(3)
     );
@@ -134,7 +134,7 @@ fn preflight_failure_preserves_heads_and_large_batches_submit() {
         .unwrap();
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), camera, foreign.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, foreign.as_com_ref(), ComOption::None)
             .into_result(),
         Err(RENDER_E_OWNER)
     );
@@ -149,7 +149,7 @@ fn preflight_failure_preserves_heads_and_large_batches_submit() {
         .unwrap();
     assert_eq!(
         device
-            .add_window_pass(discarded.as_com_mut(), camera, foreign.as_com_ref(), ComOption::None)
+            .add_window_pass(discarded.as_com_mut(), screen.as_com_ref(), camera, foreign.as_com_ref(), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );
@@ -383,7 +383,7 @@ fn leading_private_blit_and_public_draws_can_be_repeated() {
         device
             .add_window_pass(
                 batch.as_com_mut(),
-                GpuPassInfo::window(SIZE, 1, 3, [0.; 4]),
+                screen.as_com_ref(), GpuPassInfo::window(SIZE, 1, 3, [0.; 4]),
                 draws.as_com_ref(),
                 ComOption::None,
             )

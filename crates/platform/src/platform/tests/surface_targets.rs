@@ -191,7 +191,8 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     #[cfg(feature = "glow")]
     let before = SWAPS.get();
     let mut native = window();
-    let window = native.window.device.extent().into_result().unwrap();
+    let drawable = native.window.device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let window = native.window.device.extent(drawable.as_com_ref()).into_result().unwrap();
     #[cfg(feature = "glow")]
     let probe = native.probe;
     let device = &mut native.window.device;
@@ -218,6 +219,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     ]);
     device
         .render_window(
+            drawable.as_com_ref(),
             RenderInfo {
                 size: SIZE,
                 clear: 0xff00ff00,
@@ -322,6 +324,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     assert_eq!(
         device
             .render_window(
+                drawable.as_com_ref(),
                 RenderInfo {
                     size: SIZE,
                     clear: 0xff000000,
@@ -355,6 +358,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
     let picture = stream(vec![image_block(device, &first, &old)]);
     device
         .render_window(
+            drawable.as_com_ref(),
             RenderInfo {
                 size: SIZE,
                 clear: 0xff000000,
@@ -826,6 +830,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         let picture = stream(vec![image_block(device, &resources, image)]);
         device
             .render_window(
+                framebuffer.as_com_ref(),
                 RenderInfo {
                     size: SIZE,
                     invocation: 10 + index as u64,
@@ -1072,7 +1077,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
     };
     check(device, &src, &dst, blit, NC_E_NOT_FOUND);
     let present = |device: &mut ComBox<IRenderDeviceAbi>, source: &ComArc<IRenderSurfaceAbi>, request: GpuBlit, expected: NcStatus| {
-        let work = device.blit_window_result(source.as_com_ref(), request).into_result().unwrap();
+        let work = device.blit_window_result(window.as_com_ref(), source.as_com_ref(), request).into_result().unwrap();
         check_window_blit(&work, expected);
         let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
         if expected == NC_OK {
@@ -1346,7 +1351,7 @@ fn explicit_window_pass_validates_before_presenting_once() {
         assert!(matches!(info.presentation,ComOption::Some(format) if format==color));
         let capture = Rect { x: 0, y: 0, width: 1, height: 1 };
         let submit = |device: &mut ComBox<IRenderDeviceAbi>, pass, capture, status: NcStatus| {
-            let receipt = device.submit_window_result(pass, blocks.as_com_ref(), capture).into_result().unwrap();
+            let receipt = device.submit_window_result(surface.as_com_ref(), pass, blocks.as_com_ref(), capture).into_result().unwrap();
             assert_eq!(receipt.status().into_result(), Ok(status.code()));
             let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
             if status == NC_OK {
@@ -1478,7 +1483,7 @@ fn capture_window_pixels(render_only: bool) {
     let blocks = stream(blocks);
     let submit = |device: &mut ComBox<IRenderDeviceAbi>, rect| {
         device
-            .submit_window_result(pass, blocks.as_com_ref(), ComOption::Some(rect))
+            .submit_window_result(surface.as_com_ref(), pass, blocks.as_com_ref(), ComOption::Some(rect))
             .into_result()
             .unwrap()
     };
@@ -1524,7 +1529,7 @@ fn capture_window_pixels(render_only: bool) {
         });
         let stale = submit(device, rect);
         assert_eq!(stale.status().into_result(), Ok(RENDER_E_WINDOW_RETRY.code()));
-        assert_eq!(device.synchronize_size().into_result(), Ok(SIZE));
+        assert_eq!(device.synchronize_size(surface.as_com_ref()).into_result(), Ok(SIZE));
         assert_eq!(
             device.query_mut::<IRenderCompletionAbi>().unwrap().poll(stale.as_com_ref()).into_result(),
             Err(RENDER_E_OWNER)
@@ -1541,6 +1546,7 @@ fn capture_window_pixels(render_only: bool) {
     let empty = stream(vec![]);
     device
         .render_window(
+            surface.as_com_ref(),
             RenderInfo {
                 size: SIZE,
                 invocation: 2,
@@ -1625,6 +1631,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     let capture = |device: &mut ComBox<IRenderDeviceAbi>, invocation| {
         device
             .submit_window_result(
+                target.as_com_ref(),
                 GpuPassInfo::window(SIZE, invocation, 0, [1., 0.5, 0., 0.25]),
                 empty.as_com_ref(),
                 ComOption::Some(region),
@@ -1662,6 +1669,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     assert_eq!(acquires(), 3);
     device
         .render_window(
+            target.as_com_ref(),
             RenderInfo {
                 size: SIZE,
                 invocation: 4,
@@ -1704,10 +1712,10 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
         let probe = slot.as_mut().unwrap();
         probe.suspend_at = Some(probe.capability_queries + 2);
     });
-    let stale = device.blit_window_result(image.as_com_ref(), blit).into_result().unwrap();
+    let stale = device.blit_window_result(target.as_com_ref(), image.as_com_ref(), blit).into_result().unwrap();
     check_window_blit(&stale, RENDER_E_WINDOW_RETRY);
     assert_eq!(acquires(), 4);
-    let presented = device.blit_window_result(image.as_com_ref(), blit).into_result().unwrap();
+    let presented = device.blit_window_result(target.as_com_ref(), image.as_com_ref(), blit).into_result().unwrap();
     check_window_blit(&presented, NC_OK);
     drop(image);
     assert_eq!(acquires(), 5);
@@ -1744,8 +1752,9 @@ fn two_graphics_submissions_share_slots_until_native_completion() {
     let mut host = window();
     let device = &mut host.window.device;
     let empty = stream(Vec::new());
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let submit = |device: &mut ComBox<IRenderDeviceAbi>| {
-        device.submit_window_result(GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), empty.as_com_ref(), ComOption::None).into_result().unwrap()
+        device.submit_window_result(drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), empty.as_com_ref(), ComOption::None).into_result().unwrap()
     };
     #[cfg(feature = "glow")]
     let hold = crate::gpu::backends::glow::WaitOverride::pending();
@@ -1805,7 +1814,7 @@ fn submit_a_thousand_three_block_frames_in_pairs() {
     ]);
     let mut pair = || {
         for _ in 0..2 {
-            device.render_window(RenderInfo { block_count: 3, ..info() }, blocks.as_com_ref()).unwrap();
+            device.render_window(surface.as_com_ref(), RenderInfo { block_count: 3, ..info() }, blocks.as_com_ref()).unwrap();
         }
         {
             let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();

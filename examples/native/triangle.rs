@@ -111,7 +111,7 @@ impl Triangle {
             }
         }
         let mut device = window.device().into_result()?;
-        let size = device.synchronize_size().into_result()?;
+        let size = device.synchronize_size(self.surface.as_com_ref()).into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());
         }
@@ -144,6 +144,7 @@ impl Triangle {
             let _ = device.abort_frame(frame.as_com_mut());
         })?;
         match device.render_window(
+            self.surface.as_com_ref(),
             RenderInfo {
                 size,
                 clear: 0xff181818,

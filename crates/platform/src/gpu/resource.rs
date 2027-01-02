@@ -122,13 +122,13 @@ resource_object!(PipelineObject, PipelineVersion);
 
 impl<B: NativeResources> ResourceManager<B> {
     /// Reserve all three CPU buffers before the device reserves their native peers.
-    pub(crate) fn new(core: &Rc<B::Core>, identity: DriverIdentity) -> Result<Self, NcStatus> {
+    pub(crate) fn new(core: &Rc<B::Core>, identity: DriverIdentity, window: &Rc<crate::gpu::endpoint::WindowState>) -> Result<Self, NcStatus> {
         let mut last_storage = 0;
         let initial = buffer::initial_capacity::<B>(core);
         let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, initial);
         let appends = [slot()?, slot()?, slot()?];
         Ok(Self {
-            framebuffer: SurfaceTarget::new(core.clone(), RenderSurfaceKind::Framebuffer)?,
+            framebuffer: SurfaceTarget::framebuffer(core.clone(), window),
             last_storage,
             appends,
             blits: Vec::new(),

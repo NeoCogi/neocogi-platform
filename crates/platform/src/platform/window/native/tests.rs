@@ -140,10 +140,12 @@ fn supplied_xlib_window_presents_and_resizes() {
     owner.resize(size);
     drop((root, source, owner));
     assert!(weak.upgrade().is_some());
-    assert_eq!(endpoint.extent().into_result().unwrap().size().into_result().unwrap(), size);
+    let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    assert_eq!(endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap(), size);
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);
     endpoint
         .render_window(
+            drawable.as_com_ref(),
             RenderInfo {
                 invocation: 3,
                 size,
@@ -154,7 +156,7 @@ fn supplied_xlib_window_presents_and_resizes() {
         )
         .unwrap();
     assert_eq!(identity(&token), identity(&endpoint.driver_identity().into_result().unwrap()));
-    drop(endpoint);
+    drop((drawable, endpoint));
     assert!(weak.upgrade().is_none());
 }
 
@@ -232,7 +234,8 @@ mod callbacks {
         // SAFETY: This retained Xlib pair belongs only to this device on this thread.
         let mut report = unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap();
         let mut device = report.take_device().into_result().unwrap();
-        let size = device.extent().into_result().unwrap().size().into_result().unwrap();
+        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let size = device.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap();
         for receipt in [false, true] {
             let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
             let capture = device
@@ -266,7 +269,7 @@ mod callbacks {
                     } else {
                         ComOption::Some(Rect { x: 1, y: 1, width: 1, height: 1 })
                     };
-                    let work = device.submit_window_result(pass, stream.as_com_ref(), crop).into_result().unwrap();
+                    let work = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), crop).into_result().unwrap();
                     check_outcome(&work, "window").unwrap();
                     let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
                     assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
@@ -279,6 +282,7 @@ mod callbacks {
                 } else {
                     device
                         .render_window(
+                            drawable.as_com_ref(),
                             RenderInfo {
                                 size,
                                 invocation,

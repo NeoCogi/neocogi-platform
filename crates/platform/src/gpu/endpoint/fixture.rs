@@ -88,6 +88,9 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
             fail_wait: std::mem::take(&mut self.fail_transfer_wait),
         })
     }
+    fn replace_window(&mut self, _: execute::WindowTarget) -> Result<execute::WindowTarget, String> {
+        Err("test devices have no native windows".into())
+    }
     fn core_ref(&self) -> &Rc<B::Core> {
         &self.core
     }
@@ -196,7 +199,7 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
         let identity = new_driver_identity();
         let source = Rc::new(execute::ExtentSource::Fixed(Size { width: 64, height: 64 }));
-        let extent = source.observer(identity.clone()).unwrap();
+        let window_state = WindowState::new(source, identity.clone(), None).unwrap();
         let [max_render_width, max_render_height] = B::render_extent(&core).map(|n| n.min(16384));
         let [min_line_width, max_line_width] = B::line_widths(&core);
         let [min_point_size, max_point_size] = B::point_sizes(&core);
@@ -227,7 +230,7 @@ impl<B: NativeResources> TestDevice<B> {
             work: completion::Queue::new(identity.clone()),
             alive: Rc::new(()),
             sampled_formats,
-            resources: ResourceManager::new(&core, identity).expect("fixture append buffers"),
+            resources: ResourceManager::new(&core, identity, &window_state).expect("fixture append buffers"),
             driver: Cpu {
                 core,
                 #[cfg(test)]
@@ -240,8 +243,8 @@ impl<B: NativeResources> TestDevice<B> {
                 fail_transfer_wait: false,
             },
             compiler,
-            extent,
-            extent_source: Some(source),
+            active: Rc::downgrade(&window_state),
+            attached: Some(window_state),
             render: RenderState::new(),
             success: operation_result(Ok(())),
             #[cfg(feature = "glow")]
@@ -308,6 +311,12 @@ impl<B: NativeResources> TestDevice<B> {
         // is still live and the exclusive owner still has that same address.
         // The exclusive borrow of self outlives this SDK reborrow and precludes ABI calls.
         unsafe { Device::<B, Cpu<B>>::borrow_abi_mut(object) }
+    }
+
+    /// Model the host transferring the first window out of the device.
+    #[cfg(test)]
+    pub(super) fn take_window(&mut self) -> Result<WindowBinding, NcStatus> {
+        self.local()?.take_window()
     }
 
     /// Fail allocation after validating the buffer and its source.
@@ -1185,8 +1194,9 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
 #[test]
 fn fixed_extent_expires_with_its_device() {
     use crate::gpu::testing;
-    let device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
-    let extent = device.extent().into_result().unwrap();
+    let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
     let id = extent.driver_identity().into_result().unwrap();
     assert!(extent.size().into_result().is_ok());
     drop(device);

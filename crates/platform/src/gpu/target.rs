@@ -95,6 +95,9 @@ pub(crate) struct SurfaceTarget<B: NativeResources> {
     pub(crate) core: Rc<B::Core>,
     /// Framebuffer view or independently submitted image, validated before publication.
     kind: RenderSurfaceKind,
+    /// Sealed blocks and public views may survive a window. Neither keeps
+    /// its input registration, drawable authorization or swapchain alive.
+    pub(crate) window: std::rc::Weak<crate::gpu::endpoint::WindowState>,
     /// Single-color format when no storage selection is attached.
     /// Presentation and convenience images expose a normalized RGBA target.
     single_color: GpuTextureFormat,
@@ -116,11 +119,31 @@ impl<B: NativeResources> SurfaceTarget<B> {
             RenderSurfaceKind::Framebuffer | RenderSurfaceKind::Image => Ok(Rc::new(Self {
                 core,
                 kind,
+                window: Default::default(),
                 selection: None,
                 single_color: GpuTextureFormat::Rgba8Unorm,
             })),
             _ => Err(NC_E_INVALID_ARG),
         }
+    }
+
+    /// Each window supplies exactly one canonical framebuffer destination.
+    pub(crate) fn framebuffer(core: Rc<B::Core>, owner: &Rc<crate::gpu::endpoint::WindowState>) -> Rc<Self> {
+        Rc::new(Self {
+            core,
+            kind: RenderSurfaceKind::Framebuffer,
+            window: Rc::downgrade(owner),
+            selection: None,
+            single_color: GpuTextureFormat::Rgba8Unorm,
+        })
+    }
+
+    /// Reject an offscreen surface or a retained view of a closed window.
+    pub(crate) fn drawable(&self) -> Result<Rc<crate::gpu::endpoint::WindowState>, NcStatus> {
+        if self.kind != RenderSurfaceKind::Framebuffer {
+            return Err(NC_E_INVALID_ARG);
+        }
+        self.window.upgrade().ok_or(neocogi_com_sdk::NC_E_DROPPED)
     }
 
     /// Private recording target for a host copy into one prevalidated
@@ -129,6 +152,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
         Rc::new(Self {
             core,
             kind: RenderSurfaceKind::Image,
+            window: Default::default(),
             selection: None,
             single_color,
         })
@@ -139,6 +163,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
         Rc::new(Self {
             core,
             kind: RenderSurfaceKind::Target,
+            window: Default::default(),
             selection: Some(selection),
             single_color: GpuTextureFormat::Rgba8Unorm,
         })

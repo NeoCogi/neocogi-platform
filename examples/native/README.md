@@ -106,7 +106,7 @@ each acquired renderer/device retains its immutable backend and shader format.
 SDL offscreen works for Glow. Vulkan/WGPU require a native display/adapter.
 
 Triangle polls the window and borrows its device for rendering. Its 320×240 size is an initial window request. Each frame calls
-`device.synchronize_size()` and uses the physical pixel size for both recording bounds and
+`device.synchronize_size(surface.as_com_ref())` and uses the physical pixel size for both recording bounds and
 submission, including when scaling or resize changes that size. Zero dimensions
 suspend without consuming the requested frame count. Triangle polls before
 every size query, including during suspension or retry. After 256 polls it

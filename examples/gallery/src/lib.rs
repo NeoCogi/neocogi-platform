@@ -197,7 +197,7 @@ impl Gallery {
         if close && self.events.is_empty() {
             return Ok(Update::RequestClose);
         }
-        let size = device.device().into_result()?.synchronize_size().into_result()?;
+        let size = device.device().into_result()?.synchronize_size(self.surface.as_com_ref()).into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(NC_E_INVALID_ARG.into());
         }
@@ -266,7 +266,7 @@ impl Gallery {
             let ordinal = device
                 .device()
                 .into_result()?
-                .add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), capture.then(|| gpu::rect(size)).into())
+                .add_window_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, stream.as_com_ref(), capture.then(|| gpu::rect(size)).into())
                 .into_result()?;
             attempt.submit(
                 Purpose::Present {

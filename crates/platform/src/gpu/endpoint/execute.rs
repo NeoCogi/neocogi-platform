@@ -5,17 +5,17 @@ use neocogi_platform::render::{FrameError, RendererBackend};
 use neocogi_platform::render::RendererFrame;
 
 #[cfg(feature = "glow")]
-pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
+pub(crate) use neocogi_platform::gpu::backends::glow::{WindowTarget, Backend, Core, GLRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "glow")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{CompletionFence, QueryPool};
 #[cfg(feature = "vulkan")]
-pub(crate) use neocogi_platform::gpu::backends::vulkan::{Backend, VulkanRenderer as Renderer, Output, PreparedBlock};
+pub(crate) use neocogi_platform::gpu::backends::vulkan::{WindowTarget, Backend, VulkanRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::{CompletionFence, QueryPool};
 #[cfg(feature = "vulkan")]
 pub(crate) use neocogi_platform::gpu::backends::vulkan::SurfaceObserver as Drawable;
 #[cfg(feature = "wgpu")]
-pub(crate) use neocogi_platform::gpu::backends::wgpu::{Backend, WgpuRenderer as Renderer, Output, PreparedBlock};
+pub(crate) use neocogi_platform::gpu::backends::wgpu::{WindowTarget, Backend, WgpuRenderer as Renderer, Output, PreparedBlock};
 #[cfg(feature = "wgpu")]
 pub(crate) use neocogi_platform::gpu::backends::wgpu::{CompletionFence, QueryPool};
 #[cfg(feature = "webgl")]
@@ -24,6 +24,31 @@ pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer
 pub(crate) use neocogi_platform::gpu::backends::glow::{CompletionFence, QueryPool};
 
 use crate::gpu::attachment::OpenError;
+
+/// A WebGL device can present only to the canvas it was created with.
+#[cfg(feature = "webgl")]
+pub(crate) enum WindowTarget {}
+
+/// Presentation lifetime owned by a single window or graphics attachment.
+/// The device keeps only a weak selection. When a window is selected the
+/// backend holds its native state directly, otherwise it is parked here.
+pub(crate) struct WindowState {
+    /// Sole authorization for live pixel observations.
+    _source: Rc<ExtentSource>,
+    /// Independently retainable projection for input and rendering callbacks.
+    pub(crate) extent: ComArc<IRenderExtentAbi>,
+    /// Selection transfers the complete native state between this slot
+    /// and the exclusive driver. No borrow spans a native call.
+    pub(super) parked: std::cell::Cell<Option<WindowTarget>>,
+}
+
+impl WindowState {
+    /// Publish the observer only after the provider and native setup succeed.
+    pub(super) fn new(source: Rc<ExtentSource>, identity: DriverIdentity, parked: Option<WindowTarget>) -> Result<Rc<Self>, NcStatus> {
+        let extent = source.observer(identity)?;
+        Ok(Rc::new(Self { _source: source, extent, parked: parked.into() }))
+    }
+}
 
 /// The selected family is monomorphized directly into the exclusive COM object.
 pub(crate) type NativeDevice = Device<Backend, Renderer>;
@@ -37,7 +62,7 @@ struct Extent {
     source: Weak<ExtentSource>,
 }
 
-/// Only the device owns a strong link. Clone the provider for a single query
+/// Only the window owns a strong link. Clone the provider for a single query
 /// so a reentrant close cannot keep this observation source alive.
 #[derive(Clone)]
 pub(super) enum ExtentSource {
@@ -99,6 +124,40 @@ impl IRenderExtent for Extent {
 }
 
 impl NativeDevice {
+    /// Create only the presentation resources for a peer on this device.
+    /// A failure leaves its current window, queue and recordings intact.
+    ///
+    /// # Safety
+    /// The application host must supply a fresh, reserved SDL drawable from
+    /// the original video subsystem. GLES must use the very same GL context.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) unsafe fn open_window(&mut self, drawable: ComArc<IDrawableAbi>) -> Result<WindowBinding, OpenError> {
+        self.render.require_idle()?;
+        if self.attached.is_some() {
+            return Err(RENDER_E_STATE.into());
+        }
+        let size = drawable.pixel_size().into_result()?;
+        if size.width <= 0 || size.height <= 0 {
+            return Err(NC_E_INVALID_ARG.into());
+        }
+        #[cfg(feature = "glow")]
+        // SAFETY: this host reuses the original context and GL dispatch.
+        let parked = unsafe { self.driver.core_ref().open_window(&drawable) }?;
+        #[cfg(any(feature = "wgpu", feature = "vulkan"))]
+        // SAFETY: the host owns the matched display and window pair through
+        // final release of the retained presentation generation.
+        let window = unsafe { crate::gpu::native_window::NativeWindow::acquire(drawable.clone()) }?;
+        #[cfg(feature = "vulkan")]
+        let (parked, drawable) = self.driver.open_window(window, size)?;
+        #[cfg(feature = "wgpu")]
+        let parked = self.driver.open_window(window, size)?;
+        let source = Rc::new(ExtentSource::Native(drawable));
+        let state = WindowState::new(source, self.resources.images.identity.clone(), Some(parked))?;
+        let target = SurfaceTarget::framebuffer(self.driver.core_ref().clone(), &state);
+        let surface = self.resources.register_surface(target, None)?;
+        Ok(WindowBinding { state, surface })
+    }
+
     /// Create execution state from a trusted presentation generation.
     ///
     /// # Safety
@@ -148,7 +207,7 @@ impl NativeDevice {
         let drawable = driver.surface_observer();
         let identity = new_driver_identity();
         let source = Rc::new(ExtentSource::Native(drawable));
-        let extent = source.observer(identity.clone())?;
+        let window_state = WindowState::new(source, identity.clone(), None)?;
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
@@ -156,11 +215,11 @@ impl NativeDevice {
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
-            resources: ResourceManager::new(driver.core_ref(), identity)?,
+            resources: ResourceManager::new(driver.core_ref(), identity, &window_state)?,
             driver,
             compiler,
-            extent,
-            extent_source: Some(source),
+            active: Rc::downgrade(&window_state),
+            attached: Some(window_state),
             success: operation_result(Ok(())),
             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
             last_pixels: Vec::new(),
@@ -194,7 +253,7 @@ impl NativeDevice {
         driver.synchronize(&window)?;
         let identity = new_driver_identity();
         let source = Rc::new(ExtentSource::Canvas(core));
-        let extent = source.observer(identity.clone())?;
+        let window_state = WindowState::new(source, identity.clone(), None)?;
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
@@ -202,11 +261,11 @@ impl NativeDevice {
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
-            resources: ResourceManager::new(driver.core_ref(), identity)?,
+            resources: ResourceManager::new(driver.core_ref(), identity, &window_state)?,
             driver,
             compiler,
-            extent,
-            extent_source: Some(source),
+            active: Rc::downgrade(&window_state),
+            attached: Some(window_state),
             success: operation_result(Ok(())),
             canvas: Some(window),
         };
@@ -355,6 +414,16 @@ impl Driver<Backend> for Renderer {
     }
     fn core_ref(&self) -> &Rc<<Backend as NativeResources>::Core> {
         Renderer::core_ref(self)
+    }
+    fn replace_window(&mut self, next: WindowTarget) -> Result<WindowTarget, String> {
+        #[cfg(feature = "glow")]
+        // SAFETY: select_window verifies the exact core before taking a
+        // binding. The SDL host creates all peers on the same GL context.
+        unsafe { self.core_ref().replace_window(next) }
+        #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+        { Ok(Renderer::replace_window(self, next)) }
+        #[cfg(feature = "webgl")]
+        match next {}
     }
     fn select(&self) -> Result<(), String> {
         #[cfg(any(feature = "glow", feature = "webgl"))]

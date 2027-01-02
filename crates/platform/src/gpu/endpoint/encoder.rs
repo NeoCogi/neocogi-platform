@@ -493,6 +493,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         ComResult::from_fn(|| {
             let target = self.resources.get(surface)?.borrow().target.clone();
+            if target.kind() == RenderSurfaceKind::Framebuffer {
+                target.drawable()?;
+            }
             self.begin_view_on(frame, root, target).into_result()
         })
     }

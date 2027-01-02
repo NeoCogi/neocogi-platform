@@ -235,7 +235,8 @@ fn mixed_window(
     let mut window = result.into_result().unwrap().take_window().into_result().unwrap();
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();
-    let _ = device.render_window_result(info, stream);
+    let surface = device.create_surface(gpu_contracts::RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let _ = device.render_window_result(surface.as_com_ref(), info, stream);
 }
 
 /// Compile the sdk projection's window call without requiring a display.
@@ -250,5 +251,6 @@ fn sdk_window(
     let mut window = result.into_result().unwrap().take_window().into_result().unwrap();
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();
-    let _ = device.render_window_result(info, stream);
+    let surface = device.create_surface(neocogi_platform::render::abi::RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let _ = device.render_window_result(surface.as_com_ref(), info, stream);
 }

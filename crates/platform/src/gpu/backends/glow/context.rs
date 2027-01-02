@@ -459,7 +459,17 @@ impl Core {
     pub(crate) unsafe fn open_window(&self, drawable: &ComArc<IDrawableAbi>) -> Result<WindowTarget, OpenError> {
         self.ensure_live()?;
         let context = drawable.query::<IGlesContextAbi>()?;
-        let selection = select(&context);
+        let selection = select(&context).and_then(|()| {
+            // SAFETY: the peer uses exactly the context and dispatch of this
+            // core. Check the default framebuffer, independent of the last FBO.
+            unsafe {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                if self.gl.get_parameter_i32(glow::DEPTH_BITS) < i32::from(super::WINDOW_DEPTH_BITS) {
+                    return Err("insufficient GLES window depth".into());
+                }
+            }
+            Ok(())
+        });
         self.current()?;
         selection?;
         Ok(WindowTarget(Rc::new(Physical { context })))

@@ -837,7 +837,8 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
         let native = neocogi_platform_examples::sdk::platform::testing::window(model, SIZE).unwrap();
         let mut owner = native.window;
         let target = Target::new(&mut owner).unwrap();
-        let window = owner.device().into_result().unwrap().extent().into_result().unwrap();
+        let surface = owner.device().into_result().unwrap().create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let window = owner.device().into_result().unwrap().extent(surface.as_com_ref()).into_result().unwrap();
         let mut graphics = Graphics::new(
             owner.encoder().into_result().unwrap(),
             &scene,

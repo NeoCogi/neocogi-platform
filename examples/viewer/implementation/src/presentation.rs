@@ -548,6 +548,7 @@ impl Target {
             }
         })?;
         window.device().into_result()?.render_window(
+            self.surface.as_com_ref(),
             RenderInfo {
                 size,
                 clear: 0xff202631,
@@ -583,7 +584,7 @@ fn present(
         let target = Target::new(window)?;
         let graphics = Graphics::new(window.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.surface)?;
         let (center, radius) = scene.bounds();
-        let camera = Camera::new(center, radius, window.device().into_result()?.synchronize_size().into_result()?);
+        let camera = Camera::new(center, radius, window.device().into_result()?.synchronize_size(target.surface.as_com_ref()).into_result()?);
         Ok(Presentation {
             target,
             graphics,
@@ -653,7 +654,7 @@ impl Presentation {
         if !self.paused {
             self.seconds += elapsed;
         }
-        self.camera.resize(window.device().into_result()?.synchronize_size().into_result()?);
+        self.camera.resize(window.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?);
         loop {
             let (status, event) = self.input.poll(window)?;
             if let Some(event) = event {
@@ -670,7 +671,7 @@ impl Presentation {
                             }
                         }
                         KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => {
-                            self.camera.resize(window.device().into_result()?.synchronize_size().into_result()?);
+                            self.camera.resize(window.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?);
                             self.camera.reset();
                         }
                         _ => {}
@@ -685,7 +686,7 @@ impl Presentation {
                 break;
             }
         }
-        let size = window.device().into_result()?.synchronize_size().into_result()?;
+        let size = window.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?;
         self.camera.resize(size);
         if size.width > 0 && size.height > 0 {
             let time = match options.playback {

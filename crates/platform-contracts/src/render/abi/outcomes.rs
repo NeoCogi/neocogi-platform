@@ -417,7 +417,7 @@ impl crate::render::platform::PlatformWrapper {
     /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
     /// let mut device = window.device().into_result().unwrap();
     /// let _other = window.encoder();
-    /// let _ = device.synchronize_size();
+    /// let _ = device.create_batch();
     /// # }
     /// ```
     ///
@@ -428,7 +428,7 @@ impl crate::render::platform::PlatformWrapper {
     /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
     /// let mut device = window.device().into_result().unwrap();
     /// let _size = window.size();
-    /// let _ = device.synchronize_size();
+    /// let _ = device.create_batch();
     /// # }
     /// ```
     ///
@@ -439,7 +439,7 @@ impl crate::render::platform::PlatformWrapper {
     /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
     /// let mut device = window.device().into_result().unwrap();
     /// drop(window);
-    /// let _ = device.synchronize_size();
+    /// let _ = device.create_batch();
     /// # }
     /// ```
     ///
@@ -450,7 +450,7 @@ impl crate::render::platform::PlatformWrapper {
     /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
     /// let mut device = window.device().into_result().unwrap();
     /// let _escaped: &'static mut _ = &mut *device;
-    /// let _ = device.synchronize_size();
+    /// let _ = device.create_batch();
     /// # }
     /// ```
     ///
@@ -460,7 +460,7 @@ impl crate::render::platform::PlatformWrapper {
     /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
     /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
     /// let mut encoder = window.encoder().into_result().unwrap();
-    /// let _ = encoder.synchronize_size();
+    /// let _ = encoder.create_batch();
     /// # }
     /// ```
     pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
@@ -491,9 +491,9 @@ impl IRenderDeviceWrapper {
 }
 impl IRenderDeviceWrapper {
     /// Submits one frame and returns that submission's complete owned failure, if any.
-    pub fn render_window(&mut self, info: RenderInfo, stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>) -> Result<(), RenderError> {
+    pub fn render_window(&mut self, surface: neocogi_com_sdk::ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>) -> Result<(), RenderError> {
         let report = self
-            .render_window_result(info, stream)
+            .render_window_result(surface, info, stream)
             .into_result()
             .map_err(|status| RenderError::from(status).context("render"))?;
         check_outcome(&report, "render")

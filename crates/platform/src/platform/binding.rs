@@ -20,7 +20,7 @@ use crate::render::{
 /// The test-only WGSL writer never changes this profile.
 pub(super) fn profile() -> BackendProfile {
     #[cfg(feature = "glow")]
-    let drawable = DrawableRequest::Gles3 { depth_bits: 24 };
+    let drawable = DrawableRequest::Gles3 { depth_bits: crate::gpu::backends::glow::WINDOW_DEPTH_BITS };
     #[cfg(feature = "webgl")]
     let drawable = DrawableRequest::WebGl2;
     #[cfg(feature = "vulkan")]

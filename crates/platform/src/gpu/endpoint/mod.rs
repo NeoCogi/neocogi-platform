@@ -39,7 +39,16 @@ use crate::gpu::{
 mod resources;
 mod surface;
 mod targets;
-pub(crate) use execute::NativeDevice;
+pub(crate) use execute::{NativeDevice, WindowState};
+
+/// The window owns presentation authorization independently of public
+/// surface references. Drop invalidates all views and prepared batches.
+pub(crate) struct WindowBinding {
+    /// Only this window may keep the presentation state alive.
+    pub(crate) state: Rc<WindowState>,
+    /// Repeated surface requests share this exact target.
+    pub(crate) surface: ComArc<IRenderSurfaceAbi>,
+}
 
 #[com_object(persist = false, interfaces(IRenderDriverIdentity))]
 /// A retained token owns no execution, drawable or native resources.
@@ -89,6 +98,8 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     ) -> Result<Self::Fence, RenderError>;
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
+    /// Exchange only the native presentation state, retaining shared execution.
+    fn replace_window(&mut self, next: execute::WindowTarget) -> Result<execute::WindowTarget, String>;
     /// Select the owning context before destruction, including early failure.
     fn select(&self) -> Result<(), String>;
     /// Stop queue work before releasing the device's resources and proofs.
@@ -167,10 +178,11 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     driver: D,
     /// Bound to the selected writer before opening this device.
     compiler: ComArc<ShaderCompilerAbi>,
-    /// Separate projection for callback-safe metadata observation.
-    extent: ComArc<IRenderExtentAbi>,
-    /// Sole live authorization for size queries, revoked before backend work.
-    extent_source: Option<Rc<execute::ExtentSource>>,
+    /// Identifies the selected native presentation state without keeping a window open.
+    active: Weak<WindowState>,
+    /// Graphics-only attachments keep their original drawable. An application
+    /// host transfers this ownership to its first window before initialization.
+    attached: Option<Rc<WindowState>>,
     /// Reuse the immutable empty success result.
     success: ComArc<IRenderOutcomeAbi>,
     /// DOM element owned by this WebGL generation.
@@ -185,7 +197,7 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
 }
 impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
     fn drop(&mut self) {
-        self.extent_source.take();
+        self.attached.take();
         // Retain all resources and standalone proofs through final synchronization.
         self.driver.shutdown();
     }
@@ -254,15 +266,56 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)
     }
 
+    /// Move the original drawable to its window. Subsequent framebuffer
+    /// selection, including for this window, must use an explicit surface.
+    pub(crate) fn take_window(&mut self) -> Result<WindowBinding, NcStatus> {
+        if self.attached.is_none() {
+            return Err(RENDER_E_STATE);
+        }
+        let surface = self.resources.register_surface(self.resources.framebuffer.clone(), None)?;
+        let state = self.attached.take().ok_or(RENDER_E_STATE)?;
+        Ok(WindowBinding { state, surface })
+    }
+
+    /// Select a live surface from this core. A closed previous window has
+    /// nowhere to park its state, so the switch retires it immediately.
+    fn select_window(&mut self, target: &Rc<SurfaceTarget<B>>) -> Result<(), RenderError> {
+        if !Rc::ptr_eq(self.driver.core_ref(), &target.core) {
+            return Err(RENDER_E_OWNER.into());
+        }
+        let window = target.drawable()?;
+        if !self.active.ptr_eq(&target.window) {
+            let next = window.parked.take().ok_or(RENDER_E_STATE)?;
+            let previous = self.driver.replace_window(next).map_err(failure)?;
+            let old = std::mem::replace(&mut self.active, target.window.clone());
+            if let Some(old) = old.upgrade() {
+                old.parked.set(Some(previous));
+            }
+        }
+        Ok(())
+    }
+
+    /// The observer is independent of the registration. Recheck liveness
+    /// after provider calls, including the Vulkan and WebGL size overrides.
+    fn selected_size(&self) -> Result<Size, RenderError> {
+        let extent = self.active.upgrade().ok_or(neocogi_com_sdk::NC_E_DROPPED)?.extent.clone();
+        let size = self.driver.window_size(&extent)?;
+        if self.active.strong_count() == 0 {
+            return Err(neocogi_com_sdk::NC_E_DROPPED.into());
+        }
+        Ok(size)
+    }
+
     /// Mutable browser synchronization is a device operation, separate from observation.
-    fn synchronize(&mut self) -> Result<Size, RenderError> {
+    fn synchronize(&mut self, target: &Rc<SurfaceTarget<B>>) -> Result<Size, RenderError> {
         self.render.require_idle()?;
         self.check_health()?;
+        self.select_window(target)?;
         #[cfg(target_arch = "wasm32")]
         if let Some(canvas) = &self.canvas {
             self.driver.synchronize(canvas).map_err(failure)?;
         }
-        let size = self.driver.window_size(&self.extent);
+        let size = self.selected_size();
         self.finish_resource(size)
     }
 
@@ -301,7 +354,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let result = (|| {
             // Even entry rejection must retire prior work before promising a retry.
             if window {
-                check_window_extent(info.size, self.synchronize()?, "submitted frame size differs from the window drawable size")?;
+                check_window_extent(info.size, self.synchronize(target)?, "submitted frame size differs from the window drawable size")?;
             }
             // Retiring work can select a context and release a builder
             // through its provider. Reclaim afterwards so both sources of
@@ -316,10 +369,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.check_health()?;
             let batch = submission.validate(self.driver.core_ref(), target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
+            if window {
+                target.drawable()?;
+            }
             if window && !D::VALIDATES_WINDOW_SIZE {
                 check_window_extent(
                     info.size,
-                    self.driver.window_size(&self.extent)?,
+                    self.selected_size()?,
                     "window drawable size changed during frame preparation",
                 )?;
             }
@@ -345,8 +401,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 if let Some(image) = source {
                     passes.push(self.prepare_presentation(target, info.size, &image)?);
                 }
+                target.drawable()?;
                 if !D::VALIDATES_WINDOW_SIZE {
-                    check_window_extent(info.size, self.driver.window_size(&self.extent)?, "drawable changed before synchronous issue")?;
+                    check_window_extent(info.size, self.selected_size()?, "drawable changed before synchronous issue")?;
                 }
                 None
             };
@@ -417,34 +474,53 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
     fn add_window_pass(
         &mut self,
         batch: ComMut<'_, IRenderBatchAbi>,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
         pass: GpuPassInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
         capture: ComOption<Rect>,
     ) -> ComResult<u32, NcStatus> {
-        self.batch_add_window_pass(batch, pass, stream, capture).into()
+        self.batch_add_window_pass(batch, surface, pass, stream, capture).into()
     }
     fn submit_batch_result(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.submit_batch(batch).into()
     }
-    fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
-        ComResult::Ok(self.extent.clone())
+    fn extent(&self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
+        ComResult::from_fn(|| Ok(self.resources.get(surface)?.borrow().target.drawable()?.extent.clone()))
     }
-    fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
-        self.synchronize().map_err(|e| e.status).into()
+    fn synchronize_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
+        ComResult::from_fn(|| {
+            let target = self.resources.get(surface)?.borrow().target.clone();
+            self.synchronize(&target).map_err(|e| e.status)
+        })
     }
-    fn blit_window_result(&mut self, src: ComRef<'_, IRenderSurfaceAbi>, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.submit_window(completion::Window::Blit(src, blit), neocogi_com_sdk::ComOption::None).into()
+    fn blit_window_result(
+        &mut self,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
+        src: ComRef<'_, IRenderSurfaceAbi>,
+        blit: GpuBlit,
+    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.submit_window(surface, completion::Window::Blit(src, blit), neocogi_com_sdk::ComOption::None).into()
     }
     fn submit_window_result(
         &mut self,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
         pass: GpuPassInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
         capture: neocogi_com_sdk::ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.submit_window(completion::Window::Draw(pass, stream), capture).into()
+        self.submit_window(surface, completion::Window::Draw(pass, stream), capture).into()
     }
-    fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self.submit(&self.resources.framebuffer.clone(), info, stream).map(|_| ());
+    fn render_window_result(
+        &mut self,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
+        info: RenderInfo,
+        stream: ComRef<'_, IRenderStreamAbi>,
+    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+        let result = (|| {
+            let target = self.resources.get(surface)?.borrow().target.clone();
+            target.drawable()?;
+            self.submit(&target, info, stream).map(|_| ())
+        })();
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -536,13 +612,23 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn create_surface(&mut self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
+            if matches!(desc, RenderSurfaceDesc::Framebuffer) && self.attached.is_none() {
+                return Err(RENDER_E_STATE);
+            }
             self.resources.create_surface(self.driver.core_ref().clone(), desc, &self.limits)
         })
     }
     fn surface_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
-        let result = self.resources.get(surface).and_then(|record| match record.borrow().image_size {
-            Some(size) => Ok(size),
-            None => self.extent.size().into_result(),
+        let result = self.resources.get(surface).and_then(|record| {
+            let target = {
+                let record = record.borrow();
+                if let Some(size) = record.image_size {
+                    return Ok(size);
+                }
+                record.target.clone()
+            };
+            let extent = target.drawable()?.extent.clone();
+            extent.size().into_result()
         });
         self.finish_local(result).into()
     }

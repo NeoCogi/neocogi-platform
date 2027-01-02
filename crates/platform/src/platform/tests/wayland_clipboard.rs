@@ -134,8 +134,9 @@ fn map_window(window: &mut ComBox<IPlatformWindowAbi>) {
     let size = window.size().into_result().unwrap();
     let mut renderer = window.device().into_result().unwrap();
     let empty = ComArc::<IRenderStreamAbi>::new(Empty);
+    let drawable = renderer.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     renderer
-        .render_window(RenderInfo { size, block_count: 0, ..info() }, empty.as_com_ref())
+        .render_window(drawable.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, empty.as_com_ref())
         .unwrap();
 }
 

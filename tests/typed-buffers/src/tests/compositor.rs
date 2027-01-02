@@ -92,7 +92,6 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let mut native = neocogi_platform::platform::testing::window("compositor", Size { width: 32, height: 24 }).unwrap();
     let window = &mut native.window;
-    let size = window.device().into_result().unwrap().synchronize_size().into_result().unwrap();
     let target = window
         .device()
         .into_result()
@@ -100,6 +99,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         .create_surface(RenderSurfaceDesc::Framebuffer)
         .into_result()
         .unwrap();
+    let size = window.device().into_result().unwrap().synchronize_size(target.as_com_ref()).into_result().unwrap();
     let mut compositor = ComBox::<ICompositorAbi>::new(Compositor { surface: target.clone(), atlas: None });
     let atlas = window
         .device()
@@ -162,6 +162,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         .into_result()
         .unwrap()
         .render_window(
+            target.as_com_ref(),
             RenderInfo {
                 size,
                 clear: 0xff000000,

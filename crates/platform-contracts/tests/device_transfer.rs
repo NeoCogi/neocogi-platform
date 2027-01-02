@@ -48,7 +48,7 @@ impl IRenderDevice for Device {
     }
     fn add_window_pass(
         &mut self,
-        _batch: ComMut<'_, IRenderBatchAbi>,
+        _batch: ComMut<'_, IRenderBatchAbi>, _surface: ComRef<'_, IRenderSurfaceAbi>,
         _pass: GpuPassInfo,
         _stream: ComRef<'_, IRenderStreamAbi>,
         _capture: ComOption<Rect>,
@@ -58,24 +58,24 @@ impl IRenderDevice for Device {
     fn submit_batch_result(&mut self, _batch: ComMut<'_, IRenderBatchAbi>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
+    fn extent(&self, _surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
+    fn synchronize_size(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
         ComResult::Ok(Size { width: 12, height: 8 })
     }
-    fn blit_window_result(&mut self, _src: ComRef<'_, IRenderSurfaceAbi>, _blit: GpuBlit) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+    fn blit_window_result(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>, _src: ComRef<'_, IRenderSurfaceAbi>, _blit: GpuBlit) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn submit_window_result(
-        &mut self,
+        &mut self, _surface: ComRef<'_, IRenderSurfaceAbi>,
         _pass: GpuPassInfo,
         _stream: ComRef<'_, IRenderStreamAbi>,
         _capture: ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn render_window_result(&mut self, _info: RenderInfo, _stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn render_window_result(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>, _info: RenderInfo, _stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_image_result(&mut self, _size: Size, _pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -485,7 +485,7 @@ fn one_transfer_and_exclusive_reborrows() {
     assert_eq!(window.targets().into_result().err(), Some(NC_E_NOINTERFACE));
     assert_eq!(window.transfer().into_result().err(), Some(NC_E_NOINTERFACE));
     assert_eq!(window.completion().into_result().err(), Some(NC_E_NOINTERFACE));
-    assert_eq!(window.device().into_result().unwrap().synchronize_size().into_result().unwrap().width, 12);
+    assert_eq!(window.device().into_result().unwrap().capabilities().into_result().err(), Some(RENDER_E_UNSUPPORTED));
     assert_eq!((Rc::strong_count(&w), Rc::strong_count(&d)), (2, 2));
     drop(window);
     assert_eq!((Rc::strong_count(&w), Rc::strong_count(&d)), (1, 1));

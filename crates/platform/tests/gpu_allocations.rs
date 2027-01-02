@@ -237,7 +237,8 @@ fn warm_recording_and_repeated_block_admission() {
     let target = ShaderTarget::Wgsl;
     let mut gpu = testing::device_with_target(ComArc::new(CompilerObject::new(target).unwrap()), target).unwrap();
     let surface = gpu.framebuffer().unwrap();
-    let size = gpu.synchronize_size().into_result().unwrap();
+    let drawable = gpu.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let size = gpu.synchronize_size(drawable.as_com_ref()).into_result().unwrap();
     let rect = Rect { x: 0, y: 0, width: 32, height: 32 };
     let root = RenderViewRoot { local: rect, target: rect };
     let (cold, hot) = warm("begin and cancel", || {
@@ -306,7 +307,7 @@ fn warm_recording_and_repeated_block_admission() {
         calls.set(0);
         let pass = GpuPassInfo::window(size, 1, count, [0.; 4]);
         assert_eq!(
-            gpu.add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None)
+            gpu.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None)
                 .into_result(),
             Ok(0)
         );

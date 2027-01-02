@@ -535,7 +535,8 @@ fn selection_expires_a_bound_uniform_before_the_draw_resumes() {
         last: Hook::default(),
         calls: Rc::new(Cell::new(0)),
     });
-    device.render_window(RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
     assert_eq!(counts.swaps.get(), 1);
 }
 
@@ -670,10 +671,11 @@ fn retirement_reclaims_released_builder_before_stream_inspection() {
     drop(snapshot);
     let mut builder = device.create_batch().into_result().unwrap();
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     device
         .add_window_pass(
             builder.as_com_mut(),
-            GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
+            drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
             empty.as_com_ref(),
             neocogi_com_sdk::ComOption::None,
         )
@@ -688,7 +690,7 @@ fn retirement_reclaims_released_builder_before_stream_inspection() {
     };
     stream.last.arm(1, || {});
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
-    device.render_window(RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
+    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
     assert_eq!(counts.swaps.get(), 1);
 }
 
@@ -712,7 +714,8 @@ fn sealed_blocks_survive_surface_release_in_both_orders() {
                 last: Hook::default(),
                 calls: calls.clone(),
             };
-            let extent = device.extent().into_result().unwrap();
+            let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+            let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
             let release = move || {
                 assert_no_bootstrap(&extent.query().unwrap());
                 assert_eq!(extent.size().into_result().unwrap(), SIZE);
@@ -726,12 +729,12 @@ fn sealed_blocks_survive_surface_release_in_both_orders() {
             let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
             let before = counts.swaps.get();
             let info = RenderInfo { block_count: 2, ..INFO };
-            let result = device.render_window(info, stream.as_com_ref()).map_err(|e| e.status);
+            let result = device.render_window(drawable.as_com_ref(), info, stream.as_com_ref()).map_err(|e| e.status);
             assert_eq!(result, Ok(()));
             assert_eq!(calls.get(), 2);
             assert_eq!(counts.swaps.get(), before + 1);
 
-            device.render_window(info, stream.as_com_ref()).unwrap();
+            device.render_window(drawable.as_com_ref(), info, stream.as_com_ref()).unwrap();
             assert_eq!(calls.get(), 4);
             assert_eq!(counts.swaps.get(), before + 2);
         }
@@ -745,16 +748,17 @@ fn sealed_blocks_survive_surface_release_in_both_orders() {
 fn preflight_observation_and_maintenance_are_serialized() {
     let _session = native_session();
     let (mut device, probe, counts) = fixture();
-    let extent = device.extent().into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let before = counts.selections.get();
     let mut f = device.begin_frame().into_result().unwrap();
-    assert_eq!(device.render_window(INFO, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
-    assert_eq!(device.synchronize_size(), ComResult::Err(RENDER_E_BUSY));
+    assert_eq!(device.render_window(drawable.as_com_ref(), INFO, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
+    assert_eq!(device.synchronize_size(drawable.as_com_ref()), ComResult::Err(RENDER_E_BUSY));
     device.abort_frame(f.as_com_mut()).into_result().unwrap();
     {
         let info = RenderInfo { invocation: 0, ..INFO };
-        assert_eq!(device.render_window(info, empty.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
+        assert_eq!(device.render_window(drawable.as_com_ref(), info, empty.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
     }
     assert_eq!(counts.selections.get(), before);
     // A well-formed stale request can select the context to retire older work.
@@ -762,9 +766,9 @@ fn preflight_observation_and_maintenance_are_serialized() {
         size: Size { width: 1, height: 1 },
         ..INFO
     };
-    assert_eq!(device.render_window(stale, empty.as_com_ref()).unwrap_err().status, RENDER_E_WINDOW_RETRY);
+    assert_eq!(device.render_window(drawable.as_com_ref(), stale, empty.as_com_ref()).unwrap_err().status, RENDER_E_WINDOW_RETRY);
     probe.local(device.as_com_mut()).unwrap().reject_next_retirement();
-    let failed = device.render_window(stale, empty.as_com_ref()).unwrap_err();
+    let failed = device.render_window(drawable.as_com_ref(), stale, empty.as_com_ref()).unwrap_err();
     assert_eq!(failed.status, RENDER_E_BACKEND);
     assert!(failed.message.contains("injected retirement failure"));
     assert_eq!(counts.swaps.get(), 0);
@@ -774,7 +778,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
             assert_no_bootstrap(&observer.query().unwrap());
             assert_eq!(observer.size().into_result().unwrap(), SIZE);
         });
-        device.render_window(INFO, empty.as_com_ref()).unwrap();
+        device.render_window(drawable.as_com_ref(), INFO, empty.as_com_ref()).unwrap();
         assert_eq!(counts.extent.remaining.get(), 0);
         assert_eq!(counts.swaps.get(), n);
     }
@@ -786,7 +790,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
     assert_eq!(counts.select.remaining.get(), 0);
     assert_eq!(counts.swaps.get(), 2);
     counts.fail_select.set(true);
-    let err = device.render_window(INFO, empty.as_com_ref()).unwrap_err();
+    let err = device.render_window(drawable.as_com_ref(), INFO, empty.as_com_ref()).unwrap_err();
     assert_eq!(err.status, RENDER_E_BACKEND);
     assert!(err.message.contains("fixture selection failed"), "{err:?}");
 
@@ -957,10 +961,11 @@ fn block_destruction_reclaims_a_builder_before_the_next_command() {
     device.maintain().unwrap();
     let mut builder = device.create_batch().into_result().unwrap();
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     device
         .add_window_pass(
             builder.as_com_mut(),
-            GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
+            drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
             empty.as_com_ref(),
             neocogi_com_sdk::ComOption::None,
         )
@@ -1057,7 +1062,8 @@ fn window_extent_can_release_the_previous_query_receipt() {
         calls: calls.clone(),
     });
     let pass = GpuPassInfo::window(SIZE, 1, 1, INFO.clear.to_le_bytes().map(|b| f32::from(b) / 255.));
-    let previous = device.submit_window_result(pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let previous = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
     assert_eq!(previous.status().into_result(), Ok(NC_OK.code()));
     assert_eq!(
         device
@@ -1069,7 +1075,7 @@ fn window_extent_can_release_the_previous_query_receipt() {
     );
     let mut batch = device.create_batch().into_result().unwrap();
     device
-        .add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None)
+        .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None)
         .into_result()
         .unwrap();
     counts.extent.arm(1, move || drop(previous));

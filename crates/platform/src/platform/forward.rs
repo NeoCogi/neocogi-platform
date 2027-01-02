@@ -75,7 +75,8 @@ impl Attached {
         check(transfer.as_raw().object, transfer.driver_identity())?;
         let completion = device.query_mut::<IRenderCompletionAbi>()?;
         check(completion.as_raw().object, completion.driver_identity())?;
-        let extent = device.extent().into_result()?;
+        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+        let extent = device.extent(surface.as_com_ref()).into_result()?;
         if extent.as_raw().object == address || identity(&extent.driver_identity().into_result()?) != identity(&token) {
             return Err(RENDER_E_OWNER);
         }

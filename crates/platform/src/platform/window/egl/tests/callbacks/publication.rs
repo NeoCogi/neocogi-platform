@@ -87,7 +87,8 @@ impl Case {
             calls: Rc::new(Cell::new(0)),
         });
         let pass = GpuPassInfo::window(SIZE, 1, 1, INFO.clear.to_le_bytes().map(|b| f32::from(b) / 255.));
-        let receipt = device.submit_window_result(pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let receipt = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
         assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
         let wait = device.query_mut::<IRenderCompletionAbi>().unwrap().wait(receipt.as_com_ref(), 5_000_000_000);
         assert_eq!(wait.into_result(), Ok(GpuCompletion::Complete));

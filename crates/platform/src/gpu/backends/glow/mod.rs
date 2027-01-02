@@ -30,6 +30,9 @@
 //! Current-thread execution of typed resource-owned GL/WebGL graphics objects.
 mod context;
 pub use context::Core;
+/// Minimum default framebuffer depth for every native window on a GLES device.
+#[cfg(feature = "glow")]
+pub(crate) const WINDOW_DEPTH_BITS: u8 = 24;
 #[cfg(feature = "glow")]
 pub(crate) use context::WindowTarget;
 mod bindings;

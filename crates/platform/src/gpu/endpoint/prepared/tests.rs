@@ -161,7 +161,8 @@ fn envelope_limits_precede_stream_callbacks() {
             ..info(0)
         },
     ] {
-        assert_eq!(device.render_window(bad, stream.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
+        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        assert_eq!(device.render_window(drawable.as_com_ref(), bad, stream.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
     }
     assert_eq!(calls.get(), 0);
 
@@ -208,29 +209,30 @@ fn pass_capture_shares_an_open_upload_until_validation() {
 fn stale_window_retires_once_before_reading_the_stream() {
     let mut device = fixture();
     let (stream, calls) = source(vec![], None);
-    let actual = device.synchronize_size().into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let actual = device.synchronize_size(drawable.as_com_ref()).into_result().unwrap();
     let stale = info(1);
     assert_ne!(actual, stale.size);
     let before = device.retirements();
-    let error = device.render_window(stale, stream.as_com_ref()).unwrap_err();
+    let error = device.render_window(drawable.as_com_ref(), stale, stream.as_com_ref()).unwrap_err();
     assert_eq!(error.status, RENDER_E_WINDOW_RETRY);
     assert_eq!(device.retirements(), before + 1);
 
     let pass = GpuPassInfo::window(stale.size, 1, 1, [0.; 4]);
-    let rejected = device.submit_window_result(pass, stream.as_com_ref(), Some(ROOT).into()).into_result().unwrap();
+    let rejected = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), Some(ROOT).into()).into_result().unwrap();
     assert_eq!(rejected.status().into_result().unwrap(), RENDER_E_WINDOW_RETRY.code());
     assert_eq!(device.retirements(), before + 2);
     assert_eq!(device.completion().poll(rejected.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
 
     // Malformed capture bounds take precedence even when the drawable differs.
     let bad = Rect { x: -1, ..ROOT };
-    let invalid = device.submit_window_result(pass, stream.as_com_ref(), Some(bad).into()).into_result().unwrap();
+    let invalid = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), Some(bad).into()).into_result().unwrap();
     assert_eq!(invalid.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
     assert_eq!(device.retirements(), before + 2);
     assert_eq!(calls.get(), 0);
 
     // A matching extent exposes the missing block. It remains a caller error.
-    let error = device.render_window(RenderInfo { size: actual, ..stale }, stream.as_com_ref()).unwrap_err();
+    let error = device.render_window(drawable.as_com_ref(), RenderInfo { size: actual, ..stale }, stream.as_com_ref()).unwrap_err();
     assert_eq!(error.status, NC_E_INVALID_ARG);
     assert_eq!(calls.get(), 1);
     assert_eq!(rejected.status().into_result().unwrap(), RENDER_E_WINDOW_RETRY.code());
@@ -326,24 +328,91 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
     }
 }
 
+/// Closing a window rejects pending unissued work, even for empty
+/// clears. Accepted work, offscreen operations and the device remain live.
+#[test]
+fn close_expires_views_and_unissued_batches_without_destroying_device() {
+    let mut device = fixture();
+    let window = device.take_window().unwrap();
+    let surface = window.surface.clone();
+    let extent = window.state.extent.clone();
+    assert_eq!(device.take_window().err(), Some(RENDER_E_STATE));
+    assert_eq!(device.framebuffer().err(), Some(RENDER_E_STATE));
+    let size = device.synchronize_size(surface.as_com_ref()).into_result().unwrap();
+    let pass = GpuPassInfo::window(size, 1, 0, [0.; 4]);
+    let (empty, _) = source(Vec::new(), None);
+    let mut batch = device.create_batch().into_result().unwrap();
+    device.add_window_pass(batch.as_com_mut(), surface.as_com_ref(), pass, empty.as_com_ref(), ComOption::None).into_result().unwrap();
+    drop(window);
+    let dropped = neocogi_com_sdk::NC_E_DROPPED;
+    assert_eq!(device.synchronize_size(surface.as_com_ref()).into_result(), Err(dropped));
+    assert_eq!(extent.size().into_result(), Err(dropped));
+    let rejected = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(rejected.accepted().into_result(), Ok(false));
+    assert_eq!(rejected.status().into_result(), Ok(dropped.code()));
+    let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    assert_eq!(device.surface_size(image.as_com_ref()).into_result(), Ok(size));
+    assert_eq!(device.synchronize_size(image.as_com_ref()).into_result(), Err(NC_E_INVALID_ARG));
+}
+
+/// A provider can release the destination window while lending a valid
+/// sealed block. The operation must stop before native preparation.
+#[test]
+fn close_during_stream_read_invalidates_the_selected_drawable() {
+    #[com_object(persist = false, interfaces(IRenderStream))]
+    struct ClosingStream {
+        /// Release during the only callback.
+        window: Cell<Option<WindowBinding>>,
+        /// The borrowed block independently retains its immutable target.
+        block: ComBox<IRenderViewBlockAbi>,
+    }
+    impl IRenderStream for ClosingStream {
+        fn view(&self, _: u64, _: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
+            drop(self.window.take());
+            ComResult::Ok(self.block.as_com_ref())
+        }
+    }
+    for receipt in [true, false] {
+        let mut device = fixture();
+        let window = device.take_window().unwrap();
+        let surface = window.surface.clone();
+        let size = device.synchronize_size(surface.as_com_ref()).into_result().unwrap();
+        let stream = ComArc::<IRenderStreamAbi>::new(ClosingStream {
+            window: Cell::new(Some(window)),
+            block: block(&mut device, &surface, ROOT),
+        });
+        let dropped = neocogi_com_sdk::NC_E_DROPPED;
+        if receipt {
+            let pass = GpuPassInfo::window(size, 1, 1, [0.; 4]);
+            let work = device.submit_window_result(surface.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+            assert_eq!(work.accepted().into_result(), Ok(false));
+            assert_eq!(work.status().into_result(), Ok(dropped.code()));
+        } else {
+            let error = device.render_window(surface.as_com_ref(), RenderInfo { size, ..info(1) }, stream.as_com_ref()).unwrap_err();
+            assert_eq!(error.status, dropped);
+        }
+    }
+}
+
 /// A window pass must match the actual destination even when both
 /// drawables use one device, have the same size and record no draws.
 #[test]
 fn window_blocks_require_the_exact_drawable_on_all_submission_paths() {
     let mut device = fixture();
-    let size = device.synchronize_size().into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let size = device.synchronize_size(drawable.as_com_ref()).into_result().unwrap();
     let pass = GpuPassInfo::window(size, 1, 1, [0.; 4]);
     let mut batch = device.create_batch().into_result().unwrap();
-    let other = SurfaceTarget::new(device.core(), RenderSurfaceKind::Framebuffer).unwrap();
+    let other = SurfaceTarget::framebuffer(device.core(), &device.resources().framebuffer.drawable().unwrap());
     let wrong = device.resources().register_surface(other, None).unwrap();
     let (stream, _) = source(vec![block(&mut device, &wrong, ROOT)], Some(wrong));
-    let error = device.render_window(RenderInfo { size, ..info(1) }, stream.as_com_ref()).unwrap_err();
+    let error = device.render_window(drawable.as_com_ref(), RenderInfo { size, ..info(1) }, stream.as_com_ref()).unwrap_err();
     assert_eq!(error.status, RENDER_E_OWNER);
-    let work = device.submit_window_result(pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+    let work = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
     assert_eq!(work.accepted().into_result(), Ok(false));
     assert_eq!(work.status().into_result(), Ok(RENDER_E_OWNER.code()));
     assert_eq!(
-        device.add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None).into_result(),
+        device.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result(),
         Err(RENDER_E_OWNER)
     );
 
@@ -352,7 +421,7 @@ fn window_blocks_require_the_exact_drawable_on_all_submission_paths() {
     let surface = device.framebuffer().unwrap();
     let (stream, _) = source(vec![block(&mut device, &surface, ROOT)], Some(surface));
     assert_eq!(
-        device.add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None).into_result(),
+        device.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result(),
         Ok(0)
     );
 }
@@ -440,7 +509,8 @@ impl IRenderStream for ForeignRetry {
 fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let mut other = fixture();
-    let actual = device.synchronize_size().into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let actual = device.synchronize_size(drawable.as_com_ref()).into_result().unwrap();
     let mut batch = device.create_batch().into_result().unwrap();
     let (empty, calls) = source(vec![], None);
     let foreign = other.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
@@ -449,7 +519,7 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     let stale = GpuPassInfo::window(info(1).size, 1, 1, [0.; 4]);
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), stale, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), stale, empty.as_com_ref(), ComOption::None)
             .into_result(),
         Err(RENDER_E_WINDOW_RETRY)
     );
@@ -458,7 +528,7 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     let large = GpuPassInfo::window(actual, 1, 1_048_577, [0.; 4]);
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), large, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), large, empty.as_com_ref(), ComOption::None)
             .into_result(),
         Err(NC_E_INVALID_ARG)
     );
@@ -468,14 +538,14 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     let mut pass = GpuPassInfo::window(actual, 1, 1, [0.; 4]);
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), pass, fake.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, fake.as_com_ref(), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );
     pass.block_count = 0;
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), pass, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, empty.as_com_ref(), ComOption::None)
             .into_result(),
         Ok(0)
     );
@@ -483,7 +553,7 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     assert_eq!(denied.accepted().into_result(), Ok(false));
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), pass, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, empty.as_com_ref(), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );

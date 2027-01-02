@@ -463,7 +463,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let fence_support = report.feature(GpuFeature::Fence).into_result().unwrap();
     use crate::render::abi::IRenderEncoderAbi;
     let support = report.feature(GpuFeature::BufferAppend).into_result().unwrap();
-    let extent = window.device().into_result().unwrap().extent().into_result().unwrap();
+    let drawable = window.device().into_result().unwrap().create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = window.device().into_result().unwrap().extent(drawable.as_com_ref()).into_result().unwrap();
     assert_ne!(extent.as_raw().object, address);
     assert_eq!(identity(&extent.driver_identity().into_result().unwrap()), identity(&first));
     assert!(extent.query::<IRenderEncoderAbi>().is_err());
@@ -636,7 +637,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     };
     window.device().into_result().unwrap().maintain_result().into_result().unwrap();
     assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
-    drop(window);
+    drop((drawable, window));
     assert_eq!(hidden(), initial);
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 4);
@@ -661,7 +662,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let receipt: ComArc<IClipboardCompletionAbi> = ComArc::new(Receipt { calls: calls.clone() });
     clipboard.read(SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(calls.get(), 1);
-    assert_eq!(endpoint.extent().into_result().unwrap().size().into_result().unwrap(), size);
+    let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    assert_eq!(endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap(), size);
 }
 
 /// Attach and present using the same COM API for EGL and native WSI.
@@ -680,15 +682,16 @@ pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSo
     assert_eq!(result.take_device().into_result().err(), Some(RENDER_E_STATE));
 
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);
-    let size = endpoint.extent().into_result().unwrap().size().into_result().unwrap();
+    let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let size = endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap();
     let info = RenderInfo {
         size,
         invocation: 1,
         block_count: 0,
         clear: 0xff2030a0,
     };
-    assert!(endpoint.render_window(RenderInfo { block_count: 1, ..info }, stream.as_com_ref()).is_err());
-    endpoint.render_window(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap();
+    assert!(endpoint.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..info }, stream.as_com_ref()).is_err());
+    endpoint.render_window(drawable.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap();
     assert!(root.host.borrow().is_none());
     endpoint
 }

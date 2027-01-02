@@ -129,7 +129,7 @@ fn replay(device: &mut Device, target: Surface, kind: GpuQuery, window: bool) {
     let submit = |device: &mut Device, invocation, count| {
         if window {
             let pass = GpuPassInfo::window(SIZE, invocation, count, [0.; 4]);
-            return device.submit_window_result(pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+            return device.submit_window_result(target.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
         }
         let mut pass = GpuPassInfo::color(EXTENT, invocation, count, [0.; 4]);
         pass.depth = ComOption::Some(GpuDepthOps {
@@ -191,7 +191,7 @@ fn window_results_share_completion_with_a_cropped_capture() {
         clear: 0xff000000,
         block_count: 1,
     };
-    assert_eq!(device.render_window(old, blocks.as_com_ref()).unwrap_err().status, RENDER_E_STATE);
+    assert_eq!(device.render_window(surface.as_com_ref(), old, blocks.as_com_ref()).unwrap_err().status, RENDER_E_STATE);
     let pass = GpuPassInfo::window(SIZE, 2, 1, [0.; 4]);
     let capture = device
         .query_mut::<IRenderTargetsAbi>()
@@ -220,7 +220,7 @@ fn window_results_share_completion_with_a_cropped_capture() {
         )
         .into_result()
         .unwrap();
-    assert_eq!(device.add_window_pass(batch.as_com_mut(), pass, blocks.as_com_ref(), crop).into_result(), Ok(1));
+    assert_eq!(device.add_window_pass(batch.as_com_mut(), surface.as_com_ref(), pass, blocks.as_com_ref(), crop).into_result(), Ok(1));
     let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     drop(blocks);
     wait(device, &work, NC_OK);
@@ -266,7 +266,7 @@ fn queried_windows_collect_native_storage_before_new_reservations() {
         test: record(device, &resources, GpuQuery::AnySamplesPassed),
     });
     let issue = |host: &mut Device| {
-        host.submit_window_result(GpuPassInfo::window(SIZE, 2, 2, [0.; 4]), stream.as_com_ref(), ComOption::None)
+        host.submit_window_result(surface.as_com_ref(), GpuPassInfo::window(SIZE, 2, 2, [0.; 4]), stream.as_com_ref(), ComOption::None)
             .into_result()
             .unwrap()
     };
@@ -311,7 +311,7 @@ fn unobserved_query_submission_releases_the_logical_block_before_its_proof() {
     let pass = GpuPassInfo::window(SIZE, 1, 1, [0.; 4]);
     let mut batch = device.create_batch().into_result().unwrap();
     device
-        .add_window_pass(batch.as_com_mut(), pass, source.as_com_ref(), ComOption::None)
+        .add_window_pass(batch.as_com_mut(), surface.as_com_ref(), pass, source.as_com_ref(), ComOption::None)
         .into_result()
         .unwrap();
     // Every backend can observe completion during frame finish.
@@ -399,7 +399,7 @@ fn shutdown_with_unobserved_queries_capture_and_idle_buffer() {
         .into_result()
         .unwrap();
     device
-        .add_window_pass(batch.as_com_mut(), GpuPassInfo::window(SIZE, 2, 1, [0.; 4]), commands.as_com_ref(), capture)
+        .add_window_pass(batch.as_com_mut(), surface.as_com_ref(), GpuPassInfo::window(SIZE, 2, 1, [0.; 4]), commands.as_com_ref(), capture)
         .into_result()
         .unwrap();
     let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();

@@ -32,8 +32,9 @@ pub trait Observe: 'static {
 /// Keep a complete real window behind a test device that observes the
 /// application's host and encoder calls. No window is split into two owners.
 pub fn observe<T: Observe>(mut inner: ComBox<IPlatformWindowAbi>, observer: T) -> ComBox<IPlatformWindowAbi> {
-    let device = inner.device().into_result().unwrap();
-    let extent = device.extent().into_result().unwrap();
+    let mut device = inner.device().into_result().unwrap();
+    let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = device.extent(surface.as_com_ref()).into_result().unwrap();
     let caps = device.capabilities().into_result().unwrap();
     let identity = device.driver_identity().into_result().unwrap();
     let device = ComBox::new(Observed { inner, observer, extent, caps, identity });
@@ -121,15 +122,15 @@ macro_rules! forward {
     }
 }
 impl<T: Observe> IRenderDevice for Observed<T> {
-    fn extent(&self) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
+    fn extent(&self, _: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<ComArc<IRenderExtentAbi>, NcStatus> {
         self.observer.enter("extent");
         ComResult::Ok(self.extent.clone())
     }
-    fn synchronize_size(&mut self) -> ComResult<Size, NcStatus> {
+    fn synchronize_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
         self.observer.enter("synchronize_size");
-        ComResult::from_fn(|| self.observer.size(self.inner.device().into_result()?.synchronize_size().into_result()?))
+        ComResult::from_fn(|| self.observer.size(self.inner.device().into_result()?.synchronize_size(surface).into_result()?))
     }
-    fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn render_window_result(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.observer.enter("render_window_result");
         if let Err(error) = self.observer.before("render_window_result") {
             return ComResult::Err(error);
@@ -138,7 +139,7 @@ impl<T: Observe> IRenderDevice for Observed<T> {
             if self.observer.retry() {
                 return Ok(operation_result(Err(RENDER_E_WINDOW_RETRY.into())));
             }
-            let report = self.inner.device().into_result()?.render_window_result(info, stream).into_result()?;
+            let report = self.inner.device().into_result()?.render_window_result(surface, info, stream).into_result()?;
             if NcStatus::from_code(report.status().into_result()?).is_ok() {
                 self.observer.submitted(self.inner.device().into_result()?);
             }
@@ -146,13 +147,13 @@ impl<T: Observe> IRenderDevice for Observed<T> {
         })
     }
     forward! {
-            blit_window_result(src:ComRef<'_,IRenderSurfaceAbi>,blit:GpuBlit)->ComBox<IGpuSubmissionAbi>;
+            blit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, src:ComRef<'_,IRenderSurfaceAbi>,blit:GpuBlit)->ComBox<IGpuSubmissionAbi>;
     create_batch()->ComBox<IRenderBatchAbi>;
     add_pass(batch:ComMut<'_,IRenderBatchAbi>, target:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:ComRef<'_,IRenderStreamAbi>)->u32;
     add_blit(batch:ComMut<'_,IRenderBatchAbi>, src:ComRef<'_,IRenderSurfaceAbi>, dst:ComRef<'_,IRenderSurfaceAbi>, blit:GpuBlit)->u32;
-    add_window_pass(batch:ComMut<'_,IRenderBatchAbi>, pass:GpuPassInfo, stream:ComRef<'_,IRenderStreamAbi>, capture:ComOption<Rect>)->u32;
+    add_window_pass(batch:ComMut<'_,IRenderBatchAbi>, surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:ComRef<'_,IRenderStreamAbi>, capture:ComOption<Rect>)->u32;
     submit_batch_result(batch:ComMut<'_,IRenderBatchAbi>)->ComBox<IGpuSubmissionAbi>;
-            submit_window_result(pass:GpuPassInfo,stream:ComRef<'_,IRenderStreamAbi>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
+            submit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo,stream:ComRef<'_,IRenderStreamAbi>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
             create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
         }
 }

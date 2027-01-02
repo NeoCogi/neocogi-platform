@@ -150,7 +150,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             return Err(RENDER_E_UNSUPPORTED.into());
         }
         let extent = B::image_size(&source);
-        let size = self.synchronize()?;
+        let size = self.synchronize(target)?;
         let (_, blit) = ColorInit::blit(source, extent, None, size, [from, GpuTextureFormat::Rgba8Unorm], region)?;
         if self.driver.window_info(size)?.window_blit == GpuSupport::Unsupported {
             return Err(RENDER_E_UNSUPPORTED.into());
@@ -231,7 +231,8 @@ impl NativeDevice {
         region: GpuBlit,
         crop: Rect,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.submit_window(completion::Window::Blit(src, region), ComOption::Some(crop))
+        let window = self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+        self.submit_window(window.as_com_ref(), completion::Window::Blit(src, region), ComOption::Some(crop))
     }
 }
 
@@ -266,7 +267,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         if !D::VALIDATES_WINDOW_SIZE {
             check_window_extent(
                 size,
-                self.driver.window_size(&self.extent)?,
+                self.selected_size()?,
                 "window drawable size changed before intermediate rendering",
             )?;
         }

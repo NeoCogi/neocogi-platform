@@ -14,8 +14,9 @@ A failed report keeps the original status and message.
 
 ```rust
 let mut window = platform.create_window(title, size)?;
-let extent = window.device().into_result()?.extent().into_result()?;
-let size = window.device().into_result()?.synchronize_size().into_result()?;
+let surface = window.device().into_result()?.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+let extent = window.device().into_result()?.extent(surface.as_com_ref()).into_result()?;
+let size = window.device().into_result()?.synchronize_size(surface.as_com_ref()).into_result()?;
 let frame = window.host().into_result()?.begin_frame().into_result()?;
 // Lend window.encoder() to painters, then borrow window.device() to submit.
 drop(window);
@@ -66,8 +67,9 @@ use neocogi_platform::{platform::window, render::abi::check_outcome};
 let mut report = unsafe { window::attach_graphics(&root, source.as_com_ref()) }?;
 check_outcome(&report, "attach graphics")?;
 let mut device = report.take_device().into_result()?;
-let extent = device.extent().into_result()?;
-let size = device.synchronize_size().into_result()?;
+let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+let extent = device.extent(surface.as_com_ref()).into_result()?;
+let size = device.synchronize_size(surface.as_com_ref()).into_result()?;
 ```
 
 An outer error means there is no completed report. A completed failure
@@ -99,7 +101,7 @@ Graphics-only attachment leaves all input and clipboard handling to the host.
 On Wasm call [`window::attach_canvas(&root, &canvas)`](../../crates/platform/src/platform/window/canvas.rs)
 and take the device as above. The page owns input and DOM lifetime.
 Set both CSS dimensions independently of the backing width and height.
-`device.synchronize_size()` and window submission synchronize the backing
+`device.synchronize_size(surface.as_com_ref())` and window submission synchronize the backing
 store with CSS pixels and device pixel ratio. Restoring attributes after a failed resize cannot
 restore discarded pixels. Each Wasm instance rejects duplicate live attachments.
 The page must ensure exclusive access across instances and JavaScript.
@@ -154,13 +156,20 @@ Native allocation can still fail for a valid descriptor.
 
 | Descriptor | Dimensions | Submission | Local depth |
 | --- | --- | --- | --- |
-| `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(info, stream)` | Window depth attachment |
+| `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(surface, info, stream)` | Window depth attachment |
 | `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | None. May sample imported depth |
 | `IRenderTargets::create_target` | [Selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) share one fixed extent. Up to four normalized or integer color slots | `targets.submit_result(surface, pass, stream)` | Present when selected. Depth-only targets and shared depth storage depend on device capabilities |
 
 Local depth and stencil operations require the selected aspects. A sampled
 [stored depth image](GPU_RENDERING.md#depth-only-and-combined-passes)
 can be used independently of local depth.
+
+Pass the framebuffer surface to every window operation, including size
+synchronization, clears without blocks, capture, blits and the final pass of
+a batch. A batch retains the target selected when adding the pass. A closed
+window expires its extent and leaves unissued work unable to present.
+The device retains the native dependencies of already issued work until
+it is safe to release them.
 
 The device owns framebuffer acquisition, the initial whole-frame clear and
 presentation. View commands join its normal order. Regional clears affect
@@ -213,7 +222,7 @@ Preparation releases temporary snapshots on all exits. A cleanup failure
 takes precedence over a retry because another frame may no longer be safe.
 
 `window.size()` and `extent.size()` observe the current size without changing
-the canvas. Call `device.synchronize_size()` before recording. It requires
+the canvas. Call `device.synchronize_size(surface.as_com_ref())` before recording. It requires
 an idle device and applies pending WebGL backing changes. Window submission
 also synchronizes before checking the requested size.
 

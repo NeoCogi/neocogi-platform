@@ -333,10 +333,11 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
             }
         }
         assert!(probe.is_alive());
+        let drawable = window.device().into_result()?.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
         window
             .device()
             .into_result()?
-            .render_window(RenderInfo { block_count: 0, ..info() }, empty.as_com_ref())?;
+            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info() }, empty.as_com_ref())?;
         app.presentations += 1;
         Ok(Update::Continue)
     };

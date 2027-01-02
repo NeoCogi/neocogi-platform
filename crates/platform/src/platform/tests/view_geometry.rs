@@ -44,7 +44,8 @@ fn wide_view_edges_draw_and_recover_through_generated_com() {
         };
         let block = graphics(&resources, device, RenderViewRoot { local, target: clip });
         let stream: ComArc<IRenderStreamAbi> = ComArc::new(ViewStream { blocks: vec![block] });
-        device.render_window(info, stream.as_com_ref()).map_err(|error| error.status).unwrap();
+        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        device.render_window(drawable.as_com_ref(), info, stream.as_com_ref()).map_err(|error| error.status).unwrap();
         let pixels = probe.pixels(device.as_com_mut()).unwrap();
         assert_eq!(pixels.len(), 32 * 32 * 4);
         assert!(

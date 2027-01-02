@@ -115,7 +115,8 @@ fn rendered_pixels(probe: &testing::NativeProbe, device: &mut ComBox<IRenderDevi
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let size = device.extent().into_result().unwrap().size().into_result().unwrap();
+        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let size = device.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap();
         pixels(probe.local(device.as_com_mut()).unwrap().physical().dispatch(), size)
     }
 }
@@ -149,8 +150,9 @@ pub(super) fn run() {
         native.style().set_css_text(&format!("width:{}px;height:{}px", from.0, from.1));
         let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
         let gl = core.dispatch().clone();
-        let window = device.extent().into_result().unwrap();
-        let before = device.synchronize_size().into_result().unwrap();
+        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let window = device.extent(drawable.as_com_ref()).into_result().unwrap();
+        let before = device.synchronize_size(drawable.as_com_ref()).into_result().unwrap();
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
         let resources = surface.clone();
         let observed = Rc::new(Observed {
@@ -177,14 +179,14 @@ pub(super) fn run() {
         let result = if explicit {
             let pass = GpuPassInfo::window(before, info.invocation, info.block_count, [1.; 4]);
             let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
-            let work = device.submit_window_result(pass, stream.as_com_ref(), Some(rect).into()).into_result().unwrap();
+            let work = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), Some(rect).into()).into_result().unwrap();
             assert_eq!(
                 device.query_mut::<IRenderCompletionAbi>().unwrap().poll(work.as_com_ref()).into_result(),
                 Err(RENDER_E_OWNER)
             );
             check_outcome(&work, "explicit window")
         } else {
-            device.render_window(info, stream.as_com_ref())
+            device.render_window(drawable.as_com_ref(), info, stream.as_com_ref())
         };
         assert_eq!(observed.calls.get(), 2);
         let after = window.size().into_result().unwrap();
@@ -211,7 +213,7 @@ pub(super) fn run() {
             );
             assert_eq!(
                 device
-                    .render_window(RenderInfo { block_count: 0, ..info }, stream.as_com_ref())
+                    .render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info }, stream.as_com_ref())
                     .unwrap_err()
                     .status,
                 RENDER_E_WINDOW_RETRY
@@ -234,7 +236,7 @@ pub(super) fn run() {
             None
         };
         device
-            .render_window(RenderInfo { size: after, block_count: 0, ..info }, stream.as_com_ref())
+            .render_window(drawable.as_com_ref(), RenderInfo { size: after, block_count: 0, ..info }, stream.as_com_ref())
             .unwrap();
         let recovered = rendered_pixels(&probe, device);
         for y in 0..preserved.height as usize {
@@ -366,7 +368,8 @@ pub(super) async fn run_window_depth() {
     object.window.style().set_css_text("width:8px;height:8px");
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(device) };
-    let size = device.synchronize_size().into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let size = device.synchronize_size(drawable.as_com_ref()).into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let submit = async |layers: &[Layer], invocation, device: &mut ComBox<IRenderDeviceAbi>| {
         let blocks: Vec<_> = layers.iter().map(|&layer| depth_block(device, &surface, size, layer)).collect();
@@ -380,9 +383,9 @@ pub(super) async fn run_window_depth() {
         // The third frame can require a browser task boundary. Keep the same
         // sealed blocks until admission and sample pixels before yielding again.
         #[cfg(target_arch = "wasm32")]
-        super::input::tests::submit_when_ready(|| device.render_window(info, stream.as_com_ref())).await;
+        super::input::tests::submit_when_ready(|| device.render_window(drawable.as_com_ref(), info, stream.as_com_ref())).await;
         #[cfg(not(target_arch = "wasm32"))]
-        device.render_window(info, stream.as_com_ref()).unwrap();
+        device.render_window(drawable.as_com_ref(), info, stream.as_com_ref()).unwrap();
         let pixels = rendered_pixels(&probe, device);
         let center = pixels[(size.height as usize / 2) * size.width as usize + size.width as usize / 2];
         (center, pixels[0])

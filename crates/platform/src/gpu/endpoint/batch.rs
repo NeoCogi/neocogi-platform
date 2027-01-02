@@ -89,9 +89,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn pass_info(&mut self, dest: &Destination<B>, pass: GpuPassInfo, standalone: bool) -> Result<RenderInfo, RenderError> {
         let info = envelope(pass)?;
         match dest {
-            Destination::Window(..) => {
+            Destination::Window(target, _) => {
                 targets::window_pass(pass)?;
-                check_window_extent(info.size, self.synchronize()?, "stale batch window before stream")?;
+                check_window_extent(info.size, self.synchronize(target)?, "stale batch window before stream")?;
             }
             Destination::Target(surface) => {
                 let target = target(surface)?;
@@ -112,8 +112,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn snapshot_pass(&mut self, dest: &Destination<B>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<Vec<Rc<Block<B>>>, RenderError> {
         let mut blocks = crate::gpu::resource::batch::reserve(info.block_count as usize)?;
         Submission::read_into(&mut blocks, info, stream, &mut self.resources)?;
-        if matches!(dest, Destination::Window(..)) {
-            check_window_extent(info.size, self.synchronize()?, "window drawable size changed during frame preparation")?;
+        if let Destination::Window(target, _) = dest {
+            check_window_extent(info.size, self.synchronize(target)?, "window drawable size changed during frame preparation")?;
         }
         // The provider can release another builder or block. Return its capacity
         // before reserving replay bytes, without retaining a mutable builder borrow.
@@ -165,9 +165,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         })
     }
     /// Prepare the private window blit before issue.
-    pub(super) fn submit_window(&mut self, request: completion::Window<'_>, capture: ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+    pub(super) fn submit_window(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, request: completion::Window<'_>, capture: ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.single(|device| {
-            let target = device.resources.framebuffer.clone();
+            let target = device.resources.get(surface)?.borrow().target.clone();
+            target.drawable()?;
             let internal;
             let (pass, stream) = match request {
                 completion::Window::Draw(pass, stream) => (pass, stream),
@@ -259,6 +260,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     pub(super) fn batch_add_window_pass(
         &mut self,
         batch: ComMut<'_, IRenderBatchAbi>,
+        surface: ComRef<'_, IRenderSurfaceAbi>,
         pass: GpuPassInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
         capture: ComOption<Rect>,
@@ -272,7 +274,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 Some(rect)
             }
         };
-        let result = self.append_pass(batch, Destination::Window(self.resources.framebuffer.clone(), capture), pass, stream);
+        let target = self.resources.get(surface)?.borrow().target.clone();
+        let result = self.append_pass(batch, Destination::Window(target, capture), pass, stream);
         if result.as_ref().is_err_and(|e| e.status == RENDER_E_WINDOW_RETRY) {
             return self.cleanup(result).map_err(|e| e.status);
         }
@@ -415,8 +418,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // A window is always last. Its provider can release a receipt
             // or builder, just like a stream or native retirement callback.
             let window = match &entries.last().ok_or(NC_E_INVALID_ARG)? {
-                Op::Pass(Destination::Window(..), pass, _) => {
-                    check_window_extent(pass.size, self.synchronize()?, "stale batch window at submission")?;
+                Op::Pass(Destination::Window(target, _), pass, _) => {
+                    check_window_extent(pass.size, self.synchronize(target)?, "stale batch window at submission")?;
                     Some(pass.size)
                 }
                 _ => None,
@@ -486,7 +489,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
 
             if let Some(size) = window {
-                check_window_extent(size, self.driver.window_size(&self.extent)?, "stale batch drawable before issue")?;
+                check_window_extent(size, self.selected_size()?, "stale batch drawable before issue")?;
             }
             Ok((passes, outputs))
         })();

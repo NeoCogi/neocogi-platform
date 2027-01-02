@@ -164,7 +164,8 @@ fn native_order_ownership_reentry_and_final_release() {
     let mut window = Rc::try_unwrap(window).ok().unwrap();
     assert!(window.query_mut::<IRenderDeviceAbi>().is_err());
     let mut device = window.device().into_result().unwrap();
-    let extent = device.extent().into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
     assert_no_bootstrap(&extent.query().unwrap());
     assert!(extent.query::<IPlatformWindowAbi>().is_err());
     let resources = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
@@ -200,7 +201,7 @@ fn native_order_ownership_reentry_and_final_release() {
         reentries: Cell::new(0),
     });
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(Stream { block, input: input.clone() });
-    device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+    device.render_window(drawable.as_com_ref(), info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     assert_eq!(input.reentries.get(), 1);
     {
         assert!(released.upgrade().unwrap().is_none());
@@ -230,23 +231,23 @@ fn native_order_ownership_reentry_and_final_release() {
         block: foreign_block,
         input: input.clone(),
     });
-    let failure = device.render_window_result(info(), foreign_stream.as_com_ref()).into_result().unwrap();
+    let failure = device.render_window_result(drawable.as_com_ref(), info(), foreign_stream.as_com_ref()).into_result().unwrap();
     let failure = check_outcome(&failure, "render").unwrap_err();
     assert_eq!(failure.status, RENDER_E_OWNER);
     assert!(failure.message.contains("frame preparation"));
     // Hold the foreign block across its device teardown.
     // A failed frame must not poison the next explicit native submission.
-    device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+    device.render_window(drawable.as_com_ref(), info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     // Replaying sealed data and replacing it with another immutable block must keep ordering
     // and native lifetime valid without retaining any public shader/pipeline owner.
     for _ in 0..4 {
-        device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+        device.render_window(drawable.as_com_ref(), info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     }
     let replacement = graphics(&resources, &mut device, RenderViewRoot { local: root, target: root });
     drop(stream);
     let stream = ComArc::<IRenderStreamAbi>::new(Stream { block: replacement, input: input.clone() });
     for _ in 0..3 {
-        device.render_window(info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
+        device.render_window(drawable.as_com_ref(), info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     }
     assert_ne!(identity(&driver), identity(&other.driver_identity().into_result().unwrap()));
     // Leave the second window with pending capture work, an untaken texture
@@ -272,7 +273,7 @@ fn native_order_ownership_reentry_and_final_release() {
         ComOption::Some(Rect { x: 0, y: 0, width: 2, height: 2 })
     };
     let submission = other
-        .submit_window_result(GpuPassInfo::window(SIZE, 1, 1, [0.; 4]), foreign_stream.as_com_ref(), capture)
+        .submit_window_result(target.as_com_ref(), GpuPassInfo::window(SIZE, 1, 1, [0.; 4]), foreign_stream.as_com_ref(), capture)
         .into_result()
         .unwrap();
     check_outcome(&submission, "submit").unwrap();
@@ -289,11 +290,11 @@ fn native_order_ownership_reentry_and_final_release() {
     assert_eq!(stale.size().into_result().unwrap(), Size { width: 1, height: 1 });
     drop((append, target, submission, stale));
     // A stale block cannot be replayed or disturb the surviving context.
-    let failure = device.render_window(info(), foreign_stream.as_com_ref()).unwrap_err();
+    let failure = device.render_window(drawable.as_com_ref(), info(), foreign_stream.as_com_ref()).unwrap_err();
     assert_eq!(failure.status, RENDER_E_OWNER);
     drop((foreign_resources, foreign_stream));
     assert!(!foreign_device.native_alive());
-    device.render_window(info(), stream.as_com_ref()).unwrap();
+    device.render_window(drawable.as_com_ref(), info(), stream.as_com_ref()).unwrap();
     let open = device.begin_frame().into_result().unwrap();
     drop((window, platform));
     assert_ne!(retained.window_flags() & sdl2::sys::SDL_WindowFlags::SDL_WINDOW_HIDDEN as u32, 0);
@@ -303,7 +304,7 @@ fn native_order_ownership_reentry_and_final_release() {
     assert_eq!(identity(&driver), identity(&background.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
-    drop((stream, background, open, input, resources, extent));
+    drop((stream, background, open, input, resources, drawable, extent));
     assert!(!probe.native_alive());
 }
 
@@ -448,8 +449,9 @@ fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
     let mut device = window.device().into_result().unwrap();
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let calls = Rc::new(Cell::new(0));
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let source: ComArc<IGpuDataSourceAbi> = ComArc::new(InitialSource {
-        extent: device.extent().into_result().unwrap(),
+        extent: device.extent(drawable.as_com_ref()).into_result().unwrap(),
         calls: calls.clone(),
     });
     let image = device
@@ -457,7 +459,7 @@ fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
         .unwrap();
     assert!(calls.get() > 0);
     assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });
-    device.render_window(RenderInfo { block_count: 0, ..info() }, empty.as_com_ref()).unwrap();
+    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info() }, empty.as_com_ref()).unwrap();
 }
 
 /// The former split API must fail at root interface selection before any

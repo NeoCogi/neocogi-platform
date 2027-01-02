@@ -112,7 +112,8 @@ fn submit(device: &mut Fixture, stream: &ComArc<IRenderStreamAbi>, count: u32) -
         invocation: 1,
         block_count: count,
     };
-    let outcome = device.render_window_result(info, stream.as_com_ref()).into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let outcome = device.render_window_result(drawable.as_com_ref(), info, stream.as_com_ref()).into_result().unwrap();
     NcStatus::from_code(outcome.status().into_result().unwrap())
 }
 

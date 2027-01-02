@@ -160,7 +160,8 @@ async fn browser_surface_targets() {
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let gl = probe.local(device.as_com_mut()).unwrap().physical().dispatch().clone();
     let window = object.extent.clone();
-    let drawable = device.synchronize_size().into_result().unwrap();
+    let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let drawable = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     assert!(window.query::<IRenderDeviceAbi>().is_err());
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_eq!(device.surface_size(framebuffer.as_com_ref(),).into_result().unwrap(), drawable);
@@ -193,13 +194,13 @@ async fn browser_surface_targets() {
     ));
     assert_eq!(
         device
-            .render_window(RenderInfo { size: drawable, ..info }, image_stream.as_com_ref())
+            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, image_stream.as_com_ref())
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
     let clear = surface_clear(device, &framebuffer);
     device
-        .render_window(RenderInfo { size: drawable, ..info }, clear.as_com_ref())
+        .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, clear.as_com_ref())
         .map_err(|error| error.status)
         .unwrap();
     let mut inside = [0u8; 4];
@@ -236,7 +237,7 @@ async fn browser_surface_targets() {
     let next = RenderInfo { block_count: 0, clear: 0xff00ffff, ..info };
     assert_eq!(device.render_image(image.as_com_ref(), next, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
     assert_eq!(identity(&old), identity(&device.completed_image(image.as_com_ref()).into_result().unwrap()));
-    let busy = device.submit_window_result(GpuPassInfo::window(drawable, 3, 0, [0.; 4]), empty.as_com_ref(), neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    let busy = device.submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(drawable, 3, 0, [0.; 4]), empty.as_com_ref(), neocogi_com_sdk::ComOption::None).into_result().unwrap();
     assert_eq!(busy.status().into_result(), Ok(RENDER_E_BUSY.code()));
     assert_eq!(busy.accepted().into_result(), Ok(false));
     submit_when_ready(|| device.render_image(image.as_com_ref(), next, empty.as_com_ref())).await;
@@ -266,7 +267,8 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
         .set_css_text(&format!("width:64px;height:{content_height}px;border:3px solid black;padding:9px"));
 
     let actual = core.drawable_size().unwrap();
-    let size = device.synchronize_size().into_result().unwrap();
+    let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let size = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     assert_eq!(size, core.drawable_size().unwrap());
     assert_ne!(size, actual);
     let requested = Size {
@@ -286,12 +288,12 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     };
     assert_eq!(
         device
-            .render_window(RenderInfo { size: requested, ..info }, stream.as_com_ref())
+            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: requested, ..info }, stream.as_com_ref())
             .unwrap_err()
             .status,
         RENDER_E_WINDOW_RETRY
     );
-    device.render_window(info, stream.as_com_ref()).unwrap();
+    device.render_window(presentation_surface.as_com_ref(), info, stream.as_com_ref()).unwrap();
     let mut top = [0; 4];
     // SAFETY: The renderer just cleared this live drawing buffer. The actual
     // top row is inside its reported extent and fits this one-pixel output.
@@ -368,7 +370,8 @@ fn drawable_loss_keeps_render_diagnostics() {
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
     let window = object.extent.clone();
-    let size = device.synchronize_size().into_result().unwrap();
+    let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let size = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
 
     let block = surface_clear_block(device, &framebuffer);
@@ -379,10 +382,10 @@ fn drawable_loss_keeps_render_diagnostics() {
         clear: 0,
         block_count: 1,
     };
-    let post_callback = device.render_window(info, stream.as_com_ref()).unwrap_err();
+    let post_callback = device.render_window(presentation_surface.as_com_ref(), info, stream.as_com_ref()).unwrap_err();
     assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
     assert_eq!(device.surface_size(framebuffer.as_com_ref(),), ComResult::Err(RENDER_E_BACKEND));
-    let preflight = device.render_window(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
+    let preflight = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
     assert_eq!(post_callback.status, RENDER_E_BACKEND);
     assert_eq!(preflight.status, RENDER_E_BACKEND);
     assert!(post_callback.message.contains("WebGL context was lost; recreate the driver and its resources"));
@@ -399,9 +402,10 @@ async fn restoration_requires_a_fresh_driver() {
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let original = device.driver_identity().into_result().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
+    let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let info = RenderInfo {
         invocation: 1,
-        size: device.synchronize_size().into_result().unwrap(),
+        size: device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap(),
         clear: 0xff123456,
         block_count: 0,
     };
@@ -409,7 +413,7 @@ async fn restoration_requires_a_fresh_driver() {
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
     let attributes = (canvas.width(), canvas.height());
     canvas.style().set_css_text("width:11px;height:13px");
-    let failure = device.render_window(RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
+    let failure = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale renderer must not reset the canvas");
@@ -431,7 +435,7 @@ async fn restoration_requires_a_fresh_driver() {
     // surface from its original context. Reuse follows its final release.
     let mut blocked = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas).unwrap();
     assert_eq!(blocked.take_device().into_result().err(), Some(PLATFORM_E_BUSY));
-    drop(framebuffer);
+    drop((framebuffer, presentation_surface));
     web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&canvas).unwrap();
     let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
         .unwrap()
@@ -439,8 +443,9 @@ async fn restoration_requires_a_fresh_driver() {
         .into_result()
         .unwrap();
     assert_ne!(identity(&original), identity(&replacement.driver_identity().into_result().unwrap()));
-    let size = replacement.synchronize_size().into_result().unwrap();
-    replacement.render_window(RenderInfo { size, ..info }, stream.as_com_ref()).unwrap();
+    let presentation_surface = replacement.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let size = replacement.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
+    replacement.render_window(presentation_surface.as_com_ref(), RenderInfo { size, ..info }, stream.as_com_ref()).unwrap();
     drop(replacement);
     canvas.remove();
 }
@@ -1262,8 +1267,9 @@ fn browser_shortcuts_through_com() {
     canvas.style().set_css_text("width:8px;height:8px");
     let clipboard = window.clipboard().into_result().unwrap();
     let mut device = window.device().into_result().unwrap();
-    let extent = device.extent().into_result().unwrap();
-    let size = device.synchronize_size().into_result().unwrap();
+    let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = device.extent(presentation_surface.as_com_ref()).into_result().unwrap();
+    let size = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     assert_eq!(extent.size().into_result().unwrap(), size);
     let image = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
@@ -1281,7 +1287,7 @@ fn browser_shortcuts_through_com() {
         .device()
         .into_result()
         .unwrap()
-        .submit_window_result(GpuPassInfo::window(size, 1, 1, [0., 1., 0., 1.]), stream.as_com_ref(), capture)
+        .submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(size, 1, 1, [0., 1., 0., 1.]), stream.as_com_ref(), capture)
         .into_result()
         .unwrap();
     check_outcome(&receipt, "draw").unwrap();
@@ -1613,9 +1619,10 @@ fn canvas_creation_failures() {
 /// when nested shutdown latches loss on this very same physical binding.
 fn extent_close_reentry() {
     for lose in [false, true] {
-        let window = PlatformObject::new().window("close inside size", Size { width: 8, height: 8 }).unwrap();
+        let mut window = PlatformObject::new().window("close inside size", Size { width: 8, height: 8 }).unwrap();
         let canvas = window.window.clone();
-        let extent = window.device.extent().into_result().unwrap();
+        let presentation_surface = window.device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let extent = window.device.extent(presentation_surface.as_com_ref()).into_result().unwrap();
         let mut owner = Some(window);
         let close = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || drop(owner.take().expect("one close")));
         let read = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || {
@@ -1657,11 +1664,12 @@ pub async fn run_platform_input_tests() {
     watch_mount(run.as_ref().unchecked_ref(), check.as_ref().unchecked_ref());
     assert_eq!(calls.get(), 2);
     // A retained extent must release the physical generation and DOM mount.
-    let window = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
+    let mut window = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
     let canvas = window.window.clone();
     let target = window.target.clone();
-    let extent = window.device.extent().into_result().unwrap();
-    drop(window);
+    let presentation_surface = window.device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = window.device.extent(presentation_surface.as_com_ref()).into_result().unwrap();
+    drop((presentation_surface, window));
     assert!(canvas.parent_node().is_none());
     assert!(target.upgrade().unwrap().is_none());
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
@@ -1691,12 +1699,13 @@ pub async fn run_platform_input_tests() {
     canvas.set_height(200);
     canvas.style().set_css_text("width:100px;height:100px");
     document.body().unwrap().append_child(&canvas).unwrap();
-    let gpu = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
+    let mut gpu = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
         .unwrap()
         .take_device()
         .into_result()
         .unwrap();
-    let host = BrowserInputHost::new(&canvas, gpu.extent().into_result().unwrap()).unwrap();
+    let presentation_surface = gpu.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let host = BrowserInputHost::new(&canvas, gpu.extent(presentation_surface.as_com_ref()).into_result().unwrap()).unwrap();
     canvas.focus().unwrap();
     host.synchronize(&canvas, Some(Rect { x: 10, y: 10, width: 80, height: 20 })).unwrap();
     assert_eq!(document.active_element(), Some(host.text.clone().into()));
@@ -1708,7 +1717,7 @@ pub async fn run_platform_input_tests() {
     assert!(matches!(host.drain().as_slice(), [PendingInput::Event { event: UiInput::Text, text }] if text.as_ref() == "é\n pasted"));
     exercise(host.text.unchecked_ref(), "key");
     assert!(matches!(host.drain().as_slice(), [PendingInput::Event { event: UiInput::Key(event), .. }] if event.key == KeyCode::Character(u32::from('F'))));
-    let extent = gpu.extent().into_result().unwrap();
+    let extent = gpu.extent(presentation_surface.as_com_ref()).into_result().unwrap();
     let coordinates = CanvasCoordinates::observe(&canvas, &extent).unwrap().unwrap();
     assert_eq!(coordinates.scale, [2., 2.]);
     exercise(canvas.unchecked_ref(), "wheel");
@@ -1811,13 +1820,15 @@ async fn supplied_canvas() {
     let mut endpoint = attach().take_device().into_result().unwrap();
     busy();
     let original = endpoint.driver_identity().into_result().unwrap();
-    let initial = endpoint.synchronize_size().into_result().unwrap();
+    let presentation_surface = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let initial = endpoint.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     canvas.style().set_css_text("width:48px;height:16px");
-    let size = endpoint.synchronize_size().into_result().unwrap();
+    let size = endpoint.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     assert!(size.width > initial.width);
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     endpoint
         .render_window(
+            presentation_surface.as_com_ref(),
             RenderInfo {
                 size,
                 clear: 0xff00ff00,
@@ -1828,9 +1839,9 @@ async fn supplied_canvas() {
         )
         .unwrap();
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
-    assert_eq!(endpoint.synchronize_size(), ComResult::Err(RENDER_E_BACKEND));
+    assert_eq!(endpoint.synchronize_size(presentation_surface.as_com_ref()), ComResult::Err(RENDER_E_BACKEND));
     busy();
-    drop(endpoint);
+    drop((presentation_surface, endpoint));
     let fresh = attach().take_device().into_result().unwrap();
     assert_ne!(identity(&original), identity(&fresh.driver_identity().into_result().unwrap()));
     busy();

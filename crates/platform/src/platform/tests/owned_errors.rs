@@ -22,8 +22,10 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
     let text = failure.message.clone();
     drop(device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let other = device
         .render_window(
+            drawable.as_com_ref(),
             RenderInfo {
                 size: Size { width: 1, height: 1 },
                 ..info()

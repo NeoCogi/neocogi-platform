@@ -178,10 +178,11 @@ fn supplied_egl_selects_swaps_once_and_outlives_endpoint() {
     let mut endpoint = unsafe { super::super::tests::exercise(&root, &source) };
     assert_eq!(counts.swaps.get(), 1);
     let texture = endpoint.create_image(Size { width: 2, height: 2 }, InitialGpuData::None).unwrap();
-    let extent = endpoint.extent().into_result().unwrap();
+    let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let extent = endpoint.extent(drawable.as_com_ref()).into_result().unwrap();
     let size = extent.size().into_result().unwrap();
     assert_eq!(size, Size { width: 32, height: 24 });
-    drop((endpoint, root));
+    drop((drawable, endpoint, root));
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     let acquire = || source.acquire_result(binding::profile().drawable).into_result().unwrap();
     assert_eq!(acquire().take_drawable().into_result().err(), Some(PLATFORM_E_BUSY));

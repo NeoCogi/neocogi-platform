@@ -260,7 +260,8 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
         .unwrap();
     wait(device, &work, NC_OK);
     assert_eq!(read(device, &surface, 0, NC_OK), [RED; 8]);
-    let work = device.blit_window_result(surface.as_com_ref(), blit).into_result().unwrap();
+    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let work = device.blit_window_result(drawable.as_com_ref(), surface.as_com_ref(), blit).into_result().unwrap();
     wait(device, &work, NC_OK);
 }
 
