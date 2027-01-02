@@ -1,7 +1,6 @@
 extern neocogi.renderer;
 use neocogi.renderer::{
-    ITypedGpuBuffer, IRenderHost, IRenderEncoder, IRenderRecordingFrame,
-    IRenderView, IRenderViewBlock, ITexture, RenderViewRoot
+    ITypedGpuBuffer, IRenderHost, IRenderEncoder, IRenderPass, ITexture
 };
 
 /// An application's numeric element; no backend knows this declaration.
@@ -17,15 +16,15 @@ interface IPoints: ITypedGpuBuffer<Point> {}
 
 /// A widget draws into one view and has no access to the owning frame.
 interface IWidget {
-    /// Record and seal one layer with temporary borrows.
-    fn paint(&mut self, encoder: &mut IRenderEncoder, view: &mut IRenderView) -> ComResult<(), Status>;
+    /// Record one layer with temporary borrows.
+    fn paint(&mut self, encoder: &mut IRenderEncoder, view: &mut IRenderPass) -> ComResult<(), Status>;
 }
 
 /// The consumer owns its resources. The application supplies each device borrow.
 interface ICompositor {
     /// Prepare the immutable atlas outside CPU recording.
     fn prepare(&mut self, host: &mut IRenderHost, atlas: &ITexture) -> ComResult<(), Status>;
-    /// Return the sealed layer to the application for ordered submission.
-    fn paint(&mut self, encoder: &mut IRenderEncoder, frame: &mut IRenderRecordingFrame,
-             root: RenderViewRoot, widget: &mut IWidget) -> ComResult<ComBox<IRenderViewBlock>, Status>;
+    /// Lend a widget the active pass within the chosen root.
+    fn paint(&mut self, encoder: &mut IRenderEncoder, pass: &mut IRenderPass,
+             widget: &mut IWidget) -> ComResult<(), Status>;
 }

@@ -4,8 +4,8 @@
 //! or theme catalogs. UI and GFX plugins submit typed bulk frame data while a
 //! renderer plugin owns native textures, devices, and presentation.
 //!
-//! `RenderBlocks` borrows an empty, single-block or streamed input for one call.
-//! `IRenderStream::view` lends each block until the renderer takes its snapshot.
+//! Record one exclusive pass. Lend the encoder and pass to widgets in order.
+//! Finish by rendering, submitting or moving the pass into a batch.
 //!
 //! A mutable borrow of `IImmutableGpuBufferAbi` cannot receive a device write.
 //! ```compile_fail,E0308
@@ -62,24 +62,27 @@
 //! }
 //! ```
 //!
-//! ```compile_fail,E0505
-//! use neocogi_com_sdk::ComArc;
-//! use neocogi_platform_contracts::render::abi::IRenderStreamAbi;
-//! fn release_too_early(stream: ComArc<IRenderStreamAbi>) {
-//!     let block = stream.view(1, 0).into_result().unwrap();
-//!     drop(stream);
-//!     let _ = block.as_raw();
+//! A result needs both typed indices returned by the same recording.
+//! ```compile_fail,E0308
+//! use neocogi_platform_contracts::render::abi::*;
+//! fn swapped(pass: PassIndex, op: PassOperationIndex) {
+//!     let _ = GpuResultIndex { pass_index: op, operation: pass };
 //! }
 //! ```
-
-//! While the encoder is borrowed, the owner cannot submit or start another frame.
+//!
+//! ```compile_fail,E0308
+//! use neocogi_platform_contracts::render::abi::*;
+//! let _ = GpuResultIndex { pass_index: 0, operation: 1 };
+//! ```
+//!
+//! While the encoder is borrowed, the owner cannot submit or start another pass.
 //!
 //! ```compile_fail,E0499
 //! use neocogi_com_sdk::ComBox;
 //! use neocogi_platform_contracts::render::abi::*;
 //! fn overlap(device: &mut ComBox<IRenderDeviceAbi>) {
 //!     let mut encoder = device.query_mut::<IRenderEncoderAbi>().unwrap();
-//!     let _ = device.begin_frame();
+//!     let _ = device.create_batch();
 //!     let _ = encoder.as_com_mut();
 //! }
 //! ```

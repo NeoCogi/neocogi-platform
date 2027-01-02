@@ -147,12 +147,12 @@ retains no surface handle, selected mip, layer, dimensions or storage.
 Compatible targets can reuse it after the original surface is gone.
 A bind with the wrong layout returns `NC_E_INVALID_ARG`.
 
-Call `begin_view(frame, surface, root)` to record against an **exact**
-target. The block keeps that identity through execution and replay. Multiple
+Call `begin_pass(surface, size)` to record against an **exact** target.
+The pass keeps that identity through execution. Multiple
 views of one window share the same logical target. A second window is a
 distinct target even with identical dimensions and format. Two offscreen targets
 remain distinct even if both select the same pixels. The rule applies to
-empty and clear-only blocks too.
+empty and clear-only passes too.
 The device checks the [trusted COM projection](../architecture/RENDERER_RESOURCE_LIFETIME.md#trusted-com-handles)
 and the issuing device of each handle.
 
@@ -173,9 +173,9 @@ Local depth and stencil operations require the selected aspects. A sampled
 [stored depth image](GPU_RENDERING.md#depth-only-and-combined-passes)
 can be used independently of local depth.
 
-Pass the framebuffer surface to every window operation, including size
-synchronization, clears without blocks, capture, blits and the final pass of
-a batch. A batch retains the target selected when adding the pass. A closed
+Supply the framebuffer surface when opening the pass, synchronizing,
+querying the extent or blitting. A pass retains its selected window, even
+for a clear or capture. A batch owns the passes it accepts. Closing a
 window expires its extent and leaves unissued work unable to present.
 The device retains the native dependencies of already issued work until
 it is safe to release them.
@@ -186,35 +186,25 @@ only the recorded view rectangle. For this target `host.resize(surface, size)`
 rejects and `host.completed_image(surface)` returns `NC_E_NOT_FOUND`.
 Releasing the public framebuffer view leaves existing captures usable.
 
-An image surface accepts only blocks recorded against that exact target.
-A matching size and device cannot authorize a different image. Framebuffer
-and image blocks cannot be exchanged.
+A convenience image pass publishes through its original surface.
+Supply the same surface to `render_image`. It must still have the recorded size.
+Window, explicit attachment and convenience image passes have distinct terminal methods.
 
 ## Submission and callbacks
 
-Pass `RenderBlocks::Empty` for attachment operations without draws or
-`RenderBlocks::One(block.as_com_ref())` for a direct contribution with
-count one. Use `RenderBlocks::Stream(provider.as_com_ref())` to supply
-a dynamic sequence. The caller owns the direct block or provider until
-the call returns. A stream lends each block for the receiver borrow.
+Open one pass at a time. The host can change roots between widgets with
+`set_view_root`. Record in painter order and balance every scope before
+changing roots. Each widget establishes its own bindings. To clear without
+drawing, finish an empty pass. An authenticated terminal attempt consumes
+the pass, including on rejection. See [pass lifetime](GPU_RENDERING.md#pass-lifetime).
 
-The caller chooses a
-nonzero invocation for every form. The device forwards it unchanged to streams. Streams reject
-out-of-bounds indices and may restrict invocation values themselves.
-The issuing device, target matching and retained snapshots establish
-ownership. Reusing a caller value does not revoke earlier work or prove
-identity. The same rules apply to each add in an [ordered batch](GPU_RENDERING.md#submit-several-render-passes-together).
+An exclusive device borrow covers submission through issue. Extent and context
+providers can observe metadata or release other handles during a callback.
+Recorded draws already own their inputs. Providers cannot take another
+exclusive borrow of the device or change which commands will execute.
 
-An exclusive device borrow covers submission from the first size check
-through retirement. A stream or extent provider can observe shared metadata
-but cannot start another frame on that device. A callback may drop scene
-handles. Recorded work already owns the versions it needs.
-
-The device checks the envelope before reading a stream. Each returned block
-must belong to this device and fit the submitted bounds. The device retains
-immutable snapshots in stream order. It rechecks the drawable after the last
-stream callback. Vulkan checks the authoritative extent when preparing the
-swapchain. Before user work issues, a valid positive request that differs
+Vulkan checks the authoritative extent when preparing the swapchain.
+Before user work issues, a valid positive size that differs
 from the drawable returns `RENDER_E_WINDOW_RETRY` without a clear, draw or
 capture. This includes an initially incorrect size and a drawable that has
 become zero. The device has no record of which size the caller observed.
@@ -227,11 +217,10 @@ A nonpositive request or malformed pass stays invalid. A matching extent
 does not excuse malformed commands. A later size query cannot establish
 what caused an earlier error, even if the window has since changed back.
 
-The device authenticates the physical owner at handle entry and matches each
-block to its exact destination when building the pass. Recorded draws own
-their linked pipeline versions. Dropping a scene from a stream, writer, extent
-or context callback cannot revoke a sealed block. At an unchanged extent
-both synchronous rendering and receipt-based submission remain valid.
+The device authenticates each handle and captures the exact destination.
+Recorded draws retain linked pipeline versions even when a provider
+releases the scene. Both synchronous and receipt-based submission use
+the captured commands.
 The final drawable check and Vulkan swapchain negotiation still apply.
 Preparation releases temporary snapshots on all exits. A cleanup failure
 takes precedence over a retry because another frame may no longer be safe.
@@ -261,7 +250,7 @@ drawing buffer.
 
 Vulkan window and framebuffer queries use the surface's fixed extent when
 specified. Variable extents clamp SDL's physical size to the advertised range.
-After the last stream callback, the renderer selects that extent and completes
+At submission, the renderer selects that extent and completes
 any swapchain replacement before specializing pipelines for its attachments.
 The renderer waits for the selected slot, retires prior submissions and
 reserves completion storage before acquiring an image from that generation.
@@ -319,12 +308,12 @@ mode, format support, attachment presence and export usage remain enforced.
 Private presentation resources confer no application access to
 unexported attachments.
 
-Beginning a view records no commands. A window pass initializes the whole
+Beginning a pass records no commands. A window pass initializes the whole
 depth attachment to 1.0 before the first draw. Triangle and the glTF viewer
 use that initial value directly in their single full-window view.
 
 Explicit passes specify their own load and clear values. To reset depth in
-a region, call `clear_depth(view.as_com_mut(), 1.0)`. The command respects
+a region, call `clear_depth(pass.as_com_mut(), 1.0)`. The command respects
 the active clip. To preserve depth for an overlay, omit the clear and use
 an always-pass pipeline with depth writes disabled. The
 pipeline controls masks, comparisons, stencil operations and bias.
@@ -406,7 +395,7 @@ native image pixels for Glow, WGPU and Vulkan.
 
 The [EGL callback tests](../../crates/platform/src/platform/window/egl/tests/callbacks.rs)
 exercise surface release during context selection. They cover extent
-callbacks, both block orders, frame abandonment, replay and simultaneous
+callbacks, pass abandonment, ordered drawing and simultaneous
 backend failure. To test an earlier incompatible provider, set
 `NEOCOGI_PRE_BUDGET_DYLIB` to the trusted Vulkan library from `ef99176`
 and run the ignored `pre_budget_platform_is_rejected_before_root_acquisition`

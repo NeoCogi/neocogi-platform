@@ -18,7 +18,6 @@ use crate::render::{FrameInfo, Color, prelude::Dimensioni};
 
 pub(crate) mod backend_driver;
 pub(crate) mod batch;
-mod blocks;
 mod capabilities;
 mod completion;
 mod encoder;
@@ -30,9 +29,7 @@ pub(crate) use transfer::{CopyStorage, DirectCopy};
 pub(crate) use transfer::ImageArea;
 #[cfg(test)]
 pub(crate) use transfer::DIRECT_COPIES;
-pub(crate) use blocks::ValidatedBlocks;
 pub(crate) use targets::Pass;
-use blocks::snapshot_blocks;
 use crate::gpu::{
     blit::{ColorInit, Colors, PassInit, PassImages, DepthInit},
     readback::WindowCapture,
@@ -41,6 +38,18 @@ use crate::gpu::{
 mod surface;
 mod targets;
 pub(crate) use backend_driver::{NativeDevice, WindowState};
+
+/// One native pass, with no public result slot for private presentation.
+/// Depth blits use only attachment initialization and have no draw commands.
+pub(crate) enum Work<B: NativeResources> {
+    /// User or private draw commands for their recorded destination.
+    Draw(PassCommands<B>),
+    /// A depth or stencil copy between explicit targets.
+    DepthCopy,
+    /// Present the private intermediate on a render-only swapchain.
+    #[cfg(any(feature = "wgpu", feature = "vulkan"))]
+    Present(PassCommands<B>),
+}
 
 /// The window owns presentation authorization independently of public
 /// surface references. Drop invalidates all views and prepared batches.
@@ -126,7 +135,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn prepare(
         &mut self,
         frame: FrameInfo,
-        blocks: ValidatedBlocks<B>,
+        work: Work<B>,
         init: Option<PassInit<B::Image>>,
         queries: Option<&mut query::Results>,
     ) -> Result<Self::Prepared, RenderError>;
@@ -236,7 +245,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// in turn lose the context. Inspect passive health only after that drop
     /// and preserve any earlier error supplied by the operation.
     fn finish_resource<T>(&mut self, result: Result<T, RenderError>) -> Result<T, RenderError> {
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         let value = result?;
         self.check_health()?;
         Ok(value)
@@ -245,7 +254,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Encoder status follows the same ordering. Disposal stays effective
     /// even if releasing its final native owner caused context loss.
     fn finish_local<T>(&mut self, result: Result<T, NcStatus>) -> Result<T, NcStatus> {
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         let value = result?;
         self.check_health().map_err(|error| error.status)?;
         Ok(value)
@@ -331,50 +340,34 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
     }
 
-    /// Validate the envelope before provider calls, then snapshot each block.
-    /// Captured commands are independent of later public handle releases.
-    fn submit(
-        &mut self,
-        target: &Rc<SurfaceTarget<B>>,
-        info: RenderInfo,
-        input: RenderBlocks<'_>,
-    ) -> Result<Option<ComArc<ITextureAbi>>, RenderError> {
-        self.render.require_idle()?;
-        blocks::validate_info(info)?;
-        blocks::validate_count(&input, info.block_count)?;
+    /// Synchronous terminals have no result storage or earlier producers.
+    fn submit(&mut self, commands: PassCommands<B>, clear: u32) -> Result<Option<ComArc<ITextureAbi>>, RenderError> {
+        if !commands.operations.is_empty() || commands.inputs().next().is_some() {
+            return Err(RENDER_E_STATE.into());
+        }
+        let size = commands.size;
+        let target = commands.target().clone();
         let window = target.kind() == RenderSurfaceKind::Framebuffer;
         let result = (|| {
             // Even entry rejection must retire prior work before promising a retry.
             if window {
-                check_window_extent(info.size, self.synchronize(target)?, "submitted frame size differs from the window drawable size")?;
+                check_window_extent(size, self.synchronize(&target)?, "submitted frame size differs from the window drawable size")?;
             }
-            // Retiring work can select a context and release a builder
-            // through its provider. Reclaim afterwards so both sources of
-            // storage are available before the first stream callback.
             self.work.maintain();
-            self.driver.retire().map_err(failure)?;
-            self.collect_result()?;
-            let blocks = snapshot_blocks(&self.resources, info, input)?;
-            // The stream may have dropped unrelated resources, including
-            // the last owner of storage needed for variant admission.
+            self.prepare_submission()?;
             self.check_health()?;
-            let batch = ValidatedBlocks::admit(blocks, target, &[])?.take();
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window {
                 target.drawable()?;
             }
             if window && !D::VALIDATES_WINDOW_SIZE {
-                check_window_extent(
-                    info.size,
-                    self.selected_size()?,
-                    "window drawable size changed during frame preparation",
-                )?;
+                check_window_extent(size, self.selected_size()?, "window drawable size changed during frame preparation")?;
             }
             let packed = || {
-                let [r, g, b, a] = info.clear.to_le_bytes();
-                FrameInfo::try_new(Dimensioni::new(info.size.width, info.size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
+                let [r, g, b, a] = clear.to_le_bytes();
+                FrameInfo::try_new(Dimensioni::new(size.width, size.height), Color { r, g, b, a }).map_err(|_| NC_E_INVALID_ARG)
             };
-            let prepared = self.driver.prepare(packed()?, batch, None, None)?;
+            let prepared = self.driver.prepare(packed()?, Work::Draw(commands), None, None)?;
 
             // A synchronous call owns its private output from registration
             // through mandatory cleanup. Both destinations use the same
@@ -386,15 +379,15 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // complete public owner now so a failure cannot submit any work.
             let handle = if !window {
                 let record = TextureRecord::output(source.ok_or(RENDER_E_BACKEND)?);
-                Some(self.resources.issue::<ITextureAbi>(info.size, Rc::new(record))?)
+                Some(self.resources.issue::<ITextureAbi>(size, Rc::new(record))?)
             } else {
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
                 if let Some(image) = source {
-                    passes.push(self.prepare_presentation(target, info.size, &image)?);
+                    passes.push(self.prepare_presentation(&target, size, &image)?);
                 }
                 target.drawable()?;
                 if !D::VALIDATES_WINDOW_SIZE {
-                    check_window_extent(info.size, self.selected_size()?, "drawable changed before synchronous issue")?;
+                    check_window_extent(size, self.selected_size()?, "drawable changed before synchronous issue")?;
                 }
                 None
             };
@@ -421,10 +414,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.cleanup(result)
     }
 }
-/// Classify validation errors independently from driver failures.
-fn preparation_error(status: NcStatus) -> RenderError {
-    RenderError::from(status).context("frame preparation")
-}
 /// Copy a driver failure into the operation's owned outcome.
 fn failure(message: String) -> RenderError {
     RenderError::new(RENDER_E_BACKEND, message)
@@ -439,14 +428,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
     fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatchAbi>, NcStatus> {
         self.create_batch_handle().into()
     }
-    fn add_pass(
-        &mut self,
-        batch: ComMut<'_, IRenderBatchAbi>,
-        target: ComRef<'_, IRenderSurfaceAbi>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
-    ) -> ComResult<u32, NcStatus> {
-        self.batch_add_pass(batch, target, pass, input).into()
+    fn add_pass(&mut self, batch: ComMut<'_, IRenderBatchAbi>, pass: ComMut<'_, IRenderPassAbi>, ops: GpuPassInfo) -> ComResult<PassIndex, NcStatus> {
+        self.batch_add_pass(batch, pass, ops, None).into()
     }
     fn add_blit(
         &mut self,
@@ -454,18 +437,17 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         src: ComRef<'_, IRenderSurfaceAbi>,
         dst: ComRef<'_, IRenderSurfaceAbi>,
         blit: GpuBlit,
-    ) -> ComResult<u32, NcStatus> {
+    ) -> ComResult<PassIndex, NcStatus> {
         self.batch_add_blit(batch, src, dst, blit).into()
     }
     fn add_window_pass(
         &mut self,
         batch: ComMut<'_, IRenderBatchAbi>,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
+        pass: ComMut<'_, IRenderPassAbi>,
+        ops: GpuPassInfo,
         capture: ComOption<Rect>,
-    ) -> ComResult<u32, NcStatus> {
-        self.batch_add_window_pass(batch, surface, pass, input, capture).into()
+    ) -> ComResult<PassIndex, NcStatus> {
+        self.batch_add_pass(batch, pass, ops, Some(capture)).into()
     }
     fn submit_batch_result(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.submit_batch(batch).into()
@@ -485,32 +467,26 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         src: ComRef<'_, IRenderSurfaceAbi>,
         blit: GpuBlit,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.submit_window(surface, completion::Window::Blit(src, blit), neocogi_com_sdk::ComOption::None).into()
+        self.submit_blit(surface, src, blit, ComOption::None).into()
     }
     fn submit_window_result(
         &mut self,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
-        capture: neocogi_com_sdk::ComOption<Rect>,
+        pass: ComMut<'_, IRenderPassAbi>,
+        ops: GpuPassInfo,
+        capture: ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.submit_window(surface, completion::Window::Draw(pass, input), capture).into()
+        self.single_pass(pass, ops, Some(capture)).into()
     }
-    fn render_window_result(
-        &mut self,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        info: RenderInfo,
-        input: RenderBlocks<'_>,
-    ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn render_window_result(&mut self, pass: ComMut<'_, IRenderPassAbi>, clear: u32) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| {
-            let target = self.resources.get(surface)?.borrow().target.clone();
-            target.drawable()?;
-            self.submit(&target, info, input).map(|_| ())
+            let commands = self.finish_pass(pass)?;
+            commands.target().drawable()?;
+            self.submit(commands, clear).map(|_| ())
         })();
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         let result = (|| -> Result<_, RenderError> {
             let len = rgba_bytes(size)?;
             self.check_texture_size(size)?;
@@ -546,12 +522,12 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
         // after the queue borrow ends, without changing the receipt or
         // retrying even a zero-timeout wait. Context loss remains latched.
         let result = self.work.wait(work, timeout_ns);
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         result.into()
     }
     fn wait_gpu(&mut self, work: ComRef<'_, IGpuSubmissionAbi>) -> ComResult<(), NcStatus> {
         let result = self.work.wait_gpu(work);
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         result.into()
     }
     fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> ComResult<(), NcStatus> {
@@ -560,9 +536,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
     fn feedback_info(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<GpuFeedbackInfo, NcStatus> {
         self.work.feedback(work, index, slot).map(|o| o.info).into()
     }
-    fn feedback_buffer(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex, slot: u32) -> ComResult<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
+    fn feedback_buffer(
+        &mut self,
+        work: ComRef<'_, IGpuSubmissionAbi>,
+        index: GpuResultIndex,
+        slot: u32,
+    ) -> ComResult<ComBox<IImmutableGpuBufferAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
             let output = self.work.feedback(work, index, slot)?;
             if output.info.byte_len == 0 {
                 return Err(NC_E_NOT_FOUND);
@@ -642,19 +623,19 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn render_image_result(
         &mut self,
         surface: ComRef<'_, IRenderSurfaceAbi>,
-        info: RenderInfo,
-        input: RenderBlocks<'_>,
+        pass: ComMut<'_, IRenderPassAbi>,
+        clear: u32,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<(), RenderError> {
-            self.render.require_idle()?;
+            let commands = self.finish_pass(pass)?;
             let owner = self.resources.get(surface)?;
             let record = owner.borrow();
-            if record.target.kind() != RenderSurfaceKind::Image || record.image_size != Some(info.size) || info.clear.to_le_bytes()[3] != 255 {
+            record.target.check(commands.target())?;
+            if record.target.kind() != RenderSurfaceKind::Image || record.image_size != Some(commands.size) || clear.to_le_bytes()[3] != 255 {
                 return Err(NC_E_INVALID_ARG.into());
             }
-            let target = record.target.clone();
             drop(record);
-            let image = self.submit(&target, info, input)?.ok_or(RENDER_E_BACKEND)?;
+            let image = self.submit(commands, clear)?.ok_or(RENDER_E_BACKEND)?;
             // Commit before dropping the displaced image. Its destructor may
             // select GL. Late loss stays latched for the next operation.
             let previous = owner.borrow_mut().completed.replace(image);
@@ -666,7 +647,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
 
     fn import_texture_result(&mut self, image: ComRef<'_, ITextureAbi>) -> ComResult<ComBox<ITextureImportResultAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
             let record = self.resources.texture_record(image)?;
             self.select_resource_storage()?;
             self.collect_storage()?;
@@ -676,7 +657,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     }
     fn prepare_texture_result(&mut self, texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<_, RenderError> {
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
             let buffer = self.resources.get(texture)?;
             let version = buffer.borrow().texture()?.clone();
             self.select_resource_storage()?;
@@ -686,14 +667,17 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         })();
         ComResult::Ok(self.complete(result, "prepare texture"))
     }
-    fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
+    fn begin_pass(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ComResult<ComBox<IRenderPassAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            self.render.require_idle()?;
-            self.check_health().map_err(|error| error.status)?;
-            let (handle, frame) = self.resources.create_frame_handle()?;
-            self.render.begin_frame(frame)?;
-            Ok(handle)
+            let target = self.resources.get(surface)?.borrow().target.clone();
+            if target.kind() == RenderSurfaceKind::Framebuffer {
+                target.drawable()?;
+            }
+            self.begin_on(target, size)
         })
+    }
+    fn set_view_root(&mut self, pass: ComMut<'_, IRenderPassAbi>, root: RenderViewRoot) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.set_view_root(root))
     }
 }
 
@@ -736,16 +720,16 @@ impl NativeDevice {
     pub(crate) fn fail_next_buffer_registration(&mut self) {
         self.resources.fail_next_reservation::<IImmutableGpuBufferAbi>();
     }
-    /// Fail transfer before publishing a committed block.
-    pub(crate) fn fail_block_registration(&mut self) {
-        self.resources.fail_next_reservation::<IRenderViewBlockAbi>();
+    /// Fail registration before publishing a pass.
+    pub(crate) fn fail_pass_registration(&mut self) {
+        self.resources.fail_next_reservation::<IRenderPassAbi>();
     }
-    /// Inspect recording state and live image and block handles before any collecting call.
+    /// Inspect recording state and live image and pass handles before any collecting call.
     pub(crate) fn audit_publications(&self) -> (bool, usize, usize) {
         (
             self.render.is_recording(),
             self.resources.occupied::<ITextureAbi>(),
-            self.resources.occupied::<IRenderViewBlockAbi>(),
+            self.resources.occupied::<IRenderPassAbi>(),
         )
     }
 }
@@ -757,13 +741,6 @@ impl NativeDevice {
         (Rc::downgrade(&self.alive), Rc::downgrade(self.driver.core_ref()))
     }
 
-    /// Inspect a sealed block for a test-only native measurement.
-    #[cfg(any(feature = "glow", all(test, any(feature = "vulkan", feature = "wgpu"))))]
-    pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<PassCommands<backend_driver::Backend>>, NcStatus> {
-        let value = self.resources.block_snapshot(block)?;
-        value.freeze_uploads();
-        Ok(value)
-    }
     /// A callback can observe final release without borrowing the device.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn input_expired(&self, input: ComRef<'_, IGpuBufferAbi>) -> impl Fn() -> bool + use<> {

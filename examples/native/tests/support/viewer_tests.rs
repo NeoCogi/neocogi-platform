@@ -71,7 +71,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
     let target = Target::new(&mut owner).unwrap();
     let size = target.window.size().into_result().unwrap();
     assert_eq!(size.width, size.height);
-    let coverage = [(1, 1.0), (2, 2e36)].map(|(invocation, scale)| {
+    let coverage = [1.0, 2e36].map(|scale| {
         let scene = camera_triangle(scale);
         let (center, radius) = scene.bounds();
         assert!(radius.is_finite() && center.iter().all(|value| value.is_finite()));
@@ -85,7 +85,7 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
             &target.surface,
         )
         .unwrap();
-        target.render(&mut owner, &mut graphics, &camera, 0., &lighting, invocation).unwrap();
+        target.render(&mut owner, &mut graphics, &camera, 0., &lighting).unwrap();
         let pixels = native.probe.pixels(owner.device().into_result().unwrap()).unwrap();
         assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
@@ -127,8 +127,8 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
         )
         .unwrap();
         let mut camera = Camera::new(center, radius, size);
-        let mut draw = |camera: &Camera, invocation| {
-            target.render(&mut owner, &mut graphics, camera, 0., &lighting, invocation).unwrap();
+        let mut draw = |camera: &Camera| {
+            target.render(&mut owner, &mut graphics, camera, 0., &lighting).unwrap();
             let pixels = native.probe.pixels(owner.device().into_result().unwrap()).unwrap();
             assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
             let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
@@ -140,11 +140,11 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
             assert_ne!(center, &pixels[..4]);
             pixels
         };
-        let initial = draw(&camera, 1);
+        let initial = draw(&camera);
         camera.resize(Size { width: 0, height: size.height });
         camera.reset();
         camera.resize(size);
-        assert!(draw(&camera, 2) == initial, "a suspended reset must restore the fitted silhouette");
+        assert!(draw(&camera) == initial, "a suspended reset must restore the fitted silhouette");
     }
 }
 
@@ -192,7 +192,7 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
         .unwrap();
 
         owner = observer::observe(owner, FrameEntryProbe { entries: entries.clone() });
-        target.render(&mut owner, &mut graphics, &camera, 0., &lighting, 1).unwrap_err()
+        target.render(&mut owner, &mut graphics, &camera, 0., &lighting).unwrap_err()
     };
     assert!(
         entries.borrow().is_empty(),
@@ -278,8 +278,8 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
         .unwrap();
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
-        for (frame, seconds) in [0.25, 1.25].into_iter().take(if animated { 2 } else { 1 }).enumerate() {
-            target.render(&mut owner, &mut graphics, &camera, seconds, &lighting, frame as u64 + 1).unwrap();
+        for seconds in [0.25, 1.25].into_iter().take(if animated { 2 } else { 1 }) {
+            target.render(&mut owner, &mut graphics, &camera, seconds, &lighting).unwrap();
             let pixels = native.probe.pixels(owner.device().into_result().unwrap()).unwrap();
             let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
             let center = &pixels[offset..offset + 4];
@@ -367,7 +367,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
             &target.surface,
         )
         .unwrap();
-        target.render(&mut owner, &mut graphics, &camera, 0., &lighting, 1).unwrap();
+        target.render(&mut owner, &mut graphics, &camera, 0., &lighting).unwrap();
         native.probe.pixels(owner.device().into_result().unwrap()).unwrap()
     };
     let center = |pixels: &[u8]| {
@@ -486,7 +486,7 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
         .unwrap();
         let (center, radius) = scene.bounds();
         let camera = Camera::new(center, radius, size);
-        target.render(&mut owner, &mut graphics, &camera, 0., &lighting, 1).unwrap();
+        target.render(&mut owner, &mut graphics, &camera, 0., &lighting).unwrap();
         let pixels = native.probe.pixels(owner.device().into_result().unwrap()).unwrap();
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         results.push(<[u8; 4]>::try_from(&pixels[offset..offset + 4]).unwrap());
@@ -720,7 +720,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     ];
     let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
     let clip_xy = 1.0 / f64::from(size.width);
-    for (index, (label, transforms, weights, projection, fallback)) in cases.into_iter().enumerate() {
+    for (label, transforms, weights, projection, fallback) in cases {
         let scene = normal_scene(&transforms, weights);
         let primitive = &scene.primitives[0];
         let palette: Vec<_> = scene.sampler().unwrap().palette(0, primitive.joints).unwrap().collect();
@@ -781,7 +781,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
         let frame = frame.upcast::<IGpuBufferAbi>();
         let skin = skin.upcast::<IGpuBufferAbi>();
         target
-            .submit(&mut owner, size, (index + 1) as u64, |mut encoder, mut view| {
+            .submit(&mut owner, size, |mut encoder, mut view| {
                 encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
                 encoder
                     .bind_uniform_buffer(
@@ -850,10 +850,8 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
         .expect("validated sample pipeline");
         let (center, radius) = scene.bounds();
         let mut camera = Camera::new(center, radius, window.size().into_result().unwrap());
-        let mut invocation = 0;
         let mut draw = |camera: &Camera, lighting: &Lighting, time: f32| {
-            invocation += 1;
-            target.render(&mut owner, &mut graphics, camera, time, lighting, invocation).unwrap();
+            target.render(&mut owner, &mut graphics, camera, time, lighting).unwrap();
             native.probe.pixels(owner.device().into_result().unwrap()).unwrap()
         };
         lighting.background = Background::Hidden;
@@ -943,10 +941,9 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
             assert_ne!(initial, draw(&camera, &lighting, duration * 0.37), "GPU skinning must visibly deform BrainStem");
         }
         let mut sky_only = |camera: &Camera| {
-            invocation += 1;
             let camera = camera.frame().unwrap();
             target
-                .submit(&mut owner, camera.drawable_size(), invocation, |mut encoder, view| {
+                .submit(&mut owner, camera.drawable_size(), |mut encoder, view| {
                     graphics.lighting.upload(
                         encoder.as_com_mut(),
                         &Environment::uniforms(&lighting.regions, lighting.exposure, lighting.intensity),
@@ -1040,7 +1037,7 @@ fn hdr_interpolation_probe() {
         .unwrap();
     let size = target.window.size().into_result().unwrap();
     target
-        .submit(&mut owner, size, 1, |mut encoder, mut view| {
+        .submit(&mut owner, size, |mut encoder, mut view| {
             encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
             let byte_len = u64::from(environment::UNIFORM_BYTES);
             let uniform = buffer(
@@ -1268,7 +1265,7 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
                         camera.input(UiInput::Scroll(Point { x: 0, y: i32::MIN }))
                     }
                     assert!(camera.frame().is_ok());
-                    target.render(&mut owner, &mut graphics, &camera, 0., &lighting, (state + 1) as u64).unwrap();
+                    target.render(&mut owner, &mut graphics, &camera, 0., &lighting).unwrap();
                     let pixels = native.probe.pixels(owner.device().into_result().unwrap()).unwrap();
                     let coverage = pixels.as_chunks::<4>().0.iter().filter(|pixel| pixel[0] > 180 && pixel[1] < 80).count();
                     assert!(coverage > 0, "{scale:e} {source:?} {size:?} {state}");

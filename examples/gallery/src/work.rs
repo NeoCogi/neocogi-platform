@@ -29,7 +29,11 @@ pub(super) enum Purpose {
     /// One pixel on the most recently accepted Picking surface.
     PickRead,
     /// The batch's only presentation. Queries refer to its actual ordinal.
-    Present { pass: u32, capture: Option<Size> },
+    Present {
+        pass: PassIndex,
+        results: Option<scenes::TrailResults>,
+        capture: Option<Size>,
+    },
 }
 impl Purpose {
     /// Name the operation even after the corresponding scene has gone.
@@ -214,12 +218,12 @@ impl GalleryWork {
                 }
                 let scene = active.as_mut().filter(|(g, _)| *g == attempt.generation).map(|(_, s)| s);
                 match entry.purpose {
-                    Purpose::Present { pass, capture } => {
+                    Purpose::Present { pass, results, capture } => {
                         if let Some(size) = capture {
                             self.image = Some((size, gpu::readback(d, &entry.work, rgba_bytes(size)?)?));
                         }
                         if let Some(scene) = scene {
-                            scene.completed(d, &entry.work, pass, delivery)?;
+                            scene.completed(d, &entry.work, pass, results, delivery)?;
                         }
                     }
                     Purpose::PickRead => {

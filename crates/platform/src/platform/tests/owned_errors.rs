@@ -23,17 +23,8 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
     let text = failure.message.clone();
     drop(device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
     let drawable = window.surface().into_result().unwrap();
-    let other = device
-        .render_window(
-            drawable.as_com_ref(),
-            RenderInfo {
-                size: Size { width: 1, height: 1 },
-                block_count: 0,
-                ..info()
-            },
-            RenderBlocks::Empty,
-        )
-        .unwrap_err();
+    let mut pass = device.begin_pass(drawable.as_com_ref(), Size { width: 1, height: 1 }).into_result().unwrap();
+    let other = device.render_window(pass.as_com_mut(), CLEAR).unwrap_err();
     assert_eq!(other.status, RENDER_E_WINDOW_RETRY);
     assert!(other.message.contains("drawable size"));
     let success = device.maintain_result().into_result().unwrap();

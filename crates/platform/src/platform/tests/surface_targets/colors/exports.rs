@@ -151,7 +151,7 @@ fn exported_images_preserve_usage_and_copy_exact_native_revisions() {
         } else {
             RED
         };
-        submit(device, &target, init, vec![], NC_OK);
+        submit(device, &target, init, None, NC_OK);
         let image = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
@@ -173,11 +173,7 @@ fn exported_images_preserve_usage_and_copy_exact_native_revisions() {
         device.prepare_texture(source.as_com_ref()).unwrap();
         if mask == read {
             let sampler = device.create_sampler(Default::default()).into_result().unwrap();
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device
-                .begin_view(frame.as_com_mut(), r.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-                .into_result()
-                .unwrap();
+            let mut view = device.begin_pass(r.as_com_ref(), EXTENT).into_result().unwrap();
             assert_eq!(
                 device
                     .bind_texture(
@@ -191,8 +187,7 @@ fn exported_images_preserve_usage_and_copy_exact_native_revisions() {
                     .into_result(),
                 Err(RENDER_E_PERMISSION)
             );
-            assert_eq!(device.end_view(view.as_com_mut()).into_result(), Err(RENDER_E_PERMISSION));
-            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            assert_eq!(device.clear_color(view.as_com_mut(), 0).into_result(), Err(RENDER_E_PERMISSION));
         }
         let denied = device
             .query_mut::<IRenderTransferAbi>()
@@ -203,7 +198,7 @@ fn exported_images_preserve_usage_and_copy_exact_native_revisions() {
         wait(device, &denied, RENDER_E_PERMISSION);
         let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
         op.load = GpuLoad::DontCare;
-        submit(device, &target, init, vec![], NC_OK);
+        submit(device, &target, init, None, NC_OK);
         if mask == both {
             blit(device, &target, &surface, SCALED, NC_OK);
             let snapshot = device.completed_image(surface.as_com_ref()).into_result().unwrap();

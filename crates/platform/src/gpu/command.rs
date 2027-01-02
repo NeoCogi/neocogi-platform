@@ -48,7 +48,7 @@ pub struct IndexBinding<B: crate::gpu::native::NativeResources> {
 /// this identity against that invocation, never against a cached image.
 pub struct PassInput<B: crate::gpu::native::NativeResources> {
     /// Operation position including blits.
-    pub(crate) producer: u32,
+    pub(crate) producer: PassIndex,
     /// Physical shader location or depth.
     pub(crate) point: GpuAttachmentPoint,
     /// Private registration shared with the target selection.
@@ -85,7 +85,7 @@ impl<B: crate::gpu::native::NativeResources> SampleSource<B> {
         match self {
             Self::Texture(v) => v.native(preparation),
             Self::Pass(input) => {
-                let images = outputs.get(input.producer as usize).ok_or("missing producer")?;
+                let images = outputs.get(input.producer.value as usize).ok_or("missing producer")?;
                 match input.point {
                     GpuAttachmentPoint::Color(n) => images.colors.get(n as usize).and_then(Option::as_ref),
                     GpuAttachmentPoint::Depth => images.depth.as_ref(),

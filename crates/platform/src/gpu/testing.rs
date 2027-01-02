@@ -180,10 +180,29 @@ pub fn write_mip(
     gpu.upload_texture(texture, region, layout, source.as_com_ref()).into_result()
 }
 
+/// Open a fixture pass large enough for a translated root, then apply
+/// that mapping with the public host API. No submission or acquisition.
+pub(crate) fn region(
+    device: &mut IRenderHostWrapper,
+    surface: neocogi_com_sdk::ComRef<'_, IRenderSurfaceAbi>,
+    root: RenderViewRoot,
+) -> neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<IRenderPassAbi>, neocogi_com_sdk::NcStatus> {
+    neocogi_com_sdk::ComResult::from_fn(|| {
+        let rect = root.target;
+        let size = Size {
+            width: rect.x.saturating_add(rect.width).max(1),
+            height: rect.y.saturating_add(rect.height).max(1),
+        };
+        let mut pass = device.begin_pass(surface, size).into_result()?;
+        device.set_view_root(pass.as_com_mut(), root).into_result()?;
+        Ok(pass)
+    })
+}
+
 /// Keeps the public uniform owner explicit until the consuming fixture draw captures it.
 pub fn bind_uniform(
     gpu: &mut IRenderDeviceWrapper,
-    view: &mut neocogi_com_sdk::ComBox<IRenderViewAbi>,
+    view: &mut neocogi_com_sdk::ComBox<IRenderPassAbi>,
     stage: GpuShaderStage,
     slot: u32,
     bytes: &[u8],

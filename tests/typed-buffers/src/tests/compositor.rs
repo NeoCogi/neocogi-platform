@@ -12,15 +12,18 @@ struct Widget {
     color: u32,
 }
 impl IWidget for Widget {
-    fn paint(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+    fn paint(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             let root = encoder.view_info(view.as_com_mut()).into_result()?.root;
             self.points = Some(TypedGpuBuffer::append(
-                encoder.as_com_mut(), GpuBufferUsage::VERTEX,
-                &[Point { x: root.width as f32, y: root.height as f32 }],
+                encoder.as_com_mut(),
+                GpuBufferUsage::VERTEX,
+                &[Point {
+                    x: root.width as f32,
+                    y: root.height as f32,
+                }],
             )?);
-            encoder.clear_color(view.as_com_mut(), self.color).into_result()?;
-            encoder.end_view(view).into_result()
+            encoder.clear_color(view, self.color).into_result()
         })
     }
 }
@@ -28,8 +31,6 @@ impl IWidget for Widget {
 #[com_object(persist=false,interfaces(ICompositor),ownership=exclusive)]
 /// A layer compositor receives separate setup and paint calls.
 struct Compositor {
-    /// Framebuffer selected by this compositor.
-    surface: ComArc<IRenderSurfaceAbi>,
     /// Only a fully prepared atlas can replace the previous one.
     atlas: Option<ComBox<IGpuTextureAbi>>,
 }
@@ -45,32 +46,14 @@ impl ICompositor for Compositor {
     }
     fn paint(
         &mut self,
-        mut encoder: ComMut<'_, IRenderEncoderAbi>,
-        mut frame: ComMut<'_, IRenderRecordingFrameAbi>,
-        root: RenderViewRoot,
+        encoder: ComMut<'_, IRenderEncoderAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         mut widget: ComMut<'_, IWidgetAbi>,
-    ) -> ComResult<ComBox<IRenderViewBlockAbi>, NcStatus> {
+    ) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
             self.atlas.as_ref().ok_or(RENDER_E_STATE)?;
-            let mut view = encoder.begin_view(frame.as_com_mut(), self.surface.as_com_ref(), root).into_result()?;
-            widget.paint(encoder.as_com_mut(), view.as_com_mut()).into_result()?;
-            encoder.take_block(frame).into_result()
+            widget.paint(encoder, pass).into_result()
         })
-    }
-}
-
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// Owned by the application for exactly one synchronous submission.
-struct Layers {
-    /// Whole background followed by the right half.
-    blocks: Vec<ComBox<IRenderViewBlockAbi>>,
-}
-impl IRenderStream for Layers {
-    fn view(&self, invocation: u64, block: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        if invocation != 1 {
-            return ComResult::Err(RENDER_E_STATE);
-        }
-        self.blocks.get(block as usize).map(|b| b.as_com_ref()).ok_or(NC_E_INVALID_ARG).into()
     }
 }
 
@@ -78,7 +61,7 @@ impl IRenderStream for Layers {
 /// A widget cannot escape its root. Its invalid pop rejects this frame.
 struct InvalidWidget {}
 impl IWidget for InvalidWidget {
-    fn paint(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+    fn paint(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
         encoder.pop(view)
     }
 }
@@ -101,7 +84,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
         .synchronize_size(target.as_com_ref())
         .into_result()
         .unwrap();
-    let mut compositor = ComBox::<ICompositorAbi>::new(Compositor { surface: target.clone(), atlas: None });
+    let mut compositor = ComBox::<ICompositorAbi>::new(Compositor { atlas: None });
     let atlas = window
         .device()
         .into_result()
@@ -116,7 +99,13 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
     // An ABI error in a nested paint returns to the frame owner. A fresh
     // recording must succeed with the same compositor, surface and window.
     {
-        let mut frame = window.device().into_result().unwrap().begin_frame().into_result().unwrap();
+        let mut pass = window
+            .device()
+            .into_result()
+            .unwrap()
+            .begin_pass(target.as_com_ref(), size)
+            .into_result()
+            .unwrap();
         let mut bad = ComBox::<IWidgetAbi>::new(InvalidWidget {});
         let rect = Rect {
             x: 0,
@@ -125,20 +114,30 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
             height: size.height,
         };
         let root = RenderViewRoot { local: rect, target: rect };
+        window
+            .host()
+            .into_result()
+            .unwrap()
+            .set_view_root(pass.as_com_mut(), root)
+            .into_result()
+            .unwrap();
         let failure = compositor
-            .paint(window.encoder().into_result().unwrap(), frame.as_com_mut(), root, bad.as_com_mut())
+            .paint(window.encoder().into_result().unwrap(), pass.as_com_mut(), bad.as_com_mut())
             .into_result()
             .err();
         assert_eq!(failure, Some(NC_E_INVALID_ARG));
         assert_eq!(
-            window.device().into_result().unwrap().view_state(frame.as_com_mut()).into_result().unwrap(),
-            RenderViewState::Rejected
+            window.device().into_result().unwrap().render_window(pass.as_com_mut(), 0).unwrap_err().status,
+            NC_E_INVALID_ARG
         );
-        window.device().into_result().unwrap().abort_frame(frame.as_com_mut()).into_result().unwrap();
     }
-    let mut frame = window.device().into_result().unwrap().begin_frame().into_result().unwrap();
-    let mut encoder = window.encoder().into_result().unwrap();
-    let mut blocks = Vec::new();
+    let mut pass = window
+        .device()
+        .into_result()
+        .unwrap()
+        .begin_pass(target.as_com_ref(), size)
+        .into_result()
+        .unwrap();
     for (x, color) in [(0, 0xff0000ff), (size.width / 2, 0xffff0000)] {
         let mut widget = ComBox::<IWidgetAbi>::new(Widget { points: None, color });
         let target = Rect {
@@ -148,31 +147,20 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
             height: size.height,
         };
         let root = RenderViewRoot { local: Rect { x: 0, ..target }, target };
-        blocks.push(
-            compositor
-                .paint(encoder.as_com_mut(), frame.as_com_mut(), root, widget.as_com_mut())
-                .into_result()
-                .unwrap(),
-        );
+        window
+            .host()
+            .into_result()
+            .unwrap()
+            .set_view_root(pass.as_com_mut(), root)
+            .into_result()
+            .unwrap();
+        compositor
+            .paint(window.encoder().into_result().unwrap(), pass.as_com_mut(), widget.as_com_mut())
+            .into_result()
+            .unwrap();
     }
-    encoder.end_frame(frame.as_com_mut()).into_result().unwrap();
-    drop((compositor, frame));
-    let stream = ComArc::<IRenderStreamAbi>::new(Layers { blocks });
-    window
-        .device()
-        .into_result()
-        .unwrap()
-        .render_window(
-            target.as_com_ref(),
-            RenderInfo {
-                size,
-                clear: 0xff000000,
-                invocation: 1,
-                block_count: 2,
-            },
-            RenderBlocks::Stream(stream.as_com_ref()),
-        )
-        .unwrap();
+    drop(compositor);
+    window.device().into_result().unwrap().render_window(pass.as_com_mut(), 0xff000000).unwrap();
     let pixels = native.probe.pixels(window.device().into_result().unwrap()).unwrap();
     assert_eq!(pixels.len(), (size.width * size.height * 4) as usize);
     for row in pixels.chunks_exact(size.width as usize * 4) {

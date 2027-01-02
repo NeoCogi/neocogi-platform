@@ -1,36 +1,3 @@
-/// Metadata for one synchronous submission of sealed generic graphics blocks.
-struct RenderInfo {
-    /// Exact positive target dimensions in physical pixels, as reported by the window or image surface.
-    /// A window rechecks its actual extent after foreign stream callbacks; a changed extent rejects before acquisition.
-    /// Submission performs no DPI conversion; use the same extent for recorded target bounds.
-    size: Size,
-    /// Packed RGBA attachment clear color, red in the least significant byte.
-    clear: u32,
-    /// Caller-selected nonzero value passed unchanged to the stream.
-    invocation: u64,
-    /// Exact number of contributions in painter order.
-    block_count: u32,
-}
-
-/// A batch snapshots each borrowed contribution synchronously during add.
-interface IRenderStream {
-    /// Borrows a sealed block from the stream. The stream keeps its box alive for the receiver borrow.
-    /// Reject invalid indices. A stream may restrict invocations. The device authenticates each returned block.
-    fn view(&self, invocation: u64, block: u32) -> ComResult<&IRenderViewBlock, Status>;
-}
-
-/// Ordered input borrowed for one render call or batch addition. The device
-/// snapshots each occurrence before the borrow ends. Every form requires a
-/// positive extent and a nonzero invocation in the corresponding descriptor.
-enum RenderBlocks: u8 {
-    /// No recorded blocks. Requires a count of zero. Attachment operations still apply.
-    Empty,
-    /// One sealed block borrowed directly. Requires a block count of one.
-    One(&IRenderViewBlock),
-    /// Supply exactly the declared number of blocks in order, including zero.
-    Stream(&IRenderStream),
-}
-
 /// Normalized source rectangle for one immutable texture; every edge lies in the unit square.
 struct TextureRegion {
     /// Left source edge.

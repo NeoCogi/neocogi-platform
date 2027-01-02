@@ -2,7 +2,7 @@
 //! with that owner needs a weak reference. Final release drops the typed
 //! state, while recorded versions retain their own physical dependencies.
 use super::*;
-use crate::gpu::record::{FrameToken, ViewToken};
+use crate::gpu::record::PassToken;
 use neocogi_com_sdk::{ComExclusiveObject, ComMut, ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner, __ComSharedInner};
 use std::{ffi::c_void, ptr::NonNull};
 
@@ -179,12 +179,8 @@ classes! {
         |h, core| Rc::ptr_eq(&h.data.try_borrow().map_err(|_| RENDER_E_BUSY)?.target.core, core);
     IMAGE ITextureAbi ITextureVtblFor __ComSharedInner try_into_shared ComArc (Rc<TextureRecord<B>>, Size)
         |h, core| h.data.compatible(core);
-    FRAME IRenderRecordingFrameAbi IRenderRecordingFrameVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<FrameToken>, ())
+    PASS IRenderPassAbi IRenderPassVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<PassToken>, ())
         |_h, _core| true;
-    VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ViewToken>, ())
-        |_h, _core| true;
-    BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<PassCommands<B>>, ())
-        |h, core| Rc::ptr_eq(&h.data.target().core, core);
 }
 
 impl<B: NativeResources> IGpuTexture for Handle<B, IGpuTextureAbi> {
@@ -252,9 +248,7 @@ impl<B: NativeResources> IGpuShader for Handle<B, IGpuShaderAbi> {}
 impl<B: NativeResources> IGpuPipeline for Handle<B, IGpuPipelineAbi> {}
 impl<B: NativeResources> IRenderBatch for Handle<B, IRenderBatchAbi> {}
 impl<B: NativeResources> IRenderAttachment for Handle<B, IRenderAttachmentAbi> {}
-impl<B: NativeResources> IRenderRecordingFrame for Handle<B, IRenderRecordingFrameAbi> {}
-impl<B: NativeResources> IRenderView for Handle<B, IRenderViewAbi> {}
-impl<B: NativeResources> IRenderViewBlock for Handle<B, IRenderViewBlockAbi> {}
+impl<B: NativeResources> IRenderPass for Handle<B, IRenderPassAbi> {}
 impl<B: NativeResources> ITexture for Handle<B, ITextureAbi> {
     fn size(&self) -> ComResult<Size, NcStatus> {
         ComResult::Ok(self.meta)

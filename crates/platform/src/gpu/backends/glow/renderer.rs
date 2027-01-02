@@ -6,8 +6,8 @@ use crate::gpu::{abi::*, command::DrawRange, native::NativeResources, scope::phy
 use std::rc::Rc;
 use super::{Core, FrameError, Image, OutputState};
 use crate::gpu::backends::Delivery;
-mod plan;
 mod copy;
+mod plan;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
 type TextureVersion = crate::gpu::resource::TextureVersion<Backend>;
 type SamplerVersion = crate::gpu::resource::SamplerVersion<Backend>;
@@ -489,7 +489,7 @@ impl PreparedBlock {
     }
 }
 
-/// Native representations retain no entire sealed block or Domain.
+/// Native representations retain only the inputs required by the GPU.
 struct PreparedData {
     /// Pass-specific query storage, retained as long as the submitted commands.
     queries: Option<crate::gpu::query::Binding<super::QueryPool>>,

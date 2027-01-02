@@ -49,10 +49,10 @@ pub(crate) use completion::CompletionFence;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod dispatch;
-mod renderer;
 mod offscreen;
 mod pass;
-use crate::gpu::replay::{self, Replay};
+mod renderer;
+use crate::gpu::replay::{self, DirectPass};
 #[cfg(test)]
 use crate::gpu::sampled_fixture as sampled;
 pub(crate) use renderer::PreparedBlock;
@@ -763,7 +763,7 @@ impl VulkanRenderer {
         outputs: &[crate::gpu::blit::PassImages<Image>],
         capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
         delivery: Delivery,
-        replay: Option<&Replay<Backend>>,
+        commands: Option<&crate::gpu::record::PassCommands<Backend>>,
     ) -> Issue<CompletionFence> {
         let frame = match self.select_slot(delivery) {
             Ok(frame) => frame,
@@ -779,7 +779,7 @@ impl VulkanRenderer {
                 if self.context.window.reconfigure
                     || extent.width != size.width as u32
                     || extent.height != size.height as u32
-                    || (replay.is_some() && self.drawable_size().map_err(FrameError::new)? != size)
+                    || (matches!(passes, Passes::Direct(_)) && self.drawable_size().map_err(FrameError::new)? != size)
                 {
                     return Err(FrameError::window_retry("Vulkan drawable changed before acquisition").into());
                 }
@@ -801,9 +801,8 @@ impl VulkanRenderer {
                     }
                 }
                 Passes::Direct(pass) => {
-                    let replay = replay.expect("direct invocation");
-                    if !replay.is_empty() {
-                        pass.blocks = replay.lower(|block| self.prepare_pass_block(block, pass.target.as_ref(), &[]).map_err(FrameError::from))?;
+                    if let Some(commands) = commands {
+                        pass.commands = Some(self.prepare_pass_block(commands, pass.target.as_ref(), &[]).map_err(FrameError::from)?);
                     }
                 }
                 #[cfg(test)]
@@ -814,7 +813,7 @@ impl VulkanRenderer {
                     None => self.context.signature(),
                     Some(output) => output.state.signature(),
                 };
-                for block in &pass.blocks {
+                if let Some(block) = &pass.commands {
                     self.executor.admit(block, signature).map_err(FrameError::new)?;
                 }
             }
@@ -929,7 +928,7 @@ impl Drop for VulkanRenderer {
 /// ```
 pub struct VulkanFrame<'a> {
     /// Direct snapshots awaiting explicit finish.
-    replay: Replay<Backend>,
+    replay: DirectPass,
     /// Owns the only authority to submit or acquire a drawable.
     backend: &'a mut VulkanRenderer,
     /// Frame constants are local to the borrowed frame.
@@ -938,13 +937,13 @@ pub struct VulkanFrame<'a> {
     output: Option<Output>,
     /// Only tests deliberately replay already-realized signatures.
     #[cfg(test)]
-    native: Vec<PreparedBlock>,
+    native: Option<PreparedBlock>,
 }
 impl VulkanFrame<'_> {
-    /// Append a sealed logical snapshot without touching native objects.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> std::result::Result<(), FrameError> {
-        self.replay.push(
+    /// Attach one test pass before acquisition.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn attach_pass(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> std::result::Result<(), FrameError> {
+        self.replay.attach(
             &self.backend.context.core,
             replay::size(self.info),
             self.output.as_ref().map(|o| &o.state.target),
@@ -954,14 +953,14 @@ impl VulkanFrame<'_> {
     /// Supply a deliberately stale signature only in the native fixture.
     #[cfg(test)]
     fn execute_block(&mut self, block: &PreparedBlock) {
-        self.native.push(block.clone());
+        self.native = Some(block.clone());
     }
 }
 
 impl RendererFrame for VulkanFrame<'_> {
     type Image = Rc<Image>;
     fn finish(self) -> std::result::Result<Option<Rc<Image>>, FrameError> {
-        self.replay.check()?;
+        let commands = self.replay.commands()?;
         let image = self.output.as_ref().map(|output| output.state.image.clone());
         let pass = Prepared::direct(
             self.info,
@@ -970,7 +969,7 @@ impl RendererFrame for VulkanFrame<'_> {
             self.native,
         );
         let backend = self.backend;
-        let outcome = backend.submit_graphics(Passes::Direct(pass), &[], None, Delivery::Synchronous, Some(&self.replay));
+        let outcome = backend.submit_graphics(Passes::Direct(pass), &[], None, Delivery::Synchronous, commands);
         let retirement = backend.executor.collect().map_err(FrameError::new);
         match outcome {
             Issue::Submitted(_) => retirement.map(|()| image),
@@ -993,7 +992,7 @@ impl RendererBackend for VulkanRenderer {
             info,
             output: None,
             #[cfg(test)]
-            native: Vec::new(),
+            native: None,
         })
     }
 
@@ -1055,7 +1054,7 @@ impl RendererBackend for VulkanRenderer {
             info,
             output: Some(output),
             #[cfg(test)]
-            native: Vec::new(),
+            native: None,
         })
     }
     /// Completion collection never acquires or clears a target.
@@ -2028,7 +2027,7 @@ impl VulkanContext {
         if let Some(acquired) = acquired {
             let image_index = acquired.image_index;
             let last = passes.last().ok_or("empty window sequence")?;
-            let commands = &last.blocks;
+            let commands = last.commands.as_slice();
             let clear_values = [
                 VulkanRenderer::color_to_vk_clear(last.frame_info.clear()),
                 vk::ClearValue {

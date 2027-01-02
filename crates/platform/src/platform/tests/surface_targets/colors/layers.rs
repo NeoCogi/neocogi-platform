@@ -79,12 +79,21 @@ fn individual_mips_faces_and_slices_keep_their_own_extents_and_pixels() {
                     .into_result()
                     .unwrap();
                 assert_eq!(info.size, size);
-                let pass = GpuPassInfo::color(size, 1, 0, texel(mip, layer).map(|b| f32::from(b) / 255.));
-                submit(device, &selected, pass, vec![], NC_OK);
-                let rect = Rect { x: 0, y: 0, width: size.width, height: size.height };
+                let pass = GpuPassInfo::color(texel(mip, layer).map(|b| f32::from(b) / 255.));
+                submit(device, &selected, pass, None, NC_OK);
+                let rect = Rect {
+                    x: 0,
+                    y: 0,
+                    width: size.width,
+                    height: size.height,
+                };
                 let layout = GpuImageLayout::tightly_packed(u64::from(w) * 4, h).unwrap();
-                let work = device.query_mut::<IRenderTargetsAbi>().unwrap()
-                    .read_pixels_result(selected.as_com_ref(), GpuAttachmentPoint::Color(0), rect, layout).into_result().unwrap();
+                let work = device
+                    .query_mut::<IRenderTargetsAbi>()
+                    .unwrap()
+                    .read_pixels_result(selected.as_com_ref(), GpuAttachmentPoint::Color(0), rect, layout)
+                    .into_result()
+                    .unwrap();
                 wait(device, &work, NC_OK);
                 let mut out = NcOutputBuffer::new();
                 let n = (w * h) as usize;
@@ -115,27 +124,27 @@ fn sparse_outputs_to_one_array_preserve_aliases_and_reject_an_invalid_load_atomi
     let both = target(device, &attachment, &[(2, 0, 0), (0, 0, 1)]).unwrap();
     let first = target(device, &attachment, &[(0, 0, 0)]).unwrap();
     let second = target(device, &attachment, &[(0, 0, 1)]).unwrap();
-    submit(device, &both, pass(5, 0), vec![], NC_OK);
+    submit(device, &both, pass(5, 0), None, NC_OK);
     assert_eq!(read(device, &first, 0, NC_OK), [BLUE; 8]);
     assert_eq!(read(device, &second, 0, NC_OK), [RED; 8]);
     let mut update = pass(5, 1);
     let ComOption::Some(op) = &mut update.colors[2] else { unreachable!() };
     op.store = GpuStore::Discard;
-    submit(device, &both, update, vec![], NC_OK);
+    submit(device, &both, update, None, NC_OK);
     read(device, &first, 0, NC_E_NOT_FOUND);
     assert_eq!(export(device, &attachment).err(), Some(RENDER_E_PERMISSION));
     let mut rejected = pass(5, 4);
     let ComOption::Some(op) = &mut rejected.colors[0] else { unreachable!() };
     op.clear = GpuClearColor::Float([1.; 4]);
-    submit(device, &both, rejected, vec![], RENDER_E_STATE);
+    submit(device, &both, rejected, None, RENDER_E_STATE);
     assert_eq!(read(device, &second, 0, NC_OK), [RED; 8]);
 
     // Same storage, different planes. A full blit defines the first one.
     blit(device, &second, &first, SCALED, NC_OK);
     assert_eq!(read(device, &first, 0, NC_OK), [RED; 8]);
-    submit(device, &both, pass(5, 4), vec![], NC_OK);
+    submit(device, &both, pass(5, 4), None, NC_OK);
     assert_eq!(read(device, &first, 0, NC_OK), [RED; 8]);
-    submit(device, &both, pass(5, 0), vec![], NC_OK);
+    submit(device, &both, pass(5, 0), None, NC_OK);
     assert_eq!(read(device, &first, 0, NC_OK), [BLUE; 8]);
 }
 
@@ -154,8 +163,8 @@ fn ordered_blits_share_one_array_and_publish_both_layers_atomically() {
     let attachment = device.query_mut::<IRenderTargetsAbi>().unwrap().create_attachment(desc).into_result().unwrap();
     let first = target(device, &attachment, &[(0, 0, 0)]).unwrap();
     let second = target(device, &attachment, &[(0, 0, 1)]).unwrap();
-    submit(device, &first, pass(1, 0), vec![], NC_OK);
-    submit(device, &second, GpuPassInfo::color(EXTENT, 1, 0, [0., 0., 1., 1.]), vec![], NC_OK);
+    submit(device, &first, pass(1, 0), None, NC_OK);
+    submit(device, &second, GpuPassInfo::color([0., 0., 1., 1.]), None, NC_OK);
     drop(attachment);
     let left = Rect { width: 2, ..FULL };
     let right = Rect { x: 2, ..left };
@@ -168,7 +177,7 @@ fn ordered_blits_share_one_array_and_publish_both_layers_atomically() {
         let mut batch = device.create_batch().into_result().unwrap();
         assert_eq!(
             device.add_blit(batch.as_com_mut(), first.as_com_ref(), second.as_com_ref(), blit).into_result(),
-            Ok(0)
+            Ok(PassIndex { value: 0 })
         );
         // The invalid control overlaps the just-written plane with itself.
         let (dst, region) = if reject {
@@ -178,7 +187,7 @@ fn ordered_blits_share_one_array_and_publish_both_layers_atomically() {
         };
         assert_eq!(
             device.add_blit(batch.as_com_mut(), second.as_com_ref(), dst.as_com_ref(), region).into_result(),
-            Ok(1)
+            Ok(PassIndex { value: 1 })
         );
         let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
         assert_eq!(work.accepted().into_result(), Ok(!reject));
@@ -194,7 +203,7 @@ fn ordered_blits_share_one_array_and_publish_both_layers_atomically() {
 }
 
 /// A recorded view exposes the selected mip at shader level zero.
-fn layer_block(host: &mut Device, resources: &Surface, source: &ComBox<IGpuTextureAbi>, mip: u32) -> ComBox<IRenderViewBlockAbi> {
+fn layer_block(host: &mut Device, resources: &Surface, source: &ComBox<IGpuTextureAbi>, mip: u32) -> ComBox<IRenderPassAbi> {
     let shader = Bytes::source(
         br#"(module
         (texture_2d_array image fragment 0)
@@ -225,11 +234,7 @@ fn layer_block(host: &mut Device, resources: &Surface, source: &ComBox<IGpuTextu
         .into_result()
         .unwrap();
     let sampler = host.create_sampler(Default::default()).into_result().unwrap();
-    let mut frame = host.begin_frame().into_result().unwrap();
-    let mut view = host
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = host.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     host.bind_texture(
         view.as_com_mut(),
@@ -242,9 +247,7 @@ fn layer_block(host: &mut Device, resources: &Surface, source: &ComBox<IGpuTextu
     .into_result()
     .unwrap();
     host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    host.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
-    host.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -272,31 +275,29 @@ fn rotate_four_mips_patch_and_replay_both_generations() {
     for mip in 0..4 {
         write_mip(device, source.as_com_mut(), mip, corner, &texel(mip, 0)).unwrap();
     }
-    let (old, counts) = measure(|| std::array::from_fn::<_, 4, _>(|i| stream(vec![layer_block(device, &target, &source, i as u32)])));
+    let (old, counts) = measure(|| {
+        std::array::from_fn::<_, 4, _>(|i| {
+            let mut batch = device.create_batch().into_result().unwrap();
+            let mut commands = layer_block(device, &target, &source, i as u32);
+            device.add_pass(batch.as_com_mut(), commands.as_com_mut(), pass(1, 0)).into_result().unwrap();
+            batch
+        })
+    });
     assert_eq!((counts.mip_selections, counts.mip_hits), (4, 0));
     assert_eq!(counts.mip_visible_bytes, 680);
-    let verify = |device: &mut Device, blocks: &ComArc<IRenderStreamAbi>, expected: [u8; 4]| {
-        let mut p = pass(1, 0);
-        p.block_count = 1;
-        let work = device
-            .query_mut::<IRenderTargetsAbi>()
-            .unwrap()
-            .submit_result(target.as_com_ref(), p, RenderBlocks::Stream(blocks.as_com_ref()))
-            .into_result()
-            .unwrap();
-        wait(device, &work, NC_OK);
-        assert_eq!(read(device, &target, 0, NC_OK), [expected; 8]);
-    };
-    for (i, blocks) in old.iter().enumerate() {
-        verify(device, blocks, texel(i as u32, 0));
-    }
     write_mip(device, source.as_com_mut(), 2, corner, &BLUE).unwrap();
-    let (new, changed) = measure(|| stream(vec![layer_block(device, &target, &source, 2)]));
+    let (new, changed) = measure(|| layer_block(device, &target, &source, 2));
     assert_eq!((changed.mip_selections, changed.mip_hits, changed.mip_visible_bytes), (1, 0, 32));
     drop(source);
-    verify(device, &new, BLUE);
-    for i in [2, 3, 1, 0] {
-        verify(device, &old[i], texel(i as u32, 0));
+    let mut latest = device.create_batch().into_result().unwrap();
+    let mut new = new;
+    device.add_pass(latest.as_com_mut(), new.as_com_mut(), pass(1, 0)).into_result().unwrap();
+    for (i, mut batch) in old.into_iter().enumerate() {
+        let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        wait(device, &work, NC_OK);
+        assert_eq!(read(device, &target, 0, NC_OK), [texel(i as u32, 0); 8]);
     }
-    verify(device, &new, BLUE);
+    let work = device.submit_batch_result(latest.as_com_mut()).into_result().unwrap();
+    wait(device, &work, NC_OK);
+    assert_eq!(read(device, &target, 0, NC_OK), [BLUE; 8]);
 }

@@ -38,11 +38,11 @@ enum Draw<'a> {
     Test,
     Sample(&'a ComArc<ITextureAbi>),
     /// Consume the depth aspect at a precise batch ordinal.
-    PassDepth(u32, &'a Attachment),
+    PassDepth(PassIndex, &'a Attachment),
     /// Test, update or inspect the stencil plane at a known depth.
     Stencil(GpuStencilState, GpuFrontFace, GpuCompare),
 }
-fn block(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, draw: Draw<'_>) -> ComBox<IRenderViewBlockAbi> {
+fn block(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, draw: Draw<'_>) -> ComBox<IRenderPassAbi> {
     let source = Bytes::source(SOURCE.to_vec());
     let mut desc = PipelineDesc::default();
     let mut pair = None;
@@ -90,11 +90,7 @@ fn block(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, draw: Draw<'_
         .create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut frame = host.begin_frame().into_result().unwrap();
-    let mut view = host
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = host.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     if let Some((None, sampler)) = &pair
         && let Draw::PassDepth(index, storage) = draw
@@ -129,14 +125,12 @@ fn block(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, draw: Draw<'_
         host.clear_depth(view.as_com_mut(), 0.25).into_result().unwrap();
         host.pop(view.as_com_mut()).into_result().unwrap();
     }
-    host.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
-    host.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
 /// Depth sampling works on a color target. Local depth comparisons still need an attachment.
-fn sample_on_color_target(device: &mut Device, destination: &Surface, image: &ComArc<ITextureAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn sample_on_color_target(device: &mut Device, destination: &Surface, image: &ComArc<ITextureAbi>) -> ComBox<IRenderPassAbi> {
     // attachment. Vary only the compare function on an otherwise valid pipeline.
     let source = Bytes::source(SOURCE.to_vec());
     let mut compile = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
@@ -207,9 +201,9 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
             store: GpuStore::Store,
             clear: f32::NAN,
         });
-        submit(device, &both, load, vec![], RENDER_E_STATE);
+        submit(device, &both, load, None, RENDER_E_STATE);
         let first = block(device, &z, Draw::Prepass);
-        submit(device, &only, pre, vec![first], NC_OK);
+        submit(device, &only, pre, Some(first), NC_OK);
         let image = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
@@ -217,14 +211,14 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
             .into_result()
             .unwrap();
         let compare = block(device, &c, Draw::Test);
-        submit(device, &both, load, vec![compare], NC_OK);
+        submit(device, &both, load, Some(compare), NC_OK);
         assert_eq!(read(device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
         pre.depth = ComOption::Some(GpuDepthOps {
             load: GpuLoad::DontCare,
             store: GpuStore::Discard,
             clear: f32::NAN,
         });
-        submit(device, &only, pre, vec![], NC_OK);
+        submit(device, &only, pre, None, NC_OK);
         assert_eq!(
             device
                 .query_mut::<IRenderTargetsAbi>()
@@ -234,19 +228,16 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
                 .err(),
             Some(NC_E_NOT_FOUND)
         );
-        submit(device, &both, load, vec![], RENDER_E_STATE);
+        submit(device, &both, load, None, RENDER_E_STATE);
         assert_eq!(read(device, &both, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
         let destination = color_target(device, F::Rgba8Unorm);
         let convenience = device.create_surface(RenderSurfaceDesc::Image(EXTENT)).into_result().unwrap();
         let sample = sample_on_color_target(device, &destination, &image);
-        let image_sample = sample_on_color_target(device, &convenience, &image);
-        drop(image);
-        submit(device, &destination, pass(1, 0), vec![sample], NC_OK);
+        submit(device, &destination, pass(1, 0), Some(sample), NC_OK);
         assert_eq!(read(device, &destination, 0, NC_OK), [[64, 191, 0, 255]; 8]);
-        let render = RenderInfo { size: EXTENT, ..super::info() };
-        device
-            .render_image(convenience.as_com_ref(), render, RenderBlocks::One(image_sample.as_com_ref()))
-            .unwrap();
+        let mut image_sample = sample_on_color_target(device, &convenience, &image);
+        drop(image);
+        device.render_image(convenience.as_com_ref(), image_sample.as_com_mut(), 0xff000000).unwrap();
         assert_eq!(read(device, &convenience, 0, NC_OK), [[64, 191, 0, 255]; 8]);
     }
     if cfg!(feature = "wgpu") && tested == 0 {

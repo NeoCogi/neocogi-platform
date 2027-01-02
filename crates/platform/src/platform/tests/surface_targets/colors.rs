@@ -51,7 +51,7 @@ fn select(device: &mut ComBox<IRenderDeviceAbi>, colors: &[ComArc<IRenderAttachm
 
 /// Use different clears at each location and make a load explicit.
 fn pass(mask: u8, load: u8) -> GpuPassInfo {
-    let mut pass = GpuPassInfo::color(EXTENT, 1, 0, [0.; 4]);
+    let mut pass = GpuPassInfo::color([0.; 4]);
     for (i, op) in pass.colors.iter_mut().enumerate() {
         *op = if mask & (1 << i) == 0 {
             ComOption::None
@@ -84,21 +84,32 @@ fn wait(device: &mut ComBox<IRenderDeviceAbi>, work: &ComBox<IGpuSubmissionAbi>,
 fn submit(
     device: &mut ComBox<IRenderDeviceAbi>,
     surface: &ComArc<IRenderSurfaceAbi>,
-    mut pass: GpuPassInfo,
-    blocks: Vec<ComBox<IRenderViewBlockAbi>>,
+    pass: GpuPassInfo,
+    commands: Option<ComBox<IRenderPassAbi>>,
     expected: NcStatus,
 ) {
-    pass.block_count = blocks.len() as u32;
-    let blocks = stream(blocks);
+    let mut commands = commands.unwrap_or_else(|| {
+        let size = device.surface_size(surface.as_com_ref()).into_result().unwrap();
+        clears(device, surface, size, &[])
+    });
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(surface.as_com_ref(), pass, RenderBlocks::Stream(blocks.as_com_ref()))
+        .submit_result(commands.as_com_mut(), pass)
         .into_result()
         .unwrap();
     wait(device, &work, expected);
 }
-
+/// The ordinal includes blits and all earlier accepted passes.
+fn add_clear(
+    device: &mut IRenderDeviceWrapper,
+    batch: neocogi_com_sdk::ComMut<'_, IRenderBatchAbi>,
+    target: neocogi_com_sdk::ComRef<'_, IRenderSurfaceAbi>,
+    ops: GpuPassInfo,
+) -> ComResult<PassIndex, NcStatus> {
+    let mut commands = device.begin_pass(target, EXTENT).into_result().unwrap();
+    device.add_pass(batch, commands.as_com_mut(), ops)
+}
 /// Read through the selected target, without remapping it through a second surface.
 fn read(device: &mut ComBox<IRenderDeviceAbi>, surface: &ComArc<IRenderSurfaceAbi>, slot: u32, expected: NcStatus) -> Vec<[u8; 4]> {
     let work = device
@@ -144,7 +155,7 @@ fn every_color_mask_preserves_location_order_and_independent_loads() {
     let n = limit(device);
     for mask in 1u8..(1 << n) {
         let surface = select(device, &colors, mask);
-        submit(device, &surface, pass(mask, 0), vec![], NC_OK);
+        submit(device, &surface, pass(mask, 0), None, NC_OK);
         for (slot, color) in COLORS.iter().enumerate() {
             if mask & (1 << slot) == 0 {
                 read(device, &surface, slot as u32, NC_E_INVALID_ARG);
@@ -160,7 +171,7 @@ fn every_color_mask_preserves_location_order_and_independent_loads() {
                 op.load = GpuLoad::DontCare;
             }
         }
-        submit(device, &surface, mixed, vec![], NC_OK);
+        submit(device, &surface, mixed, None, NC_OK);
         for (slot, color) in COLORS.iter().enumerate() {
             if mask & (1 << slot) != 0 {
                 let expected = if slot % 2 == 0 { [0; 4] } else { *color };
@@ -182,7 +193,7 @@ const SOURCE: &[u8] = br#"(module
 
 /// Record one shader that writes both colors or only location two. An
 /// inconsistent mask and a pipeline with missing outputs must fail at creation.
-fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, both: bool, expected: NcStatus) -> Option<ComBox<IRenderViewBlockAbi>> {
+fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, both: bool, expected: NcStatus) -> Option<ComBox<IRenderPassAbi>> {
     let source = Bytes::source(SOURCE.to_vec());
     let mut shader = |stage, entry: &[u8]| host.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
@@ -207,16 +218,10 @@ fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, 
     }
     assert_eq!(pipeline(1).err(), Some(NC_E_INVALID_ARG));
     let pipeline = pipeline(mask).unwrap();
-    let mut frame = host.begin_frame().into_result().unwrap();
-    let mut view = host
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = host.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    host.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
-    host.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     Some(block)
 }
 
@@ -233,12 +238,12 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
     let surface = select(device, &colors, 5);
     let resources = surface.clone();
     let both = draw(device, &resources, true, NC_OK).unwrap();
-    submit(device, &surface, pass(5, 0), vec![both], NC_OK);
+    submit(device, &surface, pass(5, 0), Some(both), NC_OK);
     assert_eq!(read(device, &surface, 0, NC_OK), [WHITE; 8]);
     assert_eq!(read(device, &surface, 2, NC_OK), [GREEN; 8]);
-    let second = draw(device, &resources, false, NC_OK).unwrap();
-    let clear = clear_block(device, &resources, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
-    submit(device, &surface, pass(5, 5), vec![second, clear], NC_OK);
+    let mut second = draw(device, &resources, false, NC_OK).unwrap();
+    clear_region(device, &mut second, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
+    submit(device, &surface, pass(5, 5), Some(second), NC_OK);
     assert_eq!(read(device, &surface, 0, NC_OK), [BLUE, BLUE, WHITE, WHITE, BLUE, BLUE, WHITE, WHITE]);
     assert_eq!(read(device, &surface, 2, NC_OK), [RED; 8]);
 
@@ -278,7 +283,7 @@ fn held_exports_allow_an_atomic_update_and_discard() {
     let surface = select(device, &colors, 9);
     let mut held = Vec::new();
     for _ in 0..3 {
-        submit(device, &surface, pass(9, 0), vec![], NC_OK);
+        submit(device, &surface, pass(9, 0), None, NC_OK);
         held.push(
             device
                 .query_mut::<IRenderTargetsAbi>()
@@ -293,10 +298,10 @@ fn held_exports_allow_an_atomic_update_and_discard() {
     first.clear = GpuClearColor::Float([0., 1., 0., 1.]);
     let ComOption::Some(last) = &mut update.colors[3] else { unreachable!() };
     last.store = GpuStore::Discard;
-    submit(device, &surface, update, vec![], NC_OK);
+    submit(device, &surface, update, None, NC_OK);
     assert_eq!(read(device, &surface, 0, NC_OK), [GREEN; 8]);
     read(device, &surface, 3, neocogi_com_sdk::NC_E_NOT_FOUND);
-    submit(device, &surface, pass(9, 8), vec![], RENDER_E_STATE);
+    submit(device, &surface, pass(9, 8), None, RENDER_E_STATE);
     assert_eq!(read(device, &surface, 0, NC_OK), [GREEN; 8]);
 }
 
@@ -394,9 +399,9 @@ fn color_formats_preserve_clear_load_and_export_bytes() {
         };
         op.clear = clear;
         encode_pixels(lanes, format, &mut pixel).unwrap();
-        submit(device, &surface, first, vec![], NC_OK);
+        submit(device, &surface, first, None, NC_OK);
         check_texels(device, &surface, 0, &pixel);
-        submit(device, &surface, pass(1, 1), vec![], NC_OK);
+        submit(device, &surface, pass(1, 1), None, NC_OK);
         check_texels(device, &surface, 0, &pixel);
         let (export, meta) = {
             let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
@@ -436,11 +441,7 @@ const PICKING: &[u8] = br#"(module
 
 /// Draw with additive blending on the normalized color and integer outputs
 /// that must bypass blending. A second program samples the old immutable ID.
-fn picking_block(
-    host: &mut IRenderDeviceWrapper,
-    resources: &ComArc<IRenderSurfaceAbi>,
-    previous: Option<&ComArc<ITextureAbi>>,
-) -> ComBox<IRenderViewBlockAbi> {
+fn picking_block(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, previous: Option<&ComArc<ITextureAbi>>) -> ComBox<IRenderPassAbi> {
     let source = Bytes::source(PICKING.to_vec());
     let mut shader = |stage, entry: &[u8]| host.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
@@ -476,11 +477,7 @@ fn picking_block(
         let sampler = host.create_sampler(Default::default()).into_result().unwrap();
         (imported, sampler)
     });
-    let mut frame = host.begin_frame().into_result().unwrap();
-    let mut view = host
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = host.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
     host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     // Bindings are weak until draw snapshots both live resources.
     if let Some((image, sampler)) = &input {
@@ -496,9 +493,7 @@ fn picking_block(
         .unwrap();
     }
     host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    host.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
-    host.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -528,14 +523,14 @@ fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot()
     let resources = surface.clone();
     // A floating shader may not write an integer target.
     draw(device, &resources, true, RENDER_E_UNSUPPORTED);
-    let block = picking_block(device, &resources, None);
     let mut first = pass(13, 0);
-    submit(device, &surface, first, vec![], NC_E_INVALID_ARG);
+    submit(device, &surface, first, None, NC_E_INVALID_ARG);
     let ComOption::Some(id) = &mut first.colors[2] else { unreachable!() };
     id.clear = GpuClearColor::Uint([17; 4]);
     let ComOption::Some(value) = &mut first.colors[3] else { unreachable!() };
     value.clear = GpuClearColor::Sint([2; 4]);
-    submit(device, &surface, first, vec![block], NC_OK);
+    let block = picking_block(device, &resources, None);
+    submit(device, &surface, first, Some(block), NC_OK);
     check_texels(device, &surface, 0, &[255, 255, 0, 255]);
     check_texels(device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
     check_texels(device, &surface, 3, &(-123i16).to_le_bytes());
@@ -545,12 +540,15 @@ fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot()
         .completed_attachment(colors[2].as_com_ref())
         .into_result()
         .unwrap();
-    let copy = picking_block(device, &resources, Some(&snapshot));
+    let mut copy = picking_block(device, &resources, Some(&snapshot));
     drop(snapshot);
-    submit(device, &surface, first, vec![], NC_OK);
+    clear_region(device, &mut copy, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
+    let mut batch = device.create_batch().into_result().unwrap();
+    device.add_pass(batch.as_com_mut(), copy.as_com_mut(), pass(13, 13)).into_result().unwrap();
+    submit(device, &surface, first, None, NC_OK);
     check_texels(device, &surface, 2, &17u32.to_le_bytes());
-    let clear = clear_block(device, &resources, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
-    submit(device, &surface, pass(13, 13), vec![copy, clear], NC_OK);
+    let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    wait(device, &receipt, NC_OK);
     assert_eq!(read(device, &surface, 0, NC_OK), [BLUE, BLUE, RED, RED, BLUE, BLUE, RED, RED]);
     check_texels(device, &surface, 2, &[0xdd, 0xcc, 0xbb, 0xaa]);
     check_texels(device, &surface, 3, &2i16.to_le_bytes());
@@ -623,7 +621,7 @@ fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() 
         let mut init = pass(1, 0);
         let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
         op.clear = clear;
-        submit(device, &src, init, vec![], NC_OK);
+        submit(device, &src, init, None, NC_OK);
         let left = Rect { width: 2, ..FULL };
         let linear = if from == F::R8Unorm { GpuFilter::Linear } else { GpuFilter::Nearest };
         blit(device, &src, &dst, GpuBlit { dst_rect: left, filter: linear, ..SCALED }, NC_OK);
@@ -632,7 +630,7 @@ fn blit_converts_channels_within_one_color_class_and_preserves_partial_writes() 
         assert_eq!(read(device, &dst, 0, NC_OK), half);
         if from != F::R8Unorm && support(F::Rgba8Unorm).blit_src != GpuSupport::Unsupported {
             let float = color_target(device, F::Rgba8Unorm);
-            submit(device, &float, pass(1, 0), vec![], NC_OK);
+            submit(device, &float, pass(1, 0), None, NC_OK);
             blit(device, &float, &dst, SCALED, NC_E_INVALID_ARG);
             assert_eq!(read(device, &dst, 0, NC_OK), half);
         }
@@ -681,7 +679,7 @@ fn nearest_blit_does_not_leak_the_adjacent_id_at_large_coordinates() {
         let mut init = pass(1, 0);
         let ComOption::Some(op) = &mut init.colors[0] else { unreachable!() };
         op.clear = clear;
-        submit(device, &seed, init, vec![], NC_OK);
+        submit(device, &seed, init, None, NC_OK);
         let selected = rect(4096, 1);
         blit(
             device,

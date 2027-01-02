@@ -1,5 +1,4 @@
-//! Query scopes are command intervals on a sealed block. A submission
-//! assigns new slots per execution, even for two occurrences of that block.
+//! Query scopes are intervals in a single pass-wide command array.
 //! Only user draws consume native slots. Clears, including those implemented
 //! by drawing a triangle, cannot affect an occlusion result.
 use super::{abi::*, command::Command, native::NativeResources, record::PassCommands, resource::PipelineObject, feedback};
@@ -9,7 +8,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-/// One operation in begin order. Its ordinal is its index in the block.
+/// One operation in begin order. Its ordinal is its index in the pass.
 pub(crate) struct Operation {
     /// The two visibility modes share one exclusion class.
     kind: Kind,
@@ -17,7 +16,7 @@ pub(crate) struct Operation {
     commands: Range<usize>,
 }
 
-/// The two result families share a single block-local ordinal space.
+/// The two result families share a single pass-local ordinal space.
 enum Kind {
     /// An occlusion or primitive query.
     Query(GpuQuery),
@@ -27,7 +26,7 @@ enum Kind {
 /// The registration is weak and must be resolved anew on resume or draw.
 struct Active<B: NativeResources> {
     /// Local operation number.
-    operation: u32,
+    operation: PassOperationIndex,
     /// Original pipeline, protected against address reuse.
     pipeline: Weak<PipelineObject<B>>,
     /// Paused scopes allow arbitrary intervening draws.
@@ -36,12 +35,12 @@ struct Active<B: NativeResources> {
 /// Both classes may overlap but nesting within one class is invalid.
 pub(crate) struct Scopes<B: NativeResources> {
     /// The ordinal of the active visibility test.
-    visibility: Option<u32>,
+    visibility: Option<PassOperationIndex>,
     /// Independent of both query classes.
     capture: Option<Active<B>>,
     /// The ordinal of the active feedback count.
-    primitives: Option<u32>,
-    /// Logical ranges move into the sealed block in begin order.
+    primitives: Option<PassOperationIndex>,
+    /// Logical ranges move into the sealed pass in begin order.
     pub(crate) operations: Vec<Operation>,
 }
 impl<B: NativeResources> Default for Scopes<B> {
@@ -57,7 +56,7 @@ impl<B: NativeResources> Default for Scopes<B> {
 }
 impl<B: NativeResources> Scopes<B> {
     /// Admission has no native side effects, including for an empty scope.
-    pub(crate) fn begin(&mut self, core: &Rc<B::Core>, kind: GpuQuery, start: usize) -> Result<u32, NcStatus> {
+    pub(crate) fn begin(&mut self, core: &Rc<B::Core>, kind: GpuQuery, start: usize) -> Result<PassOperationIndex, NcStatus> {
         let slot = match kind {
             GpuQuery::AnySamplesPassed if !B::exact_occlusion(core) => return Err(RENDER_E_UNSUPPORTED),
             GpuQuery::AnySamplesPassed | GpuQuery::AnySamplesPassedConservative => &mut self.visibility,
@@ -67,7 +66,9 @@ impl<B: NativeResources> Scopes<B> {
         if slot.is_some() {
             return Err(RENDER_E_STATE);
         }
-        let ordinal = u32::try_from(self.operations.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;
+        let ordinal = PassOperationIndex {
+            value: u32::try_from(self.operations.len()).map_err(|_| NC_E_OUT_OF_RANGE)?,
+        };
         #[cfg(test)]
         crate::gpu::testing::reservation()?;
         self.operations.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -80,7 +81,7 @@ impl<B: NativeResources> Scopes<B> {
         Ok(ordinal)
     }
     /// Closing one class leaves the other untouched.
-    pub(crate) fn end(&mut self, ordinal: u32, end: usize) -> Result<(), NcStatus> {
+    pub(crate) fn end(&mut self, ordinal: PassOperationIndex, end: usize) -> Result<(), NcStatus> {
         let slot = if self.visibility == Some(ordinal) {
             &mut self.visibility
         } else if self.primitives == Some(ordinal) {
@@ -88,16 +89,18 @@ impl<B: NativeResources> Scopes<B> {
         } else {
             return Err(RENDER_E_STATE);
         };
-        self.operations[ordinal as usize].commands.end = end;
+        self.operations[ordinal.value as usize].commands.end = end;
         *slot = None;
         Ok(())
     }
     /// Append a capture with no native state. Empty captures retain typed metadata.
-    pub(crate) fn begin_capture(&mut self, pipeline: Weak<PipelineObject<B>>, plan: feedback::Plan, start: usize) -> Result<u32, NcStatus> {
+    pub(crate) fn begin_capture(&mut self, pipeline: Weak<PipelineObject<B>>, plan: feedback::Plan, start: usize) -> Result<PassOperationIndex, NcStatus> {
         if self.capture.is_some() {
             return Err(RENDER_E_STATE);
         }
-        let operation = u32::try_from(self.operations.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;
+        let operation = PassOperationIndex {
+            value: u32::try_from(self.operations.len()).map_err(|_| NC_E_OUT_OF_RANGE)?,
+        };
         #[cfg(test)]
         crate::gpu::testing::reservation()?;
         self.operations.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
@@ -110,11 +113,11 @@ impl<B: NativeResources> Scopes<B> {
         Ok(operation)
     }
     /// Finish the selected operation, including while paused.
-    pub(crate) fn end_capture(&mut self, operation: u32, end: usize) -> Result<(), NcStatus> {
+    pub(crate) fn end_capture(&mut self, operation: PassOperationIndex, end: usize) -> Result<(), NcStatus> {
         if self.capture.as_ref().is_none_or(|c| c.operation != operation) {
             return Err(RENDER_E_STATE);
         }
-        self.operations[operation as usize].commands.end = end;
+        self.operations[operation.value as usize].commands.end = end;
         self.capture = None;
         Ok(())
     }
@@ -143,9 +146,9 @@ impl<B: NativeResources> Scopes<B> {
         Ok(())
     }
     /// Access only the unpaused cursor.
-    pub(crate) fn active(&mut self) -> Option<(u32, &mut feedback::Plan)> {
+    pub(crate) fn active(&mut self) -> Option<(PassOperationIndex, &mut feedback::Plan)> {
         let operation = self.capture.as_ref().filter(|c| !c.paused)?.operation;
-        let Kind::Feedback(plan) = &mut self.operations[operation as usize].kind else {
+        let Kind::Feedback(plan) = &mut self.operations[operation.value as usize].kind else {
             unreachable!()
         };
         Some((operation, plan))
@@ -158,14 +161,6 @@ impl<B: NativeResources> Scopes<B> {
             Ok(())
         }
     }
-}
-
-/// Immutable occurrence in the issuing device’s submission queue.
-struct Occurrence {
-    /// Actual stream position, including preceding blocks with no operations.
-    block: u32,
-    /// Local operation number indexes this vector.
-    values: Vec<Value>,
 }
 
 /// Empty visibility ranges are false. Only active transform feedback can
@@ -195,11 +190,9 @@ pub(crate) trait Reader {
     }
 }
 
-/// Compact per-occurrence map. Entries follow command order and never
+/// Compact pass map. Entries follow command order and never
 /// include the command indices of internal or explicit clear operations.
 pub(crate) struct Slots {
-    /// First native index assigned to this block in this pass.
-    base: u32,
     /// Command positions with a native test.
     commands: Vec<usize>,
     /// Discard-only draw positions and pass-wide capture indices.
@@ -213,17 +206,15 @@ impl Slots {
     }
     /// Match a prepared draw without inserting query commands into the raster stream.
     pub(crate) fn index(&self, command: usize) -> Option<u32> {
-        self.commands.binary_search(&command).ok().map(|i| self.base + i as u32)
+        self.commands.binary_search(&command).ok().map(|i| i as u32)
     }
 }
 
-/// One native set per pass with disjoint assignments per prepared block.
+/// One native set for the pass.
 pub(crate) struct Binding<Q> {
-    /// Actual pass position, skipped for blocks without native tests.
-    pub(crate) block: usize,
     /// The submission and native command owners retain this allocation independently.
     pub(crate) pool: Rc<Q>,
-    /// Logical to native mapping for this occurrence only.
+    /// Logical to native mapping for this pass.
     pub(crate) slots: Slots,
 }
 
@@ -233,8 +224,8 @@ pub(crate) struct Binding<Q> {
 pub(crate) struct Results {
     /// One pool per subsequent pass. Blits retain an empty position.
     later: Vec<Results>,
-    /// Stream order with empty blocks omitted.
-    occurrences: Vec<Occurrence>,
+    /// Queries and feedback in begin order across every root.
+    values: Vec<Value>,
     /// Preallocated native result words, released with the receipt.
     words: Vec<u64>,
     /// Capture metadata and completed allocations in pass slot order.
@@ -258,84 +249,66 @@ impl Results {
     /// A host call without a submission receipt cannot export query results.
     pub(crate) fn prepare<B: NativeResources, Q: Reader + 'static>(
         destination: Option<&mut Self>,
-        blocks: &[Rc<PassCommands<B>>],
-        size: Size,
-
+        commands: &PassCommands<B>,
         allocate: impl FnOnce(u32, feedback::Batch) -> Result<Rc<Q>, String>,
-    ) -> Result<Vec<Binding<Q>>, RenderError> {
-        if blocks.iter().all(|block| block.operations.is_empty()) {
-            return Ok(Vec::new());
+    ) -> Result<Option<Binding<Q>>, RenderError> {
+        if commands.operations.is_empty() {
+            return Ok(None);
         }
         let results = destination.ok_or(RENDER_E_STATE)?;
-        let mut layout = Vec::new();
-
         let mut batch = feedback::Batch::default();
-
-        for (index, block) in blocks.iter().enumerate().filter(|(_, b)| !b.operations.is_empty()) {
-            let slots = results.append(block, u32::try_from(index).map_err(|_| NC_E_OUT_OF_RANGE)?, size, &mut batch)?;
-            if !slots.commands.is_empty() || !slots.captures.is_empty() {
-                layout.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-
-                layout.push((index, slots));
-            }
-        }
-
+        let slots = results.assign(commands, &mut batch)?;
         if results.words.is_empty() && batch.writes.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
-        let mut bindings = Vec::new();
-        bindings.try_reserve_exact(layout.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         let pool = allocate(results.words.len() as u32, batch).map_err(|message| RenderError::new(RENDER_E_BACKEND, message))?;
-        for (block, slots) in layout {
-            bindings.push(Binding { block, pool: pool.clone(), slots });
-        }
-        results.reader = Some(pool);
-        Ok(bindings)
+        results.reader = Some(pool.clone());
+        Ok(Some(Binding { pool, slots }))
     }
 
     /// Count segments first. Logical, command and native reservations must
     /// all succeed before creating storage for this execution.
-    fn append<B: NativeResources>(&mut self, block: &PassCommands<B>, index: u32, size: Size, batch: &mut feedback::Batch) -> Result<Slots, NcStatus> {
+    fn assign<B: NativeResources>(&mut self, pass: &PassCommands<B>, batch: &mut feedback::Batch) -> Result<Slots, NcStatus> {
+        let size = pass.size;
         let mut segments = 0;
-        for op in block
+        for op in pass
             .operations
             .iter()
             .filter(|op| matches!(op.kind,Kind::Query(k) if k!=GpuQuery::PrimitivesWritten))
         {
-            for command in &block.commands[op.commands.clone()] {
+            for command in &pass.commands[op.commands.clone()] {
                 if visible(command, size)? {
                     segments += 1;
-                    if segments > u32::MAX as usize - self.words.len() {
+                    if segments > u32::MAX as usize {
                         return Err(NC_E_OUT_OF_RANGE);
                     }
                 }
             }
         }
-        let captures = block
+        let captures = pass
             .commands
             .iter()
             .filter(|cmd| matches!(cmd,Command::Draw(draw) if draw.feedback.is_some()))
             .count();
-        let mut values = Vec::new();
+        let values = &mut self.values;
         let mut slots = Slots {
-            base: self.words.len() as u32,
             commands: Vec::new(),
             captures: Vec::new(),
         };
         slots.captures.try_reserve_exact(captures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         batch.writes.try_reserve(captures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        values.try_reserve_exact(block.operations.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        values.try_reserve_exact(pass.operations.len()).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         slots.commands.try_reserve_exact(segments).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         self.words.try_reserve(segments).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        for op in &block.operations {
+        for op in &pass.operations {
             if let Kind::Feedback(plan) = &op.kind {
                 let range = batch.push(plan, &mut self.outputs)?;
                 let mut written = 0u32;
                 for position in op.commands.clone() {
-                    if let Command::Draw(draw) = &block.commands[position]
+                    if let Command::Draw(draw) = &pass.commands[position]
                         && let Some(segment) = draw.feedback
                     {
-                        if segment.operation as usize != values.len() || segment.first != written {
+                        if segment.operation.value as usize != values.len() || segment.first != written {
                             return Err(RENDER_E_STATE);
                         }
                         written = written.checked_add(segment.records).ok_or(NC_E_OUT_OF_RANGE)?;
@@ -351,7 +324,7 @@ impl Results {
             }
             if matches!(op.kind, Kind::Query(GpuQuery::PrimitivesWritten)) {
                 let mut count = 0u64;
-                for command in &block.commands[op.commands.clone()] {
+                for command in &pass.commands[op.commands.clone()] {
                     if let Command::Draw(draw) = command
                         && let Some(segment) = draw.feedback
                     {
@@ -363,15 +336,13 @@ impl Results {
             }
             let start = self.words.len();
             for command in op.commands.clone() {
-                if visible(&block.commands[command], size)? {
+                if visible(&pass.commands[command], size)? {
                     self.words.push(0);
                     slots.commands.push(command);
                 }
             }
             values.push(Value::Visibility(start..self.words.len()));
         }
-        self.occurrences.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        self.occurrences.push(Occurrence { block: index, values });
         Ok(slots)
     }
     /// Preallocate all result positions before preparing native pools.
@@ -385,12 +356,12 @@ impl Results {
     pub(crate) fn pass(&mut self, index: usize) -> &mut Self {
         if index == 0 { self } else { &mut self.later[index - 1] }
     }
-    /// Route a public result coordinate before interpreting block-local ordinals.
+    /// Route a public result coordinate before interpreting pass-local ordinals.
     pub(crate) fn at(&self, index: GpuResultIndex) -> Result<&Self, NcStatus> {
-        if index.pass_index == 0 {
+        if index.pass_index.value == 0 {
             Ok(self)
         } else {
-            self.later.get(index.pass_index as usize - 1).ok_or(NC_E_OUT_OF_RANGE)
+            self.later.get(index.pass_index.value as usize - 1).ok_or(NC_E_OUT_OF_RANGE)
         }
     }
     /// Release the native pool as soon as all answers are available.
@@ -408,14 +379,9 @@ impl Results {
         }
         Ok(true)
     }
-    /// Repeated reads require exactly the submitted occurrence and ordinal.
+    /// Select an operation only after routing the receipt to its pass.
     fn value(&self, index: GpuResultIndex) -> Result<&Value, NcStatus> {
-        let i = self
-            .occurrences
-            .binary_search_by_key(&index.block_index, |o| o.block)
-            .map_err(|_| NC_E_OUT_OF_RANGE)?;
-        let occurrence = &self.occurrences[i];
-        occurrence.values.get(index.operation as usize).ok_or(NC_E_OUT_OF_RANGE)
+        self.values.get(index.operation.value as usize).ok_or(NC_E_OUT_OF_RANGE)
     }
     /// Look up an exact slot, never a slot belonging to a neighboring operation.
     pub(crate) fn output(&self, index: GpuResultIndex, slot: u32) -> Result<&feedback::Output, NcStatus> {

@@ -21,13 +21,7 @@ impl IRenderDevice for Device {
     fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatchAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn add_pass(
-        &mut self,
-        _batch: ComMut<'_, IRenderBatchAbi>,
-        _target: ComRef<'_, IRenderSurfaceAbi>,
-        _pass: GpuPassInfo,
-        _stream: RenderBlocks<'_>,
-    ) -> ComResult<u32, NcStatus> {
+    fn add_pass(&mut self, _batch: ComMut<'_, IRenderBatchAbi>, _pass: ComMut<'_, IRenderPassAbi>, _ops: GpuPassInfo) -> ComResult<PassIndex, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn add_blit(
@@ -36,16 +30,16 @@ impl IRenderDevice for Device {
         _src: ComRef<'_, IRenderSurfaceAbi>,
         _dst: ComRef<'_, IRenderSurfaceAbi>,
         _blit: GpuBlit,
-    ) -> ComResult<u32, NcStatus> {
+    ) -> ComResult<PassIndex, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn add_window_pass(
         &mut self,
-        _batch: ComMut<'_, IRenderBatchAbi>, _surface: ComRef<'_, IRenderSurfaceAbi>,
-        _pass: GpuPassInfo,
-        _stream: RenderBlocks<'_>,
+        _batch: ComMut<'_, IRenderBatchAbi>,
+        _pass: ComMut<'_, IRenderPassAbi>,
+        _ops: GpuPassInfo,
         _capture: ComOption<Rect>,
-    ) -> ComResult<u32, NcStatus> {
+    ) -> ComResult<PassIndex, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn submit_batch_result(&mut self, _batch: ComMut<'_, IRenderBatchAbi>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
@@ -61,14 +55,14 @@ impl IRenderDevice for Device {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn submit_window_result(
-        &mut self, _surface: ComRef<'_, IRenderSurfaceAbi>,
-        _pass: GpuPassInfo,
-        _stream: RenderBlocks<'_>,
+        &mut self,
+        _pass: ComMut<'_, IRenderPassAbi>,
+        _ops: GpuPassInfo,
         _capture: ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn render_window_result(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>, _info: RenderInfo, _stream: RenderBlocks<'_>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn render_window_result(&mut self, _pass: ComMut<'_, IRenderPassAbi>, _clear: u32) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_image_result(&mut self, _size: Size, _pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -94,8 +88,8 @@ impl IRenderHost for Device {
     fn render_image_result(
         &mut self,
         _surface: ComRef<'_, IRenderSurfaceAbi>,
-        _info: RenderInfo,
-        _stream: RenderBlocks<'_>,
+        _pass: ComMut<'_, IRenderPassAbi>,
+        _clear: u32,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -106,7 +100,10 @@ impl IRenderHost for Device {
     fn prepare_texture_result(&mut self, _texture: ComRef<'_, IGpuTextureAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrameAbi>, NcStatus> {
+    fn set_view_root(&mut self, _pass: ComMut<'_, IRenderPassAbi>, _root: RenderViewRoot) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn begin_pass(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>, _size: Size) -> ComResult<ComBox<IRenderPassAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
 }
@@ -168,68 +165,45 @@ impl IRenderEncoder for Device {
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(RENDER_E_UNSUPPORTED)
     }
-    fn begin_view(
-        &mut self,
-        _frame: ComMut<'_, IRenderRecordingFrameAbi>,
-        _surface: ComRef<'_, IRenderSurfaceAbi>,
-        _root: RenderViewRoot,
-    ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
+    fn view_info(&mut self, _view: ComMut<'_, IRenderPassAbi>) -> ComResult<RenderViewInfo, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn view_state(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<RenderViewState, NcStatus> {
+    fn push_view(&mut self, _view: ComMut<'_, IRenderPassAbi>, _local: Rect) -> ComResult<RenderViewInfo, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn take_block(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<ComBox<IRenderViewBlockAbi>, NcStatus> {
+    fn push_clip(&mut self, _view: ComMut<'_, IRenderPassAbi>, _local: Rect) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn expire_view(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
+    fn pop(&mut self, _view: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn end_frame(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn abort_frame(&mut self, _frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn view_info(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<RenderViewInfo, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn push_view(&mut self, _view: ComMut<'_, IRenderViewAbi>, _local: Rect) -> ComResult<RenderViewInfo, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn push_clip(&mut self, _view: ComMut<'_, IRenderViewAbi>, _local: Rect) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn pop(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn begin_query(&mut self, _view: ComMut<'_, IRenderViewAbi>, _kind: GpuQuery) -> ComResult<u32, NcStatus> {
+    fn begin_query(&mut self, _view: ComMut<'_, IRenderPassAbi>, _kind: GpuQuery) -> ComResult<PassOperationIndex, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn begin_transform_feedback(
         &mut self,
-        _view: ComMut<'_, IRenderViewAbi>,
+        _view: ComMut<'_, IRenderPassAbi>,
         _primitive: GpuFeedbackPrimitive,
         _capacities: NcCopyFromBufferOffset<'_, u64>,
-    ) -> ComResult<u32, NcStatus> {
+    ) -> ComResult<PassOperationIndex, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn pause_transform_feedback(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+    fn pause_transform_feedback(&mut self, _view: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn resume_transform_feedback(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+    fn resume_transform_feedback(&mut self, _view: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn end_transform_feedback(&mut self, _view: ComMut<'_, IRenderViewAbi>, _operation: u32) -> ComResult<(), NcStatus> {
+    fn end_transform_feedback(&mut self, _view: ComMut<'_, IRenderPassAbi>, _operation: PassOperationIndex) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn end_query(&mut self, _view: ComMut<'_, IRenderViewAbi>, _operation: u32) -> ComResult<(), NcStatus> {
+    fn end_query(&mut self, _view: ComMut<'_, IRenderPassAbi>, _operation: PassOperationIndex) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn reset(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+    fn reset(&mut self, _view: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn bind_pipeline(&mut self, _view: ComMut<'_, IRenderViewAbi>, _pipeline: ComRef<'_, IGpuPipelineAbi>) -> ComResult<(), NcStatus> {
+    fn bind_pipeline(&mut self, _view: ComMut<'_, IRenderPassAbi>, _pipeline: ComRef<'_, IGpuPipelineAbi>) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_geometry(
@@ -322,7 +296,7 @@ impl IRenderEncoder for Device {
     }
     fn bind_instance_buffer(
         &mut self,
-        _view: ComMut<'_, IRenderViewAbi>,
+        _view: ComMut<'_, IRenderPassAbi>,
         _slot: u32,
         _buffer: ComRef<'_, IGpuBufferAbi>,
         _stream: GpuVertexStreamInfo,
@@ -331,7 +305,7 @@ impl IRenderEncoder for Device {
     }
     fn draw_geometry(
         &mut self,
-        _view: ComMut<'_, IRenderViewAbi>,
+        _view: ComMut<'_, IRenderPassAbi>,
         _geometry: ComRef<'_, IGpuGeometryAbi>,
         _range_index: u32,
         _instances: u32,
@@ -340,10 +314,10 @@ impl IRenderEncoder for Device {
     }
     fn bind_pass_texture(
         &mut self,
-        _view: ComMut<'_, IRenderViewAbi>,
+        _view: ComMut<'_, IRenderPassAbi>,
         _stage: GpuShaderStage,
         _slot: u32,
-        _producer: u32,
+        _producer: PassIndex,
         _point: GpuAttachmentPoint,
         _attachment: ComRef<'_, IRenderAttachmentAbi>,
         _selection: GpuTextureView,
@@ -353,7 +327,7 @@ impl IRenderEncoder for Device {
     }
     fn bind_texture(
         &mut self,
-        _view: ComMut<'_, IRenderViewAbi>,
+        _view: ComMut<'_, IRenderPassAbi>,
         _stage: GpuShaderStage,
         _slot: u32,
         _texture: ComRef<'_, IGpuTextureAbi>,
@@ -364,7 +338,7 @@ impl IRenderEncoder for Device {
     }
     fn bind_uniform_buffer(
         &mut self,
-        _view: ComMut<'_, IRenderViewAbi>,
+        _view: ComMut<'_, IRenderPassAbi>,
         _stage: GpuShaderStage,
         _slot: u32,
         _buffer: ComRef<'_, IGpuBufferAbi>,
@@ -372,22 +346,16 @@ impl IRenderEncoder for Device {
     ) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn draw(&mut self, _view: ComMut<'_, IRenderViewAbi>, _vertices: u32, _instances: u32, _first_vertex: u32) -> ComResult<(), NcStatus> {
+    fn draw(&mut self, _view: ComMut<'_, IRenderPassAbi>, _vertices: u32, _instances: u32, _first_vertex: u32) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn clear_color(&mut self, _view: ComMut<'_, IRenderViewAbi>, _rgba: u32) -> ComResult<(), NcStatus> {
+    fn clear_color(&mut self, _view: ComMut<'_, IRenderPassAbi>, _rgba: u32) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn clear_depth(&mut self, _view: ComMut<'_, IRenderViewAbi>, _depth: f32) -> ComResult<(), NcStatus> {
+    fn clear_depth(&mut self, _view: ComMut<'_, IRenderPassAbi>, _depth: f32) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn clear_stencil(&mut self, _view: ComMut<'_, IRenderViewAbi>, _value: u32, _mask: u32) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn end_view(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn cancel_view(&mut self, _view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
+    fn clear_stencil(&mut self, _view: ComMut<'_, IRenderPassAbi>, _value: u32, _mask: u32) -> ComResult<(), NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
 }

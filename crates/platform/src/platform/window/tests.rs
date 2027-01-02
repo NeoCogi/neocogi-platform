@@ -701,20 +701,9 @@ pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSo
 
     let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let size = endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap();
-    let info = RenderInfo {
-        size,
-        invocation: 1,
-        block_count: 0,
-        clear: 0xff2030a0,
-    };
-    assert!(
-        endpoint
-            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..info }, RenderBlocks::Empty)
-            .is_err()
-    );
-    endpoint
-        .render_window(drawable.as_com_ref(), RenderInfo { invocation: 2, ..info }, RenderBlocks::Empty)
-        .unwrap();
+    assert!(endpoint.begin_pass(drawable.as_com_ref(), Size::default()).into_result().is_err());
+    let mut pass = endpoint.begin_pass(drawable.as_com_ref(), size).into_result().unwrap();
+    endpoint.render_window(pass.as_com_mut(), 0xff2030a0).unwrap();
     assert!(root.host.borrow().upgrade().is_none());
     endpoint
 }

@@ -141,7 +141,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
         }
         Err(failure("CPU fixture".into()))
     }
-    fn prepare(&mut self, _: FrameInfo, _: ValidatedBlocks<B>, _: Option<PassInit<B::Image>>, _: Option<&mut query::Results>) -> Result<(), RenderError> {
+    fn prepare(&mut self, _: FrameInfo, _: Work<B>, _: Option<PassInit<B::Image>>, _: Option<&mut query::Results>) -> Result<(), RenderError> {
         Err(RENDER_E_BACKEND.into())
     }
     fn prepared_images(_: &()) -> PassImages<B::Image> {
@@ -348,8 +348,8 @@ impl<B: NativeResources> TestDevice<B> {
         self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()
     }
     /// Report a scalar without exporting the authenticated replay owner.
-    pub fn block_command_count(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<usize, NcStatus> {
-        Ok(self.block_snapshot(block)?.commands().len())
+    pub fn pass_command_count(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> Result<usize, NcStatus> {
+        Ok(self.finish_commands(pass)?.commands().len())
     }
 
     /// Give a recording fixture the identity of one specific unpublished output.
@@ -362,9 +362,9 @@ impl<B: NativeResources> TestDevice<B> {
         device.resources.register_surface(target.clone(), Some(size))
     }
 
-    /// Inspect the exact block the driver would prepare.
-    pub(crate) fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<PassCommands<B>>, NcStatus> {
-        let snapshot = self.local()?.resources.block_snapshot(block)?;
+    /// Consume the pass and inspect the exact commands the driver would prepare.
+    pub(crate) fn finish_commands(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> Result<Rc<PassCommands<B>>, NcStatus> {
+        let snapshot = Rc::new(self.local()?.finish_pass(pass)?);
         snapshot.freeze_uploads();
         Ok(snapshot)
     }
@@ -1156,7 +1156,7 @@ fn completed_texture_owns_its_image_until_final_release() {
 /// A failed allocation must drop provisional image ownership and leave
 /// an already sealed contribution committed for exactly one successful retry.
 #[test]
-fn registration_failure_releases_image_and_preserves_pending_block() {
+fn registration_failure_releases_image_and_leaves_the_recorder_idle() {
     use crate::gpu::testing::{Backend, Core, Image};
     let mut device = TestDevice::<Backend>::new(Core::new()).unwrap();
     let image = Image::ordinary(device.core(), Size { width: 1, height: 1 }, 0);
@@ -1166,19 +1166,11 @@ fn registration_failure_releases_image_and_preserves_pending_block() {
     assert_eq!(local.finish_export(Ok(TextureRecord::output(image))).err().unwrap().status, NC_E_OUT_OF_MEMORY);
     assert!(alive.upgrade().is_none());
     let r = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut view = device
-        .begin_view(frame.as_com_mut(), r.as_com_ref(), RenderViewRoot { local: rect, target: rect })
-        .into_result()
-        .unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    device.local().unwrap().resources.fail_next_reservation::<IRenderViewBlockAbi>();
-    assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    drop((view, block));
+    device.local().unwrap().resources.fail_next_reservation::<IRenderPassAbi>();
+    let size = Size { width: 8, height: 8 };
+    assert_eq!(device.begin_pass(r.as_com_ref(), size).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
+    let mut pass = device.begin_pass(r.as_com_ref(), size).into_result().unwrap();
+    device.finish_commands(pass.as_com_mut()).unwrap();
 }
 
 /// The CPU provider follows the same teardown rule as a physical drawable.
@@ -1219,4 +1211,113 @@ fn bad_blit_retains_no_list_allocation() {
     let batch = batch.borrow();
     let list = batch.list.as_ref().unwrap();
     assert_eq!(list.capacity(), 0);
+}
+
+/// Closing a window invalidates both open and batched passes. The device can
+/// still create images and cannot silently redirect work to another drawable.
+#[test]
+fn close_rejects_active_and_unissued_window_passes() {
+    let mut gpu = TestDevice::<crate::gpu::testing::Backend>::new(crate::gpu::testing::Core::new()).unwrap();
+    let window = gpu.take_window().unwrap();
+    let surface = window.surface.clone();
+    let extent = window.state.extent.clone();
+    assert_eq!(gpu.take_window().err(), Some(RENDER_E_STATE));
+    assert_eq!(gpu.framebuffer().err(), Some(RENDER_E_STATE));
+    let size = gpu.synchronize_size(surface.as_com_ref()).into_result().unwrap();
+    let mut batch = gpu.create_batch().into_result().unwrap();
+    let mut first = gpu.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+    gpu.add_window_pass(batch.as_com_mut(), first.as_com_mut(), GpuPassInfo::window([0.; 4]), ComOption::None)
+        .into_result()
+        .unwrap();
+    let mut active = gpu.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+    drop(window);
+    let dropped = neocogi_com_sdk::NC_E_DROPPED;
+    assert_eq!(gpu.render_window(active.as_com_mut(), 0xff000000).unwrap_err().status, dropped);
+    assert_eq!(gpu.synchronize_size(surface.as_com_ref()).into_result(), Err(dropped));
+    assert_eq!(extent.size().into_result(), Err(dropped));
+    let rejected = gpu.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(rejected.accepted().into_result(), Ok(false));
+    assert_eq!(rejected.status().into_result(), Ok(dropped.code()));
+    let image = gpu.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    assert_eq!(gpu.surface_size(image.as_com_ref()).into_result(), Ok(size));
+    assert_eq!(gpu.synchronize_size(image.as_com_ref()).into_result(), Err(NC_E_INVALID_ARG));
+}
+
+/// Foreign builders cannot take an active pass. An authenticated attempt
+/// consumes it even when allocation fails, leaving the previous prefix intact.
+#[test]
+fn batch_authentication_and_allocation_failures_preserve_only_unconsumed_work() {
+    use crate::gpu::testing::{Backend, Core, FAIL_AFTER};
+    let mut gpu = TestDevice::<Backend>::new(Core::new()).unwrap();
+    let mut other = TestDevice::<Backend>::new(Core::new()).unwrap();
+    let mut foreign = other.create_batch().into_result().unwrap();
+    let size = Size { width: 8, height: 8 };
+    let attachment = gpu.targets().create_attachment(GpuAttachmentDesc::color(size)).into_result().unwrap();
+    let source = crate::render::source::TargetDesc::color(attachment).source().unwrap();
+    let surface = gpu.targets().create_target(source.as_com_ref()).into_result().unwrap();
+    let ops = GpuPassInfo::color([0.; 4]);
+    gpu.resources().fail_next_reservation::<IRenderBatchAbi>();
+    assert_eq!(gpu.create_batch().into_result().err(), Some(NC_E_OUT_OF_MEMORY));
+    for stage in 0..2 {
+        let mut batch = gpu.create_batch().into_result().unwrap();
+        let denied = other.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        assert_eq!(denied.status().into_result(), Ok(RENDER_E_OWNER.code()));
+        for index in 0..2 {
+            let mut pass = gpu.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+            assert_eq!(gpu.add_pass(foreign.as_com_mut(), pass.as_com_mut(), ops).into_result(), Err(RENDER_E_OWNER));
+            assert_eq!(
+                gpu.add_pass(batch.as_com_mut(), pass.as_com_mut(), ops).into_result(),
+                Ok(PassIndex { value: index })
+            );
+            let mut failed = gpu.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+            FAIL_AFTER.set(Some(0));
+            assert_eq!(
+                gpu.add_pass(batch.as_com_mut(), failed.as_com_mut(), ops).into_result(),
+                Err(NC_E_OUT_OF_MEMORY)
+            );
+            assert!(FAIL_AFTER.take().is_none());
+            assert_eq!(
+                gpu.add_pass(batch.as_com_mut(), failed.as_com_mut(), ops).into_result(),
+                Err(neocogi_com_sdk::NC_E_DROPPED)
+            );
+        }
+        FAIL_AFTER.set(Some(stage));
+        let result = gpu.submit_batch_result(batch.as_com_mut()).into_result();
+        assert!(FAIL_AFTER.take().is_none());
+        if stage == 0 {
+            assert_eq!(result.err(), Some(NC_E_OUT_OF_MEMORY));
+        } else {
+            assert_eq!(result.unwrap().status().into_result(), Ok(NC_E_OUT_OF_MEMORY.code()));
+        }
+        let again = gpu.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+        assert_eq!(again.status().into_result(), Ok(RENDER_E_STATE.code()));
+    }
+}
+
+/// Direct fixture lowering seals only on preparation. Until then two
+/// consecutive passes can reference distinct ranges in one append buffer.
+#[test]
+fn adjacent_passes_share_an_open_append_until_preparation() {
+    use crate::gpu::testing;
+    let mut device = testing::device(ComArc::new(
+        crate::gpu::compiler::CompilerObject::new(crate::render::shader::ShaderTarget::Wgsl).unwrap(),
+    ));
+    let surface = device.framebuffer().unwrap();
+    let mut capture = || {
+        let mut pass = testing::sampled::uniform_update_block(&mut device, &surface);
+        device.local().unwrap().finish_pass(pass.as_com_mut()).unwrap()
+    };
+    let first = capture();
+    let second = capture();
+    first.freeze_uploads();
+    let later = testing::upload(&mut device, GpuBufferUsage::UNIFORM, &[9; 16]).unwrap();
+    second.freeze_uploads();
+    let [a, b] = [&first, &second].map(|pass| &pass.draws().next().unwrap().uniforms[0].data);
+    assert!(Rc::ptr_eq(&a.buffer, &b.buffer));
+    assert_eq!((a.offset(), b.offset()), (0, 6 * 256));
+    assert!(!Rc::ptr_eq(&a.buffer, &device.input_snapshot(later.as_com_ref()).unwrap()));
+    for data in [a, b] {
+        let start = data.offset() as usize;
+        assert_eq!(&data.buffer.upload_bytes().unwrap()[start..start + 4], &1.0f32.to_ne_bytes());
+    }
 }

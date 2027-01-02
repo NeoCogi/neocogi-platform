@@ -18,44 +18,15 @@ mod feedback_tests;
 #[path = "browser_geometry_tests.rs"]
 mod geometry_tests;
 
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// Browser-owned sealed contributions exercise the same generated COM path as native applications.
-struct SurfaceBlocks {
-    /// Exclusive owners remain alive through each synchronous image/window submission.
-    blocks: Vec<neocogi_com_sdk::ComBox<IRenderViewBlockAbi>>,
-}
-impl IRenderStream for SurfaceBlocks {
-    /// Borrows a sealed contribution without transferring its owner to the renderer.
-    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        self.blocks
-            .get(index as usize)
-            .map(neocogi_com_sdk::ComBox::as_com_ref)
-            .ok_or(NC_E_INVALID_ARG)
-            .into()
-    }
-}
-
 /// Records a regional color clear with depth disabled; no automatic depth command may be required.
-fn surface_clear_block(host: &mut IRenderDeviceWrapper, surface: &neocogi_com_sdk::ComArc<IRenderSurfaceAbi>) -> neocogi_com_sdk::ComBox<IRenderViewBlockAbi> {
+fn surface_clear(host: &mut IRenderDeviceWrapper, surface: &ComArc<IRenderSurfaceAbi>, size: Size) -> neocogi_com_sdk::ComBox<IRenderPassAbi> {
     let bounds = Rect { x: 0, y: 0, width: 4, height: 4 };
-    let mut frame = host.begin_frame().into_result().unwrap();
-    let resources = surface.clone();
-    let mut view = host
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
+    let mut view = host.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+    host.set_view_root(view.as_com_mut(), RenderViewRoot { local: bounds, target: bounds })
         .into_result()
         .unwrap();
     host.clear_color(view.as_com_mut(), 0xff0000ff).into_result().unwrap();
-    host.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = host.take_block(frame.as_com_mut()).into_result().unwrap();
-    host.end_frame(frame.as_com_mut()).into_result().unwrap();
-    block
-}
-
-/// Wraps one regional clear block for a normal synchronous submission.
-fn surface_clear(host: &mut IRenderDeviceWrapper, surface: &neocogi_com_sdk::ComArc<IRenderSurfaceAbi>) -> ComArc<IRenderStreamAbi> {
-    ComArc::new(SurfaceBlocks {
-        blocks: vec![surface_clear_block(host, surface)],
-    })
+    view
 }
 
 /// The default bindings and external objects are both absent from glow's
@@ -67,19 +38,8 @@ async fn browser_pixel_readback() {
     let device = &mut object.device;
     let gl = object.parts.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
-    device
-        .render_image(
-            image.as_com_ref(),
-            RenderInfo {
-                size,
-                clear: 0xff0000ff,
-                invocation: 1,
-                block_count: 0,
-            },
-            RenderBlocks::Stream(stream.as_com_ref()),
-        )
-        .unwrap();
+    let mut pass = device.begin_pass(image.as_com_ref(), size).into_result().unwrap();
+    device.render_image(image.as_com_ref(), pass.as_com_mut(), 0xff0000ff).unwrap();
     // Exercise a standalone fence through the browser's single-threaded
     // path. It orders the later readbacks without any blocking CPU wait.
     let fence = {
@@ -169,22 +129,17 @@ async fn browser_surface_targets() {
 
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
 
-    let image_stream = surface_clear(device, &image);
-    let info = RenderInfo {
-        size,
-        clear: 0xff00ff00,
-        invocation: 1,
-        block_count: 1,
-    };
+    let mut pass = surface_clear(device, &image, size);
     device
-        .render_image(image.as_com_ref(), info, RenderBlocks::Stream(image_stream.as_com_ref()))
+        .render_image(image.as_com_ref(), pass.as_com_mut(), 0xff00ff00)
         .map_err(|error| error.status)
         .unwrap();
     let old = device.completed_image(image.as_com_ref()).into_result().unwrap();
     let other = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
+    let mut pass = surface_clear(device, &image, size);
     assert_eq!(
         device
-            .render_image(other.as_com_ref(), info, RenderBlocks::Stream(image_stream.as_com_ref()))
+            .render_image(other.as_com_ref(), pass.as_com_mut(), 0xff00ff00)
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
@@ -192,17 +147,13 @@ async fn browser_surface_targets() {
         device.completed_image(other.as_com_ref(),),
         ComResult::Err(neocogi_com_sdk::NC_E_NOT_FOUND)
     ));
+    let mut pass = surface_clear(device, &image, size);
     assert_eq!(
-        device
-            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, RenderBlocks::Stream(image_stream.as_com_ref()))
-            .map_err(|error| error.status),
-        Err(RENDER_E_OWNER)
+        device.render_window(pass.as_com_mut(), 0xff00ff00).map_err(|error| error.status),
+        Err(NC_E_INVALID_ARG)
     );
-    let clear = surface_clear(device, &framebuffer);
-    device
-        .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, RenderBlocks::Stream(clear.as_com_ref()))
-        .map_err(|error| error.status)
-        .unwrap();
+    let mut pass = surface_clear(device, &framebuffer, drawable);
+    device.render_window(pass.as_com_mut(), 0xff00ff00).map_err(|error| error.status).unwrap();
     let mut inside = [0u8; 4];
     let mut outside = [0u8; 4];
     // SAFETY: The live window retains this WebGL context and framebuffer; both outputs are initialized
@@ -233,13 +184,20 @@ async fn browser_surface_targets() {
     assert_eq!(outside, [0, 255, 0, 255]);
     // Both earlier submissions are still pending in this browser task.
     // Saturation cannot publish a new image or wait on the browser thread.
-    let next = RenderInfo { block_count: 0, clear: 0xff00ffff, ..info };
-    assert_eq!(device.render_image(image.as_com_ref(), next, RenderBlocks::Empty).unwrap_err().status, RENDER_E_BUSY);
+    let retry = |device: &mut IRenderDeviceWrapper| {
+        let mut pass = device.begin_pass(image.as_com_ref(), size).into_result().unwrap();
+        device.render_image(image.as_com_ref(), pass.as_com_mut(), 0xff00ffff)
+    };
+    assert_eq!(retry(device).unwrap_err().status, RENDER_E_BUSY);
     assert_eq!(identity(&old), identity(&device.completed_image(image.as_com_ref()).into_result().unwrap()));
-    let busy = device.submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(drawable, 3, 0, [0.; 4]), RenderBlocks::Empty, neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    let mut pass = device.begin_pass(presentation_surface.as_com_ref(), drawable).into_result().unwrap();
+    let busy = device
+        .submit_window_result(pass.as_com_mut(), GpuPassInfo::window([0.; 4]), neocogi_com_sdk::ComOption::None)
+        .into_result()
+        .unwrap();
     assert_eq!(busy.status().into_result(), Ok(RENDER_E_BUSY.code()));
     assert_eq!(busy.accepted().into_result(), Ok(false));
-    submit_when_ready(|| device.render_image(image.as_com_ref(), next, RenderBlocks::Empty)).await;
+    submit_when_ready(|| retry(device)).await;
     assert_ne!(identity(&old), identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     let imported = device.import_texture(old.as_com_ref()).unwrap();
     device.prepare_texture(imported.as_com_ref()).unwrap();
@@ -278,21 +236,10 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     let fb = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_eq!(device.surface_size(fb.as_com_ref()).into_result().unwrap(), size);
 
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
-    let info = RenderInfo {
-        size,
-        clear: 0xffff0000,
-        invocation: 1,
-        block_count: 0,
-    };
-    assert_eq!(
-        device
-            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: requested, ..info }, RenderBlocks::Stream(stream.as_com_ref()))
-            .unwrap_err()
-            .status,
-        RENDER_E_WINDOW_RETRY
-    );
-    device.render_window(presentation_surface.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
+    let mut pass = device.begin_pass(presentation_surface.as_com_ref(), requested).into_result().unwrap();
+    assert_eq!(device.render_window(pass.as_com_mut(), 0xffff0000).unwrap_err().status, RENDER_E_WINDOW_RETRY);
+    let mut pass = device.begin_pass(presentation_surface.as_com_ref(), size).into_result().unwrap();
+    device.render_window(pass.as_com_mut(), 0xffff0000).unwrap();
     let mut top = [0; 4];
     // SAFETY: The renderer just cleared this live drawing buffer. The actual
     // top row is inside its reported extent and fits this one-pixel output.
@@ -338,25 +285,6 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     assert!((top.trim_end_matches("px").parse::<f64>().unwrap() - content_top).abs() < 0.02);
 }
 
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// Real stream callback that loses its own drawable after renderer state is detached.
-struct LosingStream {
-    /// Context created for the same window whose submission is invoking this callback.
-    context: web_sys::WebGl2RenderingContext,
-    /// One sealed contribution, returned after the loss to reach final admission.
-    block: neocogi_com_sdk::ComBox<IRenderViewBlockAbi>,
-}
-
-impl IRenderStream for LosingStream {
-    /// Lose the live context while still supplying the authenticated contribution.
-    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        assert_eq!(index, 0);
-        lose_test_context(&self.context);
-        assert!(self.context.is_context_lost());
-        ComResult::Ok(self.block.as_com_ref())
-    }
-}
-
 /// Context loss reaches both final admission and preflight as an owned renderer error.
 fn drawable_loss_keeps_render_diagnostics() {
     let mut object = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
@@ -375,22 +303,18 @@ fn drawable_loss_keeps_render_diagnostics() {
     let size = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
 
-    let block = surface_clear_block(device, &framebuffer);
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(LosingStream { context, block });
-    let info = RenderInfo {
-        size,
-        invocation: 1,
-        clear: 0,
-        block_count: 1,
-    };
-    let post_callback = device.render_window(presentation_surface.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
+    let mut pass = surface_clear(device, &framebuffer, size);
+    lose_test_context(&context);
+    assert!(context.is_context_lost());
+    let failure = device.render_window(pass.as_com_mut(), 0xff000000).unwrap_err();
     assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
     assert_eq!(device.surface_size(framebuffer.as_com_ref(),), ComResult::Err(RENDER_E_BACKEND));
-    let preflight = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
-    assert_eq!(post_callback.status, RENDER_E_BACKEND);
-    assert_eq!(preflight.status, RENDER_E_BACKEND);
-    assert!(post_callback.message.contains("WebGL context was lost; recreate the driver and its resources"));
-    assert_eq!(post_callback.message, preflight.message);
+    assert_eq!(failure.status, RENDER_E_BACKEND);
+    assert!(failure.message.contains("WebGL context was lost; recreate the driver and its resources"));
+    assert_eq!(
+        device.begin_pass(presentation_surface.as_com_ref(), size).into_result().err(),
+        Some(RENDER_E_BACKEND)
+    );
 }
 
 /// A native restoration between SDK calls ends the old COM driver's authority.
@@ -401,19 +325,14 @@ async fn restoration_requires_a_fresh_driver() {
     canvas.style().set_css_text("width:8px;height:8px");
     let window = object.parts.extent.clone();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let info = RenderInfo {
-        invocation: 1,
-        size: device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap(),
-        clear: 0xff123456,
-        block_count: 0,
-    };
+    let size = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
+    let mut pass = device.begin_pass(presentation_surface.as_com_ref(), size).into_result().unwrap();
     // Restore before the first submission. No Platform method can observe the intermediate loss.
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
     let attributes = (canvas.width(), canvas.height());
     canvas.style().set_css_text("width:11px;height:13px");
-    let failure = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
+    let failure = device.render_window(pass.as_com_mut(), 0xff123456).unwrap_err();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale renderer must not reset the canvas");
@@ -443,7 +362,8 @@ async fn restoration_requires_a_fresh_driver() {
         .unwrap();
     let presentation_surface = replacement.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let size = replacement.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
-    replacement.render_window(presentation_surface.as_com_ref(), RenderInfo { size, ..info }, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
+    let mut pass = replacement.begin_pass(presentation_surface.as_com_ref(), size).into_result().unwrap();
+    replacement.render_window(pass.as_com_mut(), 0xff123456).unwrap();
     drop(replacement);
     canvas.remove();
 }
@@ -471,14 +391,14 @@ async fn explicit_finish_latches_webgl_loss() {
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(original.clone()).unwrap();
     let surface = gpu.framebuffer().unwrap();
     let case = derivatives::cases().into_iter().next().unwrap();
-    let owner = derivatives::block(&mut gpu, &surface, &case.source);
-    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = derivatives::block(&mut gpu, &surface, &case.source);
+    let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
     let size = Size { width: 8, height: 8 };
     let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
     let output = renderer.create_render_texture(size).unwrap();
     watch_frame_dispatch(&native);
     let mut frame = renderer.texture_frame(info, output).unwrap();
-    let primary = frame.draw_block(&snapshot).unwrap_err();
+    let primary = frame.attach_pass(&snapshot).unwrap_err();
     assert_eq!(primary.status(), RENDER_E_OWNER);
     assert_eq!(frame.finish().err(), Some(primary));
     assert_eq!(frame_dispatch(&native, false), 0, "a wrong target cannot clear, draw or fence");
@@ -686,11 +606,11 @@ async fn browser_texture_refresh(
                 JsValue::from(WebGl::BROWSER_DEFAULT_WEBGL)
             );
             let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-            let owner = sampled::buffer_block(gpu, resources, root, buffer.as_com_ref());
-            let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let mut owner = sampled::buffer_block(gpu, resources, root, buffer.as_com_ref());
+            let block = gpu.finish_commands(owner.as_com_mut()).unwrap();
             graphics_slot(renderer).await;
             let mut frame = renderer.frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap()).unwrap();
-            frame.draw_block(&block).unwrap();
+            frame.attach_pass(&block).unwrap();
             frame.finish().unwrap();
             renderer.make_current().unwrap();
             // SAFETY: the actual sampled draw has bound this initialized texture. The temporary
@@ -813,16 +733,16 @@ async fn canonical_browser_derivatives() {
     use crate::gpu::testing::uniforms;
     for (owner, expected) in uniforms::separate_stages(&mut gpu, &resources) {
         graphics_slot(&mut renderer).await;
-        assert_eq!(uniforms::center_pixel(&mut gpu, &mut renderer, owner.as_com_ref()), expected);
+        assert_eq!(uniforms::center_pixel(&mut renderer, &owner), expected);
     }
     // Strict WebGL validates the complete native std140 block, unlike lenient native drivers.
     // Exercise the real compiler, COM buffer/pipeline/recording and actual renderer path.
     for update in [false, true] {
         for members in 1..=8 {
             for offset in [0, 256] {
-                let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, update);
+                let mut fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, update);
                 graphics_slot(&mut renderer).await;
-                let pixel = uniforms::center_pixel(&mut gpu, &mut renderer, fixture.block.as_com_ref());
+                let pixel = uniforms::center_pixel(&mut renderer, &gpu.finish_commands(fixture.block.as_com_mut()).unwrap());
                 assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, update={update:?}");
             }
         }
@@ -832,15 +752,15 @@ async fn canonical_browser_derivatives() {
         for offscreen in [false, true] {
             let output = offscreen.then(|| renderer.create_render_texture(size).unwrap());
             let surface = output.as_ref().map(|output| output.recording(&mut gpu));
-            let owner = derivatives::block(&mut gpu, surface.as_ref().unwrap_or(&resources), &case.source);
-            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let mut owner = derivatives::block(&mut gpu, surface.as_ref().unwrap_or(&resources), &case.source);
+            let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
             let info = FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap();
             graphics_slot(&mut renderer).await;
             let mut frame = match output {
                 Some(output) => renderer.texture_frame(info, output).unwrap(),
                 None => renderer.frame(info).unwrap(),
             };
-            frame.draw_block(&snapshot).unwrap();
+            frame.attach_pass(&snapshot).unwrap();
             let pixel = frame.finish_read::<4>(4, 4, 1, 1);
             assert!(
                 (i32::from(pixel[0]) - i32::from(case.red)).abs() <= 1,
@@ -853,13 +773,13 @@ async fn canonical_browser_derivatives() {
     let render = |renderer: &mut crate::gpu::backends::glow::GLRenderer,
                   gpu: &mut crate::gpu::testing::TestDevice<crate::gpu::backends::webgl::Backend>,
                   output: crate::gpu::backends::glow::Output,
-                  owner: neocogi_com_sdk::ComBox<IRenderViewBlockAbi>,
+                  mut owner: neocogi_com_sdk::ComBox<IRenderPassAbi>,
                   green| {
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
         let mut frame = renderer
             .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, green, 0, 255)).unwrap(), output)
             .unwrap();
-        frame.draw_block(&snapshot).unwrap();
+        frame.attach_pass(&snapshot).unwrap();
         frame.finish_read::<256>(0, 0, 8, 8)
     };
     for case in crate::gpu::testing::optimization::cases() {
@@ -890,7 +810,7 @@ async fn canonical_browser_derivatives() {
             // WebGL fences become observable in a later browser task.
             // Keep both Dynamic slots protected until maintenance retires them.
             let mut attempts = 0;
-            let owner = loop {
+            let mut owner = loop {
                 attempts += 1;
                 match sampled::load_block(&mut gpu, &resources, &mut case, draw) {
                     Ok(owner) => break owner,
@@ -901,12 +821,12 @@ async fn canonical_browser_derivatives() {
                     Err(error) => panic!("texture draw {draw} could not upload its mip: {error}"),
                 }
             };
-            let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
             graphics_slot(&mut renderer).await;
             let mut frame = renderer
                 .texture_frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap(), output)
                 .unwrap();
-            frame.draw_block(&snapshot).unwrap();
+            frame.attach_pass(&snapshot).unwrap();
             let actual = frame.finish_read::<4>(4, 4, 1, 1);
             case.assert_pixel(&actual, false);
         }
@@ -914,17 +834,12 @@ async fn canonical_browser_derivatives() {
     // Upload and defined-zero storage cross the same actual WebGL fetch boundary.
     let outputs = [(); 4].map(|_| renderer.create_render_texture(size).unwrap());
     let surfaces = outputs.each_ref().map(|output| output.recording(&mut gpu));
-    let resources = surfaces[0].clone();
-    let white = sampled::block(
-        &mut gpu,
-        &resources,
-        Rect { x: 0, y: 0, width: 8, height: 8 },
-        Size { width: 1, height: 1 },
-        &[255; 4],
+    let solid: sampled::StorageCase = (
+        |gpu, surface| sampled::block(gpu, surface, Rect { x: 0, y: 0, width: 8, height: 8 }, Size { width: 1, height: 1 }, &[255; 4]),
+        |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255; 4])),
     );
-    let solid: sampled::StorageCase = (white, |pixels| assert!(pixels.as_chunks::<4>().0.iter().all(|v| *v == [255; 4])));
-    let cases = sampled::storage_cases_on(&mut gpu, [&surfaces[1], &surfaces[2], &surfaces[3]]);
-    for ((owner, check_pixels), output) in std::iter::once(solid).chain(cases).zip(outputs) {
+    for (((record, check_pixels), surface), output) in std::iter::once(solid).chain(sampled::storage_cases()).zip(surfaces).zip(outputs) {
+        let owner = record(&mut gpu, &surface);
         graphics_slot(&mut renderer).await;
         check_pixels(&render(&mut renderer, &mut gpu, output, owner, 255));
     }
@@ -1282,7 +1197,7 @@ fn browser_shortcuts_through_com() {
     let image = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     let target = window.surface().into_result().unwrap();
 
-    let stream = surface_clear(&mut device, &target);
+    let mut pass = surface_clear(&mut device, &target, size);
     // Keep a real submission alive across destruction even when this
     // browser's default framebuffer does not support capture.
     let info = host.targets().into_result().unwrap().target_info(target.as_com_ref()).into_result().unwrap();
@@ -1295,7 +1210,7 @@ fn browser_shortcuts_through_com() {
         .device()
         .into_result()
         .unwrap()
-        .submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(size, 1, 1, [0., 1., 0., 1.]), RenderBlocks::Stream(stream.as_com_ref()), capture)
+        .submit_window_result(pass.as_com_mut(), GpuPassInfo::window([0., 1., 0., 1.]), capture)
         .into_result()
         .unwrap();
     check_outcome(&receipt, "draw").unwrap();
@@ -1309,7 +1224,7 @@ fn browser_shortcuts_through_com() {
     assert_eq!(gl.get_error(), Gl::NO_ERROR);
     assert_eq!(pixel, [255, 0, 0, 255]);
     drop(gl);
-    let frame = host.host().into_result().unwrap().begin_frame().into_result().unwrap();
+    let frame = host.host().into_result().unwrap().begin_pass(target.as_com_ref(), size).into_result().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
     for modifiers in 0u8..16 {
@@ -1343,7 +1258,7 @@ fn browser_shortcuts_through_com() {
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });
     check_outcome(&receipt, "draw").unwrap();
-    drop((clipboard, image, frame, stream, target));
+    drop((clipboard, image, frame, pass, target));
 }
 
 /// Full UTF-8 payloads reach the COM sink once. Either size refusal keeps its FIFO slot.
@@ -1838,19 +1753,8 @@ async fn supplied_canvas() {
     canvas.style().set_css_text("width:48px;height:16px");
     let size = endpoint.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     assert!(size.width > initial.width);
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
-    endpoint
-        .render_window(
-            presentation_surface.as_com_ref(),
-            RenderInfo {
-                size,
-                clear: 0xff00ff00,
-                block_count: 0,
-                invocation: 1,
-            },
-            RenderBlocks::Stream(stream.as_com_ref()),
-        )
-        .unwrap();
+    let mut pass = endpoint.begin_pass(presentation_surface.as_com_ref(), size).into_result().unwrap();
+    endpoint.render_window(pass.as_com_mut(), 0xff00ff00).unwrap();
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
     assert_eq!(endpoint.synchronize_size(presentation_surface.as_com_ref()), ComResult::Err(RENDER_E_BACKEND));
     busy();

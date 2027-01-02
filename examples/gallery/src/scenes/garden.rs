@@ -197,7 +197,7 @@ pub(crate) struct Garden {
     /// Nearest raw reads.
     nearest: Sampler,
     /// Depth producer for this window pass.
-    producer: u32,
+    producer: PassIndex,
     /// Light-space depth storage.
     target: Target,
 }
@@ -241,18 +241,18 @@ impl Garden {
             raw,
             compare,
             nearest: gpu::sampler(&mut d.encoder().into_result()?, Default::default())?,
-            producer: 0,
+            producer: PassIndex { value: 0 },
             target,
         })
     }
     /// Store the nearest surface to the sun before recording the window draw.
-    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, batch: &mut Batch) -> Result<()> {
         let params = settings(c, stage);
         let (s, k) = (c.angle + c.time * 0.32 + c.value * TAU).sin_cos();
         let light = [k * 0.93, s * 0.93, 1.06 / params[3], 0.];
         self.raw.params.set(d, params)?;
         self.light.set(d, light)?;
-        let mut pass = GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]);
+        let mut pass = GpuPassInfo::color([0.; 4]);
         pass.colors.fill(ComOption::None);
         pass.depth = ComOption::Some(GpuDepthOps {
             load: GpuLoad::Clear,

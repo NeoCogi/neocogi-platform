@@ -23,12 +23,11 @@ pub(crate) const UNIFORM_ALIGNMENT: u32 = 256;
 ))]
 pub(crate) mod device;
 
-pub(crate) mod open_error;
 mod blit;
+pub(crate) mod open_error;
 
 pub mod command;
 pub mod compiler;
-mod replay;
 mod feedback;
 pub mod native;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "vulkan", feature = "wgpu")))]
@@ -36,10 +35,11 @@ pub(crate) mod native_window;
 mod pipeline;
 mod query;
 mod readback;
+pub mod record;
+mod replay;
+pub mod resource;
 mod semantics;
 mod vertex;
-pub mod record;
-pub mod resource;
 // Only completed resources escape native construction.
 #[cfg(any(test, feature = "glow", feature = "webgl", feature = "vulkan"))]
 mod construction_guard;
@@ -122,7 +122,7 @@ pub use neocogi_platform::render::source;
 /// ```
 /// use neocogi_platform::gpu::{record::PassCommands, resource::TextureVersion};
 /// fn inspect<B:neocogi_platform::gpu::native::NativeResources>(block: &PassCommands<B>, image: &TextureVersion<B>) {
-///     let _ = (block.root(), block.commands(), image.desc());
+///     let _ = (block.commands(), image.desc());
 ///     for draw in block.draws() {
 ///         let _ = (draw.vertex_buffers, draw.textures, draw.uniforms, draw.clip);
 ///     }

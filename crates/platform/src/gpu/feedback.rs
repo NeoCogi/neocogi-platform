@@ -135,8 +135,8 @@ pub(crate) struct Plan {
 /// A native invocation writes exactly one disjoint interval per output.
 #[derive(Clone, Copy)]
 pub(crate) struct Segment {
-    /// Local operation in this block.
-    pub(crate) operation: u32,
+    /// Local operation in this pass.
+    pub(crate) operation: PassOperationIndex,
     /// Vertex offset relative to the beginning of this occurrence.
     pub(crate) first: u32,
     /// Complete vertices across all instances.
@@ -182,7 +182,7 @@ impl Plan {
     }
     /// Drop the incomplete tail of each instance independently. No cursor
     /// changes until every slot admits the new record count.
-    pub(crate) fn append(&mut self, operation: u32, count: u32, instances: u32) -> Result<Option<Segment>, NcStatus> {
+    pub(crate) fn append(&mut self, operation: PassOperationIndex, count: u32, instances: u32) -> Result<Option<Segment>, NcStatus> {
         let primitives = (count / self.arity).checked_mul(instances).ok_or(NC_E_OUT_OF_RANGE)?;
         if primitives == 0 {
             return Ok(None);

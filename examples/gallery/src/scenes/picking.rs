@@ -81,7 +81,7 @@ pub(crate) struct Picking {
     /// Last accepted version, independent of the target's latest stored head.
     accepted_ids: Option<Texture>,
     /// Produces the two planes for this presentation.
-    producer: u32,
+    producer: PassIndex,
     /// Last completed nonnegative ID, zero means background.
     selected: u32,
     /// Status line identifies which integer was read.
@@ -143,7 +143,7 @@ impl Picking {
             show,
             nearest: gpu::sampler(&mut d.encoder().into_result()?, Default::default())?,
             accepted_ids: None,
-            producer: 0,
+            producer: PassIndex { value: 0 },
             selected: 10,
             label: String::new(),
             target,
@@ -201,14 +201,14 @@ impl Picking {
         Ok(())
     }
     /// Store color and ID planes together and discard stencil.
-    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, batch: &mut Batch) -> Result<()> {
         self.label = format!("CLICK A FLOWER / R32UINT + STENCIL / ID {:02}", self.selected);
         let mut data = settings(c, stage);
         self.petals.params.set(d, data)?;
         self.hatch.params.set(d, data)?;
         data[0] = self.selected as f32;
         self.show.params.set(d, data)?;
-        let mut pass = GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]);
+        let mut pass = GpuPassInfo::color([0.; 4]);
         pass.colors[1] = ComOption::Some(GpuColorOps {
             load: GpuLoad::Clear,
             store: GpuStore::Store,

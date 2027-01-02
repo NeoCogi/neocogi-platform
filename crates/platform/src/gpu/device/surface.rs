@@ -56,7 +56,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.resources.issue::<ITextureAbi>(record.desc().size(), Rc::new(record)).map_err(|error| {
             // A rejected image can own the last GL reference. Settle any
             // recording abandoned during deletion and keep the first error.
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
             error.into()
         })
     }

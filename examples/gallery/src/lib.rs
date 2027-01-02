@@ -27,7 +27,7 @@ type Device = IRenderDeviceWrapper;
 /// Only the currently borrowed encoder is available to resource helpers.
 type Encoder<'a> = neocogi_com_sdk::ComMut<'a, IRenderEncoderAbi>;
 type Host = IApplicationHostWrapper;
-type View = ComBox<IRenderViewAbi>;
+type View = ComBox<IRenderPassAbi>;
 type Pipeline = ComBox<IGpuPipelineAbi>;
 type Buffer = ComBox<IImmutableGpuBufferAbi>;
 /// A single initialized generation held through record time.
@@ -72,9 +72,7 @@ pub struct Gallery {
     backend: &'static str,
     /// Immutable device capabilities for scene selection.
     caps: ComArc<IGpuCapabilitiesAbi>,
-    /// Sequence numbers never depend on animation time or pause.
-    invocation: u64,
-    /// Test-only request consumed after recording, before the window submission.
+    /// Test-only request to record with a stale drawable extent.
     #[cfg(feature = "test-support")]
     stale_window: bool,
 }
@@ -104,7 +102,6 @@ impl Gallery {
             close: Box::new(close),
             backend,
             caps,
-            invocation: 0,
             #[cfg(feature = "test-support")]
             stale_window: false,
         })
@@ -243,9 +240,8 @@ impl Gallery {
             if !self.controls.paused {
                 self.controls.time += seconds.min(0.1);
             }
-            self.invocation = self.invocation.checked_add(1).ok_or(NC_E_INVALID_ARG)?;
             let mut batch = device.device().into_result()?.create_batch().into_result()?;
-            scene.prepare(device, &mut self.controls, layout.stage, self.invocation, &mut batch)?;
+            scene.prepare(device, &mut self.controls, layout.stage, &mut batch)?;
             self.overlay.prepare(
                 &mut device.encoder().into_result()?,
                 layout,
@@ -254,27 +250,31 @@ impl Gallery {
                 scene,
                 self.caps.limits().into_result()?,
             )?;
-            let block = gpu::record(&mut device.device().into_result()?, self.surface.as_com_ref(), size, |device, view| {
-                device.push_view(view.as_com_mut(), layout.stage).into_result()?;
-                scene.draw(device, view, &self.controls)?;
-                device.pop(view.as_com_mut()).into_result()?;
-                self.overlay.draw(device, view)
-            })?;
             #[cfg(feature = "test-support")]
             let size = if std::mem::take(&mut self.stale_window) {
-                Size { width: size.width - 1, ..size }
+                Size { width: size.width + 1, ..size }
             } else {
                 size
             };
-            let pass = GpuPassInfo::window(size, self.invocation, 1, [0.006, 0.009, 0.016, 1.]);
+            let mut recording = device.device().into_result()?.begin_pass(self.surface.as_com_ref(), size).into_result()?;
+            let results = {
+                let mut device = device.device().into_result()?;
+                device.push_view(recording.as_com_mut(), layout.stage).into_result()?;
+                let results = scene.draw(&mut device, &mut recording, &self.controls)?;
+                device.pop(recording.as_com_mut()).into_result()?;
+                self.overlay.draw(&mut device, &mut recording)?;
+                results
+            };
+            let pass = GpuPassInfo::window([0.006, 0.009, 0.016, 1.]);
             let ordinal = device
                 .device()
                 .into_result()?
-                .add_window_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()), capture.then(|| gpu::rect(size)).into())
+                .add_window_pass(batch.as_com_mut(), recording.as_com_mut(), pass, capture.then(|| gpu::rect(size)).into())
                 .into_result()?;
             attempt.submit(
                 Purpose::Present {
                     pass: ordinal,
+                    results,
                     capture: capture.then_some(size),
                 },
                 || Ok(device.device().into_result()?.submit_batch_result(batch.as_com_mut()).into_result()?),

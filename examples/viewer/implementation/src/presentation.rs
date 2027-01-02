@@ -123,10 +123,15 @@ impl Uniform {
     }
 
     /// Bind only this append, regardless of its location in physical storage.
-    fn bind(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32) -> Result<(), NcStatus> {
+    fn bind(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, view: ComMut<'_, IRenderPassAbi>, stage: GpuShaderStage, slot: u32) -> Result<(), NcStatus> {
         let input = self.current.as_ref().ok_or(RENDER_E_STATE)?;
-        let range = GpuBufferRange { offset: 0, byte_len: input.desc().into_result()?.byte_len };
-        encoder.bind_uniform_buffer(view, stage, slot, input.query_ref::<IGpuBufferAbi>()?, range).into_result()
+        let range = GpuBufferRange {
+            offset: 0,
+            byte_len: input.desc().into_result()?.byte_len,
+        };
+        encoder
+            .bind_uniform_buffer(view, stage, slot, input.query_ref::<IGpuBufferAbi>()?, range)
+            .into_result()
     }
 }
 
@@ -348,7 +353,7 @@ impl Graphics {
         camera: &FrameCamera,
         seconds: f32,
         lighting: &Lighting,
-        mut view: ComMut<'_, IRenderViewAbi>,
+        mut view: ComMut<'_, IRenderPassAbi>,
     ) -> Result<(), NcStatus> {
         self.lighting.upload(
             encoder.as_com_mut(),
@@ -423,7 +428,7 @@ fn mirrored_basis(world: &rs_math3d::Mat4f) -> bool {
 
 impl Graphics {
     /// Binds the same environment and uniform settings for mesh and background rendering.
-    fn bind_environment(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus> {
+    fn bind_environment(&self, mut encoder: ComMut<'_, IRenderEncoderAbi>, mut view: ComMut<'_, IRenderPassAbi>) -> Result<(), NcStatus> {
         self.lighting.bind(encoder.as_com_mut(), view.as_com_mut(), GpuShaderStage::Fragment, 1)?;
         encoder
             .bind_texture(
@@ -438,7 +443,7 @@ impl Graphics {
     }
 
     /// Draws a depth-preserving full-screen environment at infinity, before mesh geometry.
-    fn record_sky(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, camera: &FrameCamera, mut view: ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus> {
+    fn record_sky(&mut self, mut encoder: ComMut<'_, IRenderEncoderAbi>, camera: &FrameCamera, mut view: ComMut<'_, IRenderPassAbi>) -> Result<(), NcStatus> {
         let mut rays = Vec::with_capacity(64);
         matrix_bytes(&mut rays, camera.sky_basis());
         self.sky.upload(encoder.as_com_mut(), &rays)?;
@@ -489,57 +494,25 @@ impl Target {
         camera: &Camera,
         seconds: f32,
         lighting: &Lighting,
-        invocation: u64,
     ) -> Result<(), RenderError> {
         let camera = camera.frame()?;
-        self.submit(host, camera.drawable_size(), invocation, |encoder, view| {
+        self.submit(host, camera.drawable_size(), |encoder, view| {
             graphics.record(encoder, &camera, seconds, lighting, view)
         })
     }
 
-    /// Owns the complete recording/sealing boundary for either a scene or a sky-only probe.
+    /// Owns the complete pass for either a scene or a sky-only probe.
     fn submit(
         &self,
         host: &mut IApplicationHostWrapper,
         size: Size,
-        invocation: u64,
-        record: impl FnOnce(ComMut<'_, IRenderEncoderAbi>, ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus>,
+        record: impl FnOnce(ComMut<'_, IRenderEncoderAbi>, ComMut<'_, IRenderPassAbi>) -> Result<(), NcStatus>,
     ) -> Result<(), RenderError> {
         let mut device = host.device().into_result()?;
         device.maintain()?;
-        let mut frame = device.begin_frame().into_result()?;
-        let recording = (|| -> Result<_, NcStatus> {
-            let mut encoder = host.encoder().into_result()?;
-            let bounds = Rect {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            };
-            let mut view = encoder
-                .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
-                .into_result()?;
-            record(encoder.as_com_mut(), view.as_com_mut())?;
-            encoder.end_view(view.as_com_mut()).into_result()?;
-            let block = encoder.take_block(frame.as_com_mut()).into_result()?;
-            encoder.end_frame(frame.as_com_mut()).into_result()?;
-            Ok(block)
-        })();
-        let block = recording.inspect_err(|_| {
-            if let Ok(mut device) = host.device().into_result() {
-                let _ = device.abort_frame(frame.as_com_mut());
-            }
-        })?;
-        host.device().into_result()?.render_window(
-            self.surface.as_com_ref(),
-            RenderInfo {
-                size,
-                clear: 0xff202631,
-                invocation,
-                block_count: 1,
-            },
-            RenderBlocks::One(block.as_com_ref()),
-        )
+        let mut pass = device.begin_pass(self.surface.as_com_ref(), size).into_result()?;
+        record(host.encoder().into_result()?, pass.as_com_mut())?;
+        host.device().into_result()?.render_window(pass.as_com_mut(), 0xff202631)
     }
 }
 
@@ -682,10 +655,7 @@ impl Presentation {
                 Playback::Live => self.seconds,
                 Playback::Fixed(time) => time,
             };
-            match self
-                .target
-                .render(host, &mut self.graphics, &self.camera, time, &self.lighting, self.rendered + 1)
-            {
+            match self.target.render(host, &mut self.graphics, &self.camera, time, &self.lighting) {
                 Ok(()) => {
                     self.rendered += 1;
                     if options.frames != 0 && self.rendered >= options.frames {

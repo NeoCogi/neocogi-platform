@@ -124,7 +124,7 @@ impl<B: NativeResources> Write<'_, B> {
     }
 }
 
-/// Validated target identity. A surface and all its sealed blocks share this
+/// Validated target identity. A surface and all its recorded passes share this
 /// immutable selection without keeping the source provider alive.
 pub(crate) struct Target<B: NativeResources> {
     /// Selected extent, occupied slots and physical attachment formats.

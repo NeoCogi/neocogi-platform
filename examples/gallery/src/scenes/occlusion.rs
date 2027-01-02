@@ -136,7 +136,7 @@ pub(crate) struct Occlusion {
     /// Single-sample depth storage, shared by all tiles.
     atlas: Target,
     /// Batch-local producer, replaced on every prepare including a retry.
-    producer: u32,
+    producer: PassIndex,
 }
 impl Occlusion {
     /// Require the actual atlas extent and comparison sampling on D16.
@@ -187,13 +187,13 @@ impl Occlusion {
             camera: pipeline(d, surface, &frame, true)?,
             frame,
             atlas,
-            producer: 0,
+            producer: PassIndex { value: 0 },
         })
     }
 
     /// Orbit independently from the simulation. Record all shadow maps
     /// with the same sphere position that the camera will see.
-    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, batch: &mut Batch) -> Result<()> {
         let aspect = stage.width as f32 / stage.height as f32;
         // Fit even the near corner of the base when it faces the camera.
         let scale = 3.04_f32.min(2.32 * aspect);
@@ -212,7 +212,7 @@ impl Occlusion {
             ],
         )?;
         self.studio.params.set(d, [0., 0., 0., aspect])?;
-        let mut pass = GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]);
+        let mut pass = GpuPassInfo::color([0.; 4]);
         pass.colors.fill(ComOption::None);
         pass.depth = ComOption::Some(GpuDepthOps {
             load: GpuLoad::Clear,

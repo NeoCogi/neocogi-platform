@@ -63,9 +63,7 @@ fn terminal_cleanup(size: Size) {
             let source = TargetDesc::color(color).source().unwrap();
             targets.create_target(source.as_com_ref()).into_result().unwrap()
         };
-        let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks {
-            blocks: vec![record(&mut window.device, &target, true, FULL)],
-        });
+        let mut commands = record(&mut window.device, &target, true, FULL);
         let mut owner = Some(window);
         let submit = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || {
             let mut window = owner.take().unwrap();
@@ -73,7 +71,7 @@ fn terminal_cleanup(size: Size) {
                 .device
                 .query_mut::<IRenderTargetsAbi>()
                 .unwrap()
-                .submit_result(target.as_com_ref(), GpuPassInfo::color(size, 1, 1, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
+                .submit_result(commands.as_com_mut(), GpuPassInfo::color([0.; 4]))
                 .into_result()
                 .unwrap();
             assert_eq!(work.status().into_result(), Ok(RENDER_E_BACKEND.code()));
@@ -125,18 +123,19 @@ pub(super) async fn run() {
         }
         version.check(device);
     }
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks {
-        blocks: vec![record(device, &resources, true, FULL)],
-    });
+    let mut commands = record(device, &resources, true, FULL);
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(target.as_com_ref(), GpuPassInfo::color(size, 1, 1, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
+        .submit_result(commands.as_com_mut(), GpuPassInfo::color([0.; 4]))
         .into_result()
         .unwrap();
-    drop(stream);
+    drop(commands);
     complete(device, &work).await;
-    let at = |operation| GpuResultIndex { pass_index: 0, block_index: 0, operation };
+    let at = |value| GpuResultIndex {
+        pass_index: PassIndex::STANDALONE,
+        operation: PassOperationIndex { value },
+    };
     {
         let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
         assert_eq!(queue.query_result(work.as_com_ref(), at(0)).into_result(), Ok(0));

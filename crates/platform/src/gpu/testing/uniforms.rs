@@ -8,7 +8,7 @@ use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
 /// One recorded public-COM draw and its still-owned logical uniform buffer.
 pub struct Fixture {
     /// Sealed commands retain the exact selected logical bytes.
-    pub block: ComBox<IRenderViewBlockAbi>,
+    pub block: ComBox<IRenderPassAbi>,
     /// Public storage remains exact even when its native backing has private padding.
     pub buffer: ComBox<IGpuBufferAbi>,
 }
@@ -74,9 +74,7 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurface
     };
     assert_eq!(buffer.desc().into_result().unwrap().byte_len, capacity);
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -98,10 +96,7 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurface
         );
         // A rejected view is terminal, so use a fresh session for the accepted exact range.
         drop(view);
-        gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
-        frame = gpu.begin_frame().into_result().unwrap();
-        view = gpu
-            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+        view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
             .into_result()
             .unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -116,18 +111,17 @@ pub fn fixture(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurface
     .into_result()
     .unwrap();
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     Fixture { block, buffer }
 }
 
 /// Link two independently compiled modules with the first uniform in slot zero in
 /// each. A fresh command must respond to each binding without aliasing the other.
-pub fn separate_stages<B: crate::gpu::native::NativeResources>(
+#[cfg(any(all(test, feature = "glow"), feature = "webgl"))]
+pub(crate) fn separate_stages<B: crate::gpu::native::NativeResources>(
     gpu: &mut super::TestDevice<B>,
     resources: &ComArc<IRenderSurfaceAbi>,
-) -> [(ComBox<IRenderViewBlockAbi>, [u8; 4]); 3] {
+) -> [(std::rc::Rc<crate::gpu::record::PassCommands<B>>, [u8; 4]); 3] {
     let vertex = Bytes::source(
         br#"(module
       (struct U (delta vec4)) (uniform shift U vertex 0)
@@ -170,10 +164,9 @@ pub fn separate_stages<B: crate::gpu::native::NativeResources>(
         (0., [1., 0., 0., 1.], [255, 0, 0, 255]),
         (4., [1., 0., 0., 1.], [0, 0, 0, 255]),
         (0., [0., 1., 0., 1.], [0, 255, 0, 255]),
-    ].map(|(x, color, expected)| {
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu
-            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    ]
+    .map(|(x, color, expected)| {
+        let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
             .into_result()
             .unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -181,26 +174,21 @@ pub fn separate_stages<B: crate::gpu::native::NativeResources>(
         let _shift = super::bind_uniform(gpu, &mut view, stages[0], 0, &bytes([x, 0., 0., 0.])).unwrap();
         let _tint = super::bind_uniform(gpu, &mut view, stages[1], 0, &bytes(color)).unwrap();
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-        gpu.end_view(view.as_com_mut()).into_result().unwrap();
-        let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-        (block, expected)
+        (gpu.finish_commands(view.as_com_mut()).unwrap(), expected)
     })
 }
 
 /// Execute one uniform fixture in the same 8x8 window target on native GL and WebGL.
 #[cfg(any(feature = "glow", feature = "webgl"))]
 pub fn center_pixel(
-    gpu: &mut super::TestDevice<crate::gpu::backends::glow::Backend>,
     renderer: &mut crate::gpu::backends::glow::GLRenderer,
-    owner: neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>,
+    block: &std::rc::Rc<crate::gpu::record::PassCommands<crate::gpu::backends::glow::Backend>>,
 ) -> [u8; 4] {
     use crate::render::{
         FrameInfo, RendererBackend,
         prelude::{Dimensioni, color},
     };
-    let block = gpu.block_snapshot(owner).unwrap();
     let mut frame = renderer.frame(FrameInfo::try_new(Dimensioni::new(8, 8), color(0, 0, 0, 255)).unwrap()).unwrap();
-    frame.draw_block(&block).unwrap();
+    frame.attach_pass(block).unwrap();
     frame.finish_read(4, 4, 1, 1)
 }

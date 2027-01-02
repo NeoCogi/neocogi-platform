@@ -1,19 +1,4 @@
-//! Wide rectangles cross the real importer and generic renderer without overflow or skipping.
-use neocogi_com_sdk::ComResult;
 use super::*;
-
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// One authenticated view, with no texture or atlas vertices to obscure the graphics result.
-pub(super) struct ViewStream {
-    /// Canonical immutable root and generic commands survive the generated stream calls.
-    pub(super) blocks: Vec<ComBox<IRenderViewBlockAbi>>,
-}
-impl IRenderStream for ViewStream {
-    /// Borrows the only sealed contribution through the exclusive weak protocol.
-    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
-    }
-}
 
 /// Accepted wide x/y edges draw pixels and leave the following ordinary frame usable.
 /// The bounded reference checks both widened arithmetic and fitting to the visible local area.
@@ -28,12 +13,6 @@ fn wide_view_edges_draw_and_recover_through_generated_com() {
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let resources = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let bounds = Rect { x: 0, y: 0, width: 32, height: 32 };
-    let info = RenderInfo {
-        size,
-        clear: 0xff000000,
-        invocation: 1,
-        block_count: 1,
-    };
     // Capture only after COM render returns and has released its exclusive device access.
     let mut draw = |rect: Rect, clip: Rect| {
         let local = Rect {
@@ -42,10 +21,8 @@ fn wide_view_edges_draw_and_recover_through_generated_com() {
             width: clip.width,
             height: clip.height,
         };
-        let block = graphics(&resources, device, RenderViewRoot { local, target: clip });
-        let stream: ComArc<IRenderStreamAbi> = ComArc::new(ViewStream { blocks: vec![block] });
-        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).map_err(|error| error.status).unwrap();
+        let mut pass = graphics(&resources, device, size, RenderViewRoot { local, target: clip });
+        device.render_window(pass.as_com_mut(), 0xff000000).unwrap();
         let pixels = probe.pixels(device.as_com_mut()).unwrap();
         assert_eq!(pixels.len(), 32 * 32 * 4);
         assert!(

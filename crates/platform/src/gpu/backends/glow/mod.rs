@@ -45,7 +45,7 @@ pub(crate) use queries::QueryPool;
 mod renderer;
 pub use renderer::Backend;
 pub(crate) use renderer::PreparedBlock;
-use crate::gpu::replay::{self, Replay};
+use crate::gpu::replay::{self, DirectPass};
 use std::{io, rc::Rc};
 use glow::*;
 use neocogi_platform::render::{prelude::*, abi::Size};
@@ -835,14 +835,14 @@ pub struct GlFrame<'a> {
     backend: &'a mut GLRenderer,
     info: FrameInfo,
     output: Option<Output>,
-    replay: Replay<Backend>,
+    replay: DirectPass,
 }
 
 impl GlFrame<'_> {
-    /// Queue one authenticated snapshot without native execution.
-    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
-    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> Result<(), FrameError> {
-        self.replay.push(
+    /// Attach one authenticated test pass before native execution.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn attach_pass(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> Result<(), FrameError> {
+        self.replay.attach(
             &self.backend.core,
             replay::size(self.info),
             self.output.as_ref().map(|output| &output.state.target),
@@ -867,8 +867,8 @@ impl RendererFrame for GlFrame<'_> {
     type Image = Rc<Image>;
 
     fn finish(self) -> Result<Option<Rc<Image>>, FrameError> {
-        self.replay.check()?;
         let Self { backend, info, output, replay } = self;
+        let commands = replay.commands()?;
         backend.executor.collect()?;
         if output.is_none() && backend.core.drawable_size()? != replay::size(info) {
             return Err(FrameError::window_retry("GL drawable changed before issue"));
@@ -876,15 +876,19 @@ impl RendererFrame for GlFrame<'_> {
         backend.begin_batch(output.is_none(), crate::gpu::backends::Delivery::Synchronous)?;
         let result = (|| {
             let commands = backend.prepare_plan(1, &mut Default::default(), |renderer| {
-                replay
-                    .lower(|block| Ok(renderer.prepare_pass_block(block, output.as_ref(), &[])?))
-                    .map_err(Into::into)
+                commands
+                    .map(|pass| {
+                        renderer
+                            .prepare_pass_block(pass, output.as_ref(), &[])
+                            .map_err(|e| crate::gpu::abi::RenderError::from(FrameError::new(e)))
+                    })
+                    .transpose()
             })?;
             let mut issued = match output {
                 None => backend.begin_window(info)?,
                 Some(output) => backend.begin_output(info, output)?,
             };
-            for command in &commands {
+            if let Some(command) = &commands {
                 issued.apply_native(command);
             }
             issued.finish()
@@ -904,7 +908,7 @@ impl RendererBackend for GLRenderer {
             backend: self,
             info,
             output: None,
-            replay: Replay::default(),
+            replay: DirectPass::default(),
         })
     }
 
@@ -961,7 +965,7 @@ impl RendererBackend for GLRenderer {
             backend: self,
             info,
             output: Some(output),
-            replay: Replay::default(),
+            replay: DirectPass::default(),
         })
     }
     fn maintain(&mut self) -> Result<(), FrameError> {

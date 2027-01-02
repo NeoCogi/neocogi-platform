@@ -286,7 +286,7 @@ pub(crate) struct Meadow {
     /// Present both halves from the same base pixel centers.
     compare: Screen,
     /// Current batch operation indices for the left and right images.
-    outputs: [u32; 2],
+    outputs: [PassIndex; 2],
 }
 
 impl Meadow {
@@ -351,13 +351,13 @@ impl Meadow {
             resolved: Target::new(d, SIZE, &[(COLOR, RGBA)], 1)?,
             high: Target::new(d, HIGH, planes, 1)?,
             compare: Screen::new(d, surface, COMPARE, &[GpuSampledType::FLOAT_2D; 2], Default::default())?,
-            outputs: [0; 2],
+            outputs: [PassIndex { value: 0 }; 2],
         })
     }
 
     /// Draw an opaque sky followed by the same back-to-front instances on both
     /// sides. Only the coverage comparison needs a separate resolve operation.
-    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, batch: &mut Batch) -> Result<()> {
         let zoom = 1. + 5. * c.value.powi(3);
         let aspect = stage.width as f32 / stage.height as f32 * SIZE.height as f32 / SIZE.width as f32;
         self.compare.params.set(d, [aspect.min(1.) / zoom, (1. / aspect).min(1.) / zoom, c.split, 0.])?;
@@ -369,7 +369,7 @@ impl Meadow {
         }
 
         let mut paint = |target: &Target, landscape: &Landscape, grass: &Pipeline| {
-            let mut pass = GpuPassInfo::color(target.size, invocation, 1, [0., 0., 0., 1.]);
+            let mut pass = GpuPassInfo::color([0., 0., 0., 1.]);
             pass.depth = ComOption::Some(GpuDepthOps {
                 load: GpuLoad::Clear,
                 store: GpuStore::Discard,

@@ -68,22 +68,10 @@ pub(crate) fn record(
     surface: ComRef<'_, IRenderSurfaceAbi>,
     size: Size,
     draw: impl FnOnce(&mut Device, &mut View) -> Result<()>,
-) -> Result<ComBox<IRenderViewBlockAbi>> {
-    let mut frame = device.begin_frame().into_result()?;
-    let result = (|| {
-        let bounds = rect(size);
-        let mut view = device
-            .begin_view(frame.as_com_mut(), surface, RenderViewRoot { local: bounds, target: bounds })
-            .into_result()?;
-        draw(device, &mut view)?;
-        device.end_view(view.as_com_mut()).into_result()?;
-        let block = device.take_block(frame.as_com_mut()).into_result()?;
-        device.end_frame(frame.as_com_mut()).into_result()?;
-        Ok(block)
-    })();
-    result.inspect_err(|_| {
-        let _ = device.abort_frame(frame.as_com_mut());
-    })
+) -> Result<View> {
+    let mut pass = device.begin_pass(surface, size).into_result()?;
+    draw(device, &mut pass)?;
+    Ok(pass)
 }
 /// Rectangle in renderer top-left pixel coordinates.
 pub(crate) fn rect(size: Size) -> Rect {

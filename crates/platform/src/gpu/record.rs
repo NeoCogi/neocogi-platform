@@ -5,7 +5,7 @@ use neocogi_com_sdk::NC_E_DROPPED;
 #[cfg(test)]
 use neocogi_com_sdk::com_object;
 use crate::gpu::{abi::*, command::*, resource::*, scope::ViewStack};
-use neocogi_com_sdk::{ComBox, ComRef, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
+use neocogi_com_sdk::{ComRef, NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{
     rc::{Rc, Weak},
 };
@@ -38,31 +38,26 @@ impl<B: NativeResources> Bindings<B> {
 
 /// Immutable captured commands, including a destination for empty work.
 pub struct PassCommands<B: crate::gpu::native::NativeResources> {
-    /// Captured final visible root, independent of later caller envelopes.
-    pub(crate) root: RenderViewRoot,
+    /// Positive requested extent. Widget root changes do not alter it.
+    pub(crate) size: Size,
     /// Ordered generic commands, never callbacks or mutable public resources.
     pub(crate) commands: Vec<Command<B>>,
-    /// Immutable binding arrays, indexed only by draws from this block.
+    /// Immutable binding arrays, indexed only by draws from this pass.
     bindings: Bindings<B>,
-    /// Immutable captures need one sealing walk, even on repeated replay.
-    sealed: std::cell::OnceCell<()>,
     /// Balanced ranges into the immutable command list, in begin order.
     pub(crate) operations: Vec<crate::gpu::query::Operation>,
     /// Exact destination survives even for empty or clear-only contributions.
     target: Rc<crate::gpu::target::SurfaceTarget<B>>,
 }
 impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
-    /// Freeze only the versions read by this block. An ended view may
-    /// share an open upload with later recordings until this point.
+    /// Seal only captured upload versions, once the pass reaches preparation.
     pub(crate) fn freeze_uploads(&self) {
-        self.sealed.get_or_init(|| {
-            for vertex in &self.bindings.vertices {
-                vertex.buffer.seal();
-            }
-            for uniform in &self.bindings.uniforms {
-                uniform.data.buffer.seal();
-            }
-        });
+        for vertex in &self.bindings.vertices {
+            vertex.buffer.seal();
+        }
+        for uniform in &self.bindings.uniforms {
+            uniform.data.buffer.seal();
+        }
     }
 
     /// Exact authenticated destination, independent of pipeline compatibility.
@@ -77,7 +72,7 @@ impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
     }
 
     /// Returns None for a clear or an out-of-range index. Binding ranges
-    /// always come from the same sealed block as the slices.
+    /// always come from the same pass as the slices.
     pub fn draw_at(&self, index: usize) -> Option<DrawRef<'_, B>> {
         let Command::Draw(draw) = self.commands.get(index)? else { return None };
         let [vertices, textures, uniforms] = draw.bindings.ranges();
@@ -102,7 +97,7 @@ impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
         })
     }
     /// Direct replay and backend fixtures receive raw snapshots without the
-    /// device handle boundary. Empty blocks also require the issuing core.
+    /// device handle boundary. Empty passes also require the issuing core.
     pub(crate) fn admit_on(&self, core: &Rc<B::Core>) -> Result<(), NcStatus> {
         if !Rc::ptr_eq(&self.target.core, core) {
             return Err(RENDER_E_OWNER);
@@ -111,324 +106,128 @@ impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
     }
 }
 
-/// Weak proof of a frame issued by this device.
-pub(crate) type FrameKey = Weak<FrameToken>;
-/// Keep the two recording domains distinct even with no mutable payload.
-pub(crate) struct FrameToken;
-/// A view cannot authenticate a frame or vice versa.
-pub(crate) struct ViewToken;
-/// The current view registration, including its original generation.
-pub(crate) type ViewKey = Weak<ViewToken>;
+/// One fresh identity per exclusive pass. The recorder observes abandonment
+/// without calling a device or driver from the handle destructor.
+pub(crate) struct PassToken;
+/// Only the current token can change or consume the device's draft.
+pub(crate) type PassKey = Weak<PassToken>;
 
-impl<B: NativeResources> ResourceManager<B> {
-    /// A new handle is allocated for every frame, including reuse of a COM address.
-    pub(crate) fn create_frame_handle(&mut self) -> Result<(ComBox<IRenderRecordingFrameAbi>, FrameKey), NcStatus> {
-        let token = Rc::new(FrameToken);
-        let key = Rc::downgrade(&token);
-        Ok((self.issue::<IRenderRecordingFrameAbi>((), token)?, key))
-    }
-    /// Create a view handle for this recording.
-    pub(crate) fn create_view_handle(&mut self) -> Result<(ComBox<IRenderViewAbi>, ViewKey), NcStatus> {
-        let token = Rc::new(ViewToken);
-        let key = Rc::downgrade(&token);
-        Ok((self.issue::<IRenderViewAbi>((), token)?, key))
-    }
-    /// Prepare a separate registration before removing the frame's copy.
-    pub(crate) fn register_block(&mut self, block: Rc<PassCommands<B>>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        self.issue::<IRenderViewBlockAbi>((), block)
-    }
-    /// The snapshot outlives its wrapper without keeping that wrapper registered.
-    pub(crate) fn block_snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<PassCommands<B>>, NcStatus> {
-        Ok(self.get(block)?.clone())
-    }
-}
-
-/// The sole CPU recording. Entering Idle releases the view, commands and counters together.
-/// The device owns one such value. Keep its storage across frames to avoid
-/// allocating the active variant on every begin_frame.
+/// Keep the draft inline to avoid allocating a second recording owner.
 #[allow(clippy::large_enum_variant)]
 enum Recording<B: NativeResources> {
-    /// No active frame. Native submission is permitted.
+    /// No draft, including after any authenticated terminal attempt.
     Idle,
-    /// One live frame, with at most one view being recorded.
-    Recording {
-        /// Weak proof of the application's exclusive frame.
-        frame: FrameKey,
-
-        /// Most recent recording or terminal state.
-        current: CurrentView<B>,
-    },
+    /// A live pass accepts commands until the first error.
+    Active(PassKey, Draft<B>),
+    /// Release captured inputs immediately while retaining the first error.
+    Rejected(PassKey, NcStatus),
 }
 
-/// Each transition moves or releases its sole payload.
-/// Keeping the recorder inline avoids an allocation on every view.
-#[allow(clippy::large_enum_variant)]
-enum CurrentView<B: NativeResources> {
-    /// No view has started.
-    Empty,
-    /// Checked mutable commands.
-    Recording(ViewKey, ViewData<B>),
-    /// Sealed work remains accessible through the frame after view drop.
-    Committed(ViewKey, Rc<PassCommands<B>>),
-    /// Idempotent cancellation of a healthy view.
-    Cancelled(ViewKey),
-    /// The first failure survives all calls until frame abort.
-    Rejected(ViewKey, NcStatus),
-    /// The payload was transferred or explicitly discarded.
-    Expired(ViewKey),
-}
-impl<B: NativeResources> CurrentView<B> {
-    /// Check identity before exposing even a previously recorded error.
-    fn check(&self, key: &ViewKey) -> Result<(), NcStatus> {
-        let active = match self {
-            Self::Empty | Self::Expired(_) => return Err(NC_E_DROPPED),
-            Self::Recording(k, _) | Self::Committed(k, _) | Self::Cancelled(k) | Self::Rejected(k, _) => k,
-        };
-        if !active.ptr_eq(key) || key.strong_count() == 0 {
-            return Err(NC_E_DROPPED);
-        }
-        if let Self::Rejected(_, err) = self {
-            return Err(*err);
-        }
-        Ok(())
-    }
-}
-
-/// Ordinary CPU state only. No driver, execution interface or resource table.
+/// A single pass and reusable binding storage for each device.
 pub(crate) struct RenderState<B: NativeResources> {
-    /// Recording phase owned by the device.
+    /// Exclusive active draft or first failure.
     recording: Recording<B>,
-    /// One bounded stack and binding table shared by sequential views, never by blocks.
+    /// Weak input bindings and checked view stack, cleared between roots.
     scratch: RecorderScratch<B>,
 }
+
 impl<B: NativeResources> RenderState<B> {
-    /// Start without a device reference or identity.
+    /// Start with no outstanding token.
     pub(crate) fn new() -> Self {
         Self {
             recording: Recording::Idle,
             scratch: RecorderScratch::new(),
         }
     }
-    /// Inspect abandonment without discarding the active recording.
+
+    /// Is a healthy draft holding command storage?
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn is_recording(&self) -> bool {
-        matches!(
-            self.recording,
-            Recording::Recording {
-                current: CurrentView::Recording(..) | CurrentView::Committed(..),
-                ..
-            }
-        )
+        matches!(self.recording, Recording::Active(..))
     }
 
-    /// Observe abandonment on entry and again after external callbacks.
-    pub(crate) fn discard_dropped_frame(&mut self) {
-        if let Recording::Recording { frame, .. } = &self.recording
-            && frame.strong_count() == 0
+    /// Check for abandonment on entry and after each provider callback.
+    pub(crate) fn discard_dropped_pass(&mut self) {
+        if let Recording::Active(k, _) | Recording::Rejected(k, _) = &self.recording
+            && k.strong_count() == 0
         {
             self.scratch.clear();
             self.recording = Recording::Idle;
         }
     }
-    /// Phase check before any provider callback.
+
+    /// Submission, transfers and opening a new pass require an idle recorder.
     pub(crate) fn require_idle(&mut self) -> Result<(), NcStatus> {
-        self.discard_dropped_frame();
+        self.discard_dropped_pass();
         match self.recording {
             Recording::Idle => Ok(()),
             _ => Err(RENDER_E_BUSY),
         }
     }
-    /// No frame can overlap another, including one from a different host borrow.
-    pub(crate) fn begin_frame(&mut self, frame: FrameKey) -> Result<(), NcStatus> {
-        self.require_idle()?;
-        self.recording = Recording::Recording { frame, current: CurrentView::Empty };
+
+    /// Start at a full, positive root. The caller checked device health and idleness.
+    pub(crate) fn begin(&mut self, key: PassKey, target: Rc<crate::gpu::target::SurfaceTarget<B>>, size: Size) -> Result<(), NcStatus> {
+        debug_assert!(matches!(self.recording, Recording::Idle));
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: size.width,
+            height: size.height,
+        };
+        let draft = Draft::new(RenderViewRoot { local: bounds, target: bounds }, target, &mut self.scratch)?;
+        self.recording = Recording::Active(key, draft);
         Ok(())
     }
-    /// Only the supplied frame may end, transfer or replace its view.
-    fn frame(&mut self, key: &FrameKey) -> Result<&mut CurrentView<B>, NcStatus> {
-        self.discard_dropped_frame();
-        match &mut self.recording {
-            Recording::Recording { frame, current } if frame.ptr_eq(key) => Ok(current),
+
+    /// Authentication failures cannot reject, release or observe an unrelated draft.
+    fn check(&mut self, key: &PassKey) -> Result<(), NcStatus> {
+        self.discard_dropped_pass();
+        match &self.recording {
+            Recording::Active(k, _) | Recording::Rejected(k, _) if k.ptr_eq(key) => Ok(()),
             _ => Err(NC_E_DROPPED),
         }
     }
-    /// Ending never submits. A failed end still permits explicit abort.
-    pub(crate) fn end_frame(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        match self.frame(key)? {
-            CurrentView::Rejected(_, error) => return Err(*error),
-            CurrentView::Committed(..) | CurrentView::Recording(..) => return Err(RENDER_E_STATE),
-            _ => {}
-        }
-        self.recording = Recording::Idle;
-        Ok(())
-    }
-    /// Release pending work immediately without affecting transferred blocks.
-    pub(crate) fn abort_frame(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        self.frame(key)?;
-        self.scratch.clear();
-        self.recording = Recording::Idle;
-        Ok(())
-    }
-    /// Restrict replacement to an empty or already resolved view.
-    pub(crate) fn can_begin_view(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        match self.frame(key)? {
-            CurrentView::Empty | CurrentView::Cancelled(_) | CurrentView::Expired(_) => Ok(()),
-            CurrentView::Rejected(_, e) => Err(*e),
-            _ => Err(RENDER_E_BUSY),
-        }
-    }
-    /// A fresh view has no commands. Pass initialization and clipped clears are explicit.
-    pub(crate) fn begin_view(
-        &mut self,
-        key: &FrameKey,
-        view: ViewKey,
-        root: RenderViewRoot,
-        target: Rc<crate::gpu::target::SurfaceTarget<B>>,
-    ) -> Result<(), NcStatus> {
-        self.can_begin_view(key)?;
-        let data = ViewData::new(root, target, &mut self.scratch)?;
-        let Recording::Recording { current, .. } = &mut self.recording else {
-            unreachable!()
-        };
-        *current = CurrentView::Recording(view, data);
-        Ok(())
-    }
-    /// A widget borrows just a view. The frame owner may have dropped it in a callback.
-    fn view(&mut self, key: &ViewKey) -> Result<ActiveView<'_, B>, NcStatus> {
-        self.discard_dropped_frame();
-        let Recording::Recording { current, .. } = &mut self.recording else {
-            return Err(NC_E_DROPPED);
-        };
-        current.check(key)?;
-        Ok(ActiveView { current, scratch: &mut self.scratch })
-    }
-    /// Reject once for a local error or a failed selection.
-    pub(crate) fn reject_command(&mut self, key: &ViewKey, error: NcStatus) {
-        self.discard_dropped_frame();
-        if let Recording::Recording { current, .. } = &mut self.recording
-            && matches!(current, CurrentView::Recording(k, _) if k.ptr_eq(key))
-        {
+
+    /// Preserve the first failure, including a failed provider selection.
+    pub(crate) fn reject_command(&mut self, key: &PassKey, error: NcStatus) {
+        if matches!(&self.recording, Recording::Active(k, _) if k.ptr_eq(key)) {
             self.scratch.clear();
-            *current = CurrentView::Rejected(key.clone(), error);
+            self.recording = Recording::Rejected(key.clone(), error);
         }
     }
-    /// Access a live recording only, and remember the first command error.
-    pub(crate) fn command<T>(&mut self, key: &ViewKey, apply: impl FnOnce(&mut Recorder<'_, B>) -> Result<T, NcStatus>) -> Result<T, NcStatus> {
-        let mut recorder = self.recorder(key)?;
-        let result = apply(&mut recorder);
-        if let Err(error) = result {
-            self.reject_command(key, error);
-        }
-        result
-    }
-    /// Validate the current recording before lending out local command state.
-    fn recorder(&mut self, key: &ViewKey) -> Result<Recorder<'_, B>, NcStatus> {
-        let ActiveView { current, scratch } = self.view(key)?;
-        let CurrentView::Recording(_, recorder) = current else {
-            return Err(RENDER_E_STATE);
-        };
-        Ok(Recorder { data: recorder, scratch })
-    }
-    /// Metadata on a sealed view describes the original balanced root.
-    pub(crate) fn view_info(&mut self, key: &ViewKey) -> Result<RenderViewInfo, NcStatus> {
-        let ActiveView { current, scratch, .. } = self.view(key)?;
-        match current {
-            CurrentView::Recording(..) => Ok(scratch.stack.info()),
-            CurrentView::Committed(_, b) => {
-                let local = b.root.local;
-                let bounds = Rect {
-                    x: 0,
-                    y: 0,
-                    width: local.width,
-                    height: local.height,
-                };
-                Ok(RenderViewInfo {
-                    root: local,
-                    viewport: bounds,
-                    clip: bounds,
-                    bounds,
-                })
+
+    /// Every recording operation shares the same rejection boundary.
+    pub(crate) fn command<T>(&mut self, key: &PassKey, apply: impl FnOnce(&mut Recorder<'_, B>) -> Result<T, NcStatus>) -> Result<T, NcStatus> {
+        self.check(key)?;
+        match &mut self.recording {
+            Recording::Active(_, data) => {
+                let result = apply(&mut Recorder { data, scratch: &mut self.scratch });
+                result.inspect_err(|&e| self.reject_command(key, e))
             }
-            _ => Err(RENDER_E_STATE),
+            Recording::Rejected(_, e) => Err(*e),
+            Recording::Idle => unreachable!(),
         }
     }
-    /// Seal exactly once. A failed balance check rejects the view.
-    pub(crate) fn end_view(&mut self, key: &ViewKey) -> Result<(), NcStatus> {
-        self.command(key, |r| {
-            r.data.scopes.balanced()?;
-            if r.scratch.stack.depth() != 1 {
-                return Err(RENDER_E_STATE);
-            }
-            Ok(())
-        })?;
-        let ActiveView { current, scratch, .. } = self.view(key)?;
-        let CurrentView::Recording(k, r) = std::mem::replace(current, CurrentView::Empty) else {
-            unreachable!()
-        };
-        let block = r.finish();
-        scratch.clear();
-        *current = CurrentView::Committed(k, Rc::new(block));
-        Ok(())
-    }
-    /// A cancellation cannot clear a rejection or discard an already sealed block.
-    pub(crate) fn cancel_view(&mut self, key: &ViewKey) -> Result<(), NcStatus> {
-        let ActiveView { current, scratch, .. } = self.view(key)?;
-        match current {
-            CurrentView::Recording(..) => {
-                scratch.clear();
-                *current = CurrentView::Cancelled(key.clone());
-            }
-            CurrentView::Cancelled(_) => {}
-            _ => return Err(RENDER_E_STATE),
-        }
-        Ok(())
-    }
-    /// Inspect the current session through the frame, independently of the view handle.
-    pub(crate) fn view_state(&mut self, key: &FrameKey) -> Result<RenderViewState, NcStatus> {
-        Ok(match self.frame(key)? {
-            CurrentView::Empty => return Err(RENDER_E_STATE),
-            CurrentView::Recording(..) => RenderViewState::Recording,
-            CurrentView::Committed(..) => RenderViewState::Committed,
-            CurrentView::Cancelled(_) => RenderViewState::Cancelled,
-            CurrentView::Rejected(..) => RenderViewState::Rejected,
-            CurrentView::Expired(_) => RenderViewState::Expired,
-        })
-    }
-    /// Check before reclaiming previous blocks. A rejected session must
-    /// report its own failure even if cleanup would lose the context.
-    pub(crate) fn can_take_block(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        match self.frame(key)? {
-            CurrentView::Committed(..) => Ok(()),
-            CurrentView::Rejected(_, e) => Err(*e),
-            _ => Err(RENDER_E_STATE),
-        }
-    }
-    /// Register first. If registration fails the same block can be taken again.
-    pub(crate) fn take_block(&mut self, key: &FrameKey, resources: &mut ResourceManager<B>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        let current = self.frame(key)?;
-        match current {
-            CurrentView::Committed(k, b) => {
-                let handle = resources.register_block(b.clone())?;
-                *current = CurrentView::Expired(k.clone());
-                Ok(handle)
-            }
-            CurrentView::Rejected(_, e) => Err(*e),
-            _ => Err(RENDER_E_STATE),
-        }
-    }
-    /// Explicit abandonment discards pending data but never resets attempted work.
-    pub(crate) fn expire_view(&mut self, key: &FrameKey) -> Result<(), NcStatus> {
-        let current = self.frame(key)?;
-        let k = match current {
-            CurrentView::Empty => return Err(RENDER_E_STATE),
-            CurrentView::Rejected(_, e) => return Err(*e),
-            CurrentView::Recording(k, _) | CurrentView::Committed(k, _) | CurrentView::Cancelled(k) | CurrentView::Expired(k) => k,
-        };
-        *current = CurrentView::Expired(k.clone());
+
+    /// Consume before any validation, allocation or callback at the destination.
+    pub(crate) fn finish(&mut self, key: &PassKey) -> Result<PassCommands<B>, NcStatus> {
+        self.check(key)?;
+        let balanced = self.scratch.stack.depth() == 1;
         self.scratch.clear();
-        Ok(())
+        match std::mem::replace(&mut self.recording, Recording::Idle) {
+            Recording::Rejected(_, error) => Err(error),
+            Recording::Active(_, draft) => {
+                draft.scopes.balanced()?;
+                if !balanced {
+                    return Err(RENDER_E_STATE);
+                }
+                Ok(draft.finish())
+            }
+            Recording::Idle => unreachable!(),
+        }
     }
 }
+
 /// Caller input for a single draw. A mesh range can only be selected by ordinal.
 #[derive(Clone, Copy)]
 pub(crate) enum DrawRequest<M> {
@@ -540,14 +339,6 @@ struct BoundUniform<B: NativeResources> {
     len: usize,
 }
 
-/// Disjoint exclusive borrows after authenticating a view key.
-struct ActiveView<'a, B: NativeResources> {
-    /// Only the current view can transition on success or rejection.
-    current: &'a mut CurrentView<B>,
-    /// Capacity owned by the device even after a frame ends.
-    scratch: &'a mut RecorderScratch<B>,
-}
-
 /// No captured binding or target survives here between views.
 struct RecorderScratch<B: NativeResources> {
     /// Checked single viewport/clip stack.
@@ -599,22 +390,22 @@ impl<B: NativeResources> RecorderScratch<B> {
 
 /// One command's exclusive access to captured data and reusable bindings.
 pub(crate) struct Recorder<'a, B: NativeResources> {
-    /// Per-view state consumed by commit or rejection.
-    data: &'a mut ViewData<B>,
+    /// One destination and its in-progress command sequence.
+    data: &'a mut Draft<B>,
     /// Temporary bindings borrowed only during command validation.
     scratch: &'a mut RecorderScratch<B>,
 }
 
-/// Captures and metadata belonging to exactly one view.
-struct ViewData<B: NativeResources> {
+/// Mutable state needed only while recording a pass.
+struct Draft<B: NativeResources> {
     /// Pipeline binding is observed weakly until each draw captures it.
     pipeline: Option<Weak<PipelineObject<B>>>,
-    /// Most recent lowered procedural sequence, released with the view.
+    /// Most recent lowered procedural sequence, released with the pass.
     ramp: Option<Ramp<B>>,
     /// Last captured private block per stage, scoped to this recording.
     metadata: [Weak<BufferVersion<B>>; 2],
 
-    /// Open scopes and balanced ranges belong to this view alone.
+    /// Scope indices count operations across all roots of this pass.
     scopes: crate::gpu::query::Scopes<B>,
     /// Owned directly until the last scope closes. Native preparation borrows
     /// these same arrays, including their original draw-to-binding ranges.
@@ -639,9 +430,8 @@ impl<B: NativeResources> PassCommands<B> {
         self.bindings.uniforms.try_reserve(uniforms).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         Ok(())
     }
-
 }
-impl<B: NativeResources> ViewData<B> {
+impl<B: NativeResources> Draft<B> {
     /// Reserve all binding and stack capacity before exposing the view.
     fn new(root: RenderViewRoot, target: Rc<crate::gpu::target::SurfaceTarget<B>>, scratch: &mut RecorderScratch<B>) -> Result<Self, NcStatus> {
         let limits = B::binding_limits(&target.core);
@@ -656,11 +446,13 @@ impl<B: NativeResources> ViewData<B> {
             metadata: Default::default(),
             scopes: Default::default(),
             pass: PassCommands {
-                root,
+                size: Size {
+                    width: root.target.width,
+                    height: root.target.height,
+                },
                 commands: Vec::new(),
                 bindings: Bindings::new(),
                 operations: Vec::new(),
-                sealed: Default::default(),
                 target,
             },
             layout,
@@ -791,7 +583,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         self.data.pass.reserve_command(counts, empty)?;
         let start = self.data.pass.bindings.lengths();
         // Any error below rejects this entire private recording. No partial
-        // suffix can escape to a block or a later view.
+        // suffix can escape to a submitted pass.
         if let Some((mesh, source_count)) = geometry {
             for layout in pipeline.vertex_buffers() {
                 if let Some(stream) = match layout.step {
@@ -896,6 +688,26 @@ impl<B: NativeResources> Recorder<'_, B> {
         }));
         Ok(())
     }
+    /// Expose only root-local viewport and clip state.
+    pub(crate) fn view_info(&self) -> RenderViewInfo {
+        self.scratch.stack.info()
+    }
+
+    /// Begin a sibling widget without losing prior commands or operation indices.
+    pub(crate) fn set_view_root(&mut self, root: RenderViewRoot) -> Result<(), NcStatus> {
+        self.data.scopes.balanced()?;
+        if self.scratch.stack.depth() != 1 {
+            return Err(RENDER_E_STATE);
+        }
+        let Size { width, height } = self.data.pass.size;
+        if !crate::gpu::scope::contains(Rect { x: 0, y: 0, width, height }, root.target) {
+            return Err(NC_E_INVALID_ARG);
+        }
+        self.data.pipeline = None;
+        self.scratch.clear();
+        self.scratch.stack.begin(root)
+    }
+
     /// View mapping is constrained independently from clipped visibility.
     pub(crate) fn push_view(&mut self, local: Rect) -> Result<RenderViewInfo, NcStatus> {
         self.scratch.stack.push_view(local)
@@ -910,7 +722,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     }
 
     /// A logical capture starts at the current pipeline and no native destination.
-    pub(crate) fn begin_capture(&mut self, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> Result<u32, NcStatus> {
+    pub(crate) fn begin_capture(&mut self, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> Result<PassOperationIndex, NcStatus> {
         let binding = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?;
         let pipeline = binding.upgrade().ok_or(NC_E_DROPPED)?;
         let plan = crate::gpu::feedback::Plan::new(&pipeline.current, primitive, capacities)?;
@@ -925,15 +737,15 @@ impl<B: NativeResources> Recorder<'_, B> {
         self.data.scopes.resume(self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?)
     }
     /// Close the matching capture.
-    pub(crate) fn end_capture(&mut self, operation: u32) -> Result<(), NcStatus> {
+    pub(crate) fn end_capture(&mut self, operation: PassOperationIndex) -> Result<(), NcStatus> {
         self.data.scopes.end_capture(operation, self.data.pass.commands.len())
     }
     /// Append an operation without allocating any native query.
-    pub(crate) fn begin_query(&mut self, kind: GpuQuery) -> Result<u32, NcStatus> {
+    pub(crate) fn begin_query(&mut self, kind: GpuQuery) -> Result<PassOperationIndex, NcStatus> {
         self.data.scopes.begin(&self.data.pass.target.core, kind, self.data.pass.commands.len())
     }
     /// Finish the matching operation without changing other open classes.
-    pub(crate) fn end_query(&mut self, operation: u32) -> Result<(), NcStatus> {
+    pub(crate) fn end_query(&mut self, operation: PassOperationIndex) -> Result<(), NcStatus> {
         self.data.scopes.end(operation, self.data.pass.commands.len())
     }
     /// Retains bindings, commands and attachment depth.
@@ -1005,7 +817,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         resources: &ResourceManager<B>,
         stage: GpuShaderStage,
         slot: u32,
-        producer: u32,
+        producer: PassIndex,
         point: GpuAttachmentPoint,
         attachment: ComRef<'_, IRenderAttachmentAbi>,
         selection: GpuTextureView,
@@ -1163,10 +975,6 @@ fn stage_slot(stage: GpuShaderStage, slot: u32, limit: u32) -> Result<(), NcStat
 mod tests;
 
 impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
-    /// Copies the admitted root; later caller envelopes cannot change its bounds.
-    pub fn root(&self) -> RenderViewRoot {
-        self.root
-    }
     /// Borrows recorded operations without exposing replacement or mutable access.
     pub fn commands(&self) -> &[Command<B>] {
         &self.commands

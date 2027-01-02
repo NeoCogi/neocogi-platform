@@ -72,7 +72,7 @@ impl ViewStack {
         Ok(())
     }
 
-    /// Immutable host root retained in sealed block provenance.
+    /// Immutable host root retained in the active pass.
     pub fn root(&self) -> RenderViewRoot {
         self.root
     }

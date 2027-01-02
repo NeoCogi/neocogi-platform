@@ -89,10 +89,11 @@ fn retarget_settles_the_displaced_stream_after_installation() {
                 indices: None,
                 ranges: &[GpuDrawRange { first: 0, count: 3 }],
             },
-        ).unwrap();
+        )
+        .unwrap();
         drop(old);
         device.maintain().unwrap();
-        let (frame, _view) = recorded_view(&mut device, &owner, None);
+        let frame = recorded_pass(&mut device, &owner, None);
         let pending = probe.local(device.as_com_mut()).unwrap().audit_publications().0;
         assert!(pending);
         let mut survivor = Some(frame);
@@ -123,7 +124,7 @@ fn replacing_indices_settles_provider_callbacks_after_the_edit() {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
         let mut mesh = indexed_mesh(&mut device).unwrap();
-        let (frame, _view) = recorded_view(&mut device, &owner, None);
+        let frame = recorded_pass(&mut device, &owner, None);
         let selected = Rc::downgrade(&counts);
         counts.select.arm(2, move || {
             drop(frame);

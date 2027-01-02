@@ -248,9 +248,8 @@ fn window_release_keeps_peer_and_device_alive() {
         let mut device = host.device().into_result().unwrap();
         assert_eq!(device.as_raw().object, address);
         let size = device.synchronize_size(surface.as_com_ref()).into_result().unwrap();
-        device
-            .render_window(surface.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, RenderBlocks::Empty)
-            .unwrap();
+        let mut pass = device.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+        device.render_window(pass.as_com_mut(), CLEAR).unwrap();
         size
     };
     let size = present(&mut host, &a);
@@ -372,10 +371,9 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
         }
         assert!(probe.is_alive());
         let drawable = app.window.surface().into_result()?;
-        window
-            .device()
-            .into_result()?
-            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info() }, RenderBlocks::Empty)?;
+        let mut device = window.device().into_result()?;
+        let mut pass = device.begin_pass(drawable.as_com_ref(), SIZE).into_result()?;
+        device.render_window(pass.as_com_mut(), CLEAR)?;
         app.presentations += 1;
         Ok(Update::Continue)
     };

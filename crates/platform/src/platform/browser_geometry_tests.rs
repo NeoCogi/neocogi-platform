@@ -264,22 +264,11 @@ pub(super) fn supplied_canvas_admission() {
     canvas.style().set_css_text("width:26px;height:20px");
     let mut endpoint = attach().take_device().into_result().unwrap();
     let size = Size { width: 52, height: 40 };
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    for invocation in 1..=2 {
+    for _ in 0..2 {
         assert_eq!(endpoint.synchronize_size(drawable.as_com_ref()).into_result().unwrap(), size);
-        endpoint
-            .render_window(
-                drawable.as_com_ref(),
-                RenderInfo {
-                    size,
-                    invocation,
-                    block_count: 0,
-                    clear: 0xff234567,
-                },
-                RenderBlocks::Stream(stream.as_com_ref()),
-            )
-            .unwrap();
+        let mut pass = endpoint.begin_pass(drawable.as_com_ref(), size).into_result().unwrap();
+        endpoint.render_window(pass.as_com_mut(), 0xff234567).unwrap();
     }
     drop((drawable, endpoint));
     canvas.remove();

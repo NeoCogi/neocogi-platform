@@ -14,7 +14,7 @@ enum ReadMode {
     /// Return a normal provider error.
     Fail,
     /// Transfer the sole frame out of the shared source on its first failed read.
-    AbandonFrame(Cell<Option<ComBox<IRenderRecordingFrameAbi>>>),
+    AbandonPass(Cell<Option<ComBox<IRenderPassAbi>>>),
     /// Change the total header between admission and final validation.
     Changing,
     /// Drop an unrelated surface during a foreign read.
@@ -60,7 +60,7 @@ impl IGpuDataSource for Bytes {
             self.largest.set(self.largest.get().max(output.capacity()));
             match &self.mode {
                 ReadMode::Fail => return Err(NC_E_INVALID_ARG),
-                ReadMode::AbandonFrame(frame) => {
+                ReadMode::AbandonPass(frame) => {
                     drop(frame.take());
                     return Err(NC_E_INVALID_ARG);
                 }
@@ -268,15 +268,13 @@ fn failed_static_read_discards_an_abandoned_frame() {
     let surface = device.framebuffer().unwrap();
 
     for shader in [false, true] {
-        let mut frame = device.begin_frame().into_result().unwrap();
         let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
-        let mut view = device
-            .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
             .into_result()
             .unwrap();
         device.clear_color(view.as_com_mut(), 0).into_result().unwrap();
 
-        let (input, reads, _) = source(vec![1; 4], ReadMode::AbandonFrame(Cell::new(Some(frame))));
+        let (input, reads, _) = source(vec![1; 4], ReadMode::AbandonPass(Cell::new(Some(view))));
         if shader {
             assert_eq!(
                 device

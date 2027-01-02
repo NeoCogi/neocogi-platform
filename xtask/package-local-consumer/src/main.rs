@@ -112,7 +112,7 @@ fn main() {
 
 /// Compile the local projection's window call without requiring a display.
 #[allow(dead_code)]
-fn local_window(platform: &ComArc<host::PlatformAbi>, info: graphics::RenderInfo, stream: graphics::RenderBlocks<'_>) {
+fn local_window(platform: &ComArc<host::PlatformAbi>, size: graphics::Size) {
     let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<host::IApplicationHostResultAbi>, neocogi_com_sdk::NcStatus> =
         platform.create_host_result(NcCopyFromBufferOffset::new(0, b"Preview"), graphics::Size { width: 64, height: 64 });
     let mut window = result.into_result().unwrap().take_host().into_result().unwrap();
@@ -120,5 +120,6 @@ fn local_window(platform: &ComArc<host::PlatformAbi>, info: graphics::RenderInfo
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();
     let surface = peer.surface().into_result().unwrap();
-    let _ = device.render_window_result(surface.as_com_ref(), info, stream);
+    let mut pass = device.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+    let _ = device.render_window_result(pass.as_com_mut(), 0xff000000);
 }

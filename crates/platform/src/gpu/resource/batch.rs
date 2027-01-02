@@ -1,7 +1,6 @@
-//! Batch handles authenticate a single-use list. Snapshots outlive all
-//! stream callbacks and are independent of public block or target handles.
+//! Single-use batches own their passes, including the exact selected destinations.
 use super::*;
-use crate::gpu::device::{Pass, ValidatedBlocks};
+use crate::gpu::device::Pass;
 /// Reserve a list before the first callback or native operation that writes it.
 pub(crate) fn reserve<T>(count: usize) -> Result<Vec<T>, NcStatus> {
     let mut list = Vec::new();
@@ -17,13 +16,13 @@ pub(crate) fn reserve<T>(count: usize) -> Result<Vec<T>, NcStatus> {
 pub(crate) enum Destination<B: NativeResources> {
     /// Retain selection and attachment identities across handle drop.
     Target(Rc<SurfaceTarget<B>>),
-    /// Exact drawable, even for a clear with no blocks, and optional pixel read.
+    /// Exact drawable, even for a pass with no draws, and optional pixel read.
     Window(Rc<SurfaceTarget<B>>, Option<Rect>),
 }
 /// One operation in program order, including blits in the index space.
 pub(crate) enum Op<B: NativeResources> {
-    /// All contributions were authenticated while the stream lent them.
-    Pass(Destination<B>, Pass, ValidatedBlocks<B>),
+    /// Validated attachment operations and captured draw inputs.
+    Pass(Destination<B>, Pass, Option<PassCommands<B>>),
     /// Source and destination are fixed selections, resolved in list order.
     Blit(Rc<SurfaceTarget<B>>, Rc<SurfaceTarget<B>>, GpuBlit),
 }
@@ -33,7 +32,7 @@ pub(crate) struct Builder<B: NativeResources> {
     pub(crate) list: Option<Vec<Op<B>>>,
 }
 impl<B: NativeResources> Builder<B> {
-    /// Check ordering and the ABI index before invoking a stream provider.
+    /// Check ordering and the ABI index before adding a new entry.
     pub(crate) fn check(&self) -> Result<(), NcStatus> {
         let entries = self.list.as_ref().ok_or(RENDER_E_STATE)?;
         if matches!(entries.last(), Some(Op::Pass(Destination::Window(..), ..))) {
@@ -44,12 +43,14 @@ impl<B: NativeResources> Builder<B> {
     }
 
     /// Grow only after successful inspection. Failure leaves the recorded prefix intact.
-    pub(crate) fn push(&mut self, op: Op<B>) -> Result<u32, NcStatus> {
+    pub(crate) fn push(&mut self, op: Op<B>) -> Result<PassIndex, NcStatus> {
         let list = self.list.as_mut().ok_or(RENDER_E_STATE)?;
         let index = u32::try_from(list.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;
+        #[cfg(test)]
+        crate::gpu::testing::reservation()?;
         list.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
         list.push(op);
-        Ok(index)
+        Ok(PassIndex { value: index })
     }
 }
 

@@ -4,7 +4,7 @@ use crate::gpu::{
     backends::vulkan::surface_tests::{NATIVE_SESSION, WINDOW_PROBE, WindowScope},
     testing::sampled,
 };
-use neocogi_com_sdk::{ComResult, ComBox, ComRef};
+use neocogi_com_sdk::{ComResult, ComBox};
 use sdl2::{
     event::{Event, WindowEvent},
     keyboard::{Keycode, Mod},
@@ -73,39 +73,6 @@ fn check_surface_loss_input(host: &NativeHost, window_id: u32, window: &ComBox<I
     ));
 }
 
-/// Resize the actual SDL window from a stream callback and query it through COM.
-struct Resize {
-    /// SDL needs mutable window access for this test's native resize.
-    native: RefCell<sdl2::video::Window>,
-    /// Invokes the normal size query while renderer state is detached.
-    window: ComArc<IRenderExtentAbi>,
-    /// Retains the reentrant observation outside the callback.
-    observed: Cell<Option<Size>>,
-}
-
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// Retains a real draw block while optionally changing the window in its callback.
-struct Stream {
-    /// Sealed COM block includes shader, texture and draw commands.
-    block: ComBox<IRenderViewBlockAbi>,
-    /// Only the stale-size regression resizes from inside this callback.
-    resize: Option<Rc<Resize>>,
-}
-
-impl IRenderStream for Stream {
-    /// Reentrant metadata observation happens before returning a valid block.
-    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            assert!(index < 2);
-            if let Some(resize) = &self.resize {
-                resize.native.borrow_mut().set_size(80, 64).unwrap();
-                resize.observed.set(Some(resize.window.size().into_result()?));
-            }
-            Ok(self.block.as_com_ref())
-        })
-    }
-}
-
 /// Verifies final size admission, preparation for the selected generation and the
 /// different recovery rules before acquisition and after queue submission.
 #[test]
@@ -116,7 +83,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
     let mut object = PlatformObject::new()
         .window("Vulkan COM presentation generations", Size { width: 64, height: 64 })
         .unwrap();
-    let native = object.sdl().window.clone();
+    let mut native = object.sdl().window.clone();
     let events = object.sdl().host.clone();
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut object.device) };
@@ -125,29 +92,22 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
     let window = device.extent(drawable.as_com_ref()).into_result().unwrap();
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let resources = surface.clone();
-    let make_stream = |device: &mut IRenderDeviceWrapper, size: Size, resize| {
+    let record = |device: &mut IRenderDeviceWrapper, size: Size| {
         let root = Rect {
             x: 0,
             y: 0,
             width: size.width,
             height: size.height,
         };
-        let block = sampled::block(device, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
-        ComArc::<IRenderStreamAbi>::new(Stream { block, resize })
+        sampled::block(device, &resources, root, Size { width: 1, height: 1 }, &[255; 4])
     };
     let old = window.size().into_result().unwrap();
-    let previous = make_stream(device, old, None);
-    let info = RenderInfo {
-        size: old,
-        clear: 0xff111111,
-        invocation: 1,
-        block_count: 1,
-    };
+    let mut previous = record(device, old);
     let queries_before = WINDOW_PROBE.with_borrow(|slot| slot.as_ref().unwrap().capability_queries);
-    device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(previous.as_com_ref())).unwrap();
+    device.render_window(previous.as_com_mut(), 0xff111111).unwrap();
     let (mut acquires, format) = WINDOW_PROBE.with_borrow(|slot| {
         let probe = slot.as_ref().unwrap();
-        assert_eq!(probe.capability_queries - queries_before, 2, "COM observes before and after callbacks");
+        assert_eq!(probe.capability_queries - queries_before, 2, "extent synchronization and swapchain preparation");
         (probe.acquires, *probe.formats.last().unwrap())
     });
 
@@ -161,17 +121,12 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         format
     };
     let first_format = presentation(device);
-    let resize = Rc::new(Resize {
-        native: RefCell::new(native.clone()),
-        window: window.clone(),
-        observed: Cell::new(None),
-    });
-    let resizing = make_stream(device, old, Some(resize.clone()));
-    let stale = device.render_window(drawable.as_com_ref(), RenderInfo { invocation: 2, ..info }, RenderBlocks::Stream(resizing.as_com_ref())).unwrap_err();
+    let mut resizing = record(device, old);
+    native.set_size(80, 64).unwrap();
+    let stale = device.render_window(resizing.as_com_mut(), 0xff111111).unwrap_err();
     let current = window.size().into_result().unwrap();
     assert_ne!(old, current);
     assert_eq!(device.surface_size(surface.as_com_ref()).into_result().unwrap(), current);
-    assert_eq!(resize.observed.get(), Some(current));
     assert_eq!(stale.status, RENDER_E_WINDOW_RETRY);
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
@@ -180,9 +135,11 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         probe.exclude_format = Some(format);
     });
 
-    let next = make_stream(device, current, None);
-    let info = RenderInfo { size: current, invocation: 3, ..info };
-    device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(next.as_com_ref())).unwrap();
+    let submit = |device: &mut IRenderDeviceWrapper, size| {
+        let mut pass = record(device, size);
+        device.render_window(pass.as_com_mut(), 0xff111111)
+    };
+    submit(device, current).unwrap();
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
         acquires += 1;
@@ -194,17 +151,14 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
 
     assert_ne!(presentation(device), first_format);
 
-    let rejected = device.render_window(drawable.as_com_ref(), RenderInfo { invocation: 4, ..info }, RenderBlocks::Stream(next.as_com_ref())).unwrap_err();
+    let rejected = submit(device, current).unwrap_err();
     assert_eq!(rejected.status, RENDER_E_BACKEND);
     assert!(rejected.message.contains("Vulkan presentation rejected an out-of-date swapchain"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().formats.len(), 3));
     let current = window.size().into_result().unwrap();
-    let retry = make_stream(device, current, None);
     // Finish through both slots, including the one used by the rejected call.
-    for invocation in [5, 6] {
-        device
-            .render_window(drawable.as_com_ref(), RenderInfo { size: current, invocation, ..info }, RenderBlocks::Stream(retry.as_com_ref()))
-            .unwrap();
+    for _ in 0..2 {
+        submit(device, current).unwrap();
     }
     WINDOW_PROBE.with_borrow(|slot| {
         let probe = slot.as_ref().unwrap();
@@ -217,9 +171,7 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         probe.reject_present = true;
         probe.fail_retirement = true;
     });
-    let retired = device
-        .render_window(drawable.as_com_ref(), RenderInfo { size: current, invocation: 7, ..info }, RenderBlocks::Stream(retry.as_com_ref()))
-        .unwrap_err();
+    let retired = submit(device, current).unwrap_err();
     assert_eq!(retired.status, RENDER_E_BACKEND);
     assert!(
         retired
@@ -227,40 +179,31 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
             .contains("Vulkan presentation rejected an out-of-date swapchain after submission")
     );
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().retirement_errors, 1));
-    device
-        .render_window(drawable.as_com_ref(), RenderInfo { size: current, invocation: 8, ..info }, RenderBlocks::Stream(retry.as_com_ref()))
-        .unwrap();
+    submit(device, current).unwrap();
 
     let acquires = WINDOW_PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
         probe.reject_acquire = true;
         probe.acquires
     });
-    let rejected = device
-        .render_window(drawable.as_com_ref(), RenderInfo { size: current, invocation: 9, ..info }, RenderBlocks::Stream(retry.as_com_ref()))
-        .unwrap_err();
+    let rejected = submit(device, current).unwrap_err();
     assert_eq!(rejected.status, RENDER_E_WINDOW_RETRY);
     assert!(rejected.message.contains("Vulkan swapchain changed during frame acquisition"));
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().acquires, acquires));
-    device
-        .render_window(drawable.as_com_ref(), RenderInfo { size: current, invocation: 10, ..info }, RenderBlocks::Stream(retry.as_com_ref()))
-        .unwrap();
+    submit(device, current).unwrap();
 
     WINDOW_PROBE.with_borrow_mut(|slot| {
         let probe = slot.as_mut().unwrap();
         probe.fail_submit = true;
         probe.fail_retirement = true;
     });
-    let terminal = device
-        .render_window(drawable.as_com_ref(), RenderInfo { size: current, invocation: 11, ..info }, RenderBlocks::Stream(retry.as_com_ref()))
-        .unwrap_err();
+    let terminal = submit(device, current).unwrap_err();
     assert_eq!(terminal.status, RENDER_E_BACKEND);
     assert!(terminal.message.contains("queue_submit") && terminal.message.contains("ERROR_OUT_OF_DEVICE_MEMORY"));
-    let later = device
-        .render_window(drawable.as_com_ref(), RenderInfo { size: current, invocation: 12, ..info }, RenderBlocks::Stream(retry.as_com_ref()))
-        .unwrap_err();
-    assert_eq!(later.status, RENDER_E_BACKEND);
-    assert!(later.message.contains("unavailable"));
+    let mut later = device.begin_pass(drawable.as_com_ref(), current).into_result().unwrap();
+    let failure = device.render_window(later.as_com_mut(), 0xff111111).unwrap_err();
+    assert_eq!(failure.status, RENDER_E_BACKEND);
+    assert!(failure.message.contains("unavailable"));
     WINDOW_PROBE.with_borrow(|slot| {
         let probe = slot.as_ref().unwrap();
         assert_eq!(probe.acquires, acquires + 2);
@@ -284,15 +227,13 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
     check_surface_loss_input(&events, native.id(), &window);
 }
 
-/// Releasing the public stream cannot invalidate work held by an occupied slot.
+/// A slot owns its issued graphics until retirement even after pass release.
 #[test]
 #[ignore = "requires an SDL native display and Vulkan surface"]
 fn synchronous_window_replay_follows_its_slot_after_public_drop() {
     let _native = NATIVE_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let _scope = WindowScope::start();
     let mut object = PlatformObject::new().window("Synchronous replay", Size { width: 64, height: 64 }).unwrap();
-    // SAFETY: The device came from this binary's own constructor.
-    let probe = unsafe { testing::NativeProbe::observe(&mut object.device) };
     let device = &mut object.device;
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let size = device.synchronize_size(drawable.as_com_ref()).into_result().unwrap();
@@ -303,25 +244,13 @@ fn synchronous_window_replay_follows_its_slot_after_public_drop() {
         height: size.height,
     };
     let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let block = sampled::block(device, &surface, root, Size { width: 1, height: 1 }, &[255; 4]);
-    let snapshot = probe.local(device.as_com_mut()).unwrap().snapshot(block.as_com_ref()).unwrap();
-
-    drop(snapshot);
-    let stream = ComArc::<IRenderStreamAbi>::new(Stream { block, resize: None });
+    let submit = |device: &mut IRenderDeviceWrapper| {
+        let mut pass = sampled::block(device, &surface, root, Size { width: 1, height: 1 }, &[255; 4]);
+        device.render_window(pass.as_com_mut(), 0xff111111).unwrap();
+    };
     WINDOW_PROBE.with_borrow_mut(|slot| slot.as_mut().unwrap().defer_retirement = true);
-    for invocation in 1..=2 {
-        device
-            .render_window(
-                drawable.as_com_ref(),
-                RenderInfo {
-                    size,
-                    clear: 0xff111111,
-                    invocation,
-                    block_count: 2,
-                },
-                RenderBlocks::Stream(stream.as_com_ref()),
-            )
-            .unwrap();
+    for _ in 0..2 {
+        submit(device);
     }
     // Wait behind both graphics submissions without letting the executor
     // retire either slot. Its next call must observe completion before
@@ -334,33 +263,11 @@ fn synchronous_window_replay_follows_its_slot_after_public_drop() {
     }
 
     WINDOW_PROBE.with_borrow_mut(|slot| slot.as_mut().unwrap().defer_retirement = false);
-    device
-        .render_window(
-            drawable.as_com_ref(),
-            RenderInfo {
-                size,
-                clear: 0xff111111,
-                invocation: 3,
-                block_count: 2,
-            },
-            RenderBlocks::Stream(stream.as_com_ref()),
-        )
-        .unwrap();
+    submit(device);
 
     WINDOW_PROBE.with_borrow_mut(|slot| slot.as_mut().unwrap().defer_retirement = true);
-    device
-        .render_window(
-            drawable.as_com_ref(),
-            RenderInfo {
-                size,
-                clear: 0xff111111,
-                invocation: 4,
-                block_count: 2,
-            },
-            RenderBlocks::Stream(stream.as_com_ref()),
-        )
-        .unwrap();
-    drop((stream, surface));
+    submit(device);
+    drop(surface);
     device.maintain().unwrap();
 
     drop(object);

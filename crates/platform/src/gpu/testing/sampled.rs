@@ -6,7 +6,7 @@ use neocogi_platform::gpu::{
 };
 
 /// Record one full-root sampled contribution. The block retains the sampled storage.
-pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, root: Rect, size: Size, pixels: &[u8]) -> ComBox<IRenderViewBlockAbi> {
+pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, root: Rect, size: Size, pixels: &[u8]) -> ComBox<IRenderPassAbi> {
     block_initial(gpu, resources, root, size, Some(pixels))
 }
 
@@ -17,7 +17,7 @@ pub fn block_initial(
     root: Rect,
     size: Size,
     pixels: Option<&[u8]>,
-) -> ComBox<IRenderViewBlockAbi> {
+) -> ComBox<IRenderPassAbi> {
     block_fragment(gpu, resources, root, size, pixels, "(sample image (. v uv))")
 }
 
@@ -29,7 +29,7 @@ fn block_fragment(
     size: Size,
     pixels: Option<&[u8]>,
     expression: &str,
-) -> ComBox<IRenderViewBlockAbi> {
+) -> ComBox<IRenderPassAbi> {
     let texture = gpu
         .create_texture(
             GpuTextureDesc::sampled_2d(size, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Static),
@@ -56,7 +56,7 @@ pub fn buffer_block(
     resources: &ComArc<IRenderSurfaceAbi>,
     root: Rect,
     texture: ComRef<'_, IGpuTextureAbi>,
-) -> ComBox<IRenderViewBlockAbi> {
+) -> ComBox<IRenderPassAbi> {
     record_fragment(
         gpu,
         resources,
@@ -77,7 +77,7 @@ fn record_fragment(
     selections: &[GpuTextureView],
     sampling: GpuSamplerDesc,
     expression: &str,
-) -> ComBox<IRenderViewBlockAbi> {
+) -> ComBox<IRenderPassAbi> {
     let desc = texture.desc().into_result().unwrap();
     let (suffix, sample) = match desc.format.info().unwrap().class {
         GpuTextureClass::Depth | GpuTextureClass::DepthStencil => {
@@ -133,9 +133,7 @@ fn record_fragment(
         .into_result()
         .unwrap();
     let sampler = gpu.create_sampler(sampling).into_result().unwrap();
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -152,9 +150,7 @@ fn record_fragment(
         .unwrap();
     }
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -837,7 +833,7 @@ fn fixed_state_block(
     state: GpuPipelineInfo,
     start: Option<u32>,
     reject: bool,
-) -> ComBox<IRenderViewBlockAbi> {
+) -> ComBox<IRenderPassAbi> {
     let source = Bytes::source(
         br#"(module
         (vertex vs ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
@@ -852,9 +848,7 @@ fn fixed_state_block(
     let vs = gpu
         .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     let identity = GpuBlendEquation::Add {
@@ -883,9 +877,7 @@ fn fixed_state_block(
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         gpu.draw(view.as_com_mut(), if first == 0 { 3 } else { 2 }, 1, first).into_result().unwrap();
     }
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -900,7 +892,7 @@ fn depth_block(
     retained: &mut Option<ComBox<IGpuTextureAbi>>,
     expected: &mut [u8; 4],
     draw: usize,
-) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
+) -> Result<ComBox<IRenderPassAbi>, neocogi_com_sdk::NcStatus> {
     use GpuTextureDimension as D;
     let info = desc.format.info().unwrap();
     let pixel = |depth| {
@@ -985,7 +977,7 @@ fn compressed_block(
     retained: &mut Option<ComBox<IGpuTextureAbi>>,
     expected: &mut [u8; 4],
     draw: usize,
-) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
+) -> Result<ComBox<IRenderPassAbi>, neocogi_com_sdk::NcStatus> {
     use GpuTextureFormat as F;
     let format = desc.format;
     let info = format.info().unwrap();
@@ -1089,7 +1081,7 @@ fn compressed_block(
 /// Compare in the integer domain, including values that would be
 /// rounded through binary32. Inspect missing lanes and the native
 /// alpha of expanded RGB through a reversed view.
-fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, root: Rect, format: GpuTextureFormat) -> ComBox<IRenderViewBlockAbi> {
+fn integer_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, root: Rect, format: GpuTextureFormat) -> ComBox<IRenderPassAbi> {
     let info = format.info().unwrap();
     let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, format, GpuTextureUpdate::Static);
     let support = gpu
@@ -1160,7 +1152,7 @@ pub fn load_block(
     resources: &ComArc<IRenderSurfaceAbi>,
     case: &mut LoadCase,
     _draw: usize,
-) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
+) -> Result<ComBox<IRenderPassAbi>, neocogi_com_sdk::NcStatus> {
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
     Ok(match case.operation {
         Read::Blend { state, reject } => fixed_state_block(gpu, resources, root, GpuPipelineInfo { blend: state, ..Default::default() }, None, reject),
@@ -1343,22 +1335,14 @@ pub fn load_block(
 
 pub(crate) mod direct_fetch;
 
-/// Each test supplies a complete 8×8 draw block and an independent pixel check.
-/// All graphics backends run the same commands, including WebGL 2.
-pub type StorageCase = (ComBox<IRenderViewBlockAbi>, fn(&[u8]));
-
-/// Observe initialized vertex/index storage, same-frame uniform revisions
-/// and every direct vertex encoding after public resource owners are gone.
-pub fn storage_cases(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> [StorageCase; 3] {
-    storage_cases_on(gpu, [resources; 3])
-}
-
-/// Direct frames consume independent outputs. Record against each exact destination.
-pub(crate) fn storage_cases_on(gpu: &mut IRenderDeviceWrapper, outputs: [&ComArc<IRenderSurfaceAbi>; 3]) -> [StorageCase; 3] {
+/// Factories allow each destination to consume its pass before recording the next.
+pub type StorageCase = (fn(&mut IRenderDeviceWrapper, &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderPassAbi>, fn(&[u8]));
+/// Common pixel checks for initialized geometry, uniform revisions and direct fetch.
+pub fn storage_cases() -> [StorageCase; 3] {
     [
-        (zero_storage_block(gpu, outputs[0]), assert_zero_storage_pixels),
-        (uniform_update_block(gpu, outputs[1]), assert_uniform_update_pixels),
-        (direct_fetch::block(gpu, outputs[2]), direct_fetch::assert_pixels),
+        (zero_storage_block, assert_zero_storage_pixels),
+        (uniform_update_block, assert_uniform_update_pixels),
+        (direct_fetch::block, direct_fetch::assert_pixels),
     ]
 }
 
@@ -1397,7 +1381,7 @@ pub(crate) fn tint_pipeline(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<I
 /// Draw eight adjacent columns in a single recording. Each policy is bound
 /// just once. A draw must keep the bytes visible at that draw, even if the
 /// same buffer changes before the driver sees any commands.
-pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
+pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderPassAbi> {
     let stage = GpuShaderStage::Fragment;
     let pipeline = tint_pipeline(gpu, resources);
     let initial = Bytes::source([1.0f32, 0., 1., 1.].into_iter().flat_map(f32::to_ne_bytes).collect());
@@ -1412,13 +1396,11 @@ pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &C
         .into_result()
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let column = |gpu: &mut IRenderDeviceWrapper, view: &mut ComBox<IRenderViewAbi>, x| {
+    let column = |gpu: &mut IRenderDeviceWrapper, view: &mut ComBox<IRenderPassAbi>, x| {
         gpu.push_view(view.as_com_mut(), Rect { x, width: 1, ..root }).into_result().unwrap();
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         gpu.pop(view.as_com_mut()).into_result().unwrap();
@@ -1440,13 +1422,17 @@ pub(crate) fn uniform_update_block(gpu: &mut IRenderDeviceWrapper, resources: &C
             column(gpu, &mut view, 6);
         }
     }
-    gpu.bind_uniform_buffer(view.as_com_mut(), stage, 0, fixed.query_ref::<IGpuBufferAbi>().unwrap(), GpuBufferRange { offset: 0, byte_len: 16 })
-        .into_result()
-        .unwrap();
+    gpu.bind_uniform_buffer(
+        view.as_com_mut(),
+        stage,
+        0,
+        fixed.query_ref::<IGpuBufferAbi>().unwrap(),
+        GpuBufferRange { offset: 0, byte_len: 16 },
+    )
+    .into_result()
+    .unwrap();
     column(gpu, &mut view, 7);
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -1471,7 +1457,7 @@ fn assert_uniform_update_pixels(pixels: &[u8]) {
 /// One block exercises direct vertices, streamed U16 and all three index widths on the same instance-only pipeline.
 /// The left half preserves initially zero vertices and degenerate indices.
 /// The right half draws updated red vertices and a second blue instance.
-pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
+pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderPassAbi> {
     let source = Bytes::source(
         br#"(module
   (struct V (p vec4 (builtin position)) (color vec4 (location 0)))
@@ -1615,9 +1601,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
     let narrow = instance_mesh!(create_indexed_geometry_u16, u16::MAX);
     let byte = instance_mesh!(create_indexed_geometry_u8, u8::MAX);
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -1664,9 +1648,7 @@ pub fn zero_storage_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 1, 2).into_result().unwrap();
         gpu.pop(view.as_com_mut()).into_result().unwrap();
     }
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -1699,7 +1681,7 @@ pub fn assert_zero_storage_pixels(pixels: &[u8]) {
 /// A standalone vertex stage also declares seventeen unused vec3 values.
 /// The raster link must drop them before asking the GPU for a pipeline.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, first_provoking: bool) -> ComBox<IRenderViewBlockAbi> {
+pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, first_provoking: bool) -> ComBox<IRenderPassAbi> {
     use GpuPrimitiveTopology as T;
     let source = Bytes::source(
         br#"(module
@@ -1764,9 +1746,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
         .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fsflat"))
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     for (y, (topology, first, count)) in [
@@ -1914,9 +1894,7 @@ pub(crate) fn primitive_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     gpu.draw(view.as_com_mut(), 3, 1, 7).into_result().unwrap();
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -1952,7 +1930,7 @@ pub(crate) fn assert_primitive_pixels(pixels: &[u8], first_provoking: bool) {
 /// Fetch the five authored instances from a shared page. Shader literals
 /// set Z, W and the signed bias. The second entry draws only pixel six.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderPassAbi>) {
     use neocogi_com_sdk::ComOption::{None as Empty, Some as Stream};
     let code = Bytes::source(
         br#"(module
@@ -2066,7 +2044,7 @@ fn fetch_points(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfac
 /// consumes a distinct uniform component. If the fragment base aliases
 /// the vertex range or a descriptor is missing the resulting pixel differs.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderPassAbi>) {
     use neocogi_com_sdk::ComOption;
     let limits = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap();
     let textures = limits.textures_per_stage;
@@ -2153,7 +2131,7 @@ fn all_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfac
 /// each supply a channel. The inactive middle image would saturate every
 /// channel if the native writer compacted the bindings incorrectly.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderPassAbi>) {
     let first = gpu.capabilities().into_result().unwrap().limits().into_result().unwrap().textures_per_stage - 3;
     let source = crate::render::shader::testing::array_source(first);
     let code = Bytes::source(source.into_bytes());
@@ -2222,7 +2200,7 @@ fn array_bindings(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurf
     all(test, any(feature = "glow", feature = "vulkan")),
     all(target_arch = "wasm32", feature = "test-support", feature = "webgl")
 ))]
-pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> Option<ComBox<IRenderViewBlockAbi>> {
+pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>) -> Option<ComBox<IRenderPassAbi>> {
     let caps = gpu.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     let supported = caps.feature(GpuFeature::PointSize).into_result().unwrap();
@@ -2256,16 +2234,12 @@ pub(crate) fn point_block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRe
         .into_result()
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     gpu.draw(view.as_com_mut(), 1, 1, 0).into_result().unwrap();
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     Some(block)
 }
 
@@ -2292,7 +2266,7 @@ pub(crate) fn assert_point_pixels(pixels: &[u8], bottom_up: bool) {
 /// reversed viewport uses the complementary clip depth to produce
 /// the same fragment position. A missing range yields a different blue.
 #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderViewAbi>) {
+fn depth_range(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, view: &mut ComBox<IRenderPassAbi>) {
     let reversed = gpu
         .capabilities()
         .into_result()
@@ -2362,7 +2336,7 @@ fn stack_block(
     dimension: GpuTextureDimension,
     retained: &mut Option<ComBox<IGpuTextureAbi>>,
     draw: usize,
-) -> Result<ComBox<IRenderViewBlockAbi>, neocogi_com_sdk::NcStatus> {
+) -> Result<ComBox<IRenderPassAbi>, neocogi_com_sdk::NcStatus> {
     use GpuTextureDimension as D;
     let desc = GpuTextureDesc {
         dimension,

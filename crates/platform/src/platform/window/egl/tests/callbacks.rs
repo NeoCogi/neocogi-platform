@@ -8,12 +8,7 @@ mod publication;
 
 const SIZE: Size = Size { width: 32, height: 24 };
 const ROOT: Rect = Rect { x: 3, y: 3, width: 8, height: 8 };
-const INFO: RenderInfo = RenderInfo {
-    size: SIZE,
-    invocation: 1,
-    block_count: 0,
-    clear: 0xff2030a0,
-};
+const CLEAR: u32 = 0xff2030a0;
 
 /// Construct a dedicated built-in device, avoiding any external plugin casts.
 fn fixture() -> (ComBox<IRenderDeviceAbi>, NativeProbe, Rc<Counts>) {
@@ -132,8 +127,11 @@ fn creation_discards_frames_abandoned_by_a_previous_drop() {
     let (mut device, probe, counts) = fixture();
     let owner = surface(&mut device);
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-    let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
-    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
+    let frame = recorded_pass(&mut device, &owner, Some(pipeline.as_com_ref()));
+    let desc = GpuBufferDesc {
+        byte_len: 4,
+        usage: GpuBufferUsage::VERTEX,
+    };
     let old = device.create_writable_buffer(desc).into_result().unwrap();
 
     counts.select.arm(1, move || drop(frame));
@@ -153,11 +151,22 @@ fn upload_header_callback_reclaims_abandoned_recording() {
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
     let desc = GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Dynamic);
     let mut image = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
-    let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
+    let frame = recorded_pass(&mut device, &owner, Some(pipeline.as_com_ref()));
 
     let input = crate::gpu::resource::release_on_header(frame);
-    let region = GpuTextureRegion { mip: 0, x: 0, y: 0, z: 0, width: 1, height: 1, depth: 1 };
-    device.upload_texture(image.as_com_mut(), region, GpuImageLayout::tightly_packed(4, 1).unwrap(), input.as_com_ref()).into_result().unwrap();
+    let region = GpuTextureRegion {
+        mip: 0,
+        x: 0,
+        y: 0,
+        z: 0,
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    device
+        .upload_texture(image.as_com_mut(), region, GpuImageLayout::tightly_packed(4, 1).unwrap(), input.as_com_ref())
+        .into_result()
+        .unwrap();
     assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
 }
 
@@ -276,12 +285,10 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
             let owner = surface(&mut device);
             let mut mesh = indexed_mesh(&mut device).unwrap();
 
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device
-                .begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+            let mut view = crate::gpu::testing::region(&mut *device, owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
                 .into_result()
                 .unwrap();
-            device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
+            device.clear_color(view.as_com_mut(), CLEAR).into_result().unwrap();
             let local = probe.local(device.as_com_mut()).unwrap();
             assert!(local.audit_pending(mesh.as_com_ref()));
             let before = local.audit_indices(mesh.as_com_ref());
@@ -289,7 +296,7 @@ fn resource_selection_releases_abandoned_frames_before_returning() {
             let selected = counts.clone();
             counts.select.arm(if matches!(op, Static) { 2 } else { 1 }, move || {
                 selected.fail_select.set(fail);
-                drop(frame);
+                drop(view);
                 drop(release);
             });
             let status = match op {
@@ -344,19 +351,18 @@ fn buffer_creation_discards_frames_abandoned_during_selection_or_reclamation() {
         };
         let survivor = device.create_writable_buffer(desc).into_result().unwrap();
         let temporary = (at == 2).then(|| device.create_writable_buffer(desc).into_result().unwrap());
-        let mut frame = device.begin_frame().into_result().unwrap();
         let root = RenderViewRoot { local: ROOT, target: ROOT };
-        let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
-        device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, owner.as_com_ref(), root).into_result().unwrap();
+        device.clear_color(view.as_com_mut(), CLEAR).into_result().unwrap();
         assert!(probe.local(device.as_com_mut()).unwrap().audit_pending(mesh.as_com_ref()));
         let selected = counts.clone();
         counts.select.arm(1, move || {
             if let Some(temporary) = temporary {
-                selected.select.arm(1, move || drop(frame));
+                selected.select.arm(1, move || drop(view));
                 selected.fail_select.set(fail);
                 drop(temporary);
             } else {
-                drop(frame);
+                drop(view);
                 selected.fail_select.set(fail);
             }
         });
@@ -369,44 +375,30 @@ fn buffer_creation_discards_frames_abandoned_during_selection_or_reclamation() {
     }
 }
 
-/// A draw borrows only a view. Its independently held frame can disappear
-/// before capture. Releasing just a surface preserves ordinary missing-pipeline validation.
+/// A selected pass holds its target even if the caller releases the surface.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn draw_selection_checks_the_frame_after_surface_release() {
+fn draw_selection_preserves_failure_after_surface_release() {
     let _session = native_session();
     let (mut device, _, counts) = fixture();
     for indexed in [false, true] {
-        for drop_frame in [false, true] {
-            let owner = surface(&mut device);
-            let mesh = indexed_mesh(&mut device).unwrap();
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device
-                .begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
-                .into_result()
-                .unwrap();
-            assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
-            let mut draw = || {
-                if indexed {
-                    device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1)
-                } else {
-                    device.draw(view.as_com_mut(), 3, 1, 0)
-                }
-            };
-            if drop_frame {
-                counts.select.arm(1, move || drop(frame));
-                assert_eq!(draw(), ComResult::Err(NC_E_DROPPED));
-                let mut next = device.begin_frame().into_result().unwrap();
-                assert_eq!(device.end_view(view.as_com_mut()), ComResult::Err(NC_E_DROPPED));
-                device.end_frame(next.as_com_mut()).into_result().unwrap();
+        let owner = surface(&mut device);
+        let mesh = indexed_mesh(&mut device).unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+            .into_result()
+            .unwrap();
+        assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
+        let mut draw = || {
+            if indexed {
+                device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1)
             } else {
-                counts.select.arm(1, move || drop(owner));
-                assert_eq!(draw(), ComResult::Err(RENDER_E_STATE));
-                assert_eq!(device.cancel_view(view.as_com_mut()), ComResult::Err(RENDER_E_STATE));
-                device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+                device.draw(view.as_com_mut(), 3, 1, 0)
             }
-            assert_eq!(counts.select.remaining.get(), 0);
-        }
+        };
+        counts.select.arm(1, move || drop(owner));
+        assert_eq!(draw(), ComResult::Err(RENDER_E_STATE));
+        assert_eq!(device.clear_color(view.as_com_mut(), 0), ComResult::Err(RENDER_E_STATE));
+        assert_eq!(counts.select.remaining.get(), 0);
     }
 }
 
@@ -475,9 +467,7 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
         .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+    let mut view = crate::gpu::testing::region(&mut *device, resources.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -498,8 +488,7 @@ fn selection_can_drop_an_instance_binding_shared_with_geometry() {
     });
     assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1), ComResult::Err(NC_E_DROPPED));
     assert_eq!(counts.select.remaining.get(), 0);
-    assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    drop(view);
     assert_eq!(counts.swaps.get(), 0);
 }
 
@@ -511,11 +500,9 @@ fn selection_expires_a_bound_uniform_before_the_draw_resumes() {
     let _session = native_session();
     let (mut device, probe, counts) = fixture();
     let owner = surface(&mut device);
-    let sealed = block(&mut device, &owner, ROOT);
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-    let mut frame = device.begin_frame().into_result().unwrap();
     let root = RenderViewRoot { local: ROOT, target: ROOT };
-    let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, owner.as_com_ref(), root).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let page = resident_uniform(&mut device, &mut view);
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
@@ -528,15 +515,9 @@ fn selection_expires_a_bound_uniform_before_the_draw_resumes() {
     assert_eq!(device.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
     assert_eq!(counts.select.remaining.get(), 0);
     assert_eq!(device.clear_color(view.as_com_mut(), 0), ComResult::Err(NC_E_DROPPED));
-    assert_eq!(device.take_block(frame.as_com_mut()).into_result().unwrap_err(), NC_E_DROPPED);
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(Stream {
-        blocks: vec![sealed],
-        last: Hook::default(),
-        calls: Rc::new(Cell::new(0)),
-    });
-    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
+    drop(view);
+    let mut fresh = recorded_pass(&mut device, &owner, None);
+    device.render_window(fresh.as_com_mut(), CLEAR).unwrap();
     assert_eq!(counts.swaps.get(), 1);
 }
 
@@ -549,19 +530,21 @@ fn buffer_publication_observes_abandonment_during_late_deletion() {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
         let mesh = indexed_mesh(&mut device).unwrap();
-        let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
+        let desc = GpuBufferDesc {
+            byte_len: 4,
+            usage: GpuBufferUsage::VERTEX,
+        };
         let old = device.create_writable_buffer(desc).into_result().unwrap();
-        let mut frame = device.begin_frame().into_result().unwrap();
         let root = RenderViewRoot { local: ROOT, target: ROOT };
-        let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
-        device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, owner.as_com_ref(), root).into_result().unwrap();
+        device.clear_color(view.as_com_mut(), CLEAR).into_result().unwrap();
         let selected = counts.clone();
         // Storage selection followed by one native reservation.
         counts.select.arm(2, move || {
             let nested = selected.clone();
             selected.select.arm(1, move || {
                 nested.fail_select.set(fail);
-                drop(frame);
+                drop(view);
             });
             drop(old);
         });
@@ -581,7 +564,7 @@ fn final_reservation_checks_loss_during_frame_discard() {
     let (mut device, probe, counts) = fixture();
     let owner = surface(&mut device);
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-    let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
+    let frame = recorded_pass(&mut device, &owner, Some(pipeline.as_com_ref()));
     let selected = counts.clone();
     counts.select.arm(2, move || {
         drop(frame);
@@ -603,19 +586,21 @@ fn frame_discard_propagates_loss_from_the_last_captured_uniform() {
     let (mut device, _, counts) = fixture();
     let owner = surface(&mut device);
     let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-    let desc = GpuBufferDesc { byte_len: 4, usage: GpuBufferUsage::VERTEX };
+    let desc = GpuBufferDesc {
+        byte_len: 4,
+        usage: GpuBufferUsage::VERTEX,
+    };
     let data = Bytes::source(vec![0; 4]);
     let survivor = device.create_immutable_buffer(desc, data.as_com_ref()).into_result().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
     let root = RenderViewRoot { local: ROOT, target: ROOT };
-    let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, owner.as_com_ref(), root).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let page = resident_uniform(&mut device, &mut view);
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(page);
     let selected = counts.clone();
     counts.select.arm(1, move || {
-        drop(frame);
+        drop(view);
         let nested = selected.clone();
         selected.select.arm(1, move || nested.fail_select.set(true));
     });
@@ -625,119 +610,18 @@ fn frame_discard_propagates_loss_from_the_last_captured_uniform() {
 }
 
 /// Sealed commands affect an interior region so the EGL fixture can verify
-/// the exact outer clear color and count swaps independently of block order.
-fn block(device: &mut IRenderDeviceWrapper, r: &ComArc<IRenderSurfaceAbi>, rect: Rect) -> ComBox<IRenderViewBlockAbi> {
-    let mut f = device.begin_frame().into_result().unwrap();
-    let mut v = device
-        .begin_view(f.as_com_mut(), r.as_com_ref(), RenderViewRoot { local: rect, target: rect })
-        .into_result()
-        .unwrap();
-    device.clear_color(v.as_com_mut(), 0xffabc123).into_result().unwrap();
-    device.end_view(v.as_com_mut()).into_result().unwrap();
-    let b = device.take_block(f.as_com_mut()).into_result().unwrap();
-    device.end_frame(f.as_com_mut()).into_result().unwrap();
-    b
-}
-
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// The last accessor may invalidate an earlier block.
-struct Stream {
-    blocks: Vec<ComBox<IRenderViewBlockAbi>>,
-    last: Hook,
-    calls: Rc<Cell<usize>>,
-}
-impl IRenderStream for Stream {
-    fn view(&self, invocation: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        assert_eq!(invocation, 1);
-        self.calls.set(self.calls.get() + 1);
-        if index as usize + 1 == self.blocks.len() {
-            self.last.run();
-        }
-        self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
-    }
-}
-
-/// Selection during retirement releases the last builder owner. Only its
-/// storage can pay for the inspection that calls the stream and frees the rest.
+/// The target is retained while selecting a context and issuing a pass.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn retirement_reclaims_released_builder_before_stream_inspection() {
-    let _session = native_session();
-    let (mut device, probe, counts) = fixture();
-    let owner = surface(&mut device);
-    let block = block(&mut device, &owner, ROOT);
-    let snapshot = probe.local(device.as_com_mut()).unwrap().snapshot(block.as_com_ref()).unwrap();
-
-    drop(snapshot);
-    let mut builder = device.create_batch().into_result().unwrap();
-    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    device
-        .add_window_pass(
-            builder.as_com_mut(),
-            drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
-            RenderBlocks::Empty,
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-
-    counts.select.arm(1, move || drop(builder));
-    let stream = Stream {
-        blocks: vec![block],
-        last: Hook::default(),
-        calls: Rc::default(),
-    };
-    stream.last.arm(1, || {});
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
-    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
-    assert_eq!(counts.swaps.get(), 1);
-}
-
-/// A callback dropping the only surface owner cannot invalidate either sealed block or a replay.
-#[test]
-#[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn sealed_blocks_survive_surface_release_in_both_orders() {
+fn pass_survives_surface_release_during_selection() {
     let _session = native_session();
     let (mut device, _, counts) = fixture();
-    for reverse in [false, true] {
-        for phase in 0..3 {
-            let owner = surface(&mut device);
-            let second = surface(&mut device);
-            let mut blocks = vec![block(&mut device, &owner, ROOT), block(&mut device, &second, ROOT)];
-            if reverse {
-                blocks.reverse()
-            }
-            let calls = Rc::new(Cell::new(0));
-            let stream = Stream {
-                blocks,
-                last: Hook::default(),
-                calls: calls.clone(),
-            };
-            let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-            let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
-            let release = move || {
-                assert_no_bootstrap(&extent.query().unwrap());
-                assert_eq!(extent.size().into_result().unwrap(), SIZE);
-                drop(owner)
-            };
-            match phase {
-                0 => stream.last.arm(1, release),
-                1 => counts.extent.arm(2, release),
-                _ => counts.select.arm(1, release),
-            }
-            let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
-            let before = counts.swaps.get();
-            let info = RenderInfo { block_count: 2, ..INFO };
-            let result = device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).map_err(|e| e.status);
-            assert_eq!(result, Ok(()));
-            assert_eq!(calls.get(), 2);
-            assert_eq!(counts.swaps.get(), before + 1);
-
-            device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
-            assert_eq!(calls.get(), 4);
-            assert_eq!(counts.swaps.get(), before + 2);
-        }
-    }
+    let owner = surface(&mut device);
+    let mut pass = recorded_pass(&mut device, &owner, None);
+    counts.select.arm(1, move || drop(owner));
+    device.render_window(pass.as_com_mut(), CLEAR).unwrap();
+    assert_eq!(counts.select.remaining.get(), 0);
+    assert_eq!(counts.swaps.get(), 1);
 }
 
 /// Observe both preflight and cleanup while the device is exclusively
@@ -750,23 +634,22 @@ fn preflight_observation_and_maintenance_are_serialized() {
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
     let before = counts.selections.get();
-    let mut f = device.begin_frame().into_result().unwrap();
-    assert_eq!(device.render_window(drawable.as_com_ref(), INFO, RenderBlocks::Empty).unwrap_err().status, RENDER_E_BUSY);
+    let active = device.begin_pass(drawable.as_com_ref(), SIZE).into_result().unwrap();
+    assert_eq!(device.begin_pass(drawable.as_com_ref(), SIZE).into_result().err(), Some(RENDER_E_BUSY));
     assert_eq!(device.synchronize_size(drawable.as_com_ref()), ComResult::Err(RENDER_E_BUSY));
-    device.abort_frame(f.as_com_mut()).into_result().unwrap();
-    {
-        let info = RenderInfo { invocation: 0, ..INFO };
-        assert_eq!(device.render_window(drawable.as_com_ref(), info, RenderBlocks::Empty).unwrap_err().status, NC_E_INVALID_ARG);
-    }
+    drop(active);
+    assert_eq!(
+        device.begin_pass(drawable.as_com_ref(), Size { width: 0, height: 1 }).into_result().err(),
+        Some(NC_E_INVALID_ARG)
+    );
     assert_eq!(counts.selections.get(), before);
     // A well-formed stale request can select the context to retire older work.
-    let stale = RenderInfo {
-        size: Size { width: 1, height: 1 },
-        ..INFO
-    };
-    assert_eq!(device.render_window(drawable.as_com_ref(), stale, RenderBlocks::Empty).unwrap_err().status, RENDER_E_WINDOW_RETRY);
+    let stale = Size { width: 1, height: 1 };
+    let mut pass = device.begin_pass(drawable.as_com_ref(), stale).into_result().unwrap();
+    assert_eq!(device.render_window(pass.as_com_mut(), CLEAR).unwrap_err().status, RENDER_E_WINDOW_RETRY);
+    let mut pass = device.begin_pass(drawable.as_com_ref(), stale).into_result().unwrap();
     probe.local(device.as_com_mut()).unwrap().reject_next_retirement();
-    let failed = device.render_window(drawable.as_com_ref(), stale, RenderBlocks::Empty).unwrap_err();
+    let failed = device.render_window(pass.as_com_mut(), CLEAR).unwrap_err();
     assert_eq!(failed.status, RENDER_E_BACKEND);
     assert!(failed.message.contains("injected retirement failure"));
     assert_eq!(counts.swaps.get(), 0);
@@ -776,7 +659,8 @@ fn preflight_observation_and_maintenance_are_serialized() {
             assert_no_bootstrap(&observer.query().unwrap());
             assert_eq!(observer.size().into_result().unwrap(), SIZE);
         });
-        device.render_window(drawable.as_com_ref(), INFO, RenderBlocks::Empty).unwrap();
+        let mut pass = device.begin_pass(drawable.as_com_ref(), SIZE).into_result().unwrap();
+        device.render_window(pass.as_com_mut(), CLEAR).unwrap();
         assert_eq!(counts.extent.remaining.get(), 0);
         assert_eq!(counts.swaps.get(), n);
     }
@@ -787,8 +671,9 @@ fn preflight_observation_and_maintenance_are_serialized() {
     device.maintain().unwrap();
     assert_eq!(counts.select.remaining.get(), 0);
     assert_eq!(counts.swaps.get(), 2);
+    let mut pass = device.begin_pass(drawable.as_com_ref(), SIZE).into_result().unwrap();
     counts.fail_select.set(true);
-    let err = device.render_window(drawable.as_com_ref(), INFO, RenderBlocks::Empty).unwrap_err();
+    let err = device.render_window(pass.as_com_mut(), CLEAR).unwrap_err();
     assert_eq!(err.status, RENDER_E_BACKEND);
     assert!(err.message.contains("fixture selection failed"), "{err:?}");
 
@@ -806,9 +691,7 @@ fn failed_selection_preserves_the_first_draw_error() {
         let (mut device, _, counts) = fixture();
         let owner = surface(&mut device);
         let mesh = indexed_mesh(&mut device).unwrap();
-        let mut f = device.begin_frame().into_result().unwrap();
-        let mut v = device
-            .begin_view(f.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
+        let mut v = crate::gpu::testing::region(&mut *device, owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
             .into_result()
             .unwrap();
         let extra = nested.then(|| {
@@ -827,10 +710,8 @@ fn failed_selection_preserves_the_first_draw_error() {
         });
         assert_eq!(device.draw_geometry(v.as_com_mut(), mesh.as_com_ref(), 0, 2), ComResult::Err(RENDER_E_BACKEND));
 
-        assert_eq!(device.cancel_view(v.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
-        assert_eq!(device.end_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
-        assert_eq!(device.abort_frame(f.as_com_mut()), ComResult::Err(RENDER_E_BACKEND));
-        assert_eq!(device.view_state(f.as_com_mut()), ComResult::Err(NC_E_DROPPED));
+        assert_eq!(device.clear_color(v.as_com_mut(), 0), ComResult::Err(RENDER_E_BACKEND));
+        assert_eq!(device.render_window(v.as_com_mut(), 0).unwrap_err().status, RENDER_E_BACKEND);
         assert_eq!(counts.swaps.get(), 0);
     }
 }
@@ -849,6 +730,7 @@ fn deletion_failure_returns_rejected_target_submissions() {
             usage: GpuBufferUsage::VERTEX,
         };
         let released = device.create_writable_buffer(desc).into_result().unwrap();
+        let mut pass = device.begin_pass(surface.as_com_ref(), SIZE).into_result().unwrap();
         counts.fail_select.set(true);
         drop(released);
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
@@ -868,7 +750,7 @@ fn deletion_failure_returns_rejected_target_submissions() {
                 },
             ),
             1 => targets.read_pixels_result(surface.as_com_ref(), point, ROOT, GpuImageLayout::tightly_packed(32, 8).unwrap()),
-            _ => targets.submit_result(surface.as_com_ref(), GpuPassInfo::color(SIZE, 1, 0, [0.; 4]), RenderBlocks::Empty),
+            _ => targets.submit_result(pass.as_com_mut(), GpuPassInfo::color([0.; 4])),
         }
         .into_result()
         .unwrap();
@@ -947,44 +829,7 @@ fn surface_release_during_fence_selection_preserves_transfers() {
     }
 }
 
-/// A block destructor can release another builder during uniform deletion.
-#[test]
-#[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn block_destruction_reclaims_a_builder_before_the_next_command() {
-    let _session = native_session();
-    let (mut device, _, counts) = fixture();
-    let owner = surface(&mut device);
-    let old = crate::gpu::testing::sampled::uniform_update_block(&mut device, &owner);
-    device.maintain().unwrap();
-    let mut builder = device.create_batch().into_result().unwrap();
-    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    device
-        .add_window_pass(
-            builder.as_com_mut(),
-            drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
-            RenderBlocks::Empty,
-            neocogi_com_sdk::ComOption::None,
-        )
-        .into_result()
-        .unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
-        .into_result()
-        .unwrap();
-    for n in 0..128 {
-        device.clear_color(view.as_com_mut(), n).into_result().unwrap();
-    }
-
-    counts.select.arm(1, move || drop(builder));
-    drop(old);
-    device.clear_color(view.as_com_mut(), 128).into_result().unwrap();
-    assert_eq!(counts.select.remaining.get(), 0);
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
-}
-
-/// Both receipt paths must poll before reserving their first list, even
-/// when the application has no public receipt to poll itself.
+/// Both standalone and batched submissions poll for retirement.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn async_retirement_precedes_implicit_and_explicit_pass_storage() {
@@ -995,42 +840,27 @@ fn async_retirement_precedes_implicit_and_explicit_pass_storage() {
         let attachment = targets.create_attachment(GpuAttachmentDesc::color(SIZE)).into_result().unwrap();
         let source = crate::render::source::TargetDesc::color(attachment).source().unwrap();
         let target = targets.create_target(source.as_com_ref()).into_result().unwrap();
-        let draw = block(&mut device, &target, ROOT);
-
-        let calls = Rc::new(Cell::new(0));
-        let stream = ComArc::<IRenderStreamAbi>::new(Stream {
-            blocks: vec![draw],
-            last: Hook::default(),
-            calls: calls.clone(),
-        });
-        let pass = GpuPassInfo::color(SIZE, 1, 1, [0.; 4]);
+        let mut draw = recorded_pass(&mut device, &target, None);
+        let pass = GpuPassInfo::color([0.; 4]);
         let mut batch = device.create_batch().into_result().unwrap();
         if explicit {
-            device
-                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()))
-                .into_result()
-                .unwrap();
+            device.add_pass(batch.as_com_mut(), draw.as_com_mut(), pass).into_result().unwrap();
         }
 
         counts.select.arm(1, || {});
         let receipt = if explicit {
             device.submit_batch_result(batch.as_com_mut())
         } else {
-            device
-                .query_mut::<IRenderTargetsAbi>()
-                .unwrap()
-                .submit_result(target.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()))
+            device.query_mut::<IRenderTargetsAbi>().unwrap().submit_result(draw.as_com_mut(), pass)
         }
         .into_result()
         .unwrap();
         assert_eq!(receipt.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
-        assert_eq!(calls.get(), 1);
         assert_eq!(counts.select.remaining.get(), 0);
     }
 }
 
-/// A completed query still occupies the only report slot for query data.
-/// The extent callback may release it while submitting the next window.
+/// The extent callback can release the completed query receipt during the next submission.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn window_extent_can_release_the_previous_query_receipt() {
@@ -1038,28 +868,18 @@ fn window_extent_can_release_the_previous_query_receipt() {
     let _session = native_session();
     let (mut device, _, counts) = fixture();
     let owner = surface(&mut device);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT })
-        .into_result()
-        .unwrap();
-    let slot = device
-        .begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassedConservative)
-        .into_result()
-        .unwrap();
-    device.end_query(view.as_com_mut(), slot).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let calls = Rc::new(Cell::new(0));
-    let stream = ComArc::<IRenderStreamAbi>::new(Stream {
-        blocks: vec![block],
-        last: Hook::default(),
-        calls: calls.clone(),
-    });
-    let pass = GpuPassInfo::window(SIZE, 1, 1, INFO.clear.to_le_bytes().map(|b| f32::from(b) / 255.));
-    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let previous = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None).into_result().unwrap();
+    let record = |device: &mut IRenderDeviceWrapper| {
+        let mut view = device.begin_pass(owner.as_com_ref(), SIZE).into_result().unwrap();
+        let slot = device
+            .begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassedConservative)
+            .into_result()
+            .unwrap();
+        device.end_query(view.as_com_mut(), slot).into_result().unwrap();
+        view
+    };
+    let mut view = record(&mut device);
+    let pass = GpuPassInfo::window(CLEAR.to_le_bytes().map(|b| f32::from(b) / 255.));
+    let previous = device.submit_window_result(view.as_com_mut(), pass, ComOption::None).into_result().unwrap();
     assert_eq!(previous.status().into_result(), Ok(NC_OK.code()));
     assert_eq!(
         device
@@ -1070,40 +890,51 @@ fn window_extent_can_release_the_previous_query_receipt() {
         Ok(GpuCompletion::Complete)
     );
     let mut batch = device.create_batch().into_result().unwrap();
+    let mut view = record(&mut device);
     device
-        .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None)
+        .add_window_pass(batch.as_com_mut(), view.as_com_mut(), pass, ComOption::None)
         .into_result()
         .unwrap();
     counts.extent.arm(1, move || drop(previous));
     let receipt = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
     assert_eq!(counts.extent.remaining.get(), 0);
-    assert_eq!(calls.get(), 2);
     assert_eq!(counts.swaps.get(), 2);
 }
 
 /// This fixture needs an eagerly reserved allocation. A transient input
 /// would have no native destructor until the first preparation.
-fn resident_uniform(device: &mut IRenderDeviceWrapper, view: &mut ComBox<IRenderViewAbi>) -> ComBox<IImmutableGpuBufferAbi> {
+fn resident_uniform(device: &mut IRenderDeviceWrapper, view: &mut ComBox<IRenderPassAbi>) -> ComBox<IImmutableGpuBufferAbi> {
     let data = Bytes::source(vec![0; 16]);
-    let desc = GpuBufferDesc { byte_len: 16, usage: GpuBufferUsage::UNIFORM };
+    let desc = GpuBufferDesc {
+        byte_len: 16,
+        usage: GpuBufferUsage::UNIFORM,
+    };
     let input = device.create_immutable_buffer(desc, data.as_com_ref()).into_result().unwrap();
-    device.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Fragment, 0, input.query_ref::<IGpuBufferAbi>().unwrap(),
-        GpuBufferRange { offset: 0, byte_len: 16 }).into_result().unwrap();
+    device
+        .bind_uniform_buffer(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            input.query_ref::<IGpuBufferAbi>().unwrap(),
+            GpuBufferRange { offset: 0, byte_len: 16 },
+        )
+        .into_result()
+        .unwrap();
     input
 }
 
 /// Record a view. With a pipeline, the draw becomes the only owner of a native uniform, so discarding the
 /// frame can itself invoke the provider.
-fn recorded_view(
+fn recorded_pass(
     device: &mut IRenderDeviceWrapper,
     owner: &ComArc<IRenderSurfaceAbi>,
     pipeline: Option<ComRef<'_, IGpuPipelineAbi>>,
-) -> (ComBox<IRenderRecordingFrameAbi>, ComBox<IRenderViewAbi>) {
-    let mut frame = device.begin_frame().into_result().unwrap();
+) -> ComBox<IRenderPassAbi> {
     let root = RenderViewRoot { local: ROOT, target: ROOT };
-    let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), root).into_result().unwrap();
-    device.clear_color(view.as_com_mut(), INFO.clear).into_result().unwrap();
+    let mut view = device.begin_pass(owner.as_com_ref(), SIZE).into_result().unwrap();
+    device.set_view_root(view.as_com_mut(), root).into_result().unwrap();
+    device.clear_color(view.as_com_mut(), CLEAR).into_result().unwrap();
     if let Some(pipeline) = pipeline {
         device.bind_pipeline(view.as_com_mut(), pipeline).into_result().unwrap();
         let page = resident_uniform(device, &mut view);
@@ -1111,7 +942,7 @@ fn recorded_view(
         drop(page);
         device.maintain().unwrap();
     }
-    (frame, view)
+    view
 }
 
 /// Exercise the real next selection even when the control will succeed.
@@ -1148,7 +979,7 @@ fn framebuffer_queries_finish_abandoned_recordings() {
             let owner = surface(&mut device);
             let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
             let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-            let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
+            let frame = recorded_pass(&mut device, &owner, Some(pipeline.as_com_ref()));
             let before = probe.local(device.as_com_mut()).unwrap().audit_publications();
             assert!(before.0);
             let mut surviving = Some(frame);
@@ -1200,7 +1031,7 @@ fn maintenance_observes_loss_while_discarding_the_final_capture() {
         let (mut device, probe, counts) = fixture();
         let owner = surface(&mut device);
         let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-        let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
+        let frame = recorded_pass(&mut device, &owner, Some(pipeline.as_com_ref()));
         let start = counts.selections.get();
         device.maintain().unwrap();
         assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0);
@@ -1258,7 +1089,7 @@ fn failed_image_registration_finishes_native_cleanup() {
         let deletion = counts.selections.get() - start + 1;
         drop(control);
         device.maintain().unwrap();
-        let (frame, _view) = recorded_view(&mut device, &owner, None);
+        let frame = recorded_pass(&mut device, &owner, None);
         let local = probe.local(device.as_com_mut()).unwrap();
         assert!(local.audit_publications().0);
         local.fail_image_registration();
@@ -1292,17 +1123,21 @@ fn direct_attachment_exports_check_the_last_texture_release() {
         let attachment = targets.create_attachment(GpuAttachmentDesc::color(SIZE)).into_result().unwrap();
         let source = crate::render::source::TargetDesc::color(attachment.clone()).source().unwrap();
         let target = targets.create_target(source.as_com_ref()).into_result().unwrap();
-        let work = targets
-            .submit_result(target.as_com_ref(), GpuPassInfo::color(SIZE, 1, 0, [0.; 4]), RenderBlocks::Empty)
+        let mut pass = device.begin_pass(target.as_com_ref(), SIZE).into_result().unwrap();
+        let work = device
+            .query_mut::<IRenderTargetsAbi>()
+            .unwrap()
+            .submit_result(pass.as_com_mut(), GpuPassInfo::color([0.; 4]))
             .into_result()
             .unwrap();
+        drop(pass);
         assert_eq!(work.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
         let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
         assert_eq!(queue.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
         drop(work);
         device.maintain().unwrap();
         assert!(!probe.local(device.as_com_mut()).unwrap().audit_publications().0);
-        let (frame, _view) = recorded_view(&mut device, &target, None);
+        let frame = recorded_pass(&mut device, &target, None);
         assert!(probe.local(device.as_com_mut()).unwrap().audit_publications().0);
         counts.select.arm(1, move || drop(frame));
         counts.fail_select.set(fail);
@@ -1318,74 +1153,21 @@ fn direct_attachment_exports_check_the_last_texture_release() {
     }
 }
 
-/// Disposal is irreversible, including when its finalizer loses the
-/// context. Cancellation and expiration preserve the frame's work debits.
+/// Registration failure must leave no recording to strand the device.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn destructive_recording_operations_report_loss_after_release() {
+fn failed_pass_registration_leaves_device_idle() {
     let _session = native_session();
-    for expected in [Some(RenderViewState::Cancelled), Some(RenderViewState::Expired), None] {
-        for fail in [false, true] {
-            let (mut device, probe, counts) = fixture();
-            let owner = surface(&mut device);
-            let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
-            let (mut frame, mut view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
-            let local = probe.local(device.as_com_mut()).unwrap();
-            assert!(local.audit_publications().0);
-
-            next_selection(&counts, fail);
-            let result = match expected {
-                Some(RenderViewState::Cancelled) => device.cancel_view(view.as_com_mut()),
-                Some(_) => device.expire_view(frame.as_com_mut()),
-                None => device.abort_frame(frame.as_com_mut()),
-            };
-            assert_eq!(result.into_result().err(), fail.then_some(RENDER_E_BACKEND));
-            let local = probe.local(device.as_com_mut()).unwrap();
-            assert_eq!(local.audit_publications(), (false, 0, 0));
-            assert_eq!(device.view_state(frame.as_com_mut()).into_result(), expected.ok_or(NC_E_DROPPED));
-            check_retirement(&mut device, &counts, fail);
-        }
-    }
+    let (mut device, probe, _) = fixture();
+    let owner = surface(&mut device);
+    probe.local(device.as_com_mut()).unwrap().fail_pass_registration();
+    assert_eq!(
+        device.begin_pass(owner.as_com_ref(), SIZE).into_result().err(),
+        Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY)
+    );
+    let mut pass = recorded_pass(&mut device, &owner, None);
+    device.render_window(pass.as_com_mut(), CLEAR).unwrap();
 }
 
-/// Dropping block A can delete the last native uniform. Never publish B
-/// or expire its committed view until that selection and allocation succeed.
-#[test]
-#[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn block_transfer_checks_health_before_expiring_the_committed_view() {
-    let _session = native_session();
-    for fail in [false, true] {
-        let (mut device, probe, counts) = fixture();
-        let owner = surface(&mut device);
-        let old = crate::gpu::testing::sampled::uniform_update_block(&mut device, &owner);
-        device.maintain().unwrap();
-        let initial = probe.local(device.as_com_mut()).unwrap().audit_publications();
-        let (mut frame, mut view) = recorded_view(&mut device, &owner, None);
-        device.end_view(view.as_com_mut()).into_result().unwrap();
-        let local = probe.local(device.as_com_mut()).unwrap();
-        let kept = local.audit_publications().0;
-        assert!(kept);
-        assert_eq!(initial.2, 1);
-        if !fail {
-            local.fail_block_registration();
-        }
-        next_selection(&counts, fail);
-        drop(old);
-        let result = device.take_block(frame.as_com_mut()).into_result();
-        let error = if fail { RENDER_E_BACKEND } else { neocogi_com_sdk::NC_E_OUT_OF_MEMORY };
-        assert_eq!(result.err(), Some(error));
-        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (kept, 0, 0));
-        assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Committed));
-        check_retirement(&mut device, &counts, fail);
-        let transfer = device.take_block(frame.as_com_mut()).into_result();
-        assert_eq!(transfer.as_ref().err().copied(), fail.then_some(RENDER_E_BACKEND));
-        assert_eq!(probe.local(device.as_com_mut()).unwrap().audit_publications(), (fail, 0, usize::from(!fail)));
-        if !fail {
-            assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Expired));
-            assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
-        }
-    }
-}
-
-mod recording;
 mod geometry;
+mod recording;

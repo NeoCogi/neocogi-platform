@@ -17,33 +17,22 @@ images and geometry buffers. They borrow the device for each phase. Rebuild
 the compositor and runtime schemas together with their implementations.
 The separate 0.4 UI contracts cannot consume a 0.5 platform object.
 
-The device keeps the recording stack and the current binding tables across
-views. Start each view with its own bindings. A sealed block owns the exact
-binding ranges captured by its draws. A widget can release the original
-handles after recording. The compositor can repeat a block within a stream.
-Each occurrence executes separately and produces its own ordered
-results. Neither side needs to track native slots, binding offsets inside
-the block or the previous frame's scratch capacity.
+The compositor chooses painter order before recording. All widgets in a
+destination share one pass. A widget may release its original resource
+handles after its draws have captured the needed versions.
 
-1. Borrow `IRenderHost` from the device for maintenance, surface selection,
-   atlas import and texture preparation. Use color slot zero and a pipeline
-   with depth writes disabled. Omit regional depth clears to preserve scene
-   depth. Begin one frame and return the host borrow.
-2. Borrow `IRenderEncoder` from the same owner. Lend the encoder and the
-   frame to the compositor. It opens one view per contribution and lends
-   each widget just that view and a reborrow of the encoder. A widget can
-   retain its own resources. End or cancel the view before
-   returning. The compositor takes each committed block in painter order.
-3. Return the blocks to the application. On a recording error abort the
-   frame and discard the collected blocks. Otherwise resolve the last
-   view, end the frame and return the encoder. Use `RenderBlocks::Empty`
-   for a clear, `RenderBlocks::One` for a single contribution or
-   `RenderBlocks::Stream` for a compositor providing ordered layers.
+1. Borrow `IRenderHost` for maintenance, surface selection, atlas import and
+   texture preparation. Begin a pass for the destination and size.
+2. For each widget, call `set_view_root` through the host and return the host
+   borrow. Lend the encoder and pass to the widget. Bind its resources,
+   record draws and balance its scopes before returning. Omit depth clears
+   and disable depth writes to preserve scene depth.
+3. Propagate errors and drop a failed pass. Otherwise submit the pass or
+   add it to a batch. An authenticated terminal call consumes it.
 
-Append changing widget vertices and uniforms through the device's
-[append storage](GPU_RENDERING.md). Keep a returned range if two draws
-need the same value. A retained block pins its captured version even
-after GPU completion. Release obsolete blocks when replay is no longer needed.
+Append changing vertices and uniforms through the device's
+[append storage](GPU_RENDERING.md#shared-upload-storage). Two draws may
+reuse a range. Recorded draws retain their inputs through native use.
 
 Only the application calls `create_batch`. Add scene passes and blits
 before the final `add_window_pass` containing the ordered UI layers.
@@ -64,12 +53,12 @@ callbacks. A host embedding the compositor retains its own close policy.
 The [generated consumer](../../tests/typed-buffers/schemas/tests/typed_buffer.ncidl)
 and [native test](../../tests/typed-buffers/src/tests/compositor.rs) exercise
 this boundary independently of the UI checkout. A compositor prepares an
-atlas through the host, lends each widget the encoder and a view, and returns
-the sealed layers to the application. The test aborts a rejected frame before
-checking the overlap order of two layers on the next frame.
+atlas through the host and lends each widget the encoder and pass in order.
+The test abandons a rejected pass and checks the overlap order of two layers
+on the next pass.
 
 The [viewer](../../examples/viewer/implementation/src/presentation.rs)
-demonstrates lending the encoder and view while keeping submission in the
+demonstrates lending the encoder and pass while keeping submission in the
 application. See [device ownership](GPU_RENDERING.md#one-device-owns-execution-and-resources)
 and [target selection](RENDER_SURFACES.md#select-a-surface).
 

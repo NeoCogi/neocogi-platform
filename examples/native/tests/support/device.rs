@@ -159,7 +159,7 @@ impl<T: Observe> IRenderDevice for Observed<T> {
                 .size(self.inner.borrow_mut().device().into_result()?.synchronize_size(surface).into_result()?)
         })
     }
-    fn render_window_result(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: RenderBlocks<'_>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn render_window_result(&mut self, pass: ComMut<'_, IRenderPassAbi>, clear: u32) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.observer.enter("render_window_result");
         if let Err(error) = self.observer.before("render_window_result") {
             return ComResult::Err(error);
@@ -173,7 +173,7 @@ impl<T: Observe> IRenderDevice for Observed<T> {
                 .borrow_mut()
                 .device()
                 .into_result()?
-                .render_window_result(surface, info, stream)
+                .render_window_result(pass, clear)
                 .into_result()?;
             if NcStatus::from_code(report.status().into_result()?).is_ok() {
                 self.observer.submitted(self.inner.borrow_mut().device().into_result()?);
@@ -184,26 +184,40 @@ impl<T: Observe> IRenderDevice for Observed<T> {
     forward! {
             blit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, src:ComRef<'_,IRenderSurfaceAbi>,blit:GpuBlit)->ComBox<IGpuSubmissionAbi>;
     create_batch()->ComBox<IRenderBatchAbi>;
-    add_pass(batch:ComMut<'_,IRenderBatchAbi>, target:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:RenderBlocks<'_>)->u32;
-    add_blit(batch:ComMut<'_,IRenderBatchAbi>, src:ComRef<'_,IRenderSurfaceAbi>, dst:ComRef<'_,IRenderSurfaceAbi>, blit:GpuBlit)->u32;
-    add_window_pass(batch:ComMut<'_,IRenderBatchAbi>, surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:RenderBlocks<'_>, capture:ComOption<Rect>)->u32;
+    add_pass(batch:ComMut<'_,IRenderBatchAbi>, pass:ComMut<'_,IRenderPassAbi>, ops:GpuPassInfo)->PassIndex;
+    add_blit(batch:ComMut<'_,IRenderBatchAbi>, src:ComRef<'_,IRenderSurfaceAbi>, dst:ComRef<'_,IRenderSurfaceAbi>, blit:GpuBlit)->PassIndex;
+    add_window_pass(batch:ComMut<'_,IRenderBatchAbi>, pass:ComMut<'_,IRenderPassAbi>, ops:GpuPassInfo, capture:ComOption<Rect>)->PassIndex;
     submit_batch_result(batch:ComMut<'_,IRenderBatchAbi>)->ComBox<IGpuSubmissionAbi>;
-            submit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo,stream:RenderBlocks<'_>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
+            submit_window_result(pass:ComMut<'_,IRenderPassAbi>, ops:GpuPassInfo,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
             create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
         }
 }
 impl<T: Observe> IRenderHost for Observed<T> {
+    fn begin_pass(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ComResult<ComBox<IRenderPassAbi>, NcStatus> {
+        self.observer.enter("begin_pass");
+        ComResult::from_fn(|| {
+            self.observer.before("begin_pass")?;
+            let bounds = Rect {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            };
+            self.observer.view(RenderViewRoot { local: bounds, target: bounds });
+            self.inner.borrow_mut().device().into_result()?.begin_pass(surface, size).into_result()
+        })
+    }
     forward! {
         maintain_result() -> ComArc<IRenderOutcomeAbi>;
         create_surface(desc: RenderSurfaceDesc) -> ComArc<IRenderSurfaceAbi>;
         surface_size(surface: ComRef<'_, IRenderSurfaceAbi>) -> Size;
         resize(surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ();
         completed_image(surface: ComRef<'_, IRenderSurfaceAbi>) -> ComArc<ITextureAbi>;
-        render_image_result(surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: RenderBlocks<'_>) -> ComArc<IRenderOutcomeAbi>;
+        render_image_result(surface: ComRef<'_, IRenderSurfaceAbi>, pass: ComMut<'_, IRenderPassAbi>, clear: u32) -> ComArc<IRenderOutcomeAbi>;
 
         import_texture_result(image: ComRef<'_, ITextureAbi>) -> ComBox<ITextureImportResultAbi>;
         prepare_texture_result(texture: ComRef<'_, IGpuTextureAbi>) -> ComArc<IRenderOutcomeAbi>;
-        begin_frame() -> ComBox<IRenderRecordingFrameAbi>;
+        set_view_root(pass: ComMut<'_, IRenderPassAbi>, root: RenderViewRoot) -> ();
     }
 }
 #[com_object(persist = false, interfaces(IGpuCapabilities))]
@@ -239,19 +253,6 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
         ComResult::from_fn(|| ComArc::try_new(ObservedCapabilities { inner: self.caps.clone() }))
     }
-    fn begin_view(
-        &mut self,
-        frame: ComMut<'_, IRenderRecordingFrameAbi>,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        root: RenderViewRoot,
-    ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
-        self.observer.enter("begin_view");
-        if let Err(error) = self.observer.before("begin_view") {
-            return ComResult::Err(error);
-        }
-        self.observer.view(root);
-        ComResult::from_fn(|| self.inner.borrow_mut().device().into_result()?.begin_view(frame, surface, root).into_result())
-    }
     forward! {
             append_buffer(usage:GpuBufferUsage,data:NcCopyFromBufferOffset<'_,u8>)->ComBox<ITransientGpuBufferAbi>;
             set_geometry_stream(geometry:ComMut<'_,IGpuGeometryAbi>,slot:u32,buffer:ComRef<'_,IGpuBufferAbi>,stream:GpuVertexStreamInfo)->();
@@ -262,23 +263,23 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
             create_sampler(desc: GpuSamplerDesc) -> ComBox<IGpuSamplerAbi>;
             create_shader_result(stage: GpuShaderStage, code: ComRef<'_, IGpuDataSourceAbi>, entry: NcCopyFromBufferOffset<'_, u8>) -> ComBox<IShaderCreationResultAbi>;
             create_pipeline(surface: ComRef<'_, IRenderSurfaceAbi>, desc: ComRef<'_, IGpuPipelineSourceAbi>, vertex: ComRef<'_, IGpuShaderAbi>, fragment: ComRef<'_, IGpuShaderAbi>) -> ComBox<IGpuPipelineAbi>;
-            view_state(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> RenderViewState;
-            take_block(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComBox<IRenderViewBlockAbi>;
-            expire_view(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
-            end_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
-            abort_frame(frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ();
-            view_info(view: ComMut<'_, IRenderViewAbi>) -> RenderViewInfo;
-            push_view(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> RenderViewInfo;
-            push_clip(view: ComMut<'_, IRenderViewAbi>, local: Rect) -> ();
-            pop(view: ComMut<'_, IRenderViewAbi>) -> ();
-            reset(view: ComMut<'_, IRenderViewAbi>) -> ();
-            begin_query(view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> u32;
-            begin_transform_feedback(view: ComMut<'_, IRenderViewAbi>, primitive: GpuFeedbackPrimitive, capacities: NcCopyFromBufferOffset<'_, u64>) -> u32;
-            pause_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
-            resume_transform_feedback(view: ComMut<'_, IRenderViewAbi>) -> ();
-            end_transform_feedback(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
-            end_query(view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ();
-            bind_pipeline(view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
+
+
+
+
+
+            view_info(view: ComMut<'_, IRenderPassAbi>) -> RenderViewInfo;
+            push_view(view: ComMut<'_, IRenderPassAbi>, local: Rect) -> RenderViewInfo;
+            push_clip(view: ComMut<'_, IRenderPassAbi>, local: Rect) -> ();
+            pop(view: ComMut<'_, IRenderPassAbi>) -> ();
+            reset(view: ComMut<'_, IRenderPassAbi>) -> ();
+            begin_query(view: ComMut<'_, IRenderPassAbi>, kind: GpuQuery) -> PassOperationIndex;
+            begin_transform_feedback(view: ComMut<'_, IRenderPassAbi>, primitive: GpuFeedbackPrimitive, capacities: NcCopyFromBufferOffset<'_, u64>) -> PassOperationIndex;
+            pause_transform_feedback(view: ComMut<'_, IRenderPassAbi>) -> ();
+            resume_transform_feedback(view: ComMut<'_, IRenderPassAbi>) -> ();
+            end_transform_feedback(view: ComMut<'_, IRenderPassAbi>, operation: PassOperationIndex) -> ();
+            end_query(view: ComMut<'_, IRenderPassAbi>, operation: PassOperationIndex) -> ();
+            bind_pipeline(view: ComMut<'_, IRenderPassAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ();
             create_geometry(
                 primitive: GpuPrimitiveState,
                 slot0: ComOption<ComRef<'_, IGpuBufferAbi>>,
@@ -353,25 +354,25 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
                 indices: NcCopyFromBufferOffset<'_, u32>,
             ) -> ();
             bind_instance_buffer(
-                view: ComMut<'_, IRenderViewAbi>,
+                view: ComMut<'_, IRenderPassAbi>,
                 slot: u32,
                 buffer: ComRef<'_, IGpuBufferAbi>,
                 stream:GpuVertexStreamInfo,
             ) -> ();
             draw_geometry(
-                view: ComMut<'_, IRenderViewAbi>,
+                view: ComMut<'_, IRenderPassAbi>,
                 geometry: ComRef<'_, IGpuGeometryAbi>,
                 range_index: u32,
                 instances: u32,
             ) -> ();
-    bind_pass_texture(view:ComMut<'_,IRenderViewAbi>, stage:GpuShaderStage, slot:u32, producer:u32, point:GpuAttachmentPoint, attachment:ComRef<'_,IRenderAttachmentAbi>, selection:GpuTextureView, sampler:ComRef<'_,IGpuSamplerAbi>)->();
-            bind_texture(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuTextureAbi>, selection:GpuTextureView, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
-            bind_uniform_buffer(view: ComMut<'_, IRenderViewAbi>, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, range:GpuBufferRange) -> ();
-            draw(view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
-            clear_color(view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ();
-            clear_depth(view: ComMut<'_, IRenderViewAbi>, depth: f32) -> ();
-            clear_stencil(view: ComMut<'_, IRenderViewAbi>, value: u32, mask: u32) -> ();
-            end_view(view: ComMut<'_, IRenderViewAbi>) -> ();
-            cancel_view(view: ComMut<'_, IRenderViewAbi>) -> ();
+    bind_pass_texture(view:ComMut<'_,IRenderPassAbi>, stage:GpuShaderStage, slot:u32, producer:PassIndex, point:GpuAttachmentPoint, attachment:ComRef<'_,IRenderAttachmentAbi>, selection:GpuTextureView, sampler:ComRef<'_,IGpuSamplerAbi>)->();
+            bind_texture(view: ComMut<'_, IRenderPassAbi>, stage: GpuShaderStage, slot: u32, texture: ComRef<'_, IGpuTextureAbi>, selection:GpuTextureView, sampler: ComRef<'_, IGpuSamplerAbi>) -> ();
+            bind_uniform_buffer(view: ComMut<'_, IRenderPassAbi>, stage: GpuShaderStage, slot: u32, buffer: ComRef<'_, IGpuBufferAbi>, range:GpuBufferRange) -> ();
+            draw(view: ComMut<'_, IRenderPassAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ();
+            clear_color(view: ComMut<'_, IRenderPassAbi>, rgba: u32) -> ();
+            clear_depth(view: ComMut<'_, IRenderPassAbi>, depth: f32) -> ();
+            clear_stencil(view: ComMut<'_, IRenderPassAbi>, value: u32, mask: u32) -> ();
+
+
         }
 }

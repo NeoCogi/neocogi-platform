@@ -1,4 +1,4 @@
-//! Contiguous storage for one replay of a sealed block. The owning slot
+//! Contiguous storage for a recorded pass. The owning slot
 //! retains the prepared block until its command buffer can be invalidated.
 use super::*;
 use neocogi_com_sdk::{NcStatus, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};

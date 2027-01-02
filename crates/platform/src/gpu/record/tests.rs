@@ -3,7 +3,7 @@ use super::*;
 mod indices;
 mod release;
 use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
-use neocogi_com_sdk::ComArc;
+use neocogi_com_sdk::{ComArc, ComBox};
 use crate::gpu::testing::{device as new_device, FAIL_AFTER};
 type Fixture = crate::gpu::testing::TestDevice<crate::gpu::testing::Backend>;
 use neocogi_com_sdk::{ComResult, NcCopyFromBufferOffset, ComInlineValue, NcOutputWriter, NC_E_DROPPED};
@@ -83,111 +83,87 @@ fn root() -> RenderViewRoot {
     }
 }
 
-/// Same-backend tokens are genuine COM objects, but only the exact active
-/// scopes may mutate either recording. A mismatch must leave both usable.
+/// Only the active token may change or consume a draft, even with two real devices.
 #[test]
-fn foreign_frame_and_view_cannot_interrupt_the_active_recording() {
+fn foreign_and_consumed_passes_leave_the_current_recording_untouched() {
     let mut first = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let mut second = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let a = first.framebuffer().unwrap();
     let b = second.framebuffer().unwrap();
-    let mut fa = first.begin_frame().into_result().unwrap();
-    let mut fb = second.begin_frame().into_result().unwrap();
-    let mut va = first.begin_view(fa.as_com_mut(), a.as_com_ref(), root()).into_result().unwrap();
-    let mut vb = second.begin_view(fb.as_com_mut(), b.as_com_ref(), root()).into_result().unwrap();
+    let size = Size { width: 120, height: 110 };
+    let mut pass = first.begin_pass(a.as_com_ref(), size).into_result().unwrap();
+    let mut foreign = second.begin_pass(b.as_com_ref(), size).into_result().unwrap();
+    assert_eq!(first.clear_color(foreign.as_com_mut(), 1), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(first.finish_commands(foreign.as_com_mut()).err(), Some(NC_E_DROPPED));
+    assert_eq!(first.begin_pass(a.as_com_ref(), size).into_result().err(), Some(RENDER_E_BUSY));
+    second.finish_commands(foreign.as_com_mut()).unwrap();
+    first.finish_commands(pass.as_com_mut()).unwrap();
+    let mut next = first.begin_pass(a.as_com_ref(), size).into_result().unwrap();
+    assert_eq!(first.finish_commands(pass.as_com_mut()).err(), Some(NC_E_DROPPED));
+    drop(pass);
+    first.clear_color(next.as_com_mut(), 0xff112233).into_result().unwrap();
+    assert_eq!(first.finish_commands(next.as_com_mut()).unwrap().commands.len(), 1);
+}
 
-    assert_eq!(first.abort_frame(fb.as_com_mut()), ComResult::Err(NC_E_DROPPED));
-    assert_eq!(second.clear_color(va.as_com_mut(), 0), ComResult::Err(NC_E_DROPPED));
-    assert_eq!(first.cancel_view(vb.as_com_mut()), ComResult::Err(NC_E_DROPPED));
-    for (device, mut frame, mut view) in [(&mut first, fa, va), (&mut second, fb, vb)] {
-        device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
-        device.end_view(view.as_com_mut()).into_result().unwrap();
-        let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-        assert_eq!(device.block_snapshot(block.as_com_ref()).unwrap().commands.len(), 1);
-        device.end_frame(frame.as_com_mut()).into_result().unwrap();
+/// Both rejection and abandonment leave the next pass usable.
+#[test]
+fn rejected_pass_retains_its_first_error_until_consumed_or_abandoned() {
+    let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = device.framebuffer().unwrap();
+    for close in [false, true] {
+        let mut pass = device.begin_pass(surface.as_com_ref(), Size { width: 5, height: 4 }).into_result().unwrap();
+        device.clear_color(pass.as_com_mut(), 1).into_result().unwrap();
+        assert_eq!(device.clear_depth(pass.as_com_mut(), f32::NAN), ComResult::Err(NC_E_INVALID_ARG));
+        assert_eq!(
+            device.end_query(pass.as_com_mut(), PassOperationIndex { value: 42 }),
+            ComResult::Err(NC_E_INVALID_ARG)
+        );
+        if close {
+            assert_eq!(device.finish_commands(pass.as_com_mut()).err(), Some(NC_E_INVALID_ARG));
+            assert_eq!(device.finish_commands(pass.as_com_mut()).err(), Some(NC_E_DROPPED));
+        }
     }
+    let mut abandoned = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
+    device.clear_color(abandoned.as_com_mut(), 1).into_result().unwrap();
+    drop(abandoned);
+    let mut empty = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
+    assert!(device.finish_commands(empty.as_com_mut()).unwrap().commands.is_empty());
 }
 
-/// Dropping a view handle leaves unfinished recording under host control.
+/// Sibling roots keep prior command coordinates and share the operation sequence.
+/// Bindings must be explicitly established again at the widget boundary.
 #[test]
-fn dropping_unfinished_view_preserves_recording_until_host_expiry() {
-    let mut device = new_device(ComArc::new(
-        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
+fn sibling_roots_flatten_commands_and_reset_bindings() {
+    let mut gpu = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let pipeline = transform_pipeline(&mut gpu, &surface);
+    let size = Size { width: 128, height: 128 };
+    let mut pass = gpu.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+    gpu.clear_color(pass.as_com_mut(), 1).into_result().unwrap();
+    let first = gpu.begin_query(pass.as_com_mut(), GpuQuery::PrimitivesWritten).into_result().unwrap();
+    gpu.end_query(pass.as_com_mut(), first).into_result().unwrap();
+    gpu.bind_pipeline(pass.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let _input = crate::gpu::testing::bind_uniform(&mut gpu, &mut pass, GpuShaderStage::Vertex, 0, &[0; 64]).unwrap();
+    gpu.set_view_root(pass.as_com_mut(), root()).into_result().unwrap();
+    assert!(gpu.render_state().scratch.uniforms.is_empty());
+    gpu.reset(pass.as_com_mut()).into_result().unwrap();
+    assert_eq!(gpu.view_info(pass.as_com_mut()).into_result().unwrap().root.x, root().local.x);
+    let next = gpu.begin_query(pass.as_com_mut(), GpuQuery::PrimitivesWritten).into_result().unwrap();
+    assert_eq!((first.value, next.value), (0, 1));
+    gpu.end_query(pass.as_com_mut(), next).into_result().unwrap();
+    gpu.clear_color(pass.as_com_mut(), 2).into_result().unwrap();
+    let commands = gpu.finish_commands(pass.as_com_mut()).unwrap();
+    assert_eq!(commands.operations.len(), 2);
+    assert!(matches!(commands.commands[0], Command::ClearColor { rgba: 1, clip: Rect { width: 128, .. } }));
+    assert!(matches!(
+        commands.commands[1],
+        Command::ClearColor {
+            rgba: 2,
+            clip: Rect { x: 10, width: 100, .. }
+        }
     ));
-    let surface = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-
-    device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
-
-    drop(view);
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Recording);
-
-    assert_eq!(
-        device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().err(),
-        Some(RENDER_E_BUSY)
-    );
-    assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(RENDER_E_STATE));
-    device.expire_view(frame.as_com_mut()).into_result().unwrap();
-
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
 }
 
-/// The first command error survives both explicit cancellation and view handle destruction.
-#[test]
-fn cancel_and_drop_preserve_rejection_and_its_first_status() {
-    let mut device = new_device(ComArc::new(
-        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let surface = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-
-    device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
-    assert_eq!(device.clear_depth(view.as_com_mut(), f32::NAN), ComResult::Err(NC_E_INVALID_ARG));
-
-    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
-    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
-    assert_eq!(device.clear_color(view.as_com_mut(), 0), ComResult::Err(NC_E_INVALID_ARG));
-    assert_eq!(device.end_view(view.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
-    drop(view);
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
-
-    assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_INVALID_ARG));
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
-    assert_eq!(device.view_state(frame.as_com_mut()), ComResult::Err(NC_E_DROPPED));
-}
-
-/// Healthy cancellation releases payload immediately and is the only view abandonment success.
-#[test]
-fn healthy_cancel_is_idempotent_and_finish_survives_view_handle_drop() {
-    let mut device = new_device(ComArc::new(
-        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let surface = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-
-    device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
-    device.cancel_view(view.as_com_mut()).into_result().unwrap();
-    device.cancel_view(view.as_com_mut()).into_result().unwrap();
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Cancelled);
-
-    drop(view);
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(RENDER_E_STATE));
-    drop(view);
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Committed);
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    assert_eq!(device.take_block(frame.as_com_mut()).into_result().err(), Some(RENDER_E_STATE));
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    drop(block);
-}
 /// Upload complete position records for the test vertex shader.
 fn positions(device: &mut Fixture, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
     let desc = GpuBufferDesc {
@@ -249,26 +225,22 @@ fn empty_views_do_not_clear_depth_and_color_only_targets_reject_depth_clears() {
     let depth_enabled = device.framebuffer().unwrap();
     for (resources, clear_depth) in [(&color_only, false), (&depth_enabled, true)] {
         assert!(resources.query::<IRenderHostAbi>().is_err());
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), resources.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, resources.as_com_ref(), root()).into_result().unwrap();
         if clear_depth {
             device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
         }
-        device.end_view(view.as_com_mut()).into_result().unwrap();
-        let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-        let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+        let mut owner = view;
+        let block = device.finish_commands(owner.as_com_mut()).unwrap();
         if clear_depth {
             assert!(matches!(block.commands.as_slice(), [Command::ClearDepth { depth: 1.0, .. }]));
         } else {
             assert!(block.commands.is_empty());
         }
-        device.end_frame(frame.as_com_mut()).into_result().unwrap();
     }
     let resources = color_only.clone();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), resources.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, resources.as_com_ref(), root()).into_result().unwrap();
     assert_eq!(device.clear_depth(view.as_com_mut(), 1.0), ComResult::Err(NC_E_INVALID_ARG));
-    assert!(device.take_block(frame.as_com_mut()).into_result().is_err());
+    assert_eq!(device.finish_commands(view.as_com_mut()).err(), Some(NC_E_INVALID_ARG));
 }
 
 /// Color-only targets cannot execute pipeline depth tests or writes.
@@ -414,8 +386,7 @@ fn uniform_draws_share_backings_and_replay_after_three_growths() {
     // that first poll for the caller, even across a hundred appends.
     let fence = gpu.completion().fence_result().into_result().unwrap();
     let retirements = gpu.retirements();
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     for i in 0..128u8 {
         let _input = crate::gpu::testing::bind_uniform(&mut gpu, &mut view, stage, 0, &[i; 64]).unwrap();
@@ -424,10 +395,8 @@ fn uniform_draws_share_backings_and_replay_after_three_growths() {
     assert_eq!(gpu.retirements(), retirements);
     assert_eq!(gpu.completion().poll(fence.as_com_ref()).into_result(), Ok(GpuCompletion::Pending));
     assert_eq!(gpu.completion().poll(fence.as_com_ref()).into_result(), Ok(GpuCompletion::Complete));
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let block = gpu.finish_commands(owner.as_com_mut()).unwrap();
     drop(owner);
     let _later = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[255; 256]).unwrap();
     for _ in 0..2 {
@@ -456,30 +425,30 @@ fn writable_uniform_can_change_after_sealing_and_frame_abandonment() {
     for abandon in [false, true] {
         let mut dst = gpu.create_writable_buffer(desc).into_result().unwrap();
         let original = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         let input = dst.query_ref::<IGpuBufferAbi>().unwrap();
         gpu.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, input, GpuBufferRange { offset: 0, byte_len: 64 })
-            .into_result().unwrap();
+            .into_result()
+            .unwrap();
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         let block = if abandon {
-            drop(frame);
+            drop(view);
             None
         } else {
-            gpu.end_view(view.as_com_mut()).into_result().unwrap();
-            let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-            gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-            Some(block)
+            Some(gpu.finish_commands(view.as_com_mut()).unwrap())
         };
-        let region = GpuBufferCopy { src_offset: 0, dst_offset: 32, byte_len: 32 };
+        let region = GpuBufferCopy {
+            src_offset: 0,
+            dst_offset: 32,
+            byte_len: 32,
+        };
         let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
         assert_eq!(work.accepted().into_result(), Ok(true));
         assert!(!Rc::ptr_eq(&original, &gpu.buffer_snapshot(dst.as_com_ref()).unwrap()));
         assert_eq!(dst.desc().into_result().unwrap().byte_len, desc.byte_len);
         drop(dst);
-        if let Some(block) = block {
-            let retained = gpu.block_snapshot(block.as_com_ref()).unwrap();
+        if let Some(retained) = block {
             assert!(Rc::ptr_eq(&original, &retained.draws().next().unwrap().uniforms[0].data.buffer));
         }
     }
@@ -492,8 +461,8 @@ fn same_frame_uniform_draws_capture_only_the_requested_revisions() {
         neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let resources = gpu.framebuffer().unwrap();
-    let owner = crate::gpu::testing::sampled::uniform_update_block(&mut gpu, &resources);
-    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = crate::gpu::testing::sampled::uniform_update_block(&mut gpu, &resources);
+    let block = gpu.finish_commands(owner.as_com_mut()).unwrap();
     let draws: Vec<_> = block.draws().map(|draw| &draw.uniforms[0].data.buffer).collect();
     assert_eq!(draws.len(), 8);
     assert!(draws[..7].iter().all(|v| Rc::ptr_eq(v, draws[0])));
@@ -512,8 +481,7 @@ fn two_vertex_inputs_share_a_backing_with_independent_bounds() {
 
     let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[1; 36]).unwrap();
     let mut geometry = triangle(&mut gpu, &page);
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let span = GpuVertexStreamInfo { offset: 36, stride: 12, element_count: 3 };
     let change = |gpu: &mut Fixture, mesh: &mut ComBox<IGpuGeometryAbi>, page: &ComBox<IGpuBufferAbi>, s| {
@@ -528,10 +496,8 @@ fn two_vertex_inputs_share_a_backing_with_independent_bounds() {
     );
     change(&mut gpu, &mut geometry, &second, GpuVertexStreamInfo { offset: 0, ..span }).unwrap();
     gpu.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let block = gpu.finish_commands(owner.as_com_mut()).unwrap();
     let offsets: Vec<_> = block.draws().map(|d| d.vertex_buffers[0].offset).collect();
     assert_eq!(offsets, [0, 36]);
     let next = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[3; 4]).unwrap();
@@ -546,9 +512,7 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
     let surface = device.framebuffer().unwrap();
     let pipeline = vertex_pipeline(&mut device, &surface);
 
-
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -567,16 +531,8 @@ fn draws_snapshot_versions_in_order_and_finished_owner_drop_preserves_the_block(
         .unwrap();
     drop((page, first));
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Committed);
-    drop(view);
-    drop(geometry);
-    drop(pipeline);
-    assert!(device.end_frame(frame.as_com_mut(),).into_result().is_err()); // The host still needs to take the sealed block.
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    assert!(device.take_block(frame.as_com_mut()).into_result().is_err());
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    drop((geometry, pipeline));
+    let block = device.finish_commands(view.as_com_mut()).unwrap();
     assert_eq!(block.commands.len(), 3); // One root depth init plus two generic draws.
     let a = block.draw_at(1).unwrap();
     let b = block.draw_at(2).unwrap();
@@ -597,8 +553,7 @@ fn weak_bindings_do_not_keep_resource_owners_alive() {
     let surface = device.framebuffer().unwrap();
     let pipeline = vertex_pipeline(&mut device, &surface);
     let vertices = positions(&mut device, floats(&[0.0; 9]));
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let geometry = triangle(&mut device, &vertices);
@@ -610,39 +565,7 @@ fn weak_bindings_do_not_keep_resource_owners_alive() {
         device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1),
         ComResult::Err(NC_E_DROPPED)
     ));
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
-
-    assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
-    assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_DROPPED));
-    assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_DROPPED));
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
-}
-
-/// Abandoned CPU traversals restore admission without needing a native render call.
-#[test]
-fn frame_drop_aborts_pending_work_and_old_finished_drop_cannot_abort_a_new_frame() {
-    let mut device = new_device(ComArc::new(
-        neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
-    ));
-    let surface = device.framebuffer().unwrap();
-
-    let mut first = device.begin_frame().into_result().unwrap();
-    assert!(device.begin_frame().into_result().is_err());
-    let mut view = device.begin_view(first.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-
-    device.abort_frame(first.as_com_mut()).into_result().unwrap();
-    assert!(device.view_info(view.as_com_mut(),).into_result().is_err());
-
-    let mut next = device.begin_frame().into_result().unwrap();
-    drop(first); // Must not reset the next frame's active flag.
-    assert!(device.begin_frame().into_result().is_err());
-    device.end_frame(next.as_com_mut()).into_result().unwrap();
-    let mut final_frame = device.begin_frame().into_result().unwrap();
-    let mut final_view = device.begin_view(final_frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-
-    drop(final_frame);
-    assert!(matches!(device.clear_color(final_view.as_com_mut(), 0), ComResult::Err(NC_E_DROPPED)));
-    assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
+    assert_eq!(device.finish_commands(view.as_com_mut()).err(), Some(NC_E_DROPPED));
 }
 
 /// Explicit nested depth/color clears carry their bounded target rectangles and exact values.
@@ -652,8 +575,7 @@ fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
         neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
 
     device
@@ -675,10 +597,8 @@ fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
     device.clear_color(view.as_com_mut(), 0xff332211).into_result().unwrap();
     device.clear_depth(view.as_com_mut(), 0.25).into_result().unwrap();
     device.reset(view.as_com_mut()).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let block = device.finish_commands(owner.as_com_mut()).unwrap();
     assert_eq!(block.commands.len(), 3);
     let Command::ClearColor { rgba, clip, .. } = block.commands[1] else {
         panic!("regional color")
@@ -692,7 +612,7 @@ fn scoped_clears_flatten_clips_and_reset_does_not_clear_attachment_depth() {
     assert_eq!((clip.x, clip.y, clip.width, clip.height), (30, 30, 50, 40));
 }
 
-/// A sealed block owns its exact target after the original surface drops.
+/// A recorded pass owns its exact target after the original surface drops.
 #[test]
 fn dropping_the_surface_preserves_a_sealed_view_and_its_commands() {
     let mut device = new_device(ComArc::new(
@@ -700,17 +620,12 @@ fn dropping_the_surface_preserves_a_sealed_view_and_its_commands() {
     ));
     let surface = device.framebuffer().unwrap();
 
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
 
     device.clear_color(view.as_com_mut(), 0xff123456).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
     drop(surface);
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Committed);
-
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let captured = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let captured = device.finish_commands(owner.as_com_mut()).unwrap();
     captured.admit_on(&device.core()).unwrap();
     assert!(matches!(captured.commands.as_slice(), [Command::ClearColor { .. }]));
     drop(owner);
@@ -722,10 +637,10 @@ fn dropping_the_surface_preserves_a_sealed_view_and_its_commands() {
 /// Runtime authority is object identity, not interface compatibility or a guessed owner number.
 #[test]
 fn other_device_blocks_factories_and_client_qi_cannot_recover_host_authority() {
-    #[com_object(persist = false, interfaces(IRenderViewBlock), ownership = exclusive)]
+    #[com_object(persist = false, interfaces(IRenderPass), ownership = exclusive)]
     /// Correct interface, no registered renderer provenance.
     struct Forged;
-    impl IRenderViewBlock for Forged {}
+    impl IRenderPass for Forged {}
     let mut device = new_device(ComArc::new(
         neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -734,22 +649,19 @@ fn other_device_blocks_factories_and_client_qi_cannot_recover_host_authority() {
     ));
     let surface = device.framebuffer().unwrap();
     let foreign = other.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
     assert!(matches!(
-        device.begin_view(frame.as_com_mut(), foreign.as_com_ref(), root()),
+        crate::gpu::testing::region(&mut *device, foreign.as_com_ref(), root()),
         ComResult::Err(RENDER_E_OWNER)
     ));
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
 
     assert!(view.query_ref::<IRenderEncoderAbi>().is_err());
     assert!(view.query_ref::<IRenderHostAbi>().is_err());
     assert!(view.query_ref::<IRenderDeviceAbi>().is_err());
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    assert!(matches!(other.block_snapshot(owner.as_com_ref()), Err(RENDER_E_OWNER)));
-    let forged: ComBox<IRenderViewBlockAbi> = ComBox::new(Forged);
-    assert!(matches!(device.block_snapshot(forged.as_com_ref()), Err(RENDER_E_OWNER)));
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut owner = view;
+    assert!(matches!(other.finish_commands(owner.as_com_mut()), Err(NC_E_DROPPED)));
+    let mut forged: ComBox<IRenderPassAbi> = ComBox::new(Forged);
+    assert!(matches!(device.finish_commands(forged.as_com_mut()), Err(RENDER_E_OWNER)));
 }
 
 /// Zero-instance draws still validate their selected range.
@@ -774,15 +686,12 @@ fn zero_instances_emit_no_commands_and_disabled_restart_preserves_max_indices() 
         },
     )
     .unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 0).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    assert!(device.block_snapshot(block.as_com_ref()).unwrap().commands().is_empty());
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut block = view;
+    assert!(device.finish_commands(block.as_com_mut()).unwrap().commands().is_empty());
     create_geometry(
         &mut device.encoder(),
         GpuGeometryDesc {
@@ -808,8 +717,7 @@ fn invalid_range_instance_binding_procedural_input_and_depth_reject_atomically()
         let surface = device.framebuffer().unwrap();
         let pipeline = vertex_pipeline(&mut device, &surface);
         let vertices = positions(&mut device, floats(&[0.0; 9]));
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
 
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         let geometry = triangle(&mut device, &vertices);
@@ -829,39 +737,33 @@ fn invalid_range_instance_binding_procedural_input_and_depth_reject_atomically()
         let first = error.into_result().unwrap_err();
 
         assert!(device.reset(view.as_com_mut(),).into_result().is_err());
-        assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
-        assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(first));
-        assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(first));
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(device.finish_commands(view.as_com_mut()).err(), Some(first));
     }
 }
 
 /// A balanced finish and explicit cancellation are distinct terminal outcomes.
 #[test]
-fn unbalanced_stack_and_root_pop_reject_even_after_cancel() {
+fn unbalanced_stack_and_root_pop_reject_the_pass() {
     for unbalanced in [false, true] {
         let mut device = new_device(ComArc::new(
             neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
         let surface = device.framebuffer().unwrap();
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
 
         if unbalanced {
             device
                 .push_clip(view.as_com_mut(), Rect { x: 0, y: 0, width: 10, height: 10 })
                 .into_result()
                 .unwrap();
-            assert!(device.end_view(view.as_com_mut(),).into_result().is_err());
+            assert_eq!(device.set_view_root(view.as_com_mut(), root()).into_result(), Err(RENDER_E_STATE));
         } else {
             assert!(device.pop(view.as_com_mut(),).into_result().is_err());
         }
-        assert!(device.take_block(frame.as_com_mut()).into_result().is_err());
-        let first = device.end_frame(frame.as_com_mut()).into_result().unwrap_err();
-        assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(first));
-        assert_eq!(device.view_state(frame.as_com_mut()).into_result().unwrap(), RenderViewState::Rejected);
-        assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(first));
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(
+            device.finish_commands(view.as_com_mut()).err(),
+            Some(if unbalanced { RENDER_E_STATE } else { NC_E_INVALID_ARG })
+        );
     }
 }
 
@@ -877,8 +779,7 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
         let vertices = positions(&mut device, floats(&[0.0; 9]));
         let count = if valid { 3 } else { 2 };
         let offsets = positions(&mut device, vec![0; count as usize * 8]);
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
 
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -901,21 +802,16 @@ fn instance_streams_are_validated_independently_and_capture_each_binding() {
             valid
         );
         if valid {
-            device.end_view(view.as_com_mut()).into_result().unwrap();
-            let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-            let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+            let mut owner = view;
+            let block = device.finish_commands(owner.as_com_mut()).unwrap();
             let draw = block.draw_at(1).unwrap();
             assert_eq!(draw.vertex_buffers.len(), 2);
             assert_eq!(draw.vertex_buffers.iter().find(|v| v.slot == 7).unwrap().offset, 8);
             assert!(matches!(draw.range, DrawRange::Vertices { instances: 2, .. }));
         } else {
-            assert_eq!(device.cancel_view(view.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
-            assert_eq!(device.end_frame(frame.as_com_mut(),), ComResult::Err(NC_E_OUT_OF_RANGE));
-            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            assert_eq!(device.finish_commands(view.as_com_mut()).err(), Some(NC_E_OUT_OF_RANGE));
         }
-        if valid {
-            device.end_frame(frame.as_com_mut()).into_result().unwrap();
-        }
+        if valid {}
     }
 }
 
@@ -967,8 +863,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         .unwrap();
     crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[255; 4]).unwrap();
     let sampler = device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
 
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -1049,11 +944,9 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         .unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
     assert_eq!(VALIDATED.get(), 3);
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let block = device.finish_commands(owner.as_com_mut()).unwrap();
     drop((page, next, texture, sampler, vertices, geometry, pipeline));
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
     let [first, repeat, last] = [1, 2, 3].map(|i| block.draw_at(i).unwrap());
     assert_eq!(block.commands().len(), 4);
     {
@@ -1146,8 +1039,7 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         let initial = 6;
         assert_eq!(VALIDATED.get(), initial);
         let pipeline = vertex_pipeline(&mut device, &surface);
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         for i in 0..1000 {
@@ -1162,10 +1054,8 @@ fn draw_work_is_independent_of_the_number_of_indices() {
         device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 1, 1).into_result().unwrap();
         assert_eq!(VALIDATED.get(), if !editable { 6 } else { 12 });
         drop(geometry);
-        device.end_view(view.as_com_mut()).into_result().unwrap();
-        let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-        device.end_frame(frame.as_com_mut()).into_result().unwrap();
-        let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+        let mut owner = view;
+        let block = device.finish_commands(owner.as_com_mut()).unwrap();
         assert_eq!(block.commands.len(), 1002);
         let a = block.draw_at(2).unwrap();
         let b = block.draw_at(1001).unwrap();
@@ -1260,8 +1150,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
     .unwrap();
     assert_eq!(VALIDATED.get(), 3);
     let pipeline = paired_layout(&mut device, &surface, GpuStepMode::Instance, GpuStepMode::Instance, 8, 0);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device
@@ -1298,10 +1187,8 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
         .unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 3).into_result().unwrap();
     assert_eq!(VALIDATED.get(), 3);
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let block = device.finish_commands(owner.as_com_mut()).unwrap();
     let [a, b] = [1, 2].map(|i| block.draw_at(i).unwrap());
     assert_eq!(block.commands().len(), 3);
     let [a_position, b_position] = [&a, &b].map(|draw| draw.vertex_buffers.iter().find(|stream| stream.slot == 0).unwrap());
@@ -1324,8 +1211,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
         (None, true, 1, 8, NC_E_DROPPED),
         (None, true, 0, 0, NC_E_DROPPED),
     ] {
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device
             .bind_instance_buffer(
@@ -1367,7 +1253,7 @@ fn instance_only_draws_resolve_each_binding_and_skip_empty_commands() {
             device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), ordinal, instances),
             ComResult::Err(error)
         );
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(view);
     }
     assert_eq!(VALIDATED.get(), 3);
 }
@@ -1415,8 +1301,7 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
 
     // Slot 7 belongs to the view for this pipeline. A valid instance binding
     // cannot make a second vertex stream at the same slot legal.
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device
         .bind_instance_buffer(
             view.as_com_mut(),
@@ -1429,11 +1314,9 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 3).into_result().unwrap();
     assert_eq!(device.draw_geometry(view.as_com_mut(), b.as_com_ref(), 0, 3), ComResult::Err(NC_E_INVALID_ARG));
-    assert_eq!(device.cancel_view(view.as_com_mut()), ComResult::Err(NC_E_INVALID_ARG));
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.finish_commands(view.as_com_mut()).err(), Some(NC_E_INVALID_ARG));
 
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
     device
         .bind_instance_buffer(
@@ -1457,30 +1340,26 @@ fn shared_vertex_storage_outlives_only_the_public_bindings_that_own_it() {
     device.bind_pipeline(view.as_com_mut(), instances.as_com_ref()).into_result().unwrap();
     assert_eq!(device.draw_geometry(view.as_com_mut(), a.as_com_ref(), 0, 1), ComResult::Err(NC_E_DROPPED));
     drop(replacement);
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    drop(view);
     for (pipeline, mesh, error) in [
         (&ordinary, &b, NC_E_INVALID_ARG),
         (&vertices, &a, RENDER_E_STATE),
         (&mismatch, &b, NC_E_INVALID_ARG),
     ] {
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 0), ComResult::Err(error));
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(view);
     }
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
     for (pipeline, mesh) in [(&ordinary, &a), (&vertices, &b), (&shifted, &b)] {
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
     }
     drop((a, b));
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let block = device.finish_commands(owner.as_com_mut()).unwrap();
     let draw = block.draw_at(2).unwrap();
     assert_eq!(draw.vertex_buffers.len(), 2);
     let second = draw.vertex_buffers.iter().find(|binding| binding.slot == 7).unwrap();
@@ -1534,17 +1413,19 @@ fn geometry_capture_checks_ordinal_owner_and_pipeline_even_when_clipped() {
         (&good, 0, 0, ComResult::Ok(())),
         (&good, 0, 4, ComResult::Ok(())),
     ] {
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device
             .push_clip(view.as_com_mut(), Rect { x: 512, y: 512, width: 1, height: 1 })
             .into_result()
             .unwrap();
         assert_eq!(device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), ordinal, instances), result);
-        assert_eq!(device.cancel_view(view.as_com_mut()), result);
+        if matches!(result, ComResult::Ok(())) {
+            device.pop(view.as_com_mut()).into_result().unwrap();
+        }
+        assert_eq!(device.finish_commands(view.as_com_mut()).map(|_| ()), result.into_result());
 
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(view);
     }
 }
 
@@ -1554,10 +1435,8 @@ fn instance_extent_uses_initialized_bytes_not_capacity() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let surface = device.framebuffer().unwrap();
     for (usage, error) in [(GpuBufferUsage::UNIFORM, RENDER_E_PERMISSION), (GpuBufferUsage::VERTEX, NC_E_OUT_OF_RANGE)] {
-
         let page = crate::gpu::testing::upload(&mut device, usage, &[0; 15]).unwrap();
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         assert_eq!(
             device
                 .bind_instance_buffer(
@@ -1569,7 +1448,7 @@ fn instance_extent_uses_initialized_bytes_not_capacity() {
                 .into_result(),
             Err(error)
         );
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(view);
     }
 }
 
@@ -1599,8 +1478,7 @@ fn strip_replay_does_not_recheck_indices() {
     )
     .unwrap();
     assert_eq!(VALIDATED.get(), 8);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     for _ in 0..10000 {
@@ -1613,11 +1491,9 @@ fn strip_replay_does_not_recheck_indices() {
         .unwrap();
     device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
     assert_eq!(VALIDATED.get(), 16);
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut owner = view;
     drop(mesh);
-    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let block = device.finish_commands(owner.as_com_mut()).unwrap();
     let a = block.draw_at(1).unwrap();
     let b = block.draw_at(block.commands.len() - 1).unwrap();
     assert!(matches!(a.range, DrawRange::Indices { count: 9, .. }));
@@ -1636,8 +1512,7 @@ fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
         restart: false,
     };
     let pipeline = primitive_pipeline(&mut device, &surface, PROCEDURAL, vec![], vec![], vec![], primitive);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let (_, counts) = crate::gpu::testing::derived::measure(|| {
         for first in [7, 7, 9] {
@@ -1646,10 +1521,8 @@ fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
     });
     assert_eq!((counts.ramps, counts.ramp_hits), (2, 1));
     assert_eq!((counts.assembled_ranges, counts.assembled_bytes), (2, 2 * 6 * 4));
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let block = device.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let block = device.finish_commands(owner.as_com_mut()).unwrap();
     let captures: Vec<_> = block
         .commands
         .iter()
@@ -1692,8 +1565,7 @@ fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
         (GpuPrimitiveState::default(), NC_E_INVALID_ARG),
     ] {
         let other = primitive_pipeline(&mut device, &surface, PROCEDURAL, vec![], vec![], vec![], state);
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), other.as_com_ref()).into_result().unwrap();
         let result = if state.restart {
             device.draw(view.as_com_mut(), 4, 1, 0)
@@ -1701,7 +1573,7 @@ fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
             device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1)
         };
         assert_eq!(result, ComResult::Err(error));
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(view);
     }
 }
 
@@ -1751,8 +1623,7 @@ fn all_marker_and_incomplete_ranges_still_require_instance_capacity() {
     )
     .unwrap();
     for ordinal in [0, 1] {
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device
             .bind_instance_buffer(
@@ -1768,7 +1639,7 @@ fn all_marker_and_incomplete_ranges_still_require_instance_capacity() {
             device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), ordinal, 2),
             ComResult::Err(NC_E_OUT_OF_RANGE)
         );
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        drop(view);
     }
 }
 
@@ -1827,8 +1698,7 @@ fn direct_draws_keep_exact_revisions() {
         };
         // Collect all dropped owners before recording.
 
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device
             .bind_instance_buffer(
@@ -1840,9 +1710,7 @@ fn direct_draws_keep_exact_revisions() {
             .into_result()
             .unwrap();
         device.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
-        device.end_view(view.as_com_mut()).into_result().unwrap();
-        let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-        device.end_frame(frame.as_com_mut()).into_result().unwrap();
+        let block = view;
 
         if i % 2 == 0 {
             drop(block);
@@ -1882,8 +1750,7 @@ fn first_missing_binding_in_each_stage_is_rejected() {
     let sampler = device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
     for stage in [GpuShaderStage::Vertex, GpuShaderStage::Fragment] {
         for sampled in [true, false] {
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+            let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
             let status = if sampled {
                 let last = limits.textures_per_stage - 1;
                 device
@@ -2023,8 +1890,7 @@ fn rejects_sampler(format: GpuTextureFormat, state: GpuSamplerDesc) {
         )
         .into_result()
         .unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     let sampler = device.create_sampler(state).into_result().unwrap();
     assert_eq!(
         device
@@ -2040,8 +1906,7 @@ fn rejects_sampler(format: GpuTextureFormat, state: GpuSamplerDesc) {
         Err(NC_E_INVALID_ARG)
     );
 
-    assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Rejected));
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    drop(view);
 }
 
 /// Invalid selections fail on the COM call even if no draw follows.
@@ -2068,8 +1933,7 @@ fn texture_view_validation_at_bind() {
         if error != RENDER_E_UNSUPPORTED {
             assert_eq!(selection.validate(desc), Err(error));
         }
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
         let result = device.bind_texture(
             view.as_com_mut(),
             GpuShaderStage::Fragment,
@@ -2081,24 +1945,33 @@ fn texture_view_validation_at_bind() {
         assert_eq!(result.into_result(), Err(error));
         // Generated ABI enum checks run before dispatch. Only a command
         // that reaches the recorder can change the state of this view.
-        let expected = if error == NC_E_INVALID_TAG {
-            RenderViewState::Recording
-        } else {
-            RenderViewState::Rejected
-        };
-        assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(expected), "{selection:?}");
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(
+            device.finish_commands(view.as_com_mut()).err(),
+            (error != NC_E_INVALID_TAG).then_some(error),
+            "{selection:?}"
+        );
     }
-    let desc = GpuTextureDesc { width: 2, mip_count: 2, update: GpuTextureUpdate::Static, ..desc };
+    let desc = GpuTextureDesc {
+        width: 2,
+        mip_count: 2,
+        update: GpuTextureUpdate::Static,
+        ..desc
+    };
     let initial = crate::gpu::source::Bytes::source(vec![0; 12]);
     let image = device.create_texture(desc, Some(initial.as_com_ref()).into()).into_result().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     for (selection, expected) in [(desc.view(), Ok(())), (GpuTextureView::level(1), Err(RENDER_E_UNSUPPORTED))] {
-        let result = device.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0, image.as_com_ref(), selection, sampler.as_com_ref());
+        let result = device.bind_texture(
+            view.as_com_mut(),
+            GpuShaderStage::Fragment,
+            0,
+            image.as_com_ref(),
+            selection,
+            sampler.as_com_ref(),
+        );
         assert_eq!(result.into_result(), expected);
     }
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+    drop(view);
 }
 
 /// Repeated draws share a single mip selection and capture only visible canonical bytes.
@@ -2133,8 +2006,7 @@ fn check_selection_size(format: GpuTextureFormat, visible: u64) {
     };
     let texture = device.create_texture(desc, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     let sampler = device.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device
         .bind_texture(
@@ -2162,7 +2034,7 @@ fn check_selection_size(format: GpuTextureFormat, visible: u64) {
     assert_eq!((work.mip_selections, work.mip_hits), (1, 1));
     assert_eq!(work.mip_visible_bytes, visible);
 
-    device.cancel_view(view.as_com_mut()).into_result().unwrap();
+    drop(view);
 }
 
 /// Bind once, then change only the pipeline. A previously valid integer
@@ -2202,8 +2074,7 @@ fn integer_texture_bindings_follow_pipeline_switches() {
         // Neither a zero instance count nor an empty intersection skips
         // validation of a stale sampler on an otherwise valid draw.
         for instances in [0, 1] {
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+            let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
             let stale = device.create_sampler(Default::default()).into_result().unwrap();
             device.bind_pipeline(view.as_com_mut(), first.as_com_ref()).into_result().unwrap();
             device
@@ -2218,11 +2089,10 @@ fn integer_texture_bindings_follow_pipeline_switches() {
             }
             drop(stale);
             assert_eq!(device.draw(view.as_com_mut(), 3, instances, 0).into_result(), Err(NC_E_DROPPED));
-            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            drop(view);
         }
         for instances in [0, 1] {
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+            let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
             device
                 .bind_texture(view.as_com_mut(), stage, 0, texture.as_com_ref(), Default::default(), sampler.as_com_ref())
                 .into_result()
@@ -2231,8 +2101,7 @@ fn integer_texture_bindings_follow_pipeline_switches() {
             device.draw(view.as_com_mut(), 3, instances, 0).into_result().unwrap();
             device.bind_pipeline(view.as_com_mut(), second.as_com_ref()).into_result().unwrap();
             assert_eq!(device.draw(view.as_com_mut(), 3, instances, 0).into_result(), Err(NC_E_INVALID_ARG));
-            assert_eq!(device.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Rejected));
-            device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            drop(view);
         }
     }
 }
@@ -2247,40 +2116,48 @@ fn query_scopes_check_authority_balance_and_cleanup() {
     for case in 2..13 {
         let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
         let resources = device.framebuffer().unwrap();
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device.begin_view(frame.as_com_mut(), resources.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, resources.as_com_ref(), root()).into_result().unwrap();
         let first = device
             .begin_query(view.as_com_mut(), if case == 2 { GpuQuery(255) } else { visibility })
             .into_result();
         if case == 2 {
             assert_eq!(first, Err(neocogi_com_sdk::NC_E_INVALID_TAG));
         } else {
-            assert_eq!(first, Ok(0));
+            assert_eq!(first, Ok(PassOperationIndex { value: 0 }));
             match case {
                 3 => assert_eq!(device.begin_query(view.as_com_mut(), conservative).into_result(), Err(RENDER_E_STATE)),
-                4 => assert_eq!(device.end_query(view.as_com_mut(), 1).into_result(), Err(RENDER_E_STATE)),
+                4 => assert_eq!(
+                    device.end_query(view.as_com_mut(), PassOperationIndex { value: 1 }).into_result(),
+                    Err(RENDER_E_STATE)
+                ),
                 5 => assert_eq!(device.reset(view.as_com_mut()).into_result(), Err(RENDER_E_STATE)),
-                6 => assert_eq!(device.end_view(view.as_com_mut()).into_result(), Err(RENDER_E_STATE)),
+                6 => assert_eq!(device.finish_commands(view.as_com_mut()).map(|_| ()), Err(RENDER_E_STATE)),
                 7 => {
-                    assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Ok(1));
+                    assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Ok(PassOperationIndex { value: 1 }));
                     assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Err(RENDER_E_STATE));
                 }
                 8 => {
-                    assert_eq!(device.end_query(view.as_com_mut(), 0).into_result(), Ok(()));
-                    assert_eq!(device.end_query(view.as_com_mut(), 0).into_result(), Err(RENDER_E_STATE));
+                    assert_eq!(device.end_query(view.as_com_mut(), PassOperationIndex { value: 0 }).into_result(), Ok(()));
+                    assert_eq!(
+                        device.end_query(view.as_com_mut(), PassOperationIndex { value: 0 }).into_result(),
+                        Err(RENDER_E_STATE)
+                    );
                 }
                 9 => {
-                    assert_eq!(device.end_query(view.as_com_mut(), 0).into_result(), Ok(()));
-                    assert_eq!(device.begin_query(view.as_com_mut(), conservative).into_result(), Ok(1));
-                    assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Ok(2));
+                    assert_eq!(device.end_query(view.as_com_mut(), PassOperationIndex { value: 0 }).into_result(), Ok(()));
+                    assert_eq!(
+                        device.begin_query(view.as_com_mut(), conservative).into_result(),
+                        Ok(PassOperationIndex { value: 1 })
+                    );
+                    assert_eq!(device.begin_query(view.as_com_mut(), count).into_result(), Ok(PassOperationIndex { value: 2 }));
                 }
-                10 => device.cancel_view(view.as_com_mut()).into_result().unwrap(),
-                11 => device.expire_view(frame.as_com_mut()).into_result().unwrap(),
+                10 => assert_eq!(device.set_view_root(view.as_com_mut(), root()).into_result(), Err(RENDER_E_STATE)),
+                11 => assert!(device.finish_commands(view.as_com_mut()).is_err()),
                 12 => {}
                 _ => unreachable!(),
             }
         }
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+
         drop(view);
     }
 }
@@ -2304,16 +2181,16 @@ fn pipeline_reuses_layout_without_retaining_the_original_target() {
     assert!(target.upgrade().is_none());
     let compatible = image(&mut device, 64);
     let window = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), compatible.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, compatible.as_com_ref(), root())
+        .into_result()
+        .unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    let mut view = device.begin_view(frame.as_com_mut(), window.as_com_ref(), root()).into_result().unwrap();
+    let block = device.finish_commands(view.as_com_mut()).unwrap();
+    let mut view = crate::gpu::testing::region(&mut *device, window.as_com_ref(), root()).into_result().unwrap();
     assert_eq!(device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()), ComResult::Err(NC_E_INVALID_ARG));
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
-    assert_eq!(device.block_snapshot(block.as_com_ref()).unwrap().commands.len(), 1);
+    drop(view);
+    assert_eq!(block.commands.len(), 1);
 }
 
 /// Every terminal path releases transient bindings while preserving their allocations.
@@ -2325,10 +2202,9 @@ fn scratch_reuse_survives_view_and_frame_transitions() {
     let surface = device.framebuffer().unwrap();
     let mut previous = None;
     for turn in 0..100 {
-        let mut frame = device.begin_frame().into_result().unwrap();
         let mut next = root();
         next.local.x += turn;
-        let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), next).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), next).into_result().unwrap();
         let scratch = &device.render_state().scratch;
         let pointers = (scratch.instances.as_ptr(), scratch.textures.as_ptr(), scratch.uniforms.as_ptr());
         if let Some(last) = previous.replace(pointers) {
@@ -2341,20 +2217,13 @@ fn scratch_reuse_survives_view_and_frame_transitions() {
         let _page = crate::gpu::testing::bind_uniform(&mut device, &mut view, GpuShaderStage::Vertex, 0, &[0; 16]).unwrap();
         device.reset(view.as_com_mut()).into_result().unwrap();
         assert_eq!(device.render_state().scratch.uniforms.len(), 1);
-        match turn % 6 {
-            0 => {
-                device.end_view(view.as_com_mut()).into_result().unwrap();
-                drop(device.take_block(frame.as_com_mut()).into_result().unwrap());
-                device.end_frame(frame.as_com_mut()).into_result().unwrap();
-            }
-            1 => device.cancel_view(view.as_com_mut()).into_result().unwrap(),
-            2 => device.expire_view(frame.as_com_mut()).into_result().unwrap(),
-            3 => device.abort_frame(frame.as_com_mut()).into_result().unwrap(),
-            4 => assert_eq!(device.pop(view.as_com_mut()), ComResult::Err(NC_E_INVALID_ARG)),
+        match turn % 3 {
+            0 => drop(device.finish_commands(view.as_com_mut()).unwrap()),
+            1 => assert_eq!(device.pop(view.as_com_mut()), ComResult::Err(NC_E_INVALID_ARG)),
             _ => {
                 drop(view);
                 assert_eq!(device.render_state().scratch.uniforms.len(), 1);
-                drop(frame);
+
                 device.maintain().unwrap();
             }
         }
@@ -2369,23 +2238,26 @@ fn scratch_reuse_survives_view_and_frame_transitions() {
 fn invalid_initial_root_preserves_empty_scratch_and_permits_retry() {
     let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let surface = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
     let mut invalid = root();
     invalid.target.width -= 1;
+    let size = Size { width: 110, height: 100 };
     assert_eq!(
-        device.begin_view(frame.as_com_mut(), surface.as_com_ref(), invalid).into_result().err(),
+        device.begin_pass(surface.as_com_ref(), Size { width: 0, ..size }).into_result().err(),
         Some(NC_E_INVALID_ARG)
     );
-    let scratch = &device.render_state().scratch;
-    assert_eq!(scratch.stack.depth(), 0);
-    assert_eq!(
-        (scratch.instances.capacity(), scratch.textures.capacity(), scratch.uniforms.capacity()),
-        (0, 0, 0)
-    );
-
-    let mut view = device.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
-    device.cancel_view(view.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    assert_eq!(device.render_state().scratch.stack.depth(), 0);
+    for bad in [
+        invalid,
+        RenderViewRoot {
+            target: Rect { x: 11, ..root().target },
+            ..root()
+        },
+    ] {
+        let mut pass = device.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
+        assert_eq!(device.set_view_root(pass.as_com_mut(), bad).into_result(), Err(NC_E_INVALID_ARG));
+        assert_eq!(device.finish_commands(pass.as_com_mut()).err(), Some(NC_E_INVALID_ARG));
+    }
+    device.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
 }
 
 /// Binding metadata is constant in size even when no stage has active inputs.
@@ -2414,37 +2286,25 @@ fn registration_and_growth_faults_preserve_other_writers() {
     let surface = gpu.framebuffer().unwrap();
 
     let _initial = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[0; 4]).unwrap();
-    gpu.resources().fail_next_reservation::<IRenderRecordingFrameAbi>();
-    assert_eq!(gpu.begin_frame().into_result().err(), Some(NC_E_OUT_OF_MEMORY));
+
     for fail_growth in [true, false] {
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        gpu.resources().fail_next_reservation::<IRenderViewAbi>();
+        gpu.resources().fail_next_reservation::<IRenderPassAbi>();
         assert_eq!(
-            gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().err(),
+            crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().err(),
             Some(NC_E_OUT_OF_MEMORY)
         );
 
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
         if fail_growth {
             FAIL_AFTER.set(Some(0));
             assert_eq!(gpu.clear_color(view.as_com_mut(), 0), ComResult::Err(NC_E_OUT_OF_MEMORY));
             assert!(FAIL_AFTER.take().is_none());
-            assert_eq!(gpu.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Rejected));
-
-            assert_eq!(gpu.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
-            gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            assert_eq!(gpu.finish_commands(view.as_com_mut()).err(), Some(NC_E_OUT_OF_MEMORY));
         } else {
             for i in 0..5 {
                 gpu.clear_color(view.as_com_mut(), i).into_result().unwrap();
             }
-            gpu.end_view(view.as_com_mut()).into_result().unwrap();
-            gpu.resources().fail_next_reservation::<IRenderViewBlockAbi>();
-            assert_eq!(gpu.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_OUT_OF_MEMORY));
-            assert_eq!(gpu.view_state(frame.as_com_mut()).into_result(), Ok(RenderViewState::Committed));
-
-            let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-            gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-            assert_eq!(gpu.block_snapshot(owner.as_com_ref()).unwrap().commands().len(), 5);
+            assert_eq!(gpu.finish_commands(view.as_com_mut()).unwrap().commands().len(), 5);
         }
         drop(view);
 
@@ -2471,8 +2331,7 @@ fn instance_spans_share_the_source_and_pin_only_recorded_inputs() {
     let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &bytes).unwrap();
 
     let record = |gpu: &mut Fixture, spans: &[u8]| {
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         for &i in spans {
             let span = GpuVertexStreamInfo {
@@ -2483,10 +2342,8 @@ fn instance_spans_share_the_source_and_pin_only_recorded_inputs() {
             gpu.bind_instance_buffer(view.as_com_mut(), 7, page.as_com_ref(), span).into_result().unwrap();
             gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
         }
-        gpu.end_view(view.as_com_mut()).into_result().unwrap();
-        let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-        gpu.block_snapshot(owner.as_com_ref()).unwrap()
+        let mut owner = view;
+        gpu.finish_commands(owner.as_com_mut()).unwrap()
     };
     let spans: Vec<u8> = (0..64).chain([63, 64, 0]).collect();
     let block = record(&mut gpu, &spans);
@@ -2513,18 +2370,16 @@ fn cold_scratch_and_query_reservations_leave_no_live_payload() {
     for stage in 0..4 {
         let mut gpu = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
         let surface = gpu.framebuffer().unwrap();
-        let mut frame = gpu.begin_frame().into_result().unwrap();
         FAIL_AFTER.set(Some(stage));
         assert_eq!(
-            gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().err(),
+            crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().err(),
             Some(NC_E_OUT_OF_MEMORY)
         );
         assert!(FAIL_AFTER.take().is_none());
 
         assert_eq!(gpu.render_state().scratch.stack.depth(), 0);
-        assert_eq!(gpu.view_state(frame.as_com_mut()).into_result(), Err(RENDER_E_STATE));
 
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
         gpu.clear_color(view.as_com_mut(), 1).into_result().unwrap();
         FAIL_AFTER.set(Some(0));
         assert_eq!(
@@ -2533,21 +2388,17 @@ fn cold_scratch_and_query_reservations_leave_no_live_payload() {
         );
         assert!(FAIL_AFTER.take().is_none());
 
-        assert_eq!(gpu.end_frame(frame.as_com_mut()), ComResult::Err(NC_E_OUT_OF_MEMORY));
-        gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(gpu.finish_commands(view.as_com_mut()).err(), Some(NC_E_OUT_OF_MEMORY));
         drop(view);
 
-        let mut fresh = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu.begin_view(fresh.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
         let id = gpu
             .begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassedConservative)
             .into_result()
             .unwrap();
-        assert_eq!(id, 0);
+        assert_eq!(id.value, 0);
         gpu.end_query(view.as_com_mut(), id).into_result().unwrap();
-        gpu.end_view(view.as_com_mut()).into_result().unwrap();
-        drop(gpu.take_block(fresh.as_com_mut()).into_result().unwrap());
-        gpu.end_frame(fresh.as_com_mut()).into_result().unwrap();
+        gpu.finish_commands(view.as_com_mut()).unwrap();
         drop(view);
     }
 }

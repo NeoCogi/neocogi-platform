@@ -40,7 +40,7 @@ impl Offscreen {
                 VulkanRenderer::color_to_vk_clear(pass.frame_info.clear()),
                 size.width as u32,
                 size.height as u32,
-                &pass.blocks,
+                pass.commands.as_slice(),
             )?;
         }
         Ok(())

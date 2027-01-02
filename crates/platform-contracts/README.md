@@ -34,16 +34,14 @@ and `host.encoder()` to draw. A closed peer's extent returns `NC_E_DROPPED`.
 Graphics-only attachment returns just the device. Rebuild callers and plugins
 together for this breaking contract.
 
-Borrow `IRenderHost` from the owner for setup and `begin_frame`. Lend an
-`IRenderEncoder` and a view to each painter. Call `end_view` before
-`take_block` and `end_frame` before submitting through the device. On errors,
-discard a healthy view with `cancel_view` or abandon a failed frame with
-`abort_frame`. A saved `IRenderExtent` can report sizes during callbacks.
+Borrow `IRenderHost` for setup and `begin_pass(surface, size)`. Set each
+widget root through the host. Lend the encoder and pass to each painter.
+Submit once or add the pass to a batch. Drop a pass to abandon it.
+A saved `IRenderExtent` can report sizes during callbacks.
 
-The encoder receives resource, buffer and view handles as arguments. A typed
-buffer retains only the registered buffer and its layout. Supply a fresh
-encoder borrow for creation and each transfer. Keep the group owner alive
-until submission. Closing or dropping it revokes subsequent operations.
+The encoder receives resource, buffer and pass handles. A typed buffer
+retains the registered buffer and its layout. Supply a fresh encoder
+borrow for creation and each transfer.
 
 Build scripts enable `build-support` and use `build::{Module, sources, build}`
 for consumer-owned projections. The application decides how to deploy the
@@ -113,9 +111,9 @@ A generated fallible method returns `ComResult<T, NcStatus>`. Use
 that use `?`. The selected error case carries its original status. Creation
 reports still own their operation outcome and transfer a successful payload once.
 
-`ComArc` shares a capability. `ComBox` transfers sole ownership. A stream's
-`view` and a typed buffer's `underlying_buffer` return a `ComRef` tied to the
-receiver. Keep the box in the provider for the entire borrow. Texture uploads
+`ComArc` shares a capability. `ComBox` transfers sole ownership. A typed
+buffer's `underlying_buffer` returns a `ComRef` tied to the receiver.
+Texture uploads
 take `InitialGpuData::Some(source.as_com_ref())` or `InitialGpuData::None`
 for transparent black. Clipboard operations accept a shared owner borrow so
 asynchronous implementations can retain the completion until delivery.

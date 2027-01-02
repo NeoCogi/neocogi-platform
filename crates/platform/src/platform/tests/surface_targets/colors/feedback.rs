@@ -30,18 +30,6 @@ fn result_bytes(device: &mut Device, read: &Work, len: u64) -> Vec<u8> {
         .unwrap();
     data.into_vec()
 }
-/// Repeated occurrences must never share output cursors.
-#[com_object(persist = false, interfaces(IRenderStream))]
-struct Repeat {
-    /// Replayed for each submitted stream position.
-    block: ComBox<IRenderViewBlockAbi>,
-}
-impl IRenderStream for Repeat {
-    fn view(&self, _: u64, _: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        ComResult::Ok(self.block.as_com_ref())
-    }
-}
-
 #[test]
 #[ignore = "requires a native display and graphics adapter"]
 fn capture_complete_primitives_and_reuse_written_prefixes() {
@@ -76,18 +64,21 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             FULL
         };
         let resources = target.clone();
-        let stream = ComArc::<IRenderStreamAbi>::new(Repeat {
-            block: record(device, &resources, separate, root),
-        });
         let issue = |device: &mut Device, n| {
-            device
-                .query_mut::<IRenderTargetsAbi>()
-                .unwrap()
-                .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, n, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
-                .into_result()
-                .unwrap()
+            let mut batch = device.create_batch().into_result().unwrap();
+            let mut passes = Vec::new();
+            for _ in 0..n {
+                let mut commands = record(device, &resources, separate, root);
+                passes.push(
+                    device
+                        .add_pass(batch.as_com_mut(), commands.as_com_mut(), GpuPassInfo::color([0.; 4]))
+                        .into_result()
+                        .unwrap(),
+                );
+            }
+            (device.submit_batch_result(batch.as_com_mut()).into_result().unwrap(), passes)
         };
-        let repeated = issue(device, 3);
+        let (repeated, _) = issue(device, 3);
         wait(device, &repeated, NC_OK);
         #[cfg(feature = "glow")]
         let core = native.probe.local(device.as_com_mut()).unwrap().physical().clone();
@@ -118,7 +109,7 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             assert_eq!(gl.get_parameter_buffer(glow::COPY_READ_BUFFER_BINDING), Some(buffers[1]));
             assert_eq!(gl.get_parameter_buffer(glow::TRANSFORM_FEEDBACK_BUFFER_BINDING), Some(buffers[2]));
         };
-        let work = issue(device, 2);
+        let (work, passes) = issue(device, 2);
         #[cfg(feature = "glow")]
         preserved();
         let info = |device: &mut Device| {
@@ -128,9 +119,9 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
                 .feedback_info(
                     work.as_com_ref(),
                     GpuResultIndex {
-                        pass_index: 0,
-                        block_index: 0,
-                        operation: 1,
+                        pass_index: passes[0],
+
+                        operation: PassOperationIndex { value: 1 },
                     },
                     0,
                 )
@@ -148,8 +139,11 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
                 gl.delete_buffer(buffer);
             }
         }
-        for block_index in 0..2 {
-            let at = |operation| GpuResultIndex { pass_index: 0, block_index, operation };
+        for &pass_index in &passes {
+            let at = |value| GpuResultIndex {
+                pass_index,
+                operation: PassOperationIndex { value },
+            };
             {
                 let mut c = device.query_mut::<IRenderCompletionAbi>().unwrap();
                 assert_eq!(c.query_result(work.as_com_ref(), at(0)).into_result(), Ok(u64::from(!separate && !empty_root)));
@@ -166,9 +160,9 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
         assert_eq!(read(device, &target, 0, NC_OK), vec![if separate || empty_root { [0; 4] } else { GREEN }; 8]);
         let slot = u32::from(separate);
         let index = GpuResultIndex {
-            pass_index: 0,
-            block_index: 0,
-            operation: 1,
+            pass_index: passes[0],
+
+            operation: PassOperationIndex { value: 1 },
         };
         let buffer = device
             .query_mut::<IRenderCompletionAbi>()
@@ -177,9 +171,9 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             .into_result()
             .unwrap();
         let replay = replay_positions(device, &resources, buffer.upcast::<IGpuBufferAbi>(), separate, 9);
-        submit(device, &target, pass(1, 0), vec![replay], NC_OK);
+        submit(device, &target, pass(1, 0), Some(replay), NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
-        drop((resources, stream));
+        drop(resources);
         device.maintain().unwrap();
         assert!(info(device).is_ok());
     }
@@ -188,13 +182,9 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
 /// Record exactly one triangle. The separate outputs are three vec2 IDs
 /// and three vec4 positions. The latter can be replayed without conversion.
 #[cfg(all(feature = "glow", target_os = "linux"))]
-fn capture_triangle(device: &mut Device, resources: &Resources) -> (ComArc<IRenderStreamAbi>, GpuResultIndex) {
+fn capture_triangle(device: &mut Device, resources: &Resources) -> (ComBox<IRenderPassAbi>, GpuResultIndex) {
     let p = pipeline(device, resources, GpuFeedbackMode::Separate, true);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = device.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();
     let operation = device
         .begin_transform_feedback(view.as_com_mut(), GpuFeedbackPrimitive::Triangles, NcCopyFromBufferOffset::new(0, &[24, 48]))
@@ -202,10 +192,14 @@ fn capture_triangle(device: &mut Device, resources: &Resources) -> (ComArc<IRend
         .unwrap();
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     device.end_transform_feedback(view.as_com_mut(), operation).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
-    (stream(vec![block]), GpuResultIndex { pass_index: 0, block_index: 0, operation })
+    let block = view;
+    (
+        block,
+        GpuResultIndex {
+            pass_index: PassIndex::STANDALONE,
+            operation,
+        },
+    )
 }
 
 /// Measure actual GL allocation calls on both sides of feedback registration.
@@ -224,11 +218,11 @@ fn feedback_buffer_reuses_the_capture_after_registration_retry_and_receipt_drop(
     assert_eq!(caps.feature(GpuFeature::TransformFeedback).into_result(), Ok(GpuSupport::Native));
     let target = color_target(device, F::Rgba8Unorm);
     let resources = target.clone();
-    let (stream, index) = capture_triangle(device, &resources);
+    let (mut commands, index) = capture_triangle(device, &resources);
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
+        .submit_result(commands.as_com_mut(), GpuPassInfo::color([0.; 4]))
         .into_result()
         .unwrap();
     let register = |device: &mut Device, slot| {
@@ -268,7 +262,7 @@ fn feedback_buffer_reuses_the_capture_after_registration_retry_and_receipt_drop(
     drop(work);
     assert_eq!(calls::take().vertex_stores_48(), 0);
     let replay = replay_positions(device, &resources, buffer.upcast::<IGpuBufferAbi>(), true, positions.element_count);
-    submit(device, &target, pass(1, 0), vec![replay], NC_OK);
+    submit(device, &target, pass(1, 0), Some(replay), NC_OK);
     assert_eq!(calls::take().vertex_stores_48(), 0);
     assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
 }
@@ -296,7 +290,16 @@ fn check_slot(device: &mut Device, work: &Work, index: GpuResultIndex, slot: u32
         device
             .query_mut::<IRenderCompletionAbi>()
             .unwrap()
-            .store_feedback_result(work.as_com_ref(), GpuResultIndex { operation, ..index }, slot, dst.as_com_mut(), offset)
+            .store_feedback_result(
+                work.as_com_ref(),
+                GpuResultIndex {
+                    operation: PassOperationIndex { value: operation },
+                    ..index
+                },
+                slot,
+                dst.as_com_mut(),
+                offset,
+            )
             .into_result()
             .unwrap()
     };
@@ -375,19 +378,13 @@ fn texture_bytes_become_vertex_positions_without_conversion() {
         wait(device, &work, NC_OK);
     }
     let block = replay_positions(device, &target, vertices.upcast::<IGpuBufferAbi>(), true, 3);
-    submit(device, &target, pass(1, 0), vec![block], NC_OK);
+    submit(device, &target, pass(1, 0), Some(block), NC_OK);
     assert_eq!(read(device, &target, 0, NC_OK), vec![BLUE; 8]);
 }
 
 /// Rebind a captured prefix as geometry, then release the public buffer
 /// and draw through the geometry's retained vertex registration.
-fn replay_positions(
-    device: &mut Device,
-    resources: &Resources,
-    buffer: ComBox<IGpuBufferAbi>,
-    separate: bool,
-    element_count: u32,
-) -> ComBox<IRenderViewBlockAbi> {
+fn replay_positions(device: &mut Device, resources: &Resources, buffer: ComBox<IGpuBufferAbi>, separate: bool, element_count: u32) -> ComBox<IRenderPassAbi> {
     use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream};
     let (stride, offset) = if separate { (16, 0) } else { (24, 8) };
     let geometry = create_geometry(
@@ -433,16 +430,10 @@ fn replay_positions(
         .create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = device.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -477,11 +468,7 @@ fn invalid_feedback_rejects_before_sealing() {
     )
     .unwrap();
     for case in 0..13 {
-        let mut frame = device.begin_frame().into_result().unwrap();
-        let mut view = device
-            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-            .into_result()
-            .unwrap();
+        let mut view = device.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();
         let mut begin = |caps: &[u64]| {
             device
@@ -501,9 +488,9 @@ fn invalid_feedback_rejects_before_sealing() {
             let op = begin(&[if case == 3 { 68 } else { 72 }]).unwrap();
             let result = match case {
                 3 => device.draw(view.as_com_mut(), 3, 1, 0),
-                4 => device.end_transform_feedback(view.as_com_mut(), op + 1),
+                4 => device.end_transform_feedback(view.as_com_mut(), PassOperationIndex { value: op.value + 1 }),
                 5 => device.reset(view.as_com_mut()),
-                6 => device.end_view(view.as_com_mut()),
+                6 => device.set_view_root(view.as_com_mut(), RenderViewRoot { local: FULL, target: FULL }),
                 7 => device.resume_transform_feedback(view.as_com_mut()),
                 8 => device.bind_pipeline(view.as_com_mut(), q.as_com_ref()),
                 9 => device.clear_color(view.as_com_mut(), 0),
@@ -528,7 +515,6 @@ fn invalid_feedback_rejects_before_sealing() {
                 "case {case}"
             );
         }
-        let _ = device.abort_frame(frame.as_com_mut());
     }
 }
 
@@ -553,17 +539,20 @@ fn completed_feedback_and_queries_outlive_the_scene() {
     }
     let work = {
         let surface = color_target(device, F::Rgba8Unorm);
-        let blocks = stream(vec![record(device, &surface, false, FULL)]);
+        let mut commands = record(device, &surface, false, FULL);
         device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
-            .submit_result(surface.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), RenderBlocks::Stream(blocks.as_com_ref()))
+            .submit_result(commands.as_com_mut(), GpuPassInfo::color([0.; 4]))
             .into_result()
             .unwrap()
     };
     wait(device, &work, NC_OK);
     device.maintain().unwrap();
-    let at = |operation| GpuResultIndex { pass_index: 0, block_index: 0, operation };
+    let at = |value| GpuResultIndex {
+        pass_index: PassIndex::STANDALONE,
+        operation: PassOperationIndex { value },
+    };
     let check = |device: &mut Device| {
         let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
         assert_eq!(completion.query_result(work.as_com_ref(), at(2)).into_result(), Ok(3));
@@ -624,11 +613,7 @@ fn supported_feedback_accepts_destinations_and_capture() {
     let _buffer = device.create_writable_buffer(desc).into_result().unwrap();
     let target = color_target(device, F::Rgba8Unorm);
     let program = pipeline(device, &target, GpuFeedbackMode::Interleaved, false);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), target.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = device.begin_pass(target.as_com_ref(), EXTENT).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), program.as_com_ref()).into_result().unwrap();
     assert_eq!(
         device
@@ -638,7 +623,6 @@ fn supported_feedback_accepts_destinations_and_capture() {
                 neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &[216])
             )
             .into_result(),
-        Ok(0)
+        Ok(PassOperationIndex { value: 0 })
     );
-    device.abort_frame(frame.as_com_mut()).into_result().unwrap();
 }

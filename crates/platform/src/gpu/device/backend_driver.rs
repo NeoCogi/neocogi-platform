@@ -310,53 +310,43 @@ pub(crate) fn validate_target(actual: crate::render::shader::ShaderTarget, profi
 pub(crate) struct Prepared {
     /// Validated clear and render dimensions.
     pub(crate) frame_info: FrameInfo,
-    /// Owned native draws and the versions they reference.
-    pub(crate) blocks: Vec<PreparedBlock>,
-    /// Both standalone and ordered calls compile these snapshots after
-    /// output reservations and all stream callbacks have finished.
-    pending: Vec<Rc<PassCommands<Backend>>>,
-
-    /// Pre-allocated query slots, attached after lowering the native commands.
-    bindings: Vec<query::Binding<QueryPool>>,
+    /// At most one set of lowered commands, empty for attachment-only copies.
+    pub(crate) commands: Option<PreparedBlock>,
+    /// Move captured inputs into native compilation once output images exist.
+    pending: Option<PassCommands<Backend>>,
+    /// Logical command positions and exact native query pool for this pass.
+    binding: Option<query::Binding<QueryPool>>,
     /// Offscreen destination, absent for the window.
     pub(crate) target: Option<Output>,
 }
 
 impl Prepared {
-    /// Unissued native boundary for one direct frame. No foreign stream or
-    /// query registration is involved. Test fixtures can supply stale inputs.
+    /// Direct native frames have no public query or dependency positions.
     #[cfg(feature = "vulkan")]
-    pub(crate) fn direct(frame_info: FrameInfo, target: Option<Output>, #[cfg(test)] blocks: Vec<PreparedBlock>) -> Self {
+    pub(crate) fn direct(frame_info: FrameInfo, target: Option<Output>, #[cfg(test)] commands: Option<PreparedBlock>) -> Self {
         Self {
             frame_info,
             target,
             #[cfg(test)]
-            blocks,
+            commands,
             #[cfg(not(test))]
-            blocks: Vec::new(),
-            pending: Vec::new(),
-
-            bindings: Vec::new(),
+            commands: None,
+            pending: None,
+            binding: None,
         }
     }
-    /// Reserve the complete native command list before queue initialization.
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn block_count(&self) -> usize {
-        self.pending.len()
-    }
-    /// Realize retained snapshots exactly once, with all dependencies resolved
-    /// against this invocation. The ABI stream is already out of scope.
+
+    /// Compile the single pass with all earlier output versions now known.
     pub(crate) fn compile(&mut self, driver: &mut Renderer, outputs: &[PassImages<<Backend as NativeResources>::Image>]) -> Result<(), RenderError> {
-        let pending = std::mem::take(&mut self.pending);
-        for block in pending {
-            let prepared = driver.prepare_pass_block(&block, self.target.as_ref(), outputs);
+        if let Some(pass) = self.pending.take() {
+            let prepared = driver.prepare_pass_block(&pass, self.target.as_ref(), outputs);
             #[cfg(not(feature = "vulkan"))]
             let prepared = prepared.map_err(FrameError::new);
-            self.blocks.push(prepared?);
-        }
-        // Only the bound native queries need to survive in the graphics slot.
-        for binding in std::mem::take(&mut self.bindings) {
-            self.blocks[binding.block].bind_queries(binding)?;
+            let mut commands = prepared?;
+            if let Some(binding) = self.binding.take() {
+                commands.bind_queries(binding)?;
+            }
+            self.commands = Some(commands);
         }
         Ok(())
     }
@@ -504,7 +494,7 @@ impl Driver<Backend> for Renderer {
     fn prepare(
         &mut self,
         frame_info: FrameInfo,
-        batch: ValidatedBlocks<Backend>,
+        work: Work<Backend>,
         init: Option<PassInit<<Backend as NativeResources>::Image>>,
         queries: Option<&mut query::Results>,
     ) -> Result<Prepared, RenderError> {
@@ -513,9 +503,21 @@ impl Driver<Backend> for Renderer {
             width: dimensions.width,
             height: dimensions.height,
         };
-        let (pending, destination) = batch.into_parts();
-        let bindings = query::Results::prepare(queries, &pending, size, |count, batch| QueryPool::new(self.core_ref().clone(), count, batch))?;
-        let offscreen = destination == blocks::Destination::Offscreen;
+        let (pending, offscreen, _window) = match work {
+            Work::Draw(pass) => {
+                let window = pass.target().kind() == RenderSurfaceKind::Framebuffer;
+                (Some(pass), !window, window)
+            }
+            Work::DepthCopy => (None, true, false),
+            #[cfg(any(feature = "vulkan", feature = "wgpu"))]
+            Work::Present(pass) => (Some(pass), false, false),
+        };
+        let binding = if let Some(pass) = &pending {
+            pass.freeze_uploads();
+            query::Results::prepare(queries, pass, |count, batch| QueryPool::new(self.core_ref().clone(), count, batch))?
+        } else {
+            None
+        };
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
         if !offscreen {
@@ -524,7 +526,7 @@ impl Driver<Backend> for Renderer {
         // The surface generation has been selected, but no image has
         // been acquired. Choose the same attachment as target_info.
         #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-        let intermediate = if destination == blocks::Destination::Window {
+        let intermediate = if _window {
             let info = self.presentation_info(size)?;
             if info.window_capture == GpuSupport::Emulated {
                 let neocogi_com_sdk::ComOption::Some(GpuTargetFormat::Texture(format)) = info.colors[0] else {
@@ -547,16 +549,12 @@ impl Driver<Backend> for Renderer {
         } else {
             intermediate
         };
-        // Both owner lists coexist during lowering, then only the
-        // prepared references travel with the submitted commands.
-        let blocks = crate::gpu::resource::batch::reserve(pending.len())?;
         Ok(Prepared {
             frame_info,
-            blocks,
+            commands: None,
             target,
             pending,
-
-            bindings,
+            binding,
         })
     }
     fn prepared_images(prepared: &Prepared) -> PassImages<<Backend as NativeResources>::Image> {
@@ -602,11 +600,11 @@ impl Driver<Backend> for Renderer {
                 for pass in passes {
                     match pass.target {
                         Some(output) => {
-                            self.render_offscreen(pass.frame_info, output, &pass.blocks)?;
+                            self.render_offscreen(pass.frame_info, output, pass.commands.as_slice())?;
                         }
                         None => self.draw_window(
                             pass.frame_info,
-                            &pass.blocks,
+                            pass.commands.as_slice(),
                             copy.take(),
                             #[cfg(all(feature = "glow", any(test, feature = "test-support")))]
                             pixels,
@@ -688,11 +686,7 @@ impl NativeDevice {
     /// Test-only cost sample separates native preparation from completed execution;
     /// it bypasses acceptance readback and presentation and adds no deployed telemetry.
     #[cfg(all(any(test, feature = "test-support"), feature = "glow", not(target_arch = "wasm32")))]
-    pub(crate) fn measure(
-        &mut self,
-        blocks: &[std::rc::Rc<neocogi_platform::gpu::record::PassCommands<Backend>>],
-        sample: crate::platform::testing::Sample,
-    ) -> Result<(), NcStatus> {
+    pub(crate) fn measure(&mut self, pass: neocogi_com_sdk::ComMut<'_, IRenderPassAbi>, sample: crate::platform::testing::Sample) -> Result<(), NcStatus> {
         use glow::HasContext;
         use std::time::Instant;
         let crate::platform::testing::Sample {
@@ -705,10 +699,12 @@ impl NativeDevice {
             textures,
             pipelines,
         } = sample;
-        self.render.require_idle()?;
-        let batch = ValidatedBlocks::new(blocks, &self.resources.framebuffer).map_err(|error| error.status)?;
-        let (blocks, _) = batch.into_parts();
-        let blocks = &blocks;
+        let pass = self.finish_pass(pass)?;
+        self.resources.framebuffer.check(pass.target())?;
+        if pass.inputs().next().is_some() || !pass.operations.is_empty() {
+            return Err(RENDER_E_STATE);
+        }
+        pass.freeze_uploads();
         self.driver.select().map_err(|_| RENDER_E_BACKEND)?;
         // SAFETY: The live owning GL context is selected throughout this measurement.
         let adapter = unsafe { self.driver.core_ref().dispatch().get_parameter_string(glow::RENDERER) };
@@ -721,10 +717,7 @@ impl NativeDevice {
             let prepared = self
                 .driver
                 .prepare_plan(1, &mut Default::default(), |driver| {
-                    blocks
-                        .iter()
-                        .map(|block| driver.prepare_pass_block(block, None, &[]).map_err(|e| RenderError::from(FrameError::new(e))))
-                        .collect::<Result<Vec<_>, _>>()
+                    driver.prepare_pass_block(&pass, None, &[]).map_err(|e| RenderError::from(FrameError::new(e)))
                 })
                 .map_err(|error| error.status)?;
             let preparation = start.elapsed().as_nanos();
@@ -733,9 +726,7 @@ impl NativeDevice {
                 .driver
                 .begin_window(FrameInfo::try_new(Dimensioni::new(64, 64), Color { r: 0, g: 0, b: 0, a: 255 }).unwrap())
                 .unwrap();
-            for block in &prepared {
-                target.apply_native(block);
-            }
+            target.apply_native(&prepared);
             target.finish().unwrap();
             self.driver.select().map_err(|_| RENDER_E_BACKEND)?;
             // SAFETY: Finish completes commands from this test's current context.

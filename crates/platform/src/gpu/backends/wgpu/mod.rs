@@ -46,7 +46,7 @@ pub(crate) use queries::QueryPool;
 mod renderer;
 pub(crate) use renderer::PreparedBlock;
 pub use renderer::Backend;
-use crate::gpu::replay::{self, Replay};
+use crate::gpu::replay::{self, DirectPass};
 /// One fixed native depth format is an executor detail, never drawing authority.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
@@ -668,13 +668,17 @@ impl WgpuRenderer {
     }
     /// Direct replay shares the batch executor. Validate and stage every
     /// occurrence first, then acquire and submit the copies and draws together.
-    fn finish(&mut self, output: Option<Output>, replay: &Replay<Backend>) -> Result<Option<Rc<Image>>, FrameError> {
-        replay.check()?;
+    fn finish(&mut self, output: Option<Output>, replay: &DirectPass) -> Result<Option<Rc<Image>>, FrameError> {
+        let pass = replay.commands()?;
         self.executor.begin_batch(crate::gpu::backends::Delivery::Synchronous)?;
         let mut attachments = Vec::new();
         let encoded = (|| -> Result<_, FrameError> {
             attachments = crate::gpu::resource::batch::reserve(14).map_err(crate::gpu::abi::RenderError::from)?;
-            let blocks = replay.lower(|block| Ok(self.prepare_pass_block(block, output.as_ref(), &[])?))?;
+            let mut blocks = Vec::new();
+            if let Some(pass) = pass {
+                blocks = crate::gpu::resource::batch::reserve(1).map_err(crate::gpu::abi::RenderError::from)?;
+                blocks.push(self.prepare_pass_block(pass, output.as_ref(), &[])?);
+            }
             let target = match output {
                 Some(output) => FrameTarget::Texture(output),
                 None => {
@@ -847,7 +851,7 @@ impl WgpuRenderer {
             let size = last.frame_info.dimensions();
 
             attachments = crate::gpu::resource::batch::reserve(14 * passes.len())?;
-            blocks = crate::gpu::resource::batch::reserve(passes.iter().map(|p| p.block_count()).sum())?;
+            blocks = crate::gpu::resource::batch::reserve(passes.len())?;
             if last.target.is_none() {
                 self.configure_surface(size.width as u32, size.height as u32)?;
             }
@@ -877,7 +881,7 @@ impl WgpuRenderer {
         let encoded = core.scoped(|| {
             let mut encoder = core.device.create_command_encoder(&Default::default());
             let mut copied = false;
-            for mut pass in passes.drain(..) {
+            for pass in passes.drain(..) {
                 let size = pass.frame_info.dimensions();
                 self.begin(size.width, size.height, pass.frame_info.clear());
                 self.clear_depth = pass.frame_info.clear_depth();
@@ -885,9 +889,9 @@ impl WgpuRenderer {
                     None => FrameTarget::Window(window.take().ok_or("missing acquired output")?),
                     Some(output) => FrameTarget::Texture(output),
                 };
-                self.record_target(&target, &pass.blocks, &mut encoder, &mut attachments)
+                self.record_target(&target, pass.commands.as_slice(), &mut encoder, &mut attachments)
                     .map_err(|e| e.to_string())?;
-                blocks.append(&mut pass.blocks);
+                blocks.extend(pass.commands);
                 if let Some(request) = &copy
                     && !copied
                 {
@@ -1027,18 +1031,18 @@ pub struct WgpuFrame<'a> {
     /// None denotes a window whose surface image has not yet been acquired.
     output: Option<Output>,
     /// Direct logical owners pending explicit finish.
-    replay: Replay<Backend>,
+    replay: DirectPass,
 }
 impl WgpuFrame<'_> {
     /// Admit an exact logical destination without acquiring or uploading.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> Result<(), FrameError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn attach_pass(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> Result<(), FrameError> {
         let size = Size {
             width: self.backend.width as i32,
             height: self.backend.height as i32,
         };
         self.replay
-            .push(&self.backend.core, size, self.output.as_ref().map(|output| &output.target), block)
+            .attach(&self.backend.core, size, self.output.as_ref().map(|output| &output.target), block)
     }
 }
 impl RendererFrame for WgpuFrame<'_> {
@@ -1068,7 +1072,7 @@ impl RendererBackend for WgpuRenderer {
         Ok(WgpuFrame {
             backend: self,
             output: None,
-            replay: Replay::default(),
+            replay: DirectPass::default(),
         })
     }
 
@@ -1097,7 +1101,7 @@ impl RendererBackend for WgpuRenderer {
         Ok(WgpuFrame {
             backend: self,
             output: Some(output),
-            replay: Replay::default(),
+            replay: DirectPass::default(),
         })
     }
     /// Completion and retirement never acquire, clear or present a target.

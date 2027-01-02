@@ -394,19 +394,6 @@ enum GpuBindingKind: u8 {
     SampledTexture(GpuSampledType),
 }
 
-/// Exhaustive recording state; terminal states cannot add commands.
-enum RenderViewState: u8 {
-    /// Accepting bounded commands; remains unfinished if the view handle is dropped.
-    Recording,
-    /// First error retained until host expiry; cancellation and view handle Drop cannot erase it.
-    Rejected,
-    /// Sealed command block ready for the host to take with `take_block`.
-    Committed,
-    /// Healthy recording explicitly cancelled; no contribution.
-    Cancelled,
-    /// Host invocation ended or payload already transferred.
-    Expired,
-}
 
 /// Width supplied by the application before any backend conversion.
 enum GpuIndexFormat: u8 {
@@ -938,17 +925,12 @@ interface ITextureImportResult: IRenderOutcome {
     fn take_texture(&mut self) -> ComResult<ComBox<IGpuTexture>, Status>;
 }
 
-/// Exclusive view handle. Dropping it does not end recording.
-interface IRenderView {}
+/// Exclusive single-use recording for one surface and extent. Drop to abandon.
+/// The device releases abandoned commands at its next cleanup. A command
+/// failure rejects this pass and preserves the first status until consumption.
+interface IRenderPass {}
 
-/// Host-owned sealed CPU commands; canonical identity recovers private immutable snapshots.
-interface IRenderViewBlock {
-}
-
-/// Exclusive recording lifetime. Dropping it abandons the current frame.
-interface IRenderRecordingFrame {}
-
-/// Borrowed device interface for creation, transfers and recording into a supplied view.
+/// Borrowed device interface for creation, transfers and recording into a supplied pass.
 interface IRenderEncoder {
     /// Immutable rendering support on this device. Does not retain or grant access to the driver.
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilities>, Status>;
@@ -1033,70 +1015,53 @@ interface IRenderEncoder {
     fn append_indices_u16(&mut self, geometry: &mut IGpuGeometry, indices: &[u16]) -> ComResult<(), Status>;
     /// Validate and append one complete set of unsigned int indices.
     fn append_indices_u32(&mut self, geometry: &mut IGpuGeometry, indices: &[u32]) -> ComResult<(), Status>;
-    /// Begin a clipped view on an authenticated surface. No automatic depth initialization.
-    fn begin_view(&mut self, frame: &mut IRenderRecordingFrame, surface: &IRenderSurface,
-                  root: RenderViewRoot) -> ComResult<ComBox<IRenderView>, Status>;
-    /// Read the current view state through its frame, even after the view handle drops.
-    fn view_state(&mut self, frame: &mut IRenderRecordingFrame) -> ComResult<RenderViewState, Status>;
-    /// Move committed payload once; expire the view handle.
-    fn take_block(&mut self, frame: &mut IRenderRecordingFrame) -> ComResult<ComBox<IRenderViewBlock>, Status>;
-    /// Discard the current view without resetting attempted work or clearing a rejection.
-    fn expire_view(&mut self, frame: &mut IRenderRecordingFrame) -> ComResult<(), Status>;
-    /// End a frame with no unfinished, rejected or unclaimed view. This never submits.
-    fn end_frame(&mut self, frame: &mut IRenderRecordingFrame) -> ComResult<(), Status>;
-    /// Invalidate the frame and discard all work still owned by it.
-    fn abort_frame(&mut self, frame: &mut IRenderRecordingFrame) -> ComResult<(), Status>;
     /// Read the current projection and clip.
-    fn view_info(&mut self, view: &mut IRenderView) -> ComResult<RenderViewInfo, Status>;
+    fn view_info(&mut self, pass: &mut IRenderPass) -> ComResult<RenderViewInfo, Status>;
     /// Push a contained child viewport without refitting to its clip.
-    fn push_view(&mut self, view: &mut IRenderView, local: Rect) -> ComResult<RenderViewInfo, Status>;
+    fn push_view(&mut self, pass: &mut IRenderPass, local: Rect) -> ComResult<RenderViewInfo, Status>;
     /// Narrow raster visibility without changing projection mapping.
-    fn push_clip(&mut self, view: &mut IRenderView, local: Rect) -> ComResult<(), Status>;
+    fn push_clip(&mut self, pass: &mut IRenderPass, local: Rect) -> ComResult<(), Status>;
     /// Restore the preceding stack entry; root underflow rejects.
-    fn pop(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
+    fn pop(&mut self, pass: &mut IRenderPass) -> ComResult<(), Status>;
     /// Restore the root view and clip. Keep bindings, recorded commands and attachment depth.
-    fn reset(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
+    fn reset(&mut self, pass: &mut IRenderPass) -> ComResult<(), Status>;
     /// Install a weakly observed pipeline binding.
-    fn bind_pipeline(&mut self, view: &mut IRenderView, pipeline: &IGpuPipeline) -> ComResult<(), Status>;
+    fn bind_pipeline(&mut self, pass: &mut IRenderPass, pipeline: &IGpuPipeline) -> ComResult<(), Status>;
     /// Bind a per-instance stream with a byte offset, stride and complete record count.
-    fn bind_instance_buffer(&mut self, view: &mut IRenderView, slot: u32, buffer: &IGpuBuffer,
+    fn bind_instance_buffer(&mut self, pass: &mut IRenderPass, slot: u32, buffer: &IGpuBuffer,
                             stream: GpuVertexStreamInfo) -> ComResult<(), Status>;
     /// Install a sampled texture/sampler pair in a stage slot.
     /// Sample a stored single-sample output of an earlier operation in this batch.
-    fn bind_pass_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32,
-                         producer: u32, point: GpuAttachmentPoint, attachment: &IRenderAttachment,
+    fn bind_pass_texture(&mut self, pass: &mut IRenderPass, stage: GpuShaderStage, slot: u32,
+                         producer: PassIndex, point: GpuAttachmentPoint, attachment: &IRenderAttachment,
                          selection: GpuTextureView, sampler: &IGpuSampler) -> ComResult<(), Status>;
-    fn bind_texture(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, texture: &IGpuTexture, selection: GpuTextureView, sampler: &IGpuSampler) -> ComResult<(), Status>;
+    fn bind_texture(&mut self, pass: &mut IRenderPass, stage: GpuShaderStage, slot: u32, texture: &IGpuTexture, selection: GpuTextureView, sampler: &IGpuSampler) -> ComResult<(), Status>;
     /// Observe fixed uniform storage; draws capture its selected completed write and exact range.
-    fn bind_uniform_buffer(&mut self, view: &mut IRenderView, stage: GpuShaderStage, slot: u32, buffer: &IGpuBuffer, range: GpuBufferRange) -> ComResult<(), Status>;
+    fn bind_uniform_buffer(&mut self, pass: &mut IRenderPass, stage: GpuShaderStage, slot: u32, buffer: &IGpuBuffer, range: GpuBufferRange) -> ComResult<(), Status>;
     /// Procedural drawing with no vertex or instance streams.
-    fn draw(&mut self, view: &mut IRenderView, vertices: u32, instances: u32,
+    fn draw(&mut self, pass: &mut IRenderPass, vertices: u32, instances: u32,
             first_vertex: u32) -> ComResult<(), Status>;
     /// Select a compiled range by ordinal and capture the current storage versions.
-    fn draw_geometry(&mut self, view: &mut IRenderView, geometry: &IGpuGeometry,
+    fn draw_geometry(&mut self, pass: &mut IRenderPass, geometry: &IGpuGeometry,
                      range_index: u32, instances: u32) -> ComResult<(), Status>;
     /// Replace color only inside the effective clip.
-    fn clear_color(&mut self, view: &mut IRenderView, rgba: u32) -> ComResult<(), Status>;
+    fn clear_color(&mut self, pass: &mut IRenderPass, rgba: u32) -> ComResult<(), Status>;
     /// Replace finite normalized depth only inside the effective clip.
-    fn clear_depth(&mut self, view: &mut IRenderView, depth: f32) -> ComResult<(), Status>;
+    fn clear_depth(&mut self, pass: &mut IRenderPass, depth: f32) -> ComResult<(), Status>;
     /// Replace only selected stencil bits inside the effective clip.
-    fn clear_stencil(&mut self, view: &mut IRenderView, value: u32, mask: u32) -> ComResult<(), Status>;
-    /// Start a query in this view. Returns a zero-based operation within the sealed block.
-    fn begin_query(&mut self, view: &mut IRenderView, kind: GpuQuery) -> ComResult<u32, Status>;
-    /// End the matching open query. Each occurrence in the submitted stream has its own result.
-    fn end_query(&mut self, view: &mut IRenderView, operation: u32) -> ComResult<(), Status>;
-    /// Reserve one or more byte capacities and return a block-local operation number.
-    fn begin_transform_feedback(&mut self, view: &mut IRenderView, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> ComResult<u32, Status>;
+    fn clear_stencil(&mut self, pass: &mut IRenderPass, value: u32, mask: u32) -> ComResult<(), Status>;
+    /// Start a query. Queries and feedback share one pass-wide sequence.
+    fn begin_query(&mut self, pass: &mut IRenderPass, kind: GpuQuery) -> ComResult<PassOperationIndex, Status>;
+    /// End the matching open query.
+    fn end_query(&mut self, pass: &mut IRenderPass, operation: PassOperationIndex) -> ComResult<(), Status>;
+    /// Reserve one or more byte capacities and return a pass-local operation index.
+    fn begin_transform_feedback(&mut self, pass: &mut IRenderPass, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> ComResult<PassOperationIndex, Status>;
     /// Suspend capture so intervening draws can use other pipelines.
-    fn pause_transform_feedback(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
+    fn pause_transform_feedback(&mut self, pass: &mut IRenderPass) -> ComResult<(), Status>;
     /// Continue with the original bound pipeline and the next record in each slot.
-    fn resume_transform_feedback(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
+    fn resume_transform_feedback(&mut self, pass: &mut IRenderPass) -> ComResult<(), Status>;
     /// Seal the matching capture, whether paused or active.
-    fn end_transform_feedback(&mut self, view: &mut IRenderView, operation: u32) -> ComResult<(), Status>;
-    /// Seal balanced commands for take_block. A dropped handle alone never seals work.
-    fn end_view(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
-    /// Discard a healthy view. Preserve attempted work and the first error.
-    fn cancel_view(&mut self, view: &mut IRenderView) -> ComResult<(), Status>;
+    fn end_transform_feedback(&mut self, pass: &mut IRenderPass, operation: PassOperationIndex) -> ComResult<(), Status>;
 }
 
 /// One exact, nonempty byte range from each linear buffer.
@@ -1329,13 +1294,7 @@ struct GpuStencilOps {
 
 /// One ordered pass against an immutable target selection.
 struct GpuPassInfo {
-    /// Must match the selected target size exactly.
-    size: Size,
-    /// Nonzero invocation forwarded unchanged when using a stream.
-    invocation: u64,
-    /// Number of blocks to snapshot in order.
-    block_count: u32,
-    /// A value for every occupied color slot and no other slots.
+    /// Supply operations for exactly the occupied color slots.
     colors: [ComOption<GpuColorOps>; 4],
     /// Required exactly when depth is present.
     depth: ComOption<GpuDepthOps>,
@@ -1360,11 +1319,19 @@ interface IRenderTargets {
     /// Capture a top-left rectangle of a stored offscreen image. Read its pitched bytes through IRenderCompletion.
     fn read_pixels_result(&mut self, src: &IRenderSurface, point: GpuAttachmentPoint, rect: Rect, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Submit one offscreen pass. Use IRenderCompletion on the same device.
-    fn submit_result(&mut self, target: &IRenderSurface, pass: GpuPassInfo, blocks: RenderBlocks) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    fn submit_result(&mut self, pass: &mut IRenderPass, ops: GpuPassInfo)
+        -> ComResult<ComBox<IGpuSubmission>, Status>;
 }
 
-/// Trusted operations on the same exclusive device, including starting a CPU frame.
+/// Host authority over recording. Authenticated terminal calls consume the
+/// pass even on failure. Use receipt submissions for queries and feedback.
 interface IRenderHost: IRenderEncoder {
+    /// Start the device's only active recording with a full root and positive
+    /// logical extent. Window acquisition and live size checks happen later.
+    fn begin_pass(&mut self, surface: &IRenderSurface, size: Size) -> ComResult<ComBox<IRenderPass>, Status>;
+    /// Require balanced scopes, start a contained widget root and reset all
+    /// bindings. Prior commands and operation indices survive in painter order.
+    fn set_view_root(&mut self, pass: &mut IRenderPass, root: RenderViewRoot) -> ComResult<(), Status>;
     /// Poll completed native work without acquiring, clearing or presenting a target. Pending work keeps its
     /// resources alive.
     fn maintain_result(&mut self) -> ComResult<ComArc<IRenderOutcome>, Status>;
@@ -1376,9 +1343,9 @@ interface IRenderHost: IRenderEncoder {
     fn resize(&mut self, surface: &IRenderSurface, size: Size) -> ComResult<(), Status>;
     /// Return the latest successful image, or NC_E_NOT_FOUND if absent.
     fn completed_image(&mut self, surface: &IRenderSurface) -> ComResult<ComArc<ITexture>, Status>;
-    /// Render to this image target. Preserve its previous image on failure.
-    fn render_image_result(&mut self, surface: &IRenderSurface, info: RenderInfo,
-                           blocks: RenderBlocks) -> ComResult<ComArc<IRenderOutcome>, Status>;
+    /// Publish to the exact original image surface. Clear with opaque packed RGBA. Preserve its previous image on failure.
+    fn render_image_result(&mut self, surface: &IRenderSurface,
+        pass: &mut IRenderPass, clear: u32) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Import a same-device immutable image with its published usage subset.
     fn import_texture_result(&mut self, image: &ITexture)
         -> ComResult<ComBox<ITextureImportResult>, Status>;
@@ -1386,8 +1353,6 @@ interface IRenderHost: IRenderEncoder {
     /// This never acquires a target or invokes a caller during native execution.
     fn prepare_texture_result(&mut self, texture: &IGpuTexture)
         -> ComResult<ComArc<IRenderOutcome>, Status>;
-    /// Begin exclusive CPU recording. A frame may yield several sealed blocks.
-    fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrame>, Status>;
 }
 
 /// Exclusive, single-use sequence of passes and blits on one device.
@@ -1397,15 +1362,15 @@ interface IRenderBatch {}
 interface IRenderDevice: IRenderHost {
     /// Allocate an empty builder. Drop it to cancel an unsubmitted sequence.
     fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatch>, Status>;
-    /// Snapshot the blocks for an explicit target, returning its operation index.
-    fn add_pass(&mut self, batch: &mut IRenderBatch, target: &IRenderSurface,
-                pass: GpuPassInfo, blocks: RenderBlocks) -> ComResult<u32, Status>;
+    /// Move an explicit pass into the batch. A failed add keeps the accepted prefix.
+    fn add_pass(&mut self, batch: &mut IRenderBatch, pass: &mut IRenderPass,
+        ops: GpuPassInfo) -> ComResult<PassIndex, Status>;
     /// Copy between explicit targets using the latest stored versions.
     fn add_blit(&mut self, batch: &mut IRenderBatch, src: &IRenderSurface,
-                dst: &IRenderSurface, blit: GpuBlit) -> ComResult<u32, Status>;
-    /// Snapshot the final pass for the drawable with optional capture before presentation.
-    fn add_window_pass(&mut self, batch: &mut IRenderBatch, surface: &IRenderSurface, pass: GpuPassInfo,
-                       blocks: RenderBlocks, capture: ComOption<Rect>) -> ComResult<u32, Status>;
+                dst: &IRenderSurface, blit: GpuBlit) -> ComResult<PassIndex, Status>;
+    /// Move the final pass into the batch for the drawable with optional capture before presentation.
+    fn add_window_pass(&mut self, batch: &mut IRenderBatch, pass: &mut IRenderPass,
+        ops: GpuPassInfo, capture: ComOption<Rect>) -> ComResult<PassIndex, Status>;
     /// Consume the authenticated builder on every attempt. Inspect accepted before retry.
     fn submit_batch_result(&mut self, batch: &mut IRenderBatch) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Observe this window independently. Its extent expires when the window closes.
@@ -1415,16 +1380,16 @@ interface IRenderDevice: IRenderHost {
     /// Submit an explicitly initialized window pass and present once. Check target_info before requesting capture.
     /// A stale positive size before issue returns RENDER_E_WINDOW_RETRY, with no capture.
     /// Synchronize and record a new frame. Malformed envelopes remain invalid arguments.
-    fn submit_window_result(&mut self, surface: &IRenderSurface, pass: GpuPassInfo, blocks: RenderBlocks, capture: ComOption<Rect>)
-        -> ComResult<ComBox<IGpuSubmission>, Status>;
+    fn submit_window_result(&mut self, pass: &mut IRenderPass,
+        ops: GpuPassInfo, capture: ComOption<Rect>) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Clear uncovered window pixels, blit from a stored offscreen color, then present once.
     /// On RENDER_E_WINDOW_RETRY synchronize and recompute the destination rectangle.
     fn blit_window_result(&mut self, surface: &IRenderSurface, src: &IRenderSurface, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmission>, Status>;
-    /// Submit a complete pass to the selected window and present on success.
+    /// Clear with packed RGBA, submit to the recorded window and present on success.
     /// A stale positive size before issue returns RENDER_E_WINDOW_RETRY. Synchronize
     /// and record a new frame. A failure after issue never requests replay.
-    fn render_window_result(&mut self, surface: &IRenderSurface, info: RenderInfo, blocks: RenderBlocks)
-        -> ComResult<ComArc<IRenderOutcome>, Status>;
+    fn render_window_result(&mut self, pass: &mut IRenderPass,
+        clear: u32) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Create an immutable RGBA image. Absent data selects transparent black.
     fn create_image_result(&mut self, size: Size, pixels: ComOption<&IGpuDataSource>)
         -> ComResult<ComBox<ITextureCreationResult>, Status>;
@@ -1661,14 +1626,24 @@ enum GpuQuery: u8 {
     PrimitivesWritten,
 }
 
-/// Select one execution of one operation on the specified submission.
+/// Public batch entry returned by add_pass, add_window_pass or add_blit.
+struct PassIndex {
+    /// Zero-based, including blits. A standalone submission uses zero.
+    value: u32,
+}
+
+/// Returned by begin_query or begin_transform_feedback within one pass.
+struct PassOperationIndex {
+    /// Zero-based in begin order across all roots.
+    value: u32,
+}
+
+/// Select a result using indices returned for this submission.
 struct GpuResultIndex {
-    /// Zero-based operation position including blits. Standalone passes use zero.
-    pass_index:u32,
-    /// Zero-based position in this invocation's submitted stream.
-    block_index: u32,
-    /// Zero-based ordinal returned when recording the operation.
-    operation: u32,
+    /// Entry in this submission.
+    pass_index: PassIndex,
+    /// Operation in that entry.
+    operation: PassOperationIndex,
 }
 
 /// Execution state, independent of the immediate acceptance status.

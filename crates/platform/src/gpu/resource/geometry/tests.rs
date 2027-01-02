@@ -342,13 +342,11 @@ fn invalid_creation_offsets_still_discard_an_abandoned_frame() {
 
     let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
     for (wide, range_offset, index_offset) in [(false, 1, 0), (true, 1, 0), (false, 0, 1), (true, 0, 1)] {
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu
-            .begin_view(frame.as_com_mut(), r.as_com_ref(), RenderViewRoot { local: rect, target: rect })
+        let mut view = crate::gpu::testing::region(&mut *gpu, r.as_com_ref(), RenderViewRoot { local: rect, target: rect })
             .into_result()
             .unwrap();
         gpu.clear_color(view.as_com_mut(), 0).into_result().unwrap();
-        drop(frame);
+        drop(view);
 
         let ranges = NcCopyFromBufferOffset::new(range_offset, TRIANGLE);
         let update = false;

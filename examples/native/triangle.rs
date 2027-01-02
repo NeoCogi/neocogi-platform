@@ -1,5 +1,5 @@
 //! Application-owned triangle recording shared by the executable and native consumer regressions.
-use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset, NcStatus};
+use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset};
 use neocogi_platform_examples::sdk::render::abi::*;
 use neocogi_platform_examples::sdk::render::platform::*;
 use neocogi_platform_examples::sdk::render::app::{Application, QuitDecision, ApplicationRunner, Step, Update, HostBorrow, WindowInput};
@@ -107,37 +107,10 @@ impl Triangle {
             std::thread::sleep(std::time::Duration::from_millis(16));
             return Ok(Update::Continue);
         }
-        let mut frame = device.begin_frame().into_result()?;
-        let recording = (|| -> Result<_, NcStatus> {
-            let bounds = Rect {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            };
-            let mut view = device
-                .begin_view(frame.as_com_mut(), self.surface.as_com_ref(), RenderViewRoot { local: bounds, target: bounds })
-                .into_result()?;
-            device.bind_pipeline(view.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
-            device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
-            device.end_view(view.as_com_mut()).into_result()?;
-            let block = device.take_block(frame.as_com_mut()).into_result()?;
-            device.end_frame(frame.as_com_mut()).into_result()?;
-            Ok(block)
-        })();
-        let block = recording.inspect_err(|_| {
-            let _ = device.abort_frame(frame.as_com_mut());
-        })?;
-        match device.render_window(
-            self.surface.as_com_ref(),
-            RenderInfo {
-                size,
-                clear: 0xff181818,
-                invocation: u64::from(self.rendered) + 1,
-                block_count: 1,
-            },
-            RenderBlocks::One(block.as_com_ref()),
-        ) {
+        let mut pass = device.begin_pass(self.surface.as_com_ref(), size).into_result()?;
+        device.bind_pipeline(pass.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
+        device.draw(pass.as_com_mut(), 3, 1, 0).into_result()?;
+        match device.render_window(pass.as_com_mut(), 0xff181818) {
             Ok(()) => self.rendered += 1,
             Err(error) if error.status == RENDER_E_WINDOW_RETRY => std::thread::sleep(std::time::Duration::from_millis(16)),
             Err(error) => return Err(error),

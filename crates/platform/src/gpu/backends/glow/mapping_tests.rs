@@ -298,12 +298,12 @@ fn logical_uniform_spans_use_private_native_extents() {
     use crate::gpu::testing::uniforms;
     verify_shared_uniform(&mut gpu, &mut renderer, &resources, &gl);
     for (owner, expected) in uniforms::separate_stages(&mut gpu, &resources) {
-        assert_eq!(uniforms::center_pixel(&mut gpu, &mut renderer, owner.as_com_ref()), expected);
+        assert_eq!(uniforms::center_pixel(&mut renderer, &owner), expected);
     }
     for usage in [false, true] {
         for members in 1..=8 {
             for offset in [0, 256] {
-                let fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);
+                let mut fixture = crate::gpu::testing::uniforms::fixture(&mut gpu, &resources, members, offset, usage);
                 let logical_len = offset as usize + members as usize * 4;
                 let native_len = logical_len.next_multiple_of(16);
                 let source = gpu.input_snapshot(fixture.buffer.as_com_ref()).unwrap();
@@ -319,7 +319,7 @@ fn logical_uniform_spans_use_private_native_extents() {
                     assert!(bytes[logical_len..].iter().all(|value| *value == 0));
                     gl.unmap_buffer(glow::UNIFORM_BUFFER);
                 }
-                let pixel = uniforms::center_pixel(&mut gpu, &mut renderer, fixture.block.as_com_ref());
+                let pixel = uniforms::center_pixel(&mut renderer, &gpu.finish_commands(fixture.block.as_com_mut()).unwrap());
                 assert_eq!(pixel, [255, 0, 0, 255], "members={members}, offset={offset}, usage={usage:?}");
                 drop((backing, source, fixture));
                 // SAFETY: complete this context's issued work before retiring the fixture.
@@ -418,9 +418,7 @@ fn verify_shared_uniform(
             )
             .unwrap();
 
-            let mut frame = gpu.begin_frame().into_result().unwrap();
-            let mut view = gpu
-                .begin_view(frame.as_com_mut(), target, RenderViewRoot { local: root, target: root })
+            let mut view = crate::gpu::testing::region(&mut *gpu, target, RenderViewRoot { local: root, target: root })
                 .into_result()
                 .unwrap();
             gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -434,10 +432,8 @@ fn verify_shared_uniform(
             .into_result()
             .unwrap();
             gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
-            gpu.end_view(view.as_com_mut()).into_result().unwrap();
-            let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-            gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-            let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let mut owner = view;
+            let block = gpu.finish_commands(owner.as_com_mut()).unwrap();
             let draw = block.draw_at(block.commands().len() - 1).unwrap();
             assert!(Rc::ptr_eq(&draw.vertex_buffers[0].buffer, &draw.uniforms[0].data.buffer));
             let capacity = draw.vertex_buffers[0].buffer.capacity().next_multiple_of(16);
@@ -476,10 +472,10 @@ fn verify_shared_uniform(
                     gl.bind_buffer(glow::UNIFORM_BUFFER, None);
                 }
             }
-            replay.push((owner, red));
+            replay.push((block, red));
         }
-        for (owner, red) in replay.drain(..).rev() {
-            assert_eq!(center_pixel(gpu, renderer, owner.as_com_ref()), [red, 0, 0, 255]);
+        for (block, red) in replay.drain(..).rev() {
+            assert_eq!(center_pixel(renderer, &block), [red, 0, 0, 255]);
         }
         // SAFETY: Finish only this test's owning context before the next complete ring.
         unsafe { gl.finish() };

@@ -1,15 +1,8 @@
-//! One exclusive Rust frame. Only trusted fixtures can append authenticated
-//! recordings. Holding snapshots does not acquire a drawable or issue commands.
-use crate::gpu::{
-    abi::*,
-    native::NativeResources,
-    record::{PassCommands},
-    target::SurfaceTarget,
-};
-use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY};
+//! Direct Rust frames clear their destination. Only linked test fixtures
+//! can supply one recorded pass to exercise the native lowering path.
+use crate::gpu::{abi::Size, device::backend_driver::Backend, native::NativeResources, record::PassCommands, target::SurfaceTarget};
 use neocogi_platform::render::{FrameError, FrameInfo};
 use std::rc::Rc;
-
 /// A fresh physical output gets an equally fresh logical identity.
 pub(crate) fn identity<B: NativeResources>(core: &Rc<B::Core>, image: &B::Image) -> Rc<SurfaceTarget<B>> {
     SurfaceTarget::blit(core.clone(), B::image_format(image))
@@ -21,83 +14,70 @@ pub(crate) fn size(info: FrameInfo) -> Size {
     Size { width: dim.width, height: dim.height }
 }
 
-/// The first error cancels the entire list, including earlier good draws.
-pub(crate) struct Replay<B: NativeResources> {
-    /// Preserve sealed occurrences in painter order until lowering.
-    blocks: Vec<Rc<PassCommands<B>>>,
-    /// Reject the whole frame if an application ignores an earlier error.
-    error: Option<FrameError>,
+/// Production frames carry only the empty variant. Tests can attach one
+/// command array and a rejected frame cannot issue even its clear.
+#[derive(Default)]
+pub(crate) enum DirectPass {
+    /// A native framework frame has no application drawing entry point.
+    #[default]
+    Empty,
+    /// Issuance borrows the fixture's immutable commands through lowering.
+    #[cfg(any(test, feature = "test-support"))]
+    Recorded(Rc<PassCommands<Backend>>),
+    /// Remember the first validation failure until finish.
+    #[cfg(any(test, feature = "test-support"))]
+    Rejected(FrameError),
 }
 
-impl<B: NativeResources> Default for Replay<B> {
-    fn default() -> Self {
-        Self { blocks: Vec::new(), error: None }
-    }
-}
-
-impl<B: NativeResources> Replay<B> {
-    /// Native COM frames do not enqueue any direct snapshots.
-    #[cfg(feature = "vulkan")]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
-    }
-
-    /// A rejected list must fail before even selecting the target.
-    pub(crate) fn check(&self) -> Result<(), FrameError> {
-        self.error.as_ref().map_or(Ok(()), |error| Err(error.clone()))
-    }
-
-    /// Authenticate the actual window or exact independent output, even for
-    /// empty blocks. No direct path exists for pass inputs or result slots.
-    pub(crate) fn push(&mut self, core: &Rc<B::Core>, size: Size, target: Option<&Rc<SurfaceTarget<B>>>, block: &Rc<PassCommands<B>>) -> Result<(), FrameError> {
-        self.check()?;
-        if let Err(status) = self.admit(core, size, target, block) {
-            let error = FrameError::from(RenderError::from(status));
-            *self = Self {
-                error: Some(error.clone()),
-                ..Self::default()
-            };
-            return Err(error);
+impl DirectPass {
+    /// Check before selection, preparation or acquisition.
+    pub(crate) fn commands(&self) -> Result<Option<&PassCommands<Backend>>, FrameError> {
+        match self {
+            Self::Empty => Ok(None),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Recorded(pass) => Ok(Some(pass)),
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Rejected(error) => Err(error.clone()),
         }
-        self.blocks.push(block.clone());
-        Ok(())
     }
-
-    /// Reserve list capacity before retaining the block.
-    fn admit(&mut self, core: &Rc<B::Core>, size: Size, target: Option<&Rc<SurfaceTarget<B>>>, block: &Rc<PassCommands<B>>) -> Result<(), NcStatus> {
-        block.admit_on(core)?;
-        // Direct backend fixtures own a single native drawable. Public
-        // device submissions always carry the exact window target.
-        match target {
-            Some(target) => target.check(block.target())?,
-            None if block.target().kind() == RenderSurfaceKind::Framebuffer => {}
-            None => return Err(RENDER_E_OWNER),
+    /// Authenticate even an empty draw sequence. Direct fixture frames have
+    /// no receipt, prior pass inputs or second destination.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn attach(
+        &mut self,
+        core: &Rc<<Backend as NativeResources>::Core>,
+        size: Size,
+        target: Option<&Rc<SurfaceTarget<Backend>>>,
+        pass: &Rc<PassCommands<Backend>>,
+    ) -> Result<(), FrameError> {
+        use crate::gpu::abi::*;
+        let validate = || -> Result<(), FrameError> {
+            if self.commands()?.is_some() {
+                return Err(RenderError::from(RENDER_E_STATE).into());
+            }
+            pass.admit_on(core).map_err(RenderError::from)?;
+            match target {
+                Some(target) => target.check(pass.target()).map_err(RenderError::from)?,
+                None if pass.target().kind() == RenderSurfaceKind::Framebuffer => {}
+                None => return Err(RenderError::from(RENDER_E_OWNER).into()),
+            }
+            if pass.size.width > size.width || pass.size.height > size.height {
+                return Err(RenderError::from(neocogi_com_sdk::NC_E_INVALID_ARG).into());
+            }
+            if !pass.operations.is_empty() || pass.inputs().next().is_some() {
+                return Err(RenderError::from(RENDER_E_UNSUPPORTED).into());
+            }
+            Ok(())
+        };
+        match validate() {
+            Ok(()) => {
+                *self = Self::Recorded(pass.clone());
+                Ok(())
+            }
+            Err(error) => {
+                *self = Self::Rejected(error.clone());
+                Err(error)
+            }
         }
-        if !crate::gpu::scope::contains(
-            Rect {
-                x: 0,
-                y: 0,
-                width: size.width,
-                height: size.height,
-            },
-            block.root().target,
-        ) {
-            return Err(NC_E_INVALID_ARG);
-        }
-        if !block.operations.is_empty() || block.inputs().next().is_some() {
-            return Err(RENDER_E_UNSUPPORTED);
-        }
-        self.blocks.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        Ok(())
-    }
-
-    /// Lower the accepted blocks in painter order.
-    pub(crate) fn lower<T>(&self, mut lower: impl FnMut(&PassCommands<B>) -> Result<T, FrameError>) -> Result<Vec<T>, FrameError> {
-        self.check()?;
-        let mut commands = crate::gpu::resource::batch::reserve(self.blocks.len()).map_err(RenderError::from)?;
-        for block in &self.blocks {
-            commands.push(lower(block)?);
-        }
-        Ok(commands)
     }
 }

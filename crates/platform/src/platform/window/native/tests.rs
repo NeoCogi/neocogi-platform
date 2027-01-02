@@ -140,29 +140,21 @@ fn supplied_xlib_window_presents_and_resizes() {
     drop((root, source, owner));
     assert!(weak.upgrade().is_some());
     let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    assert_eq!(endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap(), size);
-    endpoint
-        .render_window(
-            drawable.as_com_ref(),
-            RenderInfo {
-                invocation: 3,
-                size,
-                block_count: 0,
-                clear: 0xff001122,
-            },
-            RenderBlocks::Empty,
-        )
-        .unwrap();
+    assert_eq!(
+        endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap(),
+        size
+    );
+    let mut pass = endpoint.begin_pass(drawable.as_com_ref(), size).into_result().unwrap();
+    endpoint.render_window(pass.as_com_mut(), 0xff001122).unwrap();
     drop((drawable, endpoint));
     assert!(weak.upgrade().is_none());
 }
 
-/// The stream chooses the next host extent callback for the last public
-/// surface release. The block retains only the target it recorded against.
+/// The extent callback releases the public surface. The pass retains its destination.
 #[cfg(feature = "vulkan")]
 mod callbacks {
     use super::*;
-    use neocogi_com_sdk::{ComOption, ComRef, ComResult, NcOutputBuffer};
+    use neocogi_com_sdk::{ComOption, NcOutputBuffer};
     use std::cell::Cell;
 
     /// The observer survives the host and stream calls without holding a borrow.
@@ -195,31 +187,11 @@ mod callbacks {
         }
     }
 
-    /// The same sealed block must remain replayable after the callback.
-    #[com_object(persist = false, interfaces(IRenderStream))]
-    struct Stream {
-        /// Owned for both invocations.
-        block: ComBox<IRenderViewBlockAbi>,
-        /// Moved out on the first stream request only.
-        surface: Cell<Option<ComArc<IRenderSurfaceAbi>>>,
-        /// The next size observation consumes the application reference.
-        release: Rc<Release>,
-    }
-    impl IRenderStream for Stream {
-        fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-            assert_eq!(index, 0);
-            if let Some(surface) = self.surface.take() {
-                self.release.pending.set(Some(surface));
-            }
-            ComResult::Ok(self.block.as_com_ref())
-        }
-    }
-
     /// Exercise both window entry points at a stable size. Only the regional
     /// clear can turn a pixel of the host's red pass green.
     #[test]
     #[ignore = "requires X11 and a Vulkan graphics device"]
-    fn final_drawable_callback_cannot_invalidate_sealed_window_work() {
+    fn final_drawable_callback_cannot_invalidate_window_work() {
         let _session = native_session();
         let root = PlatformObject::new();
         let release = Rc::<Release>::default();
@@ -233,7 +205,9 @@ mod callbacks {
         let mut device = report.take_device().into_result().unwrap();
         let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
         let size = device.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap();
-        for receipt in [false, true] {
+        // Wait on the receipt submissions first. Two synchronous presents can
+        // otherwise still occupy both slots when the nonblocking test starts.
+        for receipt in [true, false] {
             let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
             let capture = device
                 .query_mut::<IRenderTargetsAbi>()
@@ -243,30 +217,25 @@ mod callbacks {
                 .unwrap()
                 .window_capture;
             let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device
-                .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: root, target: root })
-                .into_result()
-                .unwrap();
-            device.clear_color(view.as_com_mut(), 0xff00ff00).into_result().unwrap();
-            device.end_view(view.as_com_mut()).into_result().unwrap();
-            let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-            device.end_frame(frame.as_com_mut()).into_result().unwrap();
-            let stream = ComArc::<IRenderStreamAbi>::new(Stream {
-                block,
-                surface: Cell::new(Some(surface)),
-                release: release.clone(),
-            });
             let before = release.count.get();
-            for invocation in [1, 2] {
+            for (invocation, owner) in [(1, surface), (2, drawable.clone())] {
+                let mut view = device.begin_pass(owner.as_com_ref(), size).into_result().unwrap();
+                device
+                    .set_view_root(view.as_com_mut(), RenderViewRoot { local: root, target: root })
+                    .into_result()
+                    .unwrap();
+                device.clear_color(view.as_com_mut(), 0xff00ff00).into_result().unwrap();
+                if invocation == 1 {
+                    release.pending.set(Some(owner));
+                }
                 if receipt {
-                    let pass = GpuPassInfo::window(size, invocation, 1, [1., 0., 0., 1.]);
+                    let pass = GpuPassInfo::window([1., 0., 0., 1.]);
                     let crop = if capture == GpuSupport::Unsupported {
                         ComOption::None
                     } else {
                         ComOption::Some(Rect { x: 1, y: 1, width: 1, height: 1 })
                     };
-                    let work = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), crop).into_result().unwrap();
+                    let work = device.submit_window_result(view.as_com_mut(), pass, crop).into_result().unwrap();
                     check_outcome(&work, "window").unwrap();
                     let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
                     assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
@@ -277,18 +246,7 @@ mod callbacks {
                         eprintln!("{capture:?} replay {invocation}, pixel {:?}", out.as_slice());
                     }
                 } else {
-                    device
-                        .render_window(
-                            drawable.as_com_ref(),
-                            RenderInfo {
-                                size,
-                                invocation,
-                                block_count: 1,
-                                clear: 0xff0000ff,
-                            },
-                            RenderBlocks::Stream(stream.as_com_ref()),
-                        )
-                        .unwrap();
+                    device.render_window(view.as_com_mut(), 0xff0000ff).unwrap();
                 }
                 assert_eq!(release.count.get(), before + 1);
             }

@@ -42,7 +42,7 @@ impl Case {
         create: impl FnOnce(&mut ComBox<IRenderDeviceAbi>) -> Result<T, NcStatus>,
     ) -> Result<T, NcStatus> {
         assert!(!self.pending());
-        let (frame, mut view) = recorded_view(&mut self.device, &self.owner, None);
+        let frame = recorded_pass(&mut self.device, &self.owner, None);
         let before = self.pending();
         assert!(before);
 
@@ -57,14 +57,8 @@ impl Case {
         assert_eq!(self.counts.select.remaining.get(), 0);
         assert_eq!(self.pending(), !abandon);
         assert_eq!(result.as_ref().err().copied(), prior.or(lose.then_some(RENDER_E_BACKEND)));
-        if !lose {
-            if let Some(mut frame) = live.take() {
-                self.device.end_view(view.as_com_mut()).into_result().unwrap();
-                let _block = self.device.take_block(frame.as_com_mut()).into_result().unwrap();
-                self.device.end_frame(frame.as_com_mut()).into_result().unwrap();
-            } else {
-                assert_eq!(self.device.end_view(view.as_com_mut()), ComResult::Err(NC_E_DROPPED));
-            }
+        if !lose && let Some(mut pass) = live.take() {
+            self.device.clear_color(pass.as_com_mut(), 0).into_result().unwrap();
         }
         drop(live);
         check_retirement(&mut self.device, &self.counts, lose);
@@ -75,24 +69,15 @@ impl Case {
     /// strong reference in the public pipeline about to be released.
     fn warm(&mut self, pipeline: &ComBox<IGpuPipelineAbi>) {
         let device = &mut self.device;
-        let (mut frame, mut view) = recorded_view(device, &self.owner, None);
+        let mut view = recorded_pass(device, &self.owner, None);
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-        device.end_view(view.as_com_mut()).into_result().unwrap();
-        let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-        device.end_frame(frame.as_com_mut()).into_result().unwrap();
-        let stream: ComArc<IRenderStreamAbi> = ComArc::new(Stream {
-            blocks: vec![block],
-            last: Hook::default(),
-            calls: Rc::new(Cell::new(0)),
-        });
-        let pass = GpuPassInfo::window(SIZE, 1, 1, INFO.clear.to_le_bytes().map(|b| f32::from(b) / 255.));
-        let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        let receipt = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None).into_result().unwrap();
+        let pass = GpuPassInfo::window(CLEAR.to_le_bytes().map(|b| f32::from(b) / 255.));
+        let receipt = device.submit_window_result(view.as_com_mut(), pass, ComOption::None).into_result().unwrap();
         assert_eq!(receipt.status().into_result(), Ok(NC_OK.code()));
         let wait = device.query_mut::<IRenderCompletionAbi>().unwrap().wait(receipt.as_com_ref(), 5_000_000_000);
         assert_eq!(wait.into_result(), Ok(GpuCompletion::Complete));
-        drop((receipt, stream, frame, view));
+        drop((receipt, view));
         device.maintain().unwrap();
     }
 }

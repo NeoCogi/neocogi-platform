@@ -38,12 +38,10 @@ pub(crate) fn pipeline(device: &mut Device, resources: &Resources, mode: GpuFeed
 }
 /// Four input vertices per instance produce only three records. Pause
 /// around an ordinary draw and capture another clipped triangle on resume.
-pub(crate) fn record(device: &mut Device, resources: &Resources, separate: bool, root: Rect) -> ComBox<IRenderViewBlockAbi> {
+pub(crate) fn record(device: &mut Device, resources: &Resources, separate: bool, root: Rect) -> ComBox<IRenderPassAbi> {
     let mode = if separate { GpuFeedbackMode::Separate } else { GpuFeedbackMode::Interleaved };
     let p = pipeline(device, resources, mode, separate);
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *device, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();
@@ -71,10 +69,8 @@ pub(crate) fn record(device: &mut Device, resources: &Resources, separate: bool,
     device.draw(view.as_com_mut(), 2, 2, 0).into_result().unwrap();
     device.pause_transform_feedback(view.as_com_mut()).into_result().unwrap();
     device.end_transform_feedback(view.as_com_mut(), empty).into_result().unwrap();
-    assert_eq!([visible, capture, primitives, empty], [0, 1, 2, 3]);
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    assert_eq!([visible, capture, primitives, empty].map(|i| i.value), [0, 1, 2, 3]);
+    let block = view;
     block
 }
 /// CPU oracle uses the canonical, unflipped and unrounded position.

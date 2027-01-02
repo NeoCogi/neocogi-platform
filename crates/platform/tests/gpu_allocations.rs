@@ -1,10 +1,9 @@
 //! Observe compiler and recorder allocations across the generated COM resource factory.
-use neocogi_com_sdk::{com_object, ComArc, ComBox, ComOption, ComRef, ComResult, NcCopyFromBufferOffset, NcStatus};
+use neocogi_com_sdk::{ComArc, ComOption, NcCopyFromBufferOffset};
 use neocogi_platform::gpu::{abi::*, source::Bytes};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    rc::Rc,
 };
 
 /// Requests to this process's Rust allocator on this thread.
@@ -133,14 +132,10 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
         .create_pipeline(surface.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let rect = Rect { x: 0, y: 0, width: 32, height: 32 };
+    let size = Size { width: 32, height: 32 };
     for clear in [true, false] {
         for count in [1usize, 10, 100, 1_000] {
-            let mut frame = device.begin_frame().into_result().unwrap();
-            let mut view = device
-                .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
-                .into_result()
-                .unwrap();
+            let mut view = device.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
             device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
             let page = testing::bind_uniform(&mut device, &mut view, stage, 0, &[0; 16]).unwrap();
             let (_, heap) = measured(|| {
@@ -151,7 +146,6 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
                         device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
                     }
                 }
-                device.end_view(view.as_com_mut()).into_result().unwrap();
             });
             let requests = heap.requests();
             let columns = if clear { 1 } else { 2 };
@@ -162,13 +156,11 @@ fn recording_growth_depends_on_arrays_instead_of_command_count() {
                 "expected at most {ceiling} allocations for {count} commands, observed {requests}"
             );
             let (_, release) = measured(|| {
-                let owner = device.take_block(frame.as_com_mut()).into_result().unwrap();
-                device.end_frame(frame.as_com_mut()).into_result().unwrap();
-                assert_eq!(device.block_command_count(owner.as_com_ref()).unwrap(), count);
-                drop((owner, view, frame, page));
+                assert_eq!(device.pass_command_count(view.as_com_mut()).unwrap(), count);
+                drop((view, page));
                 device.maintain().unwrap();
             });
-            eprintln!("take, end, drop and maintain clear={clear} commands={count} {release:?}");
+            eprintln!("finish, drop and maintain clear={clear} commands={count} {release:?}");
         }
     }
 }
@@ -195,24 +187,6 @@ fn sampler_release_burst_needs_no_allocation() {
     }
 }
 
-/// One immutable block lent in callback order, with no trace allocation.
-#[com_object(persist = false, interfaces(IRenderStream))]
-struct Repeat {
-    /// Single reusable public block.
-    owner: ComBox<IRenderViewBlockAbi>,
-    /// Next expected index in the ordered stream.
-    calls: Rc<Cell<u32>>,
-}
-
-impl IRenderStream for Repeat {
-    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        if self.calls.replace(index.saturating_add(1)) != index {
-            return ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG);
-        }
-        ComResult::Ok(self.owner.as_com_ref())
-    }
-}
-
 /// Report first use and an entire warm run separately. Caller-side setup
 /// and diagnostic formatting are excluded. Every iteration includes cleanup.
 fn warm(name: &str, mut run: impl FnMut()) -> (Heap, Heap) {
@@ -226,13 +200,11 @@ fn warm(name: &str, mut run: impl FnMut()) -> (Heap, Heap) {
     (first, steady)
 }
 
-/// The linked CPU driver exercises the same COM registrations, callback
-/// validation and storage as production up to native preparation. This
-/// measures replay admission and cancellation without claiming GPU timings.
+/// Measure pass abandonment, rejection and admission through the generated ABI.
 #[test]
 #[ignore = "opt-in CPU storage measurements, run with --release and --nocapture"]
-fn warm_recording_and_repeated_block_admission() {
-    use neocogi_platform::gpu::testing::{self, Backend, TestDevice};
+fn warm_recording_and_pass_admission() {
+    use neocogi_platform::gpu::testing;
     use neocogi_platform::{gpu::compiler::CompilerObject, render::shader::ShaderTarget};
     let target = ShaderTarget::Wgsl;
     let mut gpu = testing::device_with_target(ComArc::new(CompilerObject::new(target).unwrap()), target).unwrap();
@@ -242,18 +214,13 @@ fn warm_recording_and_repeated_block_admission() {
     let rect = Rect { x: 0, y: 0, width: 32, height: 32 };
     let root = RenderViewRoot { local: rect, target: rect };
     let (cold, hot) = warm("begin and cancel", || {
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
-        gpu.cancel_view(view.as_com_mut()).into_result().unwrap();
-        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-        drop((frame, view));
+        drop(gpu.begin_pass(surface.as_com_ref(), size).into_result().unwrap());
         gpu.maintain().unwrap();
     });
     assert!(cold.largest > hot.largest);
     assert_eq!(hot.net_bytes, 0);
 
-    // An invalid end rejects the view. Abort that recording, then exercise
-    // the same shape with a complete, releasable block.
+    // Compare rejected and completed query intervals of the same length.
     for abort in [true, false] {
         let name = if abort {
             "mismatched query and abort"
@@ -261,97 +228,50 @@ fn warm_recording_and_repeated_block_admission() {
             "16 completed query intervals"
         };
         let (_, steady) = warm(name, || {
-            let mut frame = gpu.begin_frame().into_result().unwrap();
-            let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
+            let mut view = gpu.begin_pass(surface.as_com_ref(), size).into_result().unwrap();
             for operation in 0..16 {
                 let index = gpu
                     .begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassedConservative)
                     .into_result()
                     .unwrap();
-                assert_eq!(index, operation);
+                assert_eq!(index.value, operation);
                 if abort && operation == 15 {
-                    assert_eq!(gpu.end_query(view.as_com_mut(), index + 1).into_result(), Err(RENDER_E_STATE));
+                    assert_eq!(
+                        gpu.end_query(view.as_com_mut(), PassOperationIndex { value: index.value + 1 }).into_result(),
+                        Err(RENDER_E_STATE)
+                    );
                     assert_eq!(gpu.end_query(view.as_com_mut(), index).into_result(), Err(RENDER_E_STATE));
                     break;
                 }
                 gpu.end_query(view.as_com_mut(), index).into_result().unwrap();
             }
-            if abort {
-                gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
-            } else {
-                gpu.end_view(view.as_com_mut()).into_result().unwrap();
-                let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-                gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-                drop(owner);
+            if !abort {
+                gpu.pass_command_count(view.as_com_mut()).unwrap();
             }
-            drop((view, frame));
+            drop(view);
             gpu.maintain().unwrap();
         });
         assert_eq!(steady.net_bytes, 0);
     }
 
-    let clear = |gpu: &mut TestDevice<Backend>, frame: &mut ComBox<IRenderRecordingFrameAbi>| {
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root).into_result().unwrap();
-        gpu.clear_color(view.as_com_mut(), 0xff445566).into_result().unwrap();
-        gpu.end_view(view.as_com_mut()).into_result().unwrap();
-        gpu.take_block(frame.as_com_mut()).into_result().unwrap()
-    };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let owner = clear(&mut gpu, &mut frame);
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-    drop(frame);
-    assert_eq!(gpu.block_command_count(owner.as_com_ref()).unwrap(), 1);
-    let calls = Rc::new(Cell::new(0));
-    let stream = ComArc::<IRenderStreamAbi>::new(Repeat { owner, calls: calls.clone() });
-    let add = |gpu: &mut TestDevice<Backend>, batch: &mut ComBox<IRenderBatchAbi>, count| {
-        calls.set(0);
-        let pass = GpuPassInfo::window(size, 1, count, [0.; 4]);
-        assert_eq!(
-            gpu.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None)
-                .into_result(),
-            Ok(0)
-        );
-        assert_eq!(calls.get(), count);
-    };
+    // Moving a pass into a batch has constant allocation cost regardless of command count.
     let mut reference = None;
     for count in [1, 10, 100, 1_000] {
-        let mut batch = gpu.create_batch().into_result().unwrap();
-        let (_, heap) = measured(|| add(&mut gpu, &mut batch, count));
-        let fixed = heap.requests();
-        assert_eq!(*reference.get_or_insert(fixed), fixed, "per-occurrence allocation drift");
-        drop(batch);
-        gpu.maintain().unwrap();
-        eprintln!("admit one sealed block occurrences={count} {heap:?}");
-    }
-    warm("admit 1000 occurrences and release the builder", || {
-        let mut batch = gpu.create_batch().into_result().unwrap();
-        add(&mut gpu, &mut batch, 1_000);
-        drop(batch);
-        gpu.maintain().unwrap();
-    });
-    let witness = Rc::downgrade(&calls);
-    drop(calls);
-    assert_eq!(witness.strong_count(), 1);
-    let (_, release) = measured(|| {
-        drop(stream);
-        gpu.maintain().unwrap();
-        assert_eq!(witness.strong_count(), 0);
-        drop(witness);
-    });
-    eprintln!("sealed block drops=1 {release:?}");
-
-    // Keep all blocks live independently in a preallocated caller array.
-    const VIEWS: usize = 100;
-    let mut owners = Vec::with_capacity(VIEWS);
-    warm("100 independent views and 100 block drops", || {
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        for _ in 0..VIEWS {
-            owners.push(clear(&mut gpu, &mut frame));
+        let mut pass = gpu.begin_pass(drawable.as_com_ref(), size).into_result().unwrap();
+        for _ in 0..count {
+            gpu.set_view_root(pass.as_com_mut(), root).into_result().unwrap();
+            gpu.clear_color(pass.as_com_mut(), 0xff445566).into_result().unwrap();
         }
-        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-        drop(frame);
-        owners.truncate(VIEWS / 2);
-        owners.clear();
+        let mut batch = gpu.create_batch().into_result().unwrap();
+        let (index, heap) = measured(|| {
+            gpu.add_window_pass(batch.as_com_mut(), pass.as_com_mut(), GpuPassInfo::window([0.; 4]), ComOption::None)
+                .into_result()
+                .unwrap()
+        });
+        assert_eq!(index.value, 0);
+        assert_eq!(*reference.get_or_insert(heap.requests()), heap.requests());
+        drop(batch);
         gpu.maintain().unwrap();
-    });
+        eprintln!("move pass with {count} regions {heap:?}");
+    }
 }

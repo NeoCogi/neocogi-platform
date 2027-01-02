@@ -146,7 +146,7 @@ fn target_selection_rejects_overlaps_dimensions_and_wrong_aspects() {
 #[test]
 fn one_color_pass_checks_its_complete_envelope() {
     let info = attachment::color_info(SIZE);
-    let valid = GpuPassInfo::color(SIZE, 77, 1, [-1., 0.25, 2., 0.]);
+    let valid = GpuPassInfo::color([-1., 0.25, 2., 0.]);
     let Pass { frame, loads, stores, .. } = color_pass(valid, info).unwrap();
     assert_eq!(frame.clear(), [-1., 0.25, 2., 0.]);
     assert!(!loads[0]);
@@ -164,8 +164,6 @@ fn one_color_pass_checks_its_complete_envelope() {
     for pass in [
         missing,
         extra,
-        GpuPassInfo { size: Size { width: 7, ..SIZE }, ..valid },
-        GpuPassInfo { invocation: 0, ..valid },
         GpuPassInfo {
             depth: ComOption::Some(GpuDepthOps {
                 load: GpuLoad::Clear,
@@ -203,38 +201,47 @@ fn one_color_pass_checks_its_complete_envelope() {
 #[test]
 fn window_pass_requires_a_complete_presentable_frame() {
     let rgba = [0.001, 0.5, 2., -0.5];
-    let valid = GpuPassInfo::window(SIZE, 8, 0, rgba);
-    assert_eq!(window_pass(valid).unwrap().frame.clear(), rgba);
+    let valid = GpuPassInfo::window(rgba);
+    assert_eq!(window_pass(SIZE, valid).unwrap().frame.clear(), rgba);
     let ComOption::Some(depth) = valid.depth else { unreachable!() };
     let with = |d| GpuPassInfo { depth: ComOption::Some(d), ..valid };
     for clear in [0., 0.25, 1.] {
-        assert_eq!(window_pass(with(GpuDepthOps { clear, ..depth })).unwrap().frame.clear_depth(), clear);
+        assert_eq!(window_pass(SIZE, with(GpuDepthOps { clear, ..depth })).unwrap().frame.clear_depth(), clear);
     }
     for clear in [-0.1, 1.1, f32::INFINITY, f32::NAN] {
-        assert_eq!(window_pass(with(GpuDepthOps { clear, ..depth })).err(), Some(NC_E_INVALID_ARG));
+        assert_eq!(window_pass(SIZE, with(GpuDepthOps { clear, ..depth })).err(), Some(NC_E_INVALID_ARG));
     }
     assert_eq!(
-        window_pass(with(GpuDepthOps {
-            load: GpuLoad::DontCare,
-            clear: f32::NAN,
-            ..depth
-        }))
+        window_pass(
+            SIZE,
+            with(GpuDepthOps {
+                load: GpuLoad::DontCare,
+                clear: f32::NAN,
+                ..depth
+            })
+        )
         .unwrap()
         .frame
         .clear_depth(),
         1.
     );
-    assert_eq!(window_pass(with(GpuDepthOps { load: GpuLoad::Load, ..depth })).err(), Some(RENDER_E_STATE));
-    assert_eq!(window_pass(with(GpuDepthOps { store: GpuStore::Store, ..depth })).err(), Some(NC_E_INVALID_ARG));
-    assert_eq!(window_pass(GpuPassInfo { depth: ComOption::None, ..valid }).err(), Some(NC_E_INVALID_ARG));
+    assert_eq!(
+        window_pass(SIZE, with(GpuDepthOps { load: GpuLoad::Load, ..depth })).err(),
+        Some(RENDER_E_STATE)
+    );
+    assert_eq!(
+        window_pass(SIZE, with(GpuDepthOps { store: GpuStore::Store, ..depth })).err(),
+        Some(NC_E_INVALID_ARG)
+    );
+    assert_eq!(window_pass(SIZE, GpuPassInfo { depth: ComOption::None, ..valid }).err(), Some(NC_E_INVALID_ARG));
     let mut pass = valid;
     let ComOption::Some(color) = &mut pass.colors[0] else { unreachable!() };
     color.load = GpuLoad::Load;
-    assert_eq!(window_pass(pass).err(), Some(RENDER_E_STATE));
+    assert_eq!(window_pass(SIZE, pass).err(), Some(RENDER_E_STATE));
     let ComOption::Some(color) = &mut pass.colors[0] else { unreachable!() };
     color.load = GpuLoad::DontCare;
     color.store = GpuStore::Discard;
-    assert_eq!(window_pass(pass).err(), Some(NC_E_INVALID_ARG));
+    assert_eq!(window_pass(SIZE, pass).err(), Some(NC_E_INVALID_ARG));
 }
 
 /// Integer clear lanes never wrap on narrow or packed storage. Values that
@@ -351,7 +358,7 @@ fn depth_selection_and_pass_require_an_exact_match() {
     assert!(layout.has_depth());
     assert_eq!(layout.color_mask(), 0);
     let selection = target.selection.as_ref().unwrap();
-    let mut pass = GpuPassInfo::color(SIZE, 77, 0, [0.; 4]);
+    let mut pass = GpuPassInfo::color([0.; 4]);
     pass.colors.fill(ComOption::None);
     let ops = GpuDepthOps {
         load: GpuLoad::Clear,
@@ -417,22 +424,16 @@ fn stencil_requires_the_right_aspect_and_supports_explicit_clear() {
         let target = &owner.borrow().target;
         assert!(target.pipeline_target().unwrap().has_stencil());
         assert_eq!(target.pipeline_target().unwrap().has_depth(), point == Point::DepthStencil);
-        let mut pass = GpuPassInfo::window(SIZE, 7, 0, [0.; 4]);
+        let mut pass = GpuPassInfo::window([0.; 4]);
         if !target.pipeline_target().unwrap().has_depth() {
             pass.depth = ComOption::None;
         }
-        assert_eq!(
-            Pass::target(target.selection.as_ref().unwrap(), pass).err(),
-            Some(NC_E_INVALID_ARG)
-        );
-        let mut frame = device.begin_frame().into_result().unwrap();
+        assert_eq!(Pass::target(target.selection.as_ref().unwrap(), pass).err(), Some(NC_E_INVALID_ARG));
         let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
-        let mut view = device
-            .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
+        let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
             .into_result()
             .unwrap();
         device.clear_stencil(view.as_com_mut(), 1, 255).into_result().unwrap();
-        device.end_view(view.as_com_mut()).into_result().unwrap();
-        device.abort_frame(frame.as_com_mut()).into_result().unwrap();
+        device.finish_commands(view.as_com_mut()).unwrap();
     }
 }

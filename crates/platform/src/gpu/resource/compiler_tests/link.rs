@@ -71,62 +71,25 @@ pub(super) fn respond(
     ComArc::try_new(Variant { status, code: NcBytes::from_vec(bytes) })
 }
 
-/// The stream and test share the one optional handle until its callback.
-type ReleaseOnView = Rc<Cell<Option<ComBox<IGpuBufferAbi>>>>;
-
-/// A replayable stream with stable block identities.
-#[com_object(persist = false, interfaces(IRenderStream))]
-struct Stream {
-    /// Optional handle released from the shared view callback. The test
-    /// keeps the same owner across replays while injecting a single drop.
-    release: Option<ReleaseOnView>,
-    /// Real view contributions from the device being tested.
-    blocks: Vec<ComBox<IRenderViewBlockAbi>>,
-}
-impl IRenderStream for Stream {
-    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        if let Some(handle) = &self.release {
-            drop(handle.take());
-        }
-        self.blocks.get(index as usize).map(ComBox::as_com_ref).ok_or(NC_E_INVALID_ARG).into()
-    }
-}
-
-/// Record one draw with exactly one smooth varying.
-fn block(device: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
-    crate::gpu::testing::sampled::block(
-        device,
-        resources,
-        Rect { x: 0, y: 0, width: 4, height: 4 },
-        Size { width: 1, height: 1 },
-        &[128; 4],
-    )
-}
-
-/// The CPU driver always returns BACKEND when reached. Earlier statuses
-/// therefore identify failures in preparation before native work.
-fn submit(device: &mut Fixture, stream: &ComArc<IRenderStreamAbi>, count: u32) -> NcStatus {
-    let info = RenderInfo {
-        size: Size { width: 64, height: 64 },
-        clear: 0,
-        invocation: 1,
-        block_count: count,
-    };
-    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let outcome = device.render_window_result(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).into_result().unwrap();
-    NcStatus::from_code(outcome.status().into_result().unwrap())
-}
-
 /// A simple varying forces both writers through the real creation ABI.
 fn pipeline(device: &mut Fixture, target: &ComArc<IRenderSurfaceAbi>) -> Result<ComBox<IGpuPipelineAbi>, NcStatus> {
-    let source = Bytes::source(br#"(module
+    let source = Bytes::source(
+        br#"(module
       (struct V (p vec4 (builtin position)) (color vec4 (location 0)))
       (vertex vs () (returns V) (return (V (vec4 0.0 0.0 0.0 1.0) (vec4 1.0 0.0 0.0 1.0))))
-      (fragment fs ((v V)) (returns vec4 (location 0)) (return (. v color))))"#.to_vec());
-    let vs = device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs")).unwrap();
-    let fs = device.create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs")).unwrap();
+      (fragment fs ((v V)) (returns vec4 (location 0)) (return (. v color))))"#
+            .to_vec(),
+    );
+    let vs = device
+        .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
+        .unwrap();
+    let fs = device
+        .create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))
+        .unwrap();
     let desc = PipelineDesc::default().source().unwrap();
-    device.create_pipeline(target.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref()).into_result()
+    device
+        .create_pipeline(target.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+        .into_result()
 }
 
 /// A failed second stage publishes no pipeline. Retry creation and verify
@@ -142,20 +105,14 @@ fn link_failure_rolls_back_both_stages_and_success_reuses_them() {
     assert_eq!(linked.vertex_code().byte_len(), linked.vertex.artifact.code.byte_len() + 1);
     assert_eq!(linked.fragment_code().byte_len(), linked.fragment.artifact.code.byte_len() + 1);
 
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let rect = Rect { x: 0, y: 0, width: 4, height: 4 };
-    let mut view = device.begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: rect, target: rect }).into_result().unwrap();
+    let size = device.surface_size(resources.as_com_ref()).into_result().unwrap();
+    let mut view = device.begin_pass(resources.as_com_ref(), size).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), owner.as_com_ref()).into_result().unwrap();
     device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut block = view;
     drop((linked, owner));
-    let stream = ComArc::<IRenderStreamAbi>::new(Stream { release: None, blocks: vec![block] });
-    for _ in 0..2 {
-        assert_eq!(submit(&mut device, &stream, 1), RENDER_E_BACKEND);
-        assert_eq!(probe.links.get(), 4);
-    }
+    assert_eq!(device.render_window(block.as_com_mut(), 0).unwrap_err().status, RENDER_E_BACKEND);
+    assert_eq!(probe.links.get(), 4);
 }
 
 /// Rejected and malformed code fail at creation. A byte-identical link
@@ -175,28 +132,19 @@ fn invalid_linked_exports_never_reach_native_preparation() {
     assert_eq!(probe.links.get(), 2);
 }
 
-/// The first block is already sealed when a later writer drops its last surface reference.
+/// Linking a pipeline can release the last surface handle during recording.
 #[test]
-fn last_writer_cannot_invalidate_a_sealed_block() {
+fn last_writer_cannot_invalidate_the_pass_destination() {
     let (mut device, first, probe) = fixture(ShaderTarget::Wgsl, Fault::Link(Action::ReleaseSurface));
     let second = device.framebuffer().unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let target = Rect { x: 0, y: 0, width: 4, height: 4 };
-    let mut view = device
-        .begin_view(frame.as_com_mut(), first.as_com_ref(), RenderViewRoot { local: target, target })
-        .into_result()
-        .unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let first_block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let size = device.surface_size(first.as_com_ref()).into_result().unwrap();
+    let mut pass = device.begin_pass(first.as_com_ref(), size).into_result().unwrap();
     drop(first);
     assert!(probe.released_surface.borrow().is_some());
-    let stream = ComArc::<IRenderStreamAbi>::new(Stream {
-        release: None,
-        blocks: vec![first_block, block(&mut device, &second)],
-    });
+    let owner = pipeline(&mut device, &second).unwrap();
     assert!(probe.released_surface.borrow().is_none());
     assert_eq!(probe.links.get(), 2);
-    // BACKEND confirms both blocks reached the CPU driver.
-    assert_eq!(submit(&mut device, &stream, 2), RENDER_E_BACKEND);
+    device.bind_pipeline(pass.as_com_mut(), owner.as_com_ref()).into_result().unwrap();
+    device.draw(pass.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    assert_eq!(device.render_window(pass.as_com_mut(), 0).unwrap_err().status, RENDER_E_BACKEND);
 }

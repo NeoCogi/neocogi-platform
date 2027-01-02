@@ -30,7 +30,7 @@ pub const RENDER_E_BUSY: NcStatus = NcStatus::from_code(-1001);
 /// A texture or graphics capability belongs to a different renderer device.
 pub const RENDER_E_OWNER: NcStatus = NcStatus::from_code(-1002);
 
-/// An invocation-bound graphics view or recording frame is no longer active.
+/// A render pass is no longer active.
 pub const RENDER_E_EXPIRED: NcStatus = NcStatus::from_code(-1003);
 
 /// An operation is illegal in the current recording/session state.
@@ -551,21 +551,26 @@ impl GpuAttachmentDesc {
         }
     }
 }
+impl PassIndex {
+    /// The sole entry in a standalone submission.
+    pub const STANDALONE: Self = Self { value: 0 };
+}
+
 impl GpuPassInfo {
-    /// Clear the window color and depth, draw the stream, present color and
+    /// Clear the window color and depth, draw the pass, present color and
     /// discard depth. Neither aspect relies on previous window contents.
-    pub fn window(size: Size, invocation: u64, block_count: u32, clear: [f32; 4]) -> Self {
+    pub fn window(clear: [f32; 4]) -> Self {
         Self {
             depth: neocogi_com_sdk::ComOption::Some(GpuDepthOps {
                 load: GpuLoad::Clear,
                 store: GpuStore::Discard,
                 clear: 1.,
             }),
-            ..Self::color(size, invocation, block_count, clear)
+            ..Self::color(clear)
         }
     }
-    /// Clear color zero, execute an ordered stream and keep the result.
-    pub fn color(size: Size, invocation: u64, block_count: u32, clear: [f32; 4]) -> Self {
+    /// Clear color zero, execute the pass and keep the result.
+    pub fn color(clear: [f32; 4]) -> Self {
         let mut colors = [neocogi_com_sdk::ComOption::None; 4];
         colors[0] = neocogi_com_sdk::ComOption::Some(GpuColorOps {
             load: GpuLoad::Clear,
@@ -573,9 +578,6 @@ impl GpuPassInfo {
             clear: GpuClearColor::Float(clear),
         });
         Self {
-            size,
-            invocation,
-            block_count,
             colors,
             depth: neocogi_com_sdk::ComOption::None,
             stencil: neocogi_com_sdk::ComOption::None,

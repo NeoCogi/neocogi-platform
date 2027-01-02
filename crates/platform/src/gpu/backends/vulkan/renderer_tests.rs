@@ -434,7 +434,7 @@ fn pipeline_state(gpu: &mut Fixture, resources: &ComArc<IRenderSurfaceAbi>, stat
         .unwrap()
 }
 /// Explicit initialized uniform bytes never borrow Rust structure storage.
-fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderViewAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferAbi>> {
+fn values(gpu: &mut Fixture, view: &mut ComBox<IRenderPassAbi>, color: [f32; 4], depth: f32) -> Vec<ComBox<IGpuBufferAbi>> {
     let bytes: Vec<_> = color.into_iter().chain([depth, 0., 0., 0.]).flat_map(f32::to_le_bytes).collect();
     [GpuShaderStage::Vertex, GpuShaderStage::Fragment]
         .into_iter()
@@ -453,10 +453,8 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
     let resources = gpu.framebuffer().unwrap();
     let pipeline = pipeline(&mut gpu, &resources, 15);
     let hidden = self::pipeline(&mut gpu, &resources, 0);
-    let mut frame = gpu.begin_frame().into_result().unwrap();
     let first = Rect { x: 2, y: 2, width: 28, height: 28 };
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: first, target: first })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: first, target: first })
         .into_result()
         .unwrap();
     gpu.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
@@ -476,43 +474,28 @@ fn regional_depth_and_copied_uniforms_preserve_surrounding_targets() {
     let _uniforms = values(&mut gpu, &mut view, [1., 1., 0., 1.], 0.9);
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let first = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     let second = Rect { x: 10, y: 10, width: 12, height: 12 };
-    let mut second_view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: second, target: second })
+    gpu.set_view_root(view.as_com_mut(), RenderViewRoot { local: second, target: second })
         .into_result()
         .unwrap();
-    gpu.clear_depth(second_view.as_com_mut(), 1.0).into_result().unwrap();
-    gpu.bind_pipeline(second_view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &mut second_view, [0., 1., 0., 1.], 0.75);
-    gpu.draw(second_view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+    let _uniforms = values(&mut gpu, &mut view, [0., 1., 0., 1.], 0.75);
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
-    gpu.end_view(second_view.as_com_mut()).into_result().unwrap();
-    let second = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
     let third = Rect { x: 1, y: 1, width: 1, height: 1 };
-    let mut third_view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: third, target: third })
+    gpu.set_view_root(view.as_com_mut(), RenderViewRoot { local: third, target: third })
         .into_result()
         .unwrap();
-    gpu.clear_depth(third_view.as_com_mut(), 1.0).into_result().unwrap();
-    gpu.bind_pipeline(third_view.as_com_mut(), hidden.as_com_ref()).into_result().unwrap();
-    let _uniforms = values(&mut gpu, &mut third_view, [1., 0., 1., 1.], 0.5);
-    gpu.draw(third_view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    gpu.clear_depth(view.as_com_mut(), 1.0).into_result().unwrap();
+    gpu.bind_pipeline(view.as_com_mut(), hidden.as_com_ref()).into_result().unwrap();
+    let _uniforms = values(&mut gpu, &mut view, [1., 0., 1., 1.], 0.5);
+    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
-    gpu.clear_color(third_view.as_com_mut(), 0xffffffff).into_result().unwrap();
-    gpu.end_view(third_view.as_com_mut()).into_result().unwrap();
-    let third = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let mut blocks = Vec::new();
-    for owner in [&first, &second, &third] {
-        blocks.push(
-            executor
-                .prepare(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), target.pass, target.signature)
-                .unwrap(),
-        );
-    }
-    drop((first, second, third, view, second_view, third_view, frame, pipeline, hidden));
+    gpu.clear_color(view.as_com_mut(), 0xffffffff).into_result().unwrap();
+    let commands = gpu.finish_commands(view.as_com_mut()).unwrap();
+    let blocks = vec![executor.prepare(&commands, target.pass, target.signature).unwrap()];
+    drop((commands, view, pipeline, hidden));
 
     target.render(&mut executor, blocks, Size { width: 32, height: 32 });
 
@@ -583,8 +566,8 @@ fn all_direct_vertex_formats_reach_native_pixels() {
     let mut executor = Executor::new(core).unwrap();
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
-    let owner = sampled::direct_fetch::block(&mut gpu, &resources);
-    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = sampled::direct_fetch::block(&mut gpu, &resources);
+    let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
     let prepared = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     target.render(&mut executor, vec![prepared], Size { width: 8, height: 8 });
     sampled::direct_fetch::assert_pixels(&target.read(&target.pixels));
@@ -633,10 +616,8 @@ fn generated_bounds_guards_execute_on_the_native_driver() {
         .create_pipeline(resources.as_com_ref(), desc.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut frame = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -647,11 +628,9 @@ fn generated_bounds_guards_execute_on_the_native_driver() {
     let _uniform = crate::gpu::testing::bind_uniform(&mut gpu, &mut view, GpuShaderStage::Fragment, 0, &bytes).unwrap();
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniform);
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut owner = view;
     let prepared = executor
-        .prepare(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), target.pass, target.signature)
+        .prepare(&gpu.finish_commands(owner.as_com_mut()).unwrap(), target.pass, target.signature)
         .unwrap();
     target.render(&mut executor, vec![prepared], Size { width: 8, height: 8 });
     for pixel in target.read(&target.pixels).as_chunks::<4>().0 {
@@ -796,10 +775,8 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
         image
     };
     let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
-    let mut recording = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut view = gpu
-        .begin_view(recording.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -854,12 +831,10 @@ fn indexed_texture_case(operation: GpuBlendEquation, imported: bool) {
     drop(_uniform);
     gpu.pop(view.as_com_mut()).into_result().unwrap();
     drop(image_b);
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = gpu.take_block(recording.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(recording.as_com_mut()).into_result().unwrap();
-    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
     let prepared = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
-    drop((snapshot, owner, view, recording, vertices, geometry, pipeline, image, sampler, vs, fs));
+    drop((snapshot, owner, vertices, geometry, pipeline, image, sampler, vs, fs));
     // This fixture separates the CPU recorder and the native executor.
     // Release dead registrations before executing with only prepared owners.
     gpu.maintain().unwrap();
@@ -900,21 +875,17 @@ fn front_face_and_culling_match_canonical_winding() {
                 ..Default::default()
             },
         );
-        let mut frame = gpu.begin_frame().into_result().unwrap();
         let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-        let mut view = gpu
-            .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+        let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
             .into_result()
             .unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         let _uniforms = values(&mut gpu, &mut view, [1., 0., 0., 1.], 0.5);
         gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
         drop(_uniforms);
-        gpu.end_view(view.as_com_mut()).into_result().unwrap();
-        let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+        let mut block = view;
         let prepared = executor
-            .prepare(&gpu.block_snapshot(block.as_com_ref()).unwrap(), target.pass, target.signature)
+            .prepare(&gpu.finish_commands(block.as_com_mut()).unwrap(), target.pass, target.signature)
             .unwrap();
         target.render(&mut executor, vec![prepared], Size { width: 8, height: 8 });
         let pixels = target.read(&target.pixels);
@@ -935,23 +906,19 @@ fn escaped_prepared_block_keeps_only_its_cache_free_native_core_alive() {
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let pipeline = pipeline(&mut gpu, &resources, 15);
-    let mut frame = gpu.begin_frame().into_result().unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let _uniforms = values(&mut gpu, &mut view, [1., 0., 0., 1.], 0.5);
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(_uniforms);
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let mut owner = view;
     let prepared = executor
-        .prepare(&gpu.block_snapshot(owner.as_com_ref()).unwrap(), target.pass, target.signature)
+        .prepare(&gpu.finish_commands(owner.as_com_mut()).unwrap(), target.pass, target.signature)
         .unwrap();
-    drop((owner, view, frame, pipeline, resources, gpu));
+    drop((owner, pipeline, resources, gpu));
     drop((executor, target, core));
     assert!(weak.upgrade().is_some(), "prepared native children must retain their device");
     drop(prepared);
@@ -1101,10 +1068,10 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
     let colors = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
-    let owner = sampled::block(&mut gpu, &resources, Rect { x: 0, y: 0, width: 2, height: 2 }, size, &colors);
+    let mut owner = sampled::block(&mut gpu, &resources, Rect { x: 0, y: 0, width: 2, height: 2 }, size, &colors);
     let prepared = executor
         .prepare(
-            &gpu.block_snapshot(owner.as_com_ref()).unwrap(),
+            &gpu.finish_commands(owner.as_com_mut()).unwrap(),
             output_session.render_pass,
             Signature::single(vk::Format::R8G8B8A8_UNORM, None),
         )
@@ -1234,14 +1201,14 @@ fn unsubmitted_variants_reuse_native_objects_and_reject_other_cores() {
     let mut other = Executor::new(self::core()).unwrap();
     let baseline = core.live_allocations();
     for _ in 0..8 {
-        let owner = sampled::block(
+        let mut owner = sampled::block(
             &mut gpu,
             &resources,
             Rect { x: 0, y: 0, width: 8, height: 8 },
             Size { width: 1, height: 1 },
             &[255; 4],
         );
-        let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+        let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
         let draw = snapshot.draw_at(0).unwrap();
         // A texture-only stage must never allocate a metadata buffer.
         assert_eq!(draw.textures.len(), 1);
@@ -1324,14 +1291,14 @@ fn descriptor_capacity_reuses_only_after_final_prepared_and_completion_ownership
     let mut target = Target::new(core.clone(), 8, 8);
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(core.clone()).unwrap();
     let resources = gpu.framebuffer().unwrap();
-    let owner = sampled::block(
+    let mut owner = sampled::block(
         &mut gpu,
         &resources,
         Rect { x: 0, y: 0, width: 8, height: 8 },
         Size { width: 1, height: 1 },
         &[255; 4],
     );
-    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
     let first = executor.prepare(&snapshot, target.pass, target.signature).unwrap();
     let handle = first.0._pool.as_ref().unwrap().raw;
     let columns = |block: &PreparedBlock| {
@@ -1381,10 +1348,8 @@ fn large_descriptor_batch_checks_rows_before_pool_creation_and_replays_every_ran
     let mut gpu = Fixture::new(core).unwrap();
     let surface = gpu.framebuffer().unwrap();
     let pipeline = pipeline(&mut gpu, &surface, 15);
-    let mut frame = gpu.begin_frame().into_result().unwrap();
     let rect = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
+    let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), RenderViewRoot { local: rect, target: rect })
         .into_result()
         .unwrap();
     gpu.clear_depth(view.as_com_mut(), 1.).into_result().unwrap();
@@ -1403,10 +1368,8 @@ fn large_descriptor_batch_checks_rows_before_pool_creation_and_replays_every_ran
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
     drop(pages);
     gpu.pop(view.as_com_mut()).into_result().unwrap();
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-    let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+    let mut owner = view;
+    let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
 
     let (counts, capacity) = NativeRows::counts(&snapshot).unwrap();
     assert_eq!(counts, [draws + 2, 0, 0, 2 * draws, draws, draws]);

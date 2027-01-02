@@ -20,7 +20,7 @@ fn source() -> Vec<u8> {
 }
 
 /// Only a visible invocation may increment the stencil plane and add color.
-fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
+fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderPassAbi> {
     let source = Bytes::source(source());
     let mut shader = |stage, entry: &[u8]| device.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
@@ -49,11 +49,7 @@ fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<
         .create_pipeline(resources.as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let mut frame = device.begin_frame().into_result().unwrap();
-    let mut view = device
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+    let mut view = device.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let feedback = device
         .begin_transform_feedback(view.as_com_mut(), GpuFeedbackPrimitive::Triangles, NcCopyFromBufferOffset::new(0, &[48]))
@@ -65,9 +61,7 @@ fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<
     device.end_query(view.as_com_mut(), visible).into_result().unwrap();
     device.end_transform_feedback(view.as_com_mut(), feedback).into_result().unwrap();
     device.end_query(view.as_com_mut(), primitives).into_result().unwrap();
-    device.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
-    device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 
@@ -97,8 +91,8 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         .unwrap();
     let target = select(device, &stencil, Some(&color), false);
     let resources = target.clone();
-    let stream = stream(vec![record(device, &resources)]);
-    let mut pass = GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]);
+    let mut commands = record(device, &resources);
+    let mut pass = GpuPassInfo::color([0.; 4]);
     pass.stencil = ComOption::Some(GpuStencilOps {
         load: GpuLoad::Clear,
         store: GpuStore::Store,
@@ -107,15 +101,21 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(target.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()))
+        .submit_result(commands.as_com_mut(), pass)
         .into_result()
         .unwrap();
     wait(device, &work, NC_OK);
     let mut c = device.query_mut::<IRenderCompletionAbi>().unwrap();
     for operation in [1, 2] {
         assert_eq!(
-            c.query_result(work.as_com_ref(), GpuResultIndex { pass_index: 0, block_index: 0, operation })
-                .into_result(),
+            c.query_result(
+                work.as_com_ref(),
+                GpuResultIndex {
+                    pass_index: PassIndex::STANDALONE,
+                    operation: PassOperationIndex { value: operation }
+                }
+            )
+            .into_result(),
             Ok(1)
         );
     }
@@ -124,9 +124,9 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
     let mut other = platform.window("foreign feedback consumer", SIZE).unwrap();
     let mut foreign = other.device.query_mut::<IRenderCompletionAbi>().unwrap();
     let index = GpuResultIndex {
-        pass_index: 0,
-        block_index: 0,
-        operation: 0,
+        pass_index: PassIndex::STANDALONE,
+
+        operation: PassOperationIndex { value: 0 },
     };
     assert_eq!(foreign.feedback_buffer(work.as_com_ref(), index, 0).into_result().err(), Some(RENDER_E_OWNER));
     drop(other);
@@ -134,9 +134,9 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         .feedback_buffer(
             work.as_com_ref(),
             GpuResultIndex {
-                pass_index: 0,
-                block_index: 0,
-                operation: 0,
+                pass_index: PassIndex::STANDALONE,
+
+                operation: PassOperationIndex { value: 0 },
             },
             0,
         )
@@ -155,7 +155,7 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
         clear: 0,
     });
     let probe = block(device, &resources, equal(1));
-    submit(device, &target, pass, vec![probe], NC_OK);
+    submit(device, &target, pass, Some(probe), NC_OK);
     assert_eq!(read(device, &target, 0, NC_OK), vec![GREEN; 8]);
     eprintln!("Captured canonical position with all 64 live varying components");
 }

@@ -358,7 +358,7 @@ pub fn uniform_bytes() -> Vec<u8> {
 }
 
 /// Production COM compilation, binding and recording; no native test shader bypasses the compiler.
-pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, case: &Case) -> ComBox<IRenderViewBlockAbi> {
+pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, case: &Case) -> ComBox<IRenderPassAbi> {
     let source = Bytes::source(case.source.as_bytes().to_vec());
     let vertex = gpu
         .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
@@ -385,9 +385,7 @@ pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAb
         .into_result()
         .unwrap();
     let root = Rect { x: 0, y: 0, width: 8, height: 8 };
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: root, target: root })
+    let mut view = crate::gpu::testing::region(&mut *gpu, resources.as_com_ref(), RenderViewRoot { local: root, target: root })
         .into_result()
         .unwrap();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -397,9 +395,7 @@ pub fn block(gpu: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAb
         None
     };
     gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = view;
     block
 }
 

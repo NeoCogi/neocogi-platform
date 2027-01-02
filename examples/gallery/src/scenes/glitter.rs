@@ -121,7 +121,7 @@ pub(crate) struct Glitter {
     /// Filtering softens transitions at the limb.
     sampler: Sampler,
     /// The same output feeds both shader stages.
-    producer: u32,
+    producer: PassIndex,
     /// Producer of the scene and normalized depth.
     target: Target,
 }
@@ -195,19 +195,17 @@ impl Glitter {
             quad,
             clock,
             sampler,
-            producer: 0,
+            producer: PassIndex { value: 0 },
             target,
         })
     }
     /// Prepare the color and occlusion image before the billboard vertices execute.
-    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, batch: &mut Batch) -> Result<()> {
         let data = settings(c, stage);
         self.planet.params.set(d, data)?;
         self.clock.set(d, data)?;
         self.display.params.set(d, data)?;
-        self.producer = self
-            .target
-            .add(d, batch, GpuPassInfo::color(SIZE, invocation, 1, [0.; 4]), |d, v| self.planet.draw(d, v, &[]))?;
+        self.producer = self.target.add(d, batch, GpuPassInfo::color([0.; 4]), |d, v| self.planet.draw(d, v, &[]))?;
         Ok(())
     }
     /// The opaque planet and the particle vertex shader bind the same snapshot.

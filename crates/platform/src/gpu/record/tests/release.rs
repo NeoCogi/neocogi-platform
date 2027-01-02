@@ -52,12 +52,8 @@ fn every_family_expires_immediately_without_collection() {
         let image = crate::gpu::testing::Image::ordinary(gpu.core(), size, 1);
         let exported = gpu.export_native(image).unwrap();
         assert_eq!(exported.size().into_result().unwrap(), size);
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
         gpu.clear_color(view.as_com_mut(), 0).into_result().unwrap();
-        gpu.end_view(view.as_com_mut()).into_result().unwrap();
-        let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-        gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
 
         // Shared COM clones retain one owner until the last reference drops.
         drop((surface.clone(), attachment.clone(), exported.clone()));
@@ -72,9 +68,7 @@ fn every_family_expires_immediately_without_collection() {
         release!(batch, IRenderBatchAbi);
         release!(surface, IRenderSurfaceAbi);
         release!(exported, ITextureAbi);
-        release!(block, IRenderViewBlockAbi);
-        release!(frame, IRenderRecordingFrameAbi);
-        release!(view, IRenderViewAbi);
+        release!(view, IRenderPassAbi);
         release!(attachment, IRenderAttachmentAbi);
         let observer = Rc::downgrade(&pin);
         drop(pin);
@@ -95,8 +89,7 @@ fn escaped_resources_own_storage_until_release_but_tokens_do_not() {
     let page = positions(&mut gpu, vec![0; 36]);
     let geometry = triangle(&mut gpu, &page);
     let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
     gpu.clear_color(view.as_com_mut(), 0).into_result().unwrap();
 
     drop((sampler, gpu));
@@ -105,7 +98,7 @@ fn escaped_resources_own_storage_until_release_but_tokens_do_not() {
     assert!(core.upgrade().is_some(), "the mesh still owns its vertex input");
     drop(geometry);
     assert!(core.upgrade().is_none());
-    drop((view, frame));
+    drop(view);
 }
 
 /// An unused instance does not participate in capture. A required uniform
@@ -118,8 +111,7 @@ fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
         ));
         let surface = gpu.framebuffer().unwrap();
         let pipeline = transform_pipeline(&mut gpu, &surface);
-        let mut frame = gpu.begin_frame().into_result().unwrap();
-        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
         gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
 
         let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[42; 64]).unwrap();
@@ -148,21 +140,18 @@ fn final_release_before_sealing_preserves_only_already_captured_uniforms() {
         assert_eq!(observer.strong_count(), 0);
         if second_draw {
             assert_eq!(gpu.draw(view.as_com_mut(), 3, 1, 0), ComResult::Err(NC_E_DROPPED));
-            assert_eq!(gpu.take_block(frame.as_com_mut()).into_result().err(), Some(NC_E_DROPPED));
-            gpu.abort_frame(frame.as_com_mut()).into_result().unwrap();
+            assert_eq!(gpu.finish_commands(view.as_com_mut()).err(), Some(NC_E_DROPPED));
         } else {
             drop(pipeline);
             assert_eq!(gpu.resources().occupied::<ITransientGpuBufferAbi>(), 0);
-            gpu.end_view(view.as_com_mut()).into_result().unwrap();
-            let owner = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-            gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
-            let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
+            let mut owner = view;
+            let block = gpu.finish_commands(owner.as_com_mut()).unwrap();
             check_uniform(&block.draw_at(0).unwrap().uniforms[0].data, &[42; 64]);
         }
     }
 }
 
-/// A sealed block retains exactly one reference per draw to each backing.
+/// A recorded pass retains exactly one reference per draw to each backing.
 #[test]
 fn indexed_draws_retain_only_the_captured_versions() {
     let mut gpu = new_device(ComArc::new(
@@ -192,8 +181,7 @@ fn indexed_draws_retain_only_the_captured_versions() {
     let index = Rc::downgrade(&gpu.resources().get(mesh.as_com_ref()).unwrap().borrow().index_slots()[0]);
     let selected = Rc::downgrade(&gpu.pipeline_snapshot(pipeline.as_com_ref()).unwrap());
     let vertex = Rc::downgrade(&gpu.input_snapshot(page.as_com_ref()).unwrap());
-    let mut frame = gpu.begin_frame().into_result().unwrap();
-    let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+    let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
     let counts = || [index.strong_count(), vertex.strong_count(), selected.strong_count()];
     let before = counts();
     gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
@@ -202,9 +190,7 @@ fn indexed_draws_retain_only_the_captured_versions() {
         gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
         assert_eq!(counts(), before.map(|x| x + i));
     }
-    gpu.end_view(view.as_com_mut()).into_result().unwrap();
-    let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    let block = gpu.finish_commands(view.as_com_mut()).unwrap();
     assert_eq!(counts(), before.map(|x| x + 2));
     drop((mesh, page, pipeline));
     assert_eq!(counts(), [2, 2, 2]);

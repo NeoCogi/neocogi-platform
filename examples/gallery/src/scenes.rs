@@ -232,27 +232,27 @@ impl Exhibit {
     }
 
     /// Frame updates happen before the window view is opened.
-    pub(super) fn prepare(&mut self, d: &mut Host, c: &mut Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &mut Controls, stage: Rect, batch: &mut Batch) -> Result<()> {
         match self {
             Self::Orbit(s) => s.prepare(d, c, stage),
             Self::Trails(s) => s.prepare(d, c, stage),
-            Self::Glitter(s) => s.prepare(d, c, stage, invocation, batch),
-            Self::Meadow(s) => s.prepare(d, c, stage, invocation, batch),
+            Self::Glitter(s) => s.prepare(d, c, stage, batch),
+            Self::Meadow(s) => s.prepare(d, c, stage, batch),
             Self::Skinning(s) => s.prepare(d, c, stage),
-            Self::Occlusion(s) => s.prepare(d, c, stage, invocation, batch),
-            Self::Print(s) => s.prepare(d, c, stage, invocation, batch),
-            Self::Picking(s) => s.prepare(d, c, stage, invocation, batch),
-            Self::Garden(s) => s.prepare(d, c, stage, invocation, batch),
+            Self::Occlusion(s) => s.prepare(d, c, stage, batch),
+            Self::Print(s) => s.prepare(d, c, stage, batch),
+            Self::Picking(s) => s.prepare(d, c, stage, batch),
+            Self::Garden(s) => s.prepare(d, c, stage, batch),
             Self::Materials(s) => s.prepare(d, c, stage),
             Self::Coast(s) => s.prepare(d, c, stage),
             Self::Unavailable(_) => Ok(()),
         }
     }
     /// Draw inside the stage viewport without overwriting the sidebar.
-    pub(super) fn draw(&self, d: &mut Device, v: &mut View, c: &Controls) -> Result<()> {
+    pub(super) fn draw(&self, d: &mut Device, v: &mut View, c: &Controls) -> Result<Option<TrailResults>> {
         match self {
             Self::Orbit(s) => s.draw(d, v, c.alternate),
-            Self::Trails(s) => s.draw(d, v),
+            Self::Trails(s) => return s.draw(d, v),
             Self::Glitter(s) => s.draw(d, v),
             Self::Meadow(s) => s.draw(d, v, c.alternate),
             Self::Skinning(s) => s.draw(d, v),
@@ -263,22 +263,32 @@ impl Exhibit {
             Self::Materials(s) => s.draw(d, v),
             Self::Coast(s) => s.draw(d, v),
             Self::Unavailable(_) => Ok(()),
-        }
+        }?;
+        Ok(None)
     }
     /// Results belong to the scene generation that submitted them.
-    pub(super) fn completed(&mut self, d: &mut Host, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
-        if let Self::Trails(s) = self {
-            s.completed(d, work, pass, delivery)?;
+    pub(super) fn completed(&mut self, d: &mut Host, work: &Work, pass: PassIndex, results: Option<TrailResults>, delivery: Delivery) -> Result<()> {
+        if let (Self::Trails(s), Some(results)) = (self, results) {
+            s.completed(d, work, pass, results, delivery)?;
         }
         Ok(())
     }
+}
+
+/// Capture and query returned by this particular Trails recording.
+#[derive(Clone, Copy)]
+pub(super) struct TrailResults {
+    /// The transform feedback output.
+    feedback: PassOperationIndex,
+    /// The number of primitives captured.
+    primitives: PassOperationIndex,
 }
 
 /// A specific stored plane of an operation in the current batch.
 #[derive(Clone, Copy)]
 struct PassTexture<'a> {
     /// Index returned when the pass or blit was added.
-    producer: u32,
+    producer: PassIndex,
     /// The role of this image in that operation.
     point: GpuAttachmentPoint,
     /// The producer must actually write this attachment.
@@ -361,15 +371,15 @@ impl Target {
         Ok(Self { surface, attachments, size })
     }
     /// Record the pass without issuing any native commands.
-    fn add(&self, d: &mut Host, batch: &mut Batch, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<u32> {
-        let block = gpu::record(&mut d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
+    fn add(&self, d: &mut Host, batch: &mut Batch, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<PassIndex> {
+        let mut recording = gpu::record(&mut d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
         Ok(d.device()
             .into_result()?
-            .add_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()))
+            .add_pass(batch.as_com_mut(), recording.as_com_mut(), pass)
             .into_result()?)
     }
     /// Slot in the scene's fixed attachment selection.
-    fn output(&self, producer: u32, index: usize) -> PassTexture<'_> {
+    fn output(&self, producer: PassIndex, index: usize) -> PassTexture<'_> {
         let (point, attachment) = &self.attachments[index];
         PassTexture { producer, point: *point, attachment }
     }

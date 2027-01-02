@@ -28,7 +28,7 @@ fn target<B: NativeResources>(surface: &SurfaceTarget<B>) -> Result<&attachment:
 /// A pass can consume only a stored result at its declared ordinal and
 /// attachment. Aliased later writes cannot silently redirect an earlier read.
 pub(super) fn check_input<B: NativeResources>(prior: &[Op<B>], input: &PassInput<B>) -> Result<(), NcStatus> {
-    let producer = prior.get(input.producer as usize).ok_or(RENDER_E_STATE)?;
+    let producer = prior.get(input.producer.value as usize).ok_or(RENDER_E_STATE)?;
     let (surface, stored) = match producer {
         Op::Pass(Destination::Target(surface), pass, _) => {
             let valid = match input.point {
@@ -65,66 +65,44 @@ pub(super) fn check_input<B: NativeResources>(prior: &[Op<B>], input: &PassInput
     }
     Ok(())
 }
-impl<B: NativeResources> Destination<B> {
-    /// Exact destination, even for a clear without any blocks.
-    fn surface(&self) -> &Rc<SurfaceTarget<B>> {
-        match self {
-            Self::Window(surface, _) | Self::Target(surface) => surface,
-        }
-    }
-}
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Create a device-owned builder with no operations.
     pub(super) fn create_batch_handle(&mut self) -> Result<ComBox<IRenderBatchAbi>, NcStatus> {
-        self.render.require_idle()?;
         self.collect_storage()?;
         self.resources.new_batch()
     }
-    /// Standalone loads must already be possible at the first callback.
-    /// A builder may load a plane stored by an earlier operation in the same list.
-    fn pass_info(&mut self, dest: &Destination<B>, pass: GpuPassInfo, input: &RenderBlocks<'_>, standalone: bool) -> Result<Pass, RenderError> {
-        blocks::validate_count(input, pass.block_count)?;
-        let checked = match dest {
-            Destination::Window(target, _) => {
-                let checked = targets::window_pass(pass)?;
-                check_window_extent(pass.size, self.synchronize(target)?, "stale batch window before stream")?;
-                checked
+    /// Validate attachment operations and current drawable state before accepting
+    /// the pass. Resolve loads against earlier writes only during submission.
+    fn pass_entry(&mut self, commands: PassCommands<B>, ops: GpuPassInfo, window: Option<ComOption<Rect>>) -> Result<Op<B>, RenderError> {
+        let surface = commands.target().clone();
+        let size = commands.size;
+        let (dest, pass) = match window {
+            Some(capture) => {
+                surface.drawable()?;
+                let pass = targets::window_pass(size, ops)?;
+                let capture = match capture {
+                    ComOption::None => None,
+                    ComOption::Some(rect) => {
+                        PixelRead::window(size, rect)?;
+                        Some(rect)
+                    }
+                };
+                check_window_extent(size, self.synchronize(&surface)?, "stale window at pass finish")?;
+                (Destination::Window(surface, capture), pass)
             }
-            Destination::Target(surface) => {
-                let target = target(surface)?;
-                let checked = Pass::target(target, pass)?;
-                if standalone {
-                    checked.resolve(&self.resources, target)?;
+            None => {
+                let target = surface.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
+                if size != target.info.size {
+                    return Err(NC_E_INVALID_ARG.into());
                 }
-                checked
+                let pass = Pass::target(target, ops)?;
+                (Destination::Target(surface), pass)
             }
         };
-        if standalone {
-            self.prepare_submission()?;
-        }
-        Ok(checked)
+        Ok(Op::Pass(dest, pass, Some(commands)))
     }
 
-    /// A standalone pass has no producers. Its blocks must be self-contained.
-    fn standalone(&mut self, dest: Destination<B>, pass: GpuPassInfo, input: RenderBlocks<'_>) -> Result<Op<B>, RenderError> {
-        let pass = self.pass_info(&dest, pass, &input, true)?;
-        let blocks = self.snapshot_pass(&dest, pass.info, input)?;
-        let blocks = ValidatedBlocks::admit(blocks, dest.surface(), &[])?;
-        Ok(Op::Pass(dest, pass, blocks))
-    }
-
-    /// Retain the exact snapshots for each successful add.
-    fn snapshot_pass(&mut self, dest: &Destination<B>, info: RenderInfo, input: RenderBlocks<'_>) -> Result<Vec<Rc<PassCommands<B>>>, RenderError> {
-        let blocks = snapshot_blocks(&self.resources, info, input)?;
-        if let Destination::Window(target, _) = dest {
-            check_window_extent(info.size, self.synchronize(target)?, "window drawable size changed during frame preparation")?;
-        }
-        // The provider can release another builder or block. Return its capacity
-        // before reserving replay bytes, without retaining a mutable builder borrow.
-        self.collect_result()?;
-        Ok(blocks)
-    }
-    /// Retire completed work before collecting the next stream. Recheck state after any release callbacks.
+    /// Retire completed work before preparing the next submission.
     pub(super) fn prepare_submission(&mut self) -> Result<(), RenderError> {
         self.render.require_idle()?;
         self.driver.retire().map_err(failure)?;
@@ -152,78 +130,69 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
         }
     }
-    /// Adapt the single-target API without changing its target error.
-    pub(super) fn single_target(
+    /// Detach before reserving the receipt. A failed terminal attempt consumes
+    /// this draft even if no receipt can be allocated.
+    pub(super) fn single_pass(
+        &mut self,
+        pass: ComMut<'_, IRenderPassAbi>,
+        ops: GpuPassInfo,
+        window: Option<ComOption<Rect>>,
+    ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        let commands = match self.finish_pass(pass) {
+            Ok(commands) => commands,
+            Err(e) => return completion::rejected(e.into()),
+        };
+        self.single(|device| {
+            if commands.inputs().next().is_some() {
+                return Err(RENDER_E_STATE.into());
+            }
+            let entry = device.pass_entry(commands, ops, window)?;
+            device.prepare_submission()?;
+            Ok(entry)
+        })
+    }
+
+    /// The private blit enters the same preparation path as a recorded pass.
+    pub(super) fn submit_blit(
         &mut self,
         surface: ComRef<'_, IRenderSurfaceAbi>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
+        src: ComRef<'_, IRenderSurfaceAbi>,
+        blit: GpuBlit,
+        capture: ComOption<Rect>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.single(|device| {
             let target = device.resources.get(surface)?.borrow().target.clone();
-            target.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
-            let dest = Destination::Target(target);
-            device.standalone(dest, pass, input)
-        })
-    }
-    /// Prepare the private window blit before issue.
-    pub(super) fn submit_window(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, request: completion::Window<'_>, capture: ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.single(|device| {
-            let target = device.resources.get(surface)?.borrow().target.clone();
             target.drawable()?;
-            let internal;
-            let (pass, input) = match request {
-                completion::Window::Draw(pass, input) => (pass, input),
-                completion::Window::Blit(src, blit) => {
-                    let pass;
-                    (pass, internal) = device.prepare_window_blit(&target, src, blit)?;
-                    (pass, RenderBlocks::One(internal.as_com_ref()))
-                }
-            };
-            let dest = Destination::Window(target, match capture {
-                ComOption::None => None,
-                ComOption::Some(rect) => {
-                    PixelRead::window(pass.size, rect)?;
-                    Some(rect)
-                }
-            });
-            device.standalone(dest, pass, input)
+            let (ops, commands) = device.prepare_window_blit(&target, src, blit)?;
+            device.pass_entry(commands, ops, Some(capture))
         })
     }
-    /// Capture one pass in caller order. Failed additions leave no partial
-    /// entry and cannot change any previously returned ordinal.
-    fn append_pass(
-        &mut self,
-        batch: ComMut<'_, IRenderBatchAbi>,
-        dest: Destination<B>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
-    ) -> Result<u32, RenderError> {
-        let pass = self.pass_info(&dest, pass, &input, false)?;
-        self.collect_result()?;
 
-        let blocks = self.snapshot_pass(&dest, pass.info, input)?;
-        let builder = self.resources.get(batch.as_com_ref())?;
-        let mut builder = builder.borrow_mut();
-        let entries = builder.list.as_ref().ok_or(RENDER_E_STATE)?;
-        let blocks = ValidatedBlocks::admit(blocks, dest.surface(), entries)?;
-        Ok(builder.push(Op::Pass(dest, pass, blocks))?)
-    }
-    /// Capture a fixed explicit target, including otherwise empty clear passes.
+    /// Authenticate both handles before consumption. Reserve only after all
+    /// validation succeeds so an unsuccessful add preserves the prefix.
     pub(super) fn batch_add_pass(
         &mut self,
         batch: ComMut<'_, IRenderBatchAbi>,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
-    ) -> Result<u32, NcStatus> {
-        self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.borrow().check()?;
-        let surface = self.resources.get(surface)?.borrow().target.clone();
-        if pass.size != target(&surface)?.info.size {
-            return Err(NC_E_INVALID_ARG);
+        pass: ComMut<'_, IRenderPassAbi>,
+        ops: GpuPassInfo,
+        window: Option<ComOption<Rect>>,
+    ) -> Result<PassIndex, NcStatus> {
+        let builder = self.resources.get(batch.as_com_ref())?;
+        let commands = self.finish_pass(pass)?;
+        {
+            let builder = builder.borrow();
+            builder.check()?;
+            let entries = builder.list.as_ref().ok_or(RENDER_E_STATE)?;
+            for input in commands.inputs() {
+                check_input(entries, input)?;
+            }
         }
-        self.append_pass(batch, Destination::Target(surface), pass, input).map_err(|e| e.status)
+        let entry = match self.pass_entry(commands, ops, window) {
+            Err(e) if e.status == RENDER_E_WINDOW_RETRY => return self.cleanup(Err(e)).map_err(|e| e.status),
+            result => result.map_err(|e| e.status)?,
+        };
+        self.collect_storage()?;
+        builder.borrow_mut().push(entry)
     }
     /// A blit uses the most recent earlier writes to its two endpoints.
     pub(super) fn batch_add_blit(
@@ -232,7 +201,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         src: ComRef<'_, IRenderSurfaceAbi>,
         dst: ComRef<'_, IRenderSurfaceAbi>,
         blit: GpuBlit,
-    ) -> Result<u32, NcStatus> {
+    ) -> Result<PassIndex, NcStatus> {
         self.render.require_idle()?;
         self.resources.get(batch.as_com_ref())?.borrow().check()?;
         let src = self.resources.get(src)?.borrow().target.clone();
@@ -247,31 +216,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let mut builder = builder.borrow_mut();
 
         builder.push(Op::Blit(src, dst, blit))
-    }
-    /// No operation can follow presentation.
-    pub(super) fn batch_add_window_pass(
-        &mut self,
-        batch: ComMut<'_, IRenderBatchAbi>,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
-        capture: ComOption<Rect>,
-    ) -> Result<u32, NcStatus> {
-        self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.borrow().check()?;
-        let capture = match capture {
-            ComOption::None => None,
-            ComOption::Some(rect) => {
-                PixelRead::window(pass.size, rect)?;
-                Some(rect)
-            }
-        };
-        let target = self.resources.get(surface)?.borrow().target.clone();
-        let result = self.append_pass(batch, Destination::Window(target, capture), pass, input);
-        if result.as_ref().is_err_and(|e| e.status == RENDER_E_WINDOW_RETRY) {
-            return self.cleanup(result).map_err(|e| e.status);
-        }
-        result.map_err(|e| e.status)
     }
     /// Consume a registered builder, including on preflight rejection.
     pub(super) fn submit_batch(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
@@ -309,10 +253,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             let (depth, aspects) = self.depth_init(heads, src, dst, blit)?;
             let write = heads.blit_write(dst.depth.as_ref().ok_or(NC_E_INVALID_ARG)?)?;
-            let blocks = ValidatedBlocks::new(&[], to)?;
+            let work = Work::DepthCopy;
             let prepared = self.driver.prepare(
                 frame,
-                blocks,
+                work,
                 Some(PassInit {
                     samples: 1,
                     colors: Default::default(),
@@ -337,14 +281,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         let (init, draw) = ColorInit::blit(source, src.info.size, previous, size, [format, output], blit)?;
         let cache = self.blit_resources(Some(output))?;
-        let block = self.blit_block(draw, &cache, &cache.target, size);
-        self.render.discard_dropped_frame();
-        let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let blocks = ValidatedBlocks::new(&snapshots, &cache.target)?;
+        let commands = self.blit_commands(draw, &cache, &cache.target, size);
+        self.render.discard_dropped_pass();
+        let work = Work::Draw(commands?);
         let write = heads.blit_write(destination)?;
         let prepared = self.driver.prepare(
             frame,
-            blocks,
+            work,
             Some(PassInit {
                 samples: 1,
                 colors: [Some(init), None, None, None],
@@ -368,14 +311,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         heads: &mut StagedHeads<B>,
         surface: &Rc<SurfaceTarget<B>>,
         pass: &Pass,
-        blocks: &mut ValidatedBlocks<B>,
+        commands: PassCommands<B>,
         queries: &mut query::Results,
     ) -> Result<(D::Prepared, PassImages<B::Image>), RenderError> {
         let target = target(surface)?;
         let init = pass.resolve(heads, target)?;
-        let blocks = blocks.take();
+        let work = Work::Draw(commands);
         let writes = heads.writes(target)?;
-        let prepared = self.driver.prepare(pass.frame, blocks, Some(init), Some(queries))?;
+        let prepared = self.driver.prepare(pass.frame, work, Some(init), Some(queries))?;
         let images = D::prepared_images(&prepared);
         if crate::gpu::blit::color_mask(&images.colors) != target.mask() || images.depth.is_some() != target.depth.is_some() {
             return Err(RENDER_E_BACKEND.into());
@@ -398,11 +341,15 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.render.require_idle()?;
             let entries = &mut entries;
             // A window is always last. Its provider can release a receipt
-            // or builder, just like a stream or native retirement callback.
+            // or builder during the final extent check.
             let window = match &entries.last().ok_or(NC_E_INVALID_ARG)? {
                 Op::Pass(Destination::Window(target, _), pass, _) => {
-                    check_window_extent(pass.info.size, self.synchronize(target)?, "stale batch window at submission")?;
-                    Some(pass.info.size)
+                    check_window_extent(
+                        crate::gpu::replay::size(pass.frame),
+                        self.synchronize(target)?,
+                        "stale batch window at submission",
+                    )?;
+                    Some(crate::gpu::replay::size(pass.frame))
                 }
                 _ => None,
             };
@@ -416,7 +363,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     Op::Pass(dest, pass, _) => match dest {
                         Destination::Window(_, rect) => {
                             if let Some(rect) = rect {
-                                let read = PixelRead::window(pass.info.size, *rect)?;
+                                let read = PixelRead::window(crate::gpu::replay::size(pass.frame), *rect)?;
                                 result = Some(transfer::Readback(crate::gpu::resource::zeroed(read.len)?));
                                 capture = Some(WindowCapture { read, fence: None });
                             }
@@ -442,13 +389,15 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             for (i, entry) in entries.iter_mut().enumerate() {
                 let queries = reservation.queries.pass(i);
                 let (prepared, images) = match entry {
-                    Op::Pass(Destination::Target(surface), pass, blocks) => {
-                        self.plan_pass(&mut heads, surface, pass, blocks, queries)?
+                    Op::Pass(Destination::Target(surface), pass, work) => {
+                        self.plan_pass(&mut heads, surface, pass, work.take().ok_or(RENDER_E_STATE)?, queries)?
                     }
                     Op::Blit(src, dst, region) => self.plan_blit(&mut heads, src, dst, *region)?,
-                    Op::Pass(Destination::Window(_surface, _), pass, blocks) => {
-                        let prepared = self.driver.prepare(pass.frame, blocks.take(), None, Some(queries))?;
-                        let info = self.driver.window_info(pass.info.size)?;
+                    Op::Pass(Destination::Window(_surface, _), pass, work) => {
+                        let prepared = self
+                            .driver
+                            .prepare(pass.frame, Work::Draw(work.take().ok_or(RENDER_E_STATE)?), None, Some(queries))?;
+                        let info = self.driver.window_info(crate::gpu::replay::size(pass.frame))?;
                         if capture.is_some() && info.window_capture == GpuSupport::Unsupported {
                             return Err(RENDER_E_UNSUPPORTED.into());
                         }
@@ -456,7 +405,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         #[cfg(any(feature = "wgpu", feature = "vulkan"))]
                         if let Some(source) = &images.colors[0] {
                             passes.push(prepared);
-                            let present = self.prepare_presentation(_surface, pass.info.size, source)?;
+                            let present = self.prepare_presentation(_surface, crate::gpu::replay::size(pass.frame), source)?;
                             passes.push(present);
                             outputs.push(images);
                             continue;
@@ -476,7 +425,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let (passes, outputs) = match plan {
             Ok(pair) => pair,
             Err(error) => {
-                drop((entries, heads));
+                // Drop query pools before cleanup. GL destruction can lose the context.
+                drop((entries, heads, capture, result, reservation));
                 return completion::rejected(self.cleanup::<()>(Err(error)).unwrap_err());
             }
         };
@@ -490,7 +440,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         );
         let outcome = match issued {
             Issue::Rejected(e) => {
-                drop((entries, outputs, heads));
+                drop((entries, outputs, heads, capture, result, reservation));
                 return completion::rejected(self.cleanup::<()>(Err(e)).unwrap_err());
             }
             Issue::Submitted(fence) => {

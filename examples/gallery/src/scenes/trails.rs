@@ -106,18 +106,14 @@ impl Trails {
     }
     /// Always validate the captured shape. Only an active run can register
     /// the buffer and prepare replay geometry for a subsequent draw.
-    pub(super) fn completed(&mut self, d: &mut Host, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Host, work: &Work, pass: PassIndex, results: TrailResults, delivery: Delivery) -> Result<()> {
         let Some(capture) = &mut self.capture else {
             return Ok(());
         };
         let mut completion = d.completion().into_result()?;
-        let index = |operation| GpuResultIndex {
-            pass_index: pass,
-            block_index: 0,
-            operation,
-        };
-        let primitives = completion.query_result(work.as_com_ref(), index(1)).into_result()?;
-        let info = completion.feedback_info(work.as_com_ref(), index(0), 0).into_result()?;
+        let index = |operation| GpuResultIndex { pass_index: pass, operation };
+        let primitives = completion.query_result(work.as_com_ref(), index(results.primitives)).into_result()?;
+        let info = completion.feedback_info(work.as_com_ref(), index(results.feedback), 0).into_result()?;
         if primitives != u64::from(RECORDS / 3) || info.stride != 32 || info.element_count != RECORDS {
             return Err(RenderError::new(RENDER_E_STATE, "Unexpected particle feedback result"));
         }
@@ -125,7 +121,7 @@ impl Trails {
             self.label = format!("{primitives} TRIANGLES CAPTURED");
             return Ok(());
         }
-        let buffer = completion.feedback_buffer(work.as_com_ref(), index(0), 0).into_result()?;
+        let buffer = completion.feedback_buffer(work.as_com_ref(), index(results.feedback), 0).into_result()?;
         capture.echo = Some(gpu::geometry(
             &mut d.encoder().into_result()?,
             &buffer,
@@ -141,14 +137,21 @@ impl Trails {
     pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect) -> Result<()> {
         self.params.set(d, settings(c, stage))
     }
-    /// The only capture in the block is operation zero. The nested query is one.
-    pub(super) fn draw(&self, d: &mut Device, v: &mut View) -> Result<()> {
+    /// Carry the exact operation coordinates with the submission receipt.
+    pub(super) fn draw(&self, d: &mut Device, v: &mut View) -> Result<Option<TrailResults>> {
         d.bind_pipeline(v.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
         self.params.bind(d, v)?;
         let Some(capture) = &self.capture else {
             d.draw(v.as_com_mut(), VERTICES, COUNT, 0).into_result()?;
-            return Ok(());
+            return Ok(None);
         };
+        // Shift both result positions in the real test path. Assuming fixed
+        // capture/query ordinals would read this unrelated empty query.
+        #[cfg(feature = "test-support")]
+        {
+            let prior = d.begin_query(v.as_com_mut(), GpuQuery::PrimitivesWritten).into_result()?;
+            d.end_query(v.as_com_mut(), prior).into_result()?;
+        }
         let capacity = [32 * u64::from(RECORDS)];
         let operation = d
             .begin_transform_feedback(v.as_com_mut(), GpuFeedbackPrimitive::Triangles, NcCopyFromBufferOffset::new(0, &capacity))
@@ -161,6 +164,6 @@ impl Trails {
             d.bind_pipeline(v.as_com_mut(), capture.replay.as_com_ref()).into_result()?;
             d.draw_geometry(v.as_com_mut(), echo.as_com_ref(), 0, 1).into_result()?;
         }
-        Ok(())
+        Ok(Some(TrailResults { feedback: operation, primitives: query }))
     }
 }

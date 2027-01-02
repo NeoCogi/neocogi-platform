@@ -17,7 +17,7 @@ pub(crate) mod calls;
 pub struct Sample {
     /// Window/assets/UI/application drawing setup, including CPU shader compilation.
     pub setup_ns: u128,
-    /// Real retained painting into authenticated immutable blocks.
+    /// Real retained painting into authenticated one pass.
     pub record_ns: u128,
     /// Includes a separately owned procedural application drawing contribution.
     pub mixed: bool,
@@ -119,18 +119,17 @@ impl NativeProbe {
         }
         Ok(())
     }
-    /// Resolve public block references for this measurement only. A probe
+    /// Consume the recorded pass for this measurement only. A probe
     /// cannot hand out a strong native snapshot that survives its window.
     #[cfg(feature = "glow")]
     pub fn measure(
         &self,
         device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>,
-        blocks: &[ComRef<'_, IRenderViewBlockAbi>],
+        pass: neocogi_com_sdk::ComMut<'_, IRenderPassAbi>,
         sample: Sample,
     ) -> Result<(), NcStatus> {
         let device = self.local(device)?;
-        let snapshots = blocks.iter().map(|block| device.snapshot(*block)).collect::<Result<Vec<_>, _>>()?;
-        device.measure(&snapshots, sample)
+        device.measure(pass, sample)
     }
 }
 #[cfg(target_arch = "wasm32")]

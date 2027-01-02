@@ -23,20 +23,15 @@ fn select(host: &mut Device, storage: &Attachment, color: Option<&Attachment>, p
         .unwrap()
 }
 
-/// A regional stencil clear can set the left nibble inside its clip without
-/// receiving permission to compare stencil, sample images or draw.
-fn masked(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<IRenderViewBlockAbi> {
-    masks(host, resources, false)
-}
-
 /// Wgpu specializes the write mask. Keep references to the first
 /// specialization in the prepared list until after cache eviction.
-fn masks(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, pressure: bool) -> ComBox<IRenderViewBlockAbi> {
-    let mut frame = host.begin_frame().into_result().unwrap();
-    let mut view = host
-        .begin_view(frame.as_com_mut(), resources.as_com_ref(), RenderViewRoot { local: FULL, target: FULL })
-        .into_result()
-        .unwrap();
+fn masks(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, pressure: bool) -> ComBox<IRenderPassAbi> {
+    let mut view = host.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
+    record_masks(host, &mut view, pressure);
+    view
+}
+/// Stencil edits may follow a depth prepass on the same target.
+fn record_masks(host: &mut Device, view: &mut ComBox<IRenderPassAbi>, pressure: bool) {
     host.push_clip(view.as_com_mut(), Rect { width: 2, ..FULL }).into_result().unwrap();
     if pressure {
         // Only the very first draw can set bit seven. The two repeated
@@ -48,10 +43,6 @@ fn masks(host: &mut Device, resources: &ComArc<IRenderSurfaceAbi>, pressure: boo
     host.clear_stencil(view.as_com_mut(), 0x115, 0x10f).into_result().unwrap();
     host.clear_stencil(view.as_com_mut(), 0, 0x100).into_result().unwrap();
     host.pop(view.as_com_mut()).into_result().unwrap();
-    host.end_view(view.as_com_mut()).into_result().unwrap();
-    let done = host.take_block(frame.as_com_mut()).into_result().unwrap();
-    host.end_frame(frame.as_com_mut()).into_result().unwrap();
-    done
 }
 
 fn both(face: GpuStencilFace) -> GpuStencilState {
@@ -127,14 +118,14 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
         use GpuStore as S;
         use GpuStencilOp as Op;
         let load = make(1, L::Load, L::Load, S::Store, S::Store);
-        submit(device, &target, load, vec![], RENDER_E_STATE);
+        submit(device, &target, load, None, RENDER_E_STATE);
         let clear = masks(device, &restricted, pressure);
         let mut init = make(0, L::Clear, L::Clear, S::Store, S::Store);
         if pressure && let ComOption::Some(op) = &mut init.stencil {
             op.clear = 0x20;
         }
         let (_, counts) = crate::gpu::testing::derived::measure(|| {
-            submit(device, &only, init, vec![clear], NC_OK);
+            submit(device, &only, init, Some(clear), NC_OK);
         });
         if pressure {
             assert_eq!(counts.max_clear_entries, 64);
@@ -151,16 +142,16 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
         });
         state.back.pass = Op::DecrementWrap;
         let step = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
-        submit(device, &target, load, vec![step], NC_OK);
+        submit(device, &target, load, Some(step), NC_OK);
         let left = [GREEN, GREEN, RED, RED, GREEN, GREEN, RED, RED];
         assert_eq!(read(device, &target, 0, NC_OK), left);
         state.front.reference = 0xa6;
         state.back.reference = 0xa6;
         let step = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Cw, GpuCompare::Always));
-        submit(device, &target, load, vec![step], NC_OK);
+        submit(device, &target, load, Some(step), NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), left);
         let test = block(device, &resources, equal(0xa5));
-        submit(device, &target, load, vec![test], NC_OK);
+        submit(device, &target, load, Some(test), NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), left);
         if !packed {
             // Both operands become zero, even if a caller sets bits above
@@ -183,7 +174,7 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                     ..Default::default()
                 });
                 let test = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
-                submit(device, &target, load, vec![test], NC_OK);
+                submit(device, &target, load, Some(test), NC_OK);
                 assert_eq!(
                     read(device, &target, 0, NC_OK),
                     [if pass { GREEN } else { RED }; 8],
@@ -215,9 +206,9 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                     ..Default::default()
                 });
                 let step = block(device, &resources, Draw::Stencil(state, GpuFrontFace::Ccw, GpuCompare::Always));
-                submit(device, &target, p, vec![step], NC_OK);
+                submit(device, &target, p, Some(step), NC_OK);
                 let test = block(device, &resources, equal(expected));
-                submit(device, &target, load, vec![test], NC_OK);
+                submit(device, &target, load, Some(test), NC_OK);
                 assert_eq!(read(device, &target, 0, NC_OK), [GREEN; 8], "{op:?} from {initial} with mask {mask}");
             }
             continue;
@@ -232,7 +223,7 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
             ..Default::default()
         });
         let step = block(device, &resources, Draw::Stencil(tests, GpuFrontFace::Ccw, GpuCompare::Less));
-        submit(device, &target, make(1, L::Load, L::Load, S::Discard, S::Store), vec![step], NC_OK);
+        submit(device, &target, make(1, L::Load, L::Load, S::Discard, S::Store), Some(step), NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), [RED; 8]);
         if export {
             assert_eq!(
@@ -245,15 +236,15 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                 Some(NC_E_NOT_FOUND)
             );
         }
-        submit(device, &target, load, vec![], RENDER_E_STATE);
+        submit(device, &target, load, None, RENDER_E_STATE);
         let test = block(device, &resources, equal(0x5a));
-        submit(device, &target, make(1, L::Clear, L::Load, S::Store, S::Store), vec![test], NC_OK);
+        submit(device, &target, make(1, L::Clear, L::Load, S::Store, S::Store), Some(test), NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), left);
         let test = block(device, &resources, equal(0));
-        submit(device, &target, make(1, L::Load, L::Load, S::Store, S::Discard), vec![test], NC_OK);
+        submit(device, &target, make(1, L::Load, L::Load, S::Store, S::Discard), Some(test), NC_OK);
         assert_eq!(read(device, &target, 0, NC_OK), [RED, RED, GREEN, GREEN, RED, RED, GREEN, GREEN]);
-        submit(device, &target, load, vec![], RENDER_E_STATE);
-        submit(device, &target, make(1, L::Load, L::DontCare, S::Store, S::Store), vec![], NC_OK);
+        submit(device, &target, load, None, RENDER_E_STATE);
+        submit(device, &target, make(1, L::Load, L::DontCare, S::Store, S::Store), None, NC_OK);
         if export {
             let image = device
                 .query_mut::<IRenderTargetsAbi>()
@@ -262,7 +253,7 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
                 .into_result()
                 .unwrap();
             let test = block(device, &resources, Draw::Sample(&image));
-            submit(device, &target, load, vec![test], NC_OK);
+            submit(device, &target, load, Some(test), NC_OK);
             assert_eq!(read(device, &target, 0, NC_OK), [[64, 64, 0, 255]; 8]);
         }
     }
@@ -278,12 +269,12 @@ fn stencil_masks_faces_and_packed_validity_reach_pixels() {
 fn inspect(device: &mut Device, target: &Surface, resources: &ComArc<IRenderSurfaceAbi>, pass: GpuPassInfo, left: [bool; 8]) {
     if matches!(pass.stencil, ComOption::Some(_)) {
         let test = block(device, resources, equal(0xa5));
-        submit(device, target, pass, vec![test], NC_OK);
+        submit(device, target, pass, Some(test), NC_OK);
         assert_eq!(read(device, target, 0, NC_OK), left.map(|v| if v { GREEN } else { RED }));
     }
     if matches!(pass.depth, ComOption::Some(_)) {
         let test = block(device, resources, Draw::Test);
-        submit(device, target, pass, vec![test], NC_OK);
+        submit(device, target, pass, Some(test), NC_OK);
         assert_eq!(read(device, target, 0, NC_OK), left.map(|v| if v { RED } else { GREEN }));
     }
 }
@@ -377,14 +368,15 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
             filter: GpuFilter::Nearest,
         };
         blit(device, &source, &dst, copy, NC_E_NOT_FOUND);
-        let mut blocks = Vec::new();
-        if z {
-            blocks.push(block(device, &from, Draw::Prepass));
-        }
+        let mut commands = if z {
+            block(device, &from, Draw::Prepass)
+        } else {
+            clears(device, &from, EXTENT, &[])
+        };
         if s {
-            blocks.push(masked(device, &from));
+            record_masks(device, &mut commands, false);
         }
-        submit(device, &source, clear, blocks, NC_OK);
+        submit(device, &source, clear, Some(commands), NC_OK);
         blit(device, &source, &dst, copy, NC_OK);
         blit(device, &source, &dst, GpuBlit { filter: GpuFilter::Linear, ..copy }, NC_E_INVALID_ARG);
         blit(device, &dst, &dst, copy, NC_E_INVALID_ARG);
@@ -432,7 +424,7 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
             if let ComOption::Some(op) = &mut discard.stencil {
                 op.store = GpuStore::Discard;
             }
-            submit(device, &dst, discard, vec![], NC_OK);
+            submit(device, &dst, discard, None, NC_OK);
             blit(device, &source, &dst, half, NC_OK);
             inspect(device, &dst, &to, load, [true, true, false, false, false, false, false, false]);
             // Non-overlapping self copy must use the earlier version.
@@ -448,7 +440,7 @@ fn depth_stencil_blits_validate_and_preserve_both_planes() {
             if let ComOption::Some(op) = &mut clear.stencil {
                 op.store = GpuStore::Discard;
             }
-            submit(device, &source, clear, vec![], NC_OK);
+            submit(device, &source, clear, None, NC_OK);
             blit(device, &source, &dst, copy, NC_E_NOT_FOUND);
             inspect(device, &dst, &to, load, left);
         }
@@ -493,7 +485,7 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
         store: GpuStore::Store,
         clear: 0xa5,
     });
-    submit(device, &seed, clear, vec![], NC_OK);
+    submit(device, &seed, clear, None, NC_OK);
     let rect = |x, width| Rect { x, width, ..FULL };
     let point = GpuAttachmentPoint::Stencil;
     let place = GpuBlit {
@@ -555,7 +547,7 @@ fn stencil_blit_uses_exact_large_pixel_centers() {
                 NC_OK,
             );
             let test = block(device, &resources, equal(0xa5));
-            submit(device, &target, load, vec![test], NC_OK);
+            submit(device, &target, load, Some(test), NC_OK);
             assert_eq!(
                 read(device, &target, 0, NC_OK),
                 [RED, RED, RED, RED, GREEN, RED, RED, RED],
@@ -610,19 +602,13 @@ fn packed_blit_preserves_stencil_and_publishes_depth_to_the_declared_consumer() 
         flip_y: false,
         filter: GpuFilter::Nearest,
     };
-    let mut consume = pass(1, 0);
-    consume.block_count = 1;
+    let consume = pass(1, 0);
     let mut discarded = device.create_batch().into_result().unwrap();
     let discard = make_pass(0, GpuLoad::Clear, GpuStore::Discard);
-    device
-        .add_pass(discarded.as_com_mut(), src.as_com_ref(), discard, RenderBlocks::Empty)
-        .into_result()
-        .unwrap();
-    let invalid = stream(vec![block(device, &output, Draw::PassDepth(0, &a))]);
+    add_clear(device, discarded.as_com_mut(), src.as_com_ref(), discard).into_result().unwrap();
+    let mut invalid = block(device, &output, Draw::PassDepth(PassIndex { value: 0 }, &a));
     assert_eq!(
-        device
-            .add_pass(discarded.as_com_mut(), output.as_com_ref(), consume, RenderBlocks::Stream(invalid.as_com_ref()))
-            .into_result(),
+        device.add_pass(discarded.as_com_mut(), invalid.as_com_mut(), consume).into_result(),
         Err(RENDER_E_STATE)
     );
     drop((invalid, discarded));
@@ -630,10 +616,7 @@ fn packed_blit_preserves_stencil_and_publishes_depth_to_the_declared_consumer() 
     for (copy, storage, wrong) in [(false, &a, &b), (true, &b, &a)] {
         let mut batch = device.create_batch().into_result().unwrap();
         let write = make_pass(0, GpuLoad::Clear, GpuStore::Store);
-        let mut index = device
-            .add_pass(batch.as_com_mut(), src.as_com_ref(), write, RenderBlocks::Empty)
-            .into_result()
-            .unwrap();
+        let mut index = add_clear(device, batch.as_com_mut(), src.as_com_ref(), write).into_result().unwrap();
         if copy {
             index = device
                 .add_blit(batch.as_com_mut(), src.as_com_ref(), dst.as_com_ref(), blit)
@@ -641,24 +624,19 @@ fn packed_blit_preserves_stencil_and_publishes_depth_to_the_declared_consumer() 
                 .unwrap();
         }
         for (producer, binding, expected) in [
-            (index + 1, storage, Err(RENDER_E_STATE)),
+            (PassIndex { value: index.value + 1 }, storage, Err(RENDER_E_STATE)),
             (index, wrong, Err(RENDER_E_OWNER)),
-            (index, storage, Ok(index + 1)),
+            (index, storage, Ok(PassIndex { value: index.value + 1 })),
         ] {
-            let blocks = stream(vec![block(device, &output, Draw::PassDepth(producer, binding))]);
-            assert_eq!(
-                device
-                    .add_pass(batch.as_com_mut(), output.as_com_ref(), consume, RenderBlocks::Stream(blocks.as_com_ref()))
-                    .into_result(),
-                expected
-            );
+            let mut commands = block(device, &output, Draw::PassDepth(producer, binding));
+            assert_eq!(device.add_pass(batch.as_com_mut(), commands.as_com_mut(), consume).into_result(), expected);
         }
         let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
         wait(device, &work, NC_OK);
         assert_eq!(read(device, &output, 0, NC_OK), [[64, 64, 0, 255]; 8]);
         let combined = select(device, storage, Some(&colors[0]), true);
         let test = block(device, &combined, equal(3));
-        submit(device, &combined, make_pass(1, GpuLoad::Load, GpuStore::Store), vec![test], NC_OK);
+        submit(device, &combined, make_pass(1, GpuLoad::Load, GpuStore::Store), Some(test), NC_OK);
         assert_eq!(read(device, &combined, 0, NC_OK), [GREEN; 8]);
     }
 }

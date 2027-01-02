@@ -19,8 +19,8 @@ has its own native core. Peer windows share that core. A resource version,
 target or image already identifies its core. Geometry, batch builders and
 attachments can be empty, so those three handles keep a weak reference to
 their core. This prevents address reuse without extending the core's
-lifetime. The recorder checks frame and view tokens against the active
-scope. Sealed blocks retain their exact target.
+lifetime. The recorder checks the pass token against the active
+scope. Recorded passes retain their exact target.
 
 Each concrete backend and interface has a distinct,
 permanent dispatch table. The SDK catalog preserves that projection across interface
@@ -32,7 +32,7 @@ projections. Providers and consumers must rebuild together after the removal
 of the public driver identity interfaces.
 
 A resource with a foreign projection or physical owner returns
-`RENDER_E_OWNER`. An authentic frame or view from the same backend outside
+`RENDER_E_OWNER`. An authentic pass from the same backend outside
 its active scope returns `NC_E_DROPPED`. Access uses no virtual identity getter, object address
 map, slot, free list or channel. A weak binding upgrades locally for
 capture or fails with `NC_E_DROPPED`. A new allocation cannot revive it.
@@ -41,7 +41,7 @@ Do not introduce a backend copy of the old registration tables.
 A buffer box owns one `Rc<BufferObject>` holding its descriptor, base
 offset and current version. The recorder uses `Weak<BufferObject>` for
 instance and uniform bindings so the owner can expire independently of
-the backing. A sealed draw and a geometry stream retain only the selected
+the backing. A recorded draw and a geometry stream retain only the selected
 `Rc<BufferVersion>` and range. They can outlive the box or a later write.
 
 Only a writable buffer lends exclusive access for version replacement.
@@ -54,7 +54,7 @@ successful issue. Its completion state still governs readiness.
 For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs)
 by cloning its version's `Rc` locally. It sends no message to the backend.
 Dropping the geometry releases its streams and index storage. An existing
-block still owns its selected versions. If the application drops the block after submission, the backend
+pass still owns its selected versions. After submission, the backend
 keeps the allocation alive through the last native use. Final release of
 an idle allocation runs its destructor immediately on every backend.
 
@@ -70,10 +70,10 @@ an idle allocation runs its destructor immediately on every backend.
 - Bind weakly. A successful draw captures the exact versions, ranges and
   dependencies it needs. Storage stays live while a recording, alias or
   native operation owns it.
-- Keep frame and view validity in the recording state machine. Preserve
-  abandonment, cancellation, expiry and first-error behavior. Sealed blocks,
+- Keep pass validity in the recording state machine. Preserve
+  abandonment and first-error behavior. Recorded passes,
   batches, surfaces and attachment histories retain their own dependencies.
-  A backend never needs to resolve a public frame, mesh or binding.
+  A backend never needs to resolve a public pass, mesh or binding.
 - [Destroy the application first](COMPONENTS.md#standalone-application-lifetime).
   The host owns the order and the application confines handles to its run.
   A resource carries no pointer to a live device. There is no subscription,
@@ -135,9 +135,8 @@ The allocation owns the dependencies needed for its own destruction.
 
 A public handle and a physical allocation have different lifetimes.
 A mesh owns its current index set. A draw retains the exact version
-it recorded, even after an edit or release of the mesh. A replayable block can keep it
-alive even after every submission using it has completed. Release the
-block as well when unloading the scene.
+it recorded, even after an edit or release of the mesh. An unsubmitted
+batch retains its captured versions. Drop the batch when unloading the scene.
 
 Immutable buffers, private indices, shader metadata and static textures
 release their initialization payload once the backend accepts the upload.
@@ -165,7 +164,7 @@ call and adds no GPU wait.
   Native GLES selection can synchronously call a host provider. A provider
   that releases another resource can trigger nested selection. Release
   payload borrows before callbacks that can reach them. Recheck context
-  health and frame abandonment on return. On terminal loss skip deletion
+  health and pass abandonment on return. On terminal loss skip deletion
   through that generation and never dispatch through a replacement.
 
 A destructor cannot return a diagnostic. Preserve the first error on
@@ -175,7 +174,7 @@ It remains visible to subsequent device calls.
 
 Applications choose when to release their owners. Drop large scenes
 outside time-sensitive work, or spread release over several frames.
-Releasing a single container, block or alias can run many destructors.
+Releasing a single container, batch or alias can run many destructors.
 The [EGL experiment](RENDERER_RESOURCE_LIFETIME_STUDY.md#frame-end-deletion-on-egl)
 measured a benefit from sharing context selection across deletions.
 Immediate release accepts that cost to avoid keeping idle allocations
@@ -190,11 +189,11 @@ shutdown wait.
 
 1. [Exercise two recordings](../../crates/platform/src/gpu/record/tests/release.rs).
    In each, draw with a required uniform and release the transient owner.
-   In the first, seal the view immediately and verify that the block replays
+   In the first, finish the pass and verify that the recorded draw retains
    the original bytes after owner release. In the second, draw again
-   with the expired binding. Both that draw and `take_block` must return
-   `NC_E_DROPPED` because the error rejects the whole view.
-2. Submit two uses of one buffer. Drop the public owners, blocks and receipts.
+   with the expired binding. Both that draw and a terminal pass call must return
+   `NC_E_DROPPED` because the error rejects the whole pass.
+2. Submit two uses of one buffer. Drop the public owners, passes and receipts.
    Complete only the first use and verify that storage stays alive and
    unavailable for reuse. Retire the second and verify a single final release.
    Exercise cancellation before issue and failure after possible issue separately.

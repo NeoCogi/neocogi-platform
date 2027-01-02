@@ -42,7 +42,7 @@ fn wait(gpu: &mut DeviceFixture, work: &ComBox<IGpuSubmissionAbi>) {
 }
 
 /// Only an idle device may enqueue a copy. Failed writes during recording
-/// preserve the prior generation, and the same copy can run after end_frame.
+/// preserve the prior generation, and the same copy can run after the pass is dropped.
 #[test]
 fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
     let mut gpu = setup();
@@ -62,14 +62,15 @@ fn device_buffer_requires_an_idle_copy_and_rejects_cpu_edits() {
     let first = copy(&mut gpu, &page, &mut dst);
     wait(&mut gpu, &first);
     let before = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
-    let mut frame = gpu.begin_frame().into_result().unwrap();
     let src = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[2; 8]).unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let active = gpu.begin_pass(surface.as_com_ref(), Size { width: 1, height: 1 }).into_result().unwrap();
     let refused = copy(&mut gpu, &src, &mut dst);
     rejected(&mut gpu, refused, RENDER_E_BUSY);
     let current = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
     assert_eq!(current.key, before.key);
     assert!(Rc::ptr_eq(&before, &current));
-    gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+    drop(active);
     let retry = copy(&mut gpu, &src, &mut dst);
     wait(&mut gpu, &retry);
     let after = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();

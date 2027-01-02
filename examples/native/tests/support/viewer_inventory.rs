@@ -54,7 +54,7 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
     let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
     let size = target.window.size().into_result().unwrap();
-    let mut draw = |source: ComArc<ISceneAbi>, invocation| {
+    let mut draw = |source: ComArc<ISceneAbi>| {
         let scene = Scene::snapshot(source.as_com_ref()).unwrap();
         drop(source);
         let (center, radius) = scene.bounds();
@@ -72,16 +72,16 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
         assert_eq!(graphics.materials.len(), 1);
         drop(scene);
         target
-            .render(&mut owner, &mut graphics, &Camera::new(center, radius, size), 0., &lighting, invocation)
+            .render(&mut owner, &mut graphics, &Camera::new(center, radius, size), 0., &lighting)
             .unwrap();
         let pixels = native.probe.pixels(owner.device().into_result().unwrap()).unwrap();
         let offset = ((size.height / 2 * size.width + size.width / 2) * 4) as usize;
         assert_ne!(&pixels[offset..offset + 4], &pixels[..4], "the triangle must be visible");
         pixels
     };
-    let expected = draw(plain, 1);
-    assert!(draw(original, 2) == expected, "adding unused materials changed the glTF pixels");
-    assert!(draw(converted, 3) == expected, "conversion changed the NCB pixels");
+    let expected = draw(plain);
+    assert!(draw(original) == expected, "adding unused materials changed the glTF pixels");
+    assert!(draw(converted) == expected, "conversion changed the NCB pixels");
 }
 
 /// Four rigid instances visit source materials in order 2, 2, 0, 1. The first
@@ -344,7 +344,7 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
             if frame == 1 {
                 camera.input(UiInput::Scroll(Point { x: 0, y: -160 }));
             }
-            let (result, uploads) = trace_uniform_uploads(|| target.render(&mut owner, &mut graphics, &camera, frame as f32, &lighting, frame as u64 + 1));
+            let (result, uploads) = trace_uniform_uploads(|| target.render(&mut owner, &mut graphics, &camera, frame as f32, &lighting));
             result.unwrap();
             assert_eq!(uploads, SHARED_FRAME);
             native.probe.pixels(owner.device().into_result().unwrap()).unwrap()
@@ -416,7 +416,7 @@ fn failed_material_upload_stops_before_any_palette_capture() {
                 self.calls.borrow_mut().push(name);
                 return Err(NC_E_OUT_OF_RANGE);
             }
-            if matches!(name, "abort_frame" | "render_window_result") {
+            if matches!(name, "render_window_result") {
                 self.calls.borrow_mut().push(name);
             }
             Ok(())
@@ -432,39 +432,22 @@ fn failed_material_upload_stops_before_any_palette_capture() {
         },
     );
     let (center, radius) = scene.bounds();
-    let (result, uploads) = trace_uniform_uploads(|| target.render(&mut owner, &mut graphics, &Camera::new(center, radius, size), 0., &lighting, 1));
+    let (result, uploads) = trace_uniform_uploads(|| target.render(&mut owner, &mut graphics, &Camera::new(center, radius, size), 0., &lighting));
     let failure = result.unwrap_err();
     assert_eq!(failure.status, NC_E_INVALID_ARG);
-    assert_eq!(&*calls.borrow(), &["uniform upload", "abort_frame"]);
+    assert_eq!(&*calls.borrow(), &["uniform upload"]);
     assert_eq!(uploads, SHARED_FRAME[..3], "only lighting, camera and the first material succeeded");
 
     let camera = Camera::new(center, radius, size);
-    let mut invocation = 1;
-    let mut render = || {
-        invocation += 1;
-        target.render(&mut owner, &mut graphics, &camera, 0., &lighting, invocation)
-    };
-    // The viewer seals the block at end_view. Stream inspection seals the referenced pages.
-    for boundary in [
-        "begin_frame",
-        "begin_view",
-        "append_buffer",
-        "draw_geometry",
-        "end_view",
-        "take_block",
-        "end_frame",
-        "render_window_result",
-    ] {
+    let mut render = || target.render(&mut owner, &mut graphics, &camera, 0., &lighting);
+    // Every failed recording is abandoned automatically before retrying.
+    for boundary in ["begin_pass", "append_buffer", "draw_geometry", "render_window_result"] {
         calls.borrow_mut().clear();
         fail.set(Some(boundary));
         let failure = render().expect_err(boundary);
         assert_eq!(failure.status, NC_E_OUT_OF_RANGE, "{boundary}");
         assert!(fail.get().is_none(), "{boundary}");
-        if matches!(boundary, "begin_frame" | "render_window_result") {
-            assert_eq!(&*calls.borrow(), &[boundary]);
-        } else {
-            assert_eq!(&*calls.borrow(), &[boundary, "abort_frame"]);
-        }
+        assert_eq!(&*calls.borrow(), &[boundary]);
         calls.borrow_mut().clear();
         render().unwrap_or_else(|error| panic!("retry after {boundary}: {error}"));
         assert_eq!(&*calls.borrow(), &["render_window_result"]);

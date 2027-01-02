@@ -46,7 +46,7 @@ pub(crate) mod handle;
 
 /// Mutable storage for one target. Existing returned images outlive this entry.
 pub(crate) struct SurfaceRecord<B: NativeResources> {
-    /// Construction identity remains shared with sealed blocks after surface release.
+    /// Construction identity remains shared with recorded passes after surface release.
     pub(crate) target: Rc<SurfaceTarget<B>>,
     /// A framebuffer observes the drawable instead of storing dimensions.
     pub(crate) image_size: Option<Size>,

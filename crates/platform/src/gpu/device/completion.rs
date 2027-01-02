@@ -4,14 +4,6 @@ use super::*;
 use crate::gpu::native::Fence;
 use neocogi_com_sdk::INcStringAbi;
 
-/// A window operation consumes exactly one receipt and acquires at most once.
-pub(super) enum Window<'a> {
-    /// Host pass and its borrowed contributions.
-    Draw(GpuPassInfo, RenderBlocks<'a>),
-    /// Independent transfer whose only block is constructed by this device.
-    Blit(ComRef<'a, IRenderSurfaceAbi>, GpuBlit),
-}
-
 use neocogi_com_sdk::{ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner};
 use std::{cell::OnceCell, ffi::c_void, ptr::NonNull};
 
@@ -449,9 +441,9 @@ mod tests {
         assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
         let work = handle.as_com_ref();
         let index = GpuResultIndex {
-            pass_index: 0,
-            block_index: 0,
-            operation: 0,
+            pass_index: PassIndex::STANDALONE,
+
+            operation: PassOperationIndex { value: 0 },
         };
         assert_eq!(other.completion().query_result(work, index).into_result(), Err(RENDER_E_OWNER));
         assert_eq!(device.completion().query_result(work, index).into_result(), Err(RENDER_E_BUSY));

@@ -3,7 +3,7 @@
 use super::*;
 use crate::gpu::{
     record::DrawRequest,
-    record::{ViewKey, Recorder},
+    record::{PassKey, Recorder},
     resource::*,
 };
 use crate::gpu::native::NativeSlot;
@@ -34,7 +34,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     where
         I: handle::Class<B, Data = Rc<BufferObject<B>>, Metadata = (), Object = ComBox<I>>,
     {
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         desc.checked_len()?;
         self.select_storage()?;
         self.collect_storage()?;
@@ -42,7 +42,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let core = self.driver.core_ref().clone();
         // A failed source read skips the second storage selection.
         let buffer = BufferObject::create(&core, key, desc, source).inspect_err(|_| {
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
         })?;
         if source.is_some() {
             self.select_storage()?;
@@ -66,14 +66,14 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Restrict closures to local validation and recording. Provider calls
     /// occur separately, before borrows of either field for a draw.
-    fn command<T>(
+    pub(super) fn command<T>(
         &mut self,
-        view: ComMut<'_, IRenderViewAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         apply: impl FnOnce(&ResourceManager<B>, &mut Recorder<'_, B>) -> Result<T, NcStatus>,
     ) -> ComResult<T, NcStatus> {
         ComResult::from_fn(|| {
-            let key = self.resources.observe(view.as_com_ref())?;
-            // Passive health never calls the provider. Check the view once
+            let key = self.resources.observe(pass.as_com_ref())?;
+            // Passive health never calls the provider. Check the pass once
             // and preserve its first rejection even on a lost device.
             self.render.command(&key, |r| {
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(|_| RENDER_E_BACKEND)?;
@@ -92,7 +92,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         ranges: NcCopyFromBufferOffset<'_, GpuDrawRange>,
         indices: Option<(bool, u64, IndexData<'_>)>,
     ) -> Result<ComBox<IGpuGeometryAbi>, NcStatus> {
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         // All widths enter the same cleanup path before rejecting an offset.
         let indices = match indices {
             None => None,
@@ -134,7 +134,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Delay the mesh borrow until the owning context is selected.
     fn geometry<T>(&mut self, handle: ComRef<'_, IGpuGeometryAbi>, apply: impl FnOnce(&mut Geometry<B>) -> Result<T, NcStatus>) -> Result<T, NcStatus> {
-        self.render.discard_dropped_frame();
+        self.render.discard_dropped_pass();
         let owner = self.resources.get(handle)?;
         self.select_storage()?;
         apply(&mut owner.borrow_mut())
@@ -142,19 +142,19 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Select storage and revalidate
     /// the frame and resolve all weak bindings before appending a command.
-    fn record_draw(&mut self, view: &ViewKey, request: DrawRequest<ComRef<'_, IGpuGeometryAbi>>) -> Result<(), NcStatus> {
+    fn record_draw(&mut self, pass: &PassKey, request: DrawRequest<ComRef<'_, IGpuGeometryAbi>>) -> Result<(), NcStatus> {
         // Validate the live frame and range before selecting a provider.
-        self.render.command(view, |_| {
+        self.render.command(pass, |_| {
             if let DrawRequest::Geometry { geometry, range_index, .. } = &request {
                 self.resources.get(*geometry)?.borrow().count(*range_index)?;
             }
             Ok(())
         })?;
         let selection = self.check_storage().map_err(|error| error.status);
-        self.finish_local(selection).inspect_err(|&error| self.render.reject_command(view, error))?;
+        self.finish_local(selection).inspect_err(|&error| self.render.reject_command(pass, error))?;
         // Direct input leaves no native conversion or cache eviction
         // between feedback capture and raster emission.
-        self.render.command(view, |r| match request {
+        self.render.command(pass, |r| match request {
             DrawRequest::Procedural { first, count, instances } => r.draw(&mut self.resources, DrawRequest::Procedural { first, count, instances }),
             DrawRequest::Geometry { geometry, range_index, instances } => {
                 let mesh = self.resources.get(geometry)?.borrow();
@@ -257,7 +257,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         })();
         // Rejection on loss or registration failure drops the candidate.
         if result.is_err() {
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
         }
         ComResult::Ok(shader_creation_result(result.map_err(|error| error.context("create shader"))))
     }
@@ -282,23 +282,25 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.resources.issue::<IGpuPipelineAbi>((), Rc::new(pipeline))
         })
     }
-    /// Synthetic host blits and authenticated user views share recorder construction.
-    pub(super) fn begin_view_on(
-        &mut self,
-        frame: ComMut<'_, IRenderRecordingFrameAbi>,
-        root: RenderViewRoot,
-        target: Rc<SurfaceTarget<B>>,
-    ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            // Recording can continue without presentation. Retire completed work before recording again.
-            let frame = self.resources.observe(frame.as_com_ref())?;
-            self.render.can_begin_view(&frame)?;
+    /// Synthetic blits and public passes start from the same full root.
+    pub(super) fn begin_on(&mut self, target: Rc<SurfaceTarget<B>>, size: Size) -> Result<ComBox<IRenderPassAbi>, NcStatus> {
+        self.render.require_idle()?;
+        if size.width <= 0 || size.height <= 0 {
+            return Err(NC_E_INVALID_ARG);
+        }
+        self.check_health().map_err(|e| e.status)?;
+        self.finish_local(Ok(()))?;
+        let token = Rc::new(crate::gpu::record::PassToken);
+        let key = Rc::downgrade(&token);
+        let handle = self.resources.issue::<IRenderPassAbi>((), token)?;
+        self.render.begin(key, target, size)?;
+        Ok(handle)
+    }
 
-            self.finish_local(Ok(()))?;
-            let (handle, key) = self.resources.create_view_handle()?;
-            self.render.begin_view(&frame, key, root, target)?;
-            Ok(handle)
-        })
+    /// Authenticate first, then detach the draft before any provider can run.
+    pub(super) fn finish_pass(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> Result<PassCommands<B>, NcStatus> {
+        let key = self.resources.observe(pass.as_com_ref())?;
+        self.render.finish(&key)
     }
 }
 
@@ -353,7 +355,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     }
     fn append_buffer(&mut self, usage: GpuBufferUsage, data: NcCopyFromBufferOffset<'_, u8>) -> ComResult<ComBox<ITransientGpuBufferAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
             self.select_storage()?;
             if data.offset() != 0 {
                 return Err(NC_E_INVALID_ARG);
@@ -374,7 +376,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     }
     fn create_texture(&mut self, desc: GpuTextureDesc, initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
+            self.render.discard_dropped_pass();
             let source = Option::from(initial_data);
             let len = crate::gpu::resource::texture_bytes(desc, source.is_some())?;
             capabilities::check_texture_extent(&self.limits, desc)?;
@@ -384,7 +386,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             self.select_storage()?;
             self.collect_storage()?;
             let value = TextureObject::create(self.driver.core_ref(), self.resources.content_key()?, desc, len, source).inspect_err(|_| {
-                self.render.discard_dropped_frame();
+                self.render.discard_dropped_pass();
             })?;
             if source.is_some() {
                 self.select_storage()?;
@@ -406,7 +408,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let desc = entry.borrow().texture()?.desc();
             self.select_storage()?;
             let upload = TextureUpload::read(desc, region, layout, data, || self.finish_local(Ok(()))).inspect_err(|_| {
-                self.render.discard_dropped_frame();
+                self.render.discard_dropped_pass();
             })?;
             self.select_storage()?;
             self.collect_storage()?;
@@ -482,91 +484,33 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     fn geometry_range(&mut self, geometry: ComRef<'_, IGpuGeometryAbi>, ordinal: u32) -> ComResult<GpuDrawRange, NcStatus> {
         self.geometry(geometry, |mesh| mesh.range(ordinal)).into()
     }
-    fn begin_view(
-        &mut self,
-        frame: ComMut<'_, IRenderRecordingFrameAbi>,
-        surface: ComRef<'_, IRenderSurfaceAbi>,
-        root: RenderViewRoot,
-    ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            let target = self.resources.get(surface)?.borrow().target.clone();
-            if target.kind() == RenderSurfaceKind::Framebuffer {
-                target.drawable()?;
-            }
-            self.begin_view_on(frame, root, target).into_result()
-        })
+    fn view_info(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> ComResult<RenderViewInfo, NcStatus> {
+        self.command(pass, |_, r| Ok(r.view_info()))
     }
-    fn view_state(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<RenderViewState, NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(frame.as_com_ref())?;
-            self.render.view_state(&key)
-        })
+    fn push_view(&mut self, pass: ComMut<'_, IRenderPassAbi>, local: Rect) -> ComResult<RenderViewInfo, NcStatus> {
+        self.command(pass, |_, r| r.push_view(local))
     }
-    fn take_block(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(frame.as_com_ref())?;
-            self.render.can_take_block(&key)?;
-
-            self.finish_local(Ok(()))?;
-            self.render.take_block(&key, &mut self.resources)
-        })
+    fn push_clip(&mut self, pass: ComMut<'_, IRenderPassAbi>, local: Rect) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.push_clip(local))
     }
-    fn expire_view(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(frame.as_com_ref())?;
-            let result = self.render.expire_view(&key);
-            self.finish_local(result)
-        })
+    fn pop(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.pop())
     }
-    fn end_frame(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(frame.as_com_ref())?;
-            self.render.end_frame(&key)
-        })
+    fn reset(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.reset())
     }
-    fn abort_frame(&mut self, frame: ComMut<'_, IRenderRecordingFrameAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(frame.as_com_ref())?;
-            let result = self.render.abort_frame(&key);
-            self.finish_local(result)
-        })
-    }
-    fn view_info(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<RenderViewInfo, NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(view.as_com_ref())?;
-            self.render.view_info(&key)
-        })
-    }
-    fn push_view(&mut self, view: ComMut<'_, IRenderViewAbi>, local: Rect) -> ComResult<RenderViewInfo, NcStatus> {
-        self.command(view, |_, r| r.push_view(local))
-    }
-    fn push_clip(&mut self, view: ComMut<'_, IRenderViewAbi>, local: Rect) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.push_clip(local))
-    }
-    fn pop(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.pop())
-    }
-    fn reset(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.reset())
-    }
-    fn bind_pipeline(&mut self, view: ComMut<'_, IRenderViewAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ComResult<(), NcStatus> {
-        self.command(view, |resources, r| r.bind_pipeline(resources, pipeline))
+    fn bind_pipeline(&mut self, pass: ComMut<'_, IRenderPassAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> ComResult<(), NcStatus> {
+        self.command(pass, |resources, r| r.bind_pipeline(resources, pipeline))
     }
     fn bind_instance_buffer(
         &mut self,
-        view: ComMut<'_, IRenderViewAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         slot: u32,
         buffer: ComRef<'_, IGpuBufferAbi>,
         stream: GpuVertexStreamInfo,
     ) -> ComResult<(), NcStatus> {
         let streams = self.limits.streams;
-        self.command(view, |resources, r| {
+        self.command(pass, |resources, r| {
             if slot >= streams {
                 return Err(NC_E_INVALID_ARG);
             }
@@ -575,46 +519,46 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     }
     fn bind_pass_texture(
         &mut self,
-        view: ComMut<'_, IRenderViewAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         stage: GpuShaderStage,
         slot: u32,
-        producer: u32,
+        producer: PassIndex,
         point: GpuAttachmentPoint,
         attachment: ComRef<'_, IRenderAttachmentAbi>,
         selection: GpuTextureView,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> ComResult<(), NcStatus> {
-        self.command(view, |resources, r| {
+        self.command(pass, |resources, r| {
             r.bind_pass_texture(resources, stage, slot, producer, point, attachment, selection, sampler)
         })
     }
     fn bind_texture(
         &mut self,
-        view: ComMut<'_, IRenderViewAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         stage: GpuShaderStage,
         slot: u32,
         texture: ComRef<'_, IGpuTextureAbi>,
         selection: GpuTextureView,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> ComResult<(), NcStatus> {
-        self.command(view, |resources, r| r.bind_texture(resources, stage, slot, texture, selection, sampler))
+        self.command(pass, |resources, r| r.bind_texture(resources, stage, slot, texture, selection, sampler))
     }
     fn bind_uniform_buffer(
         &mut self,
-        view: ComMut<'_, IRenderViewAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         stage: GpuShaderStage,
         slot: u32,
         buffer: ComRef<'_, IGpuBufferAbi>,
         range: GpuBufferRange,
     ) -> ComResult<(), NcStatus> {
-        self.command(view, |resources, r| {
+        self.command(pass, |resources, r| {
             r.bind_uniform_buffer(resources, stage, slot, buffer, range.offset, range.byte_len)
         })
     }
-    fn draw(&mut self, view: ComMut<'_, IRenderViewAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ComResult<(), NcStatus> {
+    fn draw(&mut self, pass: ComMut<'_, IRenderPassAbi>, vertices: u32, instances: u32, first_vertex: u32) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(view.as_com_ref())?;
+            self.render.discard_dropped_pass();
+            let key = self.resources.observe(pass.as_com_ref())?;
             self.record_draw(
                 &key,
                 DrawRequest::Procedural {
@@ -627,71 +571,52 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
     }
     fn draw_geometry(
         &mut self,
-        view: ComMut<'_, IRenderViewAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         geometry: ComRef<'_, IGpuGeometryAbi>,
         range_index: u32,
         instances: u32,
     ) -> ComResult<(), NcStatus> {
         ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(view.as_com_ref())?;
+            self.render.discard_dropped_pass();
+            let key = self.resources.observe(pass.as_com_ref())?;
             self.record_draw(&key, DrawRequest::Geometry { geometry, range_index, instances })
         })
     }
-    fn clear_color(&mut self, view: ComMut<'_, IRenderViewAbi>, rgba: u32) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.clear_color(rgba))
+    fn clear_color(&mut self, pass: ComMut<'_, IRenderPassAbi>, rgba: u32) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.clear_color(rgba))
     }
-    fn clear_depth(&mut self, view: ComMut<'_, IRenderViewAbi>, depth: f32) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.clear_depth(depth))
+    fn clear_depth(&mut self, pass: ComMut<'_, IRenderPassAbi>, depth: f32) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.clear_depth(depth))
     }
-    fn clear_stencil(&mut self, view: ComMut<'_, IRenderViewAbi>, value: u32, mask: u32) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.clear_stencil(value, mask))
+    fn clear_stencil(&mut self, pass: ComMut<'_, IRenderPassAbi>, value: u32, mask: u32) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.clear_stencil(value, mask))
     }
-    fn begin_query(&mut self, view: ComMut<'_, IRenderViewAbi>, kind: GpuQuery) -> ComResult<u32, NcStatus> {
-        self.command(view, |_, r| r.begin_query(kind))
+    fn begin_query(&mut self, pass: ComMut<'_, IRenderPassAbi>, kind: GpuQuery) -> ComResult<PassOperationIndex, NcStatus> {
+        self.command(pass, |_, r| r.begin_query(kind))
     }
-    fn end_query(&mut self, view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.end_query(operation))
+    fn end_query(&mut self, pass: ComMut<'_, IRenderPassAbi>, operation: PassOperationIndex) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.end_query(operation))
     }
     fn begin_transform_feedback(
         &mut self,
-        view: ComMut<'_, IRenderViewAbi>,
+        pass: ComMut<'_, IRenderPassAbi>,
         primitive: GpuFeedbackPrimitive,
         capacities: NcCopyFromBufferOffset<'_, u64>,
-    ) -> ComResult<u32, NcStatus> {
-        self.command(view, |_, r| {
+    ) -> ComResult<PassOperationIndex, NcStatus> {
+        self.command(pass, |_, r| {
             if capacities.offset() != 0 {
                 return Err(NC_E_INVALID_ARG);
             }
             r.begin_capture(primitive, capacities.as_slice())
         })
     }
-    fn pause_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.pause_capture())
+    fn pause_transform_feedback(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.pause_capture())
     }
-    fn resume_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.resume_capture())
+    fn resume_transform_feedback(&mut self, pass: ComMut<'_, IRenderPassAbi>) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.resume_capture())
     }
-    fn end_transform_feedback(&mut self, view: ComMut<'_, IRenderViewAbi>, operation: u32) -> ComResult<(), NcStatus> {
-        self.command(view, |_, r| r.end_capture(operation))
-    }
-    fn end_view(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(view.as_com_ref())?;
-            // A failed seal rejects the view and may release the final
-            // native capture. Preserve that failure if the frame also goes.
-            self.render.end_view(&key).inspect_err(|_| {
-                self.render.discard_dropped_frame();
-            })
-        })
-    }
-    fn cancel_view(&mut self, view: ComMut<'_, IRenderViewAbi>) -> ComResult<(), NcStatus> {
-        ComResult::from_fn(|| {
-            self.render.discard_dropped_frame();
-            let key = self.resources.observe(view.as_com_ref())?;
-            let result = self.render.cancel_view(&key);
-            self.finish_local(result)
-        })
+    fn end_transform_feedback(&mut self, pass: ComMut<'_, IRenderPassAbi>, operation: PassOperationIndex) -> ComResult<(), NcStatus> {
+        self.command(pass, |_, r| r.end_capture(operation))
     }
 }

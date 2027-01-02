@@ -87,7 +87,7 @@ pub(crate) struct Print {
     /// Smooth the scaled result.
     linear: Sampler,
     /// Latest output for the display pass.
-    producer: u32,
+    producer: PassIndex,
     /// Original multisampled draw.
     paper: Target,
     /// Unscaled, unflipped resolve.
@@ -149,19 +149,19 @@ impl Print {
             ink,
             trilinear,
             linear: gpu::sampler(&mut d.encoder().into_result()?, linear)?,
-            producer: 0,
+            producer: PassIndex { value: 0 },
             show: Screen::new(d, surface, SHOW, &[GpuSampledType::FLOAT_2D], Default::default())?,
             resolved: Target::new(d, SIZE, &[(COLOR, RGBA)], 1)?,
             proof: Target::new(d, SIZE, &[(COLOR, RGBA)], 1)?,
         })
     }
     /// Resolve at identical dimensions before selecting a rectangular crop.
-    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, batch: &mut Batch) -> Result<()> {
         let mut params = settings(c, stage);
         self.show.params.set(d, params)?;
         params[3] = c.angle.sin();
         self.params.set(d, params)?;
-        let pass = GpuPassInfo::color(SIZE, invocation, 1, [0.08, 0.14, 0.19, 1.]);
+        let pass = GpuPassInfo::color([0.08, 0.14, 0.19, 1.]);
         self.paper.add(d, batch, pass, |d, v| {
             d.bind_pipeline(v.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
             self.params.bind(d, v)?;
@@ -178,7 +178,7 @@ impl Print {
             d.draw(v.as_com_mut(), 6, 1, 0).into_result()?;
             Ok(())
         })?;
-        let mut blit = |src: &Target, dst: &Target, region| -> Result<u32> {
+        let mut blit = |src: &Target, dst: &Target, region| -> Result<PassIndex> {
             Ok(d.device()
                 .into_result()?
                 .add_blit(batch.as_com_mut(), src.surface.as_com_ref(), dst.surface.as_com_ref(), region)

@@ -134,9 +134,8 @@ fn map_window(application: &mut ComBox<IApplicationHostAbi>, window: &ComBox<IPl
     let size = window.size().into_result().unwrap();
     let mut renderer = application.device().into_result().unwrap();
     let drawable = window.surface().into_result().unwrap();
-    renderer
-        .render_window(drawable.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, RenderBlocks::Empty)
-        .unwrap();
+    let mut pass = renderer.begin_pass(drawable.as_com_ref(), size).into_result().unwrap();
+    renderer.render_window(pass.as_com_mut(), CLEAR).unwrap();
 }
 
 /// Builds the pipe-pacing fixture for the independent SDL writer only.

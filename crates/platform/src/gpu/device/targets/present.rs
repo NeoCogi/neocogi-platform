@@ -118,7 +118,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         target: &Rc<SurfaceTarget<B>>,
         src: ComRef<'_, IRenderSurfaceAbi>,
         region: GpuBlit,
-    ) -> Result<(GpuPassInfo, ComBox<IRenderViewBlockAbi>), RenderError> {
+    ) -> Result<(GpuPassInfo, PassCommands<B>), RenderError> {
         self.render.require_idle()?;
         self.collect_storage()?;
         if region.dst != GpuAttachmentPoint::Color(0) {
@@ -142,23 +142,25 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // Retire completed packets before preparing a new private import.
         self.driver.retire().map_err(failure)?;
         let cache = self.blit_resources(None)?;
-        let block = self.blit_block(blit, &cache, target, size);
+        let block = self.blit_commands(blit, &cache, target, size);
         // A failed recording may have dropped the last live frame handle.
-        self.render.discard_dropped_frame();
-        Ok((GpuPassInfo::window(size, 1, 1, [0.; 4]), block?))
+        self.render.discard_dropped_pass();
+        Ok((GpuPassInfo::window([0.; 4]), block?))
     }
 
     /// Record against the actual destination. The cached pipeline is
     /// shared by compatible windows and never selects the drawable.
-    pub(in crate::gpu::device) fn blit_block(
+    pub(in crate::gpu::device) fn blit_commands(
         &mut self,
         blit: Blit<B::Image>,
         cache: &BlitResources<B>,
         target: &Rc<SurfaceTarget<B>>,
         size: Size,
-    ) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
+    ) -> Result<PassCommands<B>, RenderError> {
         let d = blit.region.dst_rect;
-        let uniform = self.append_buffer(GpuBufferUsage::UNIFORM, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &blit.uniforms())).into_result()?;
+        let uniform = self
+            .append_buffer(GpuBufferUsage::UNIFORM, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &blit.uniforms()))
+            .into_result()?;
         let imported = self.resources.import_texture(
             self.driver.core_ref(),
             &TextureRecord {
@@ -167,16 +169,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             },
         )?;
         let sampler = &cache.samplers[usize::from(blit.region.filter == GpuFilter::Linear)];
-        let mut frame = self.begin_frame().into_result()?;
-        let full = Rect {
-            x: 0,
-            y: 0,
-            width: size.width,
-            height: size.height,
-        };
-        let mut view = self
-            .begin_view_on(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, target.clone())
-            .into_result()?;
+        let mut view = self.begin_on(target.clone(), size)?;
         self.push_clip(view.as_com_mut(), d).into_result()?;
         self.bind_pipeline(view.as_com_mut(), cache.pipeline.as_com_ref()).into_result()?;
         self.bind_uniform_buffer(
@@ -198,10 +191,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         .into_result()?;
         self.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
         self.pop(view.as_com_mut()).into_result()?;
-        self.end_view(view.as_com_mut()).into_result()?;
-        let block = self.take_block(frame.as_com_mut()).into_result()?;
-        self.end_frame(frame.as_com_mut()).into_result()?;
-        Ok(block)
+        Ok(self.finish_pass(view.as_com_mut())?)
     }
 }
 
@@ -215,7 +205,7 @@ impl NativeDevice {
         crop: Rect,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let window = self.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        self.submit_window(window.as_com_ref(), completion::Window::Blit(src, region), ComOption::Some(crop))
+        self.submit_blit(window.as_com_ref(), src, region, ComOption::Some(crop))
     }
 }
 
@@ -243,16 +233,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         };
 
         let cache = self.blit_resources(None)?;
-        let block = self.blit_block(Blit { source: image.clone(), region }, &cache, target, size);
-        self.render.discard_dropped_frame();
-        let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let batch = ValidatedBlocks::present(target, &snapshots)?;
+        let block = self.blit_commands(Blit { source: image.clone(), region }, &cache, target, size);
+        self.render.discard_dropped_pass();
+        let batch = Work::Present(block?);
         if !D::VALIDATES_WINDOW_SIZE {
-            check_window_extent(
-                size,
-                self.selected_size()?,
-                "window drawable size changed before intermediate rendering",
-            )?;
+            check_window_extent(size, self.selected_size()?, "window drawable size changed before intermediate rendering")?;
         }
         let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
         let presentation = self.driver.prepare(frame, batch, None, None)?;

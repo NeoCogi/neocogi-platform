@@ -10,8 +10,6 @@ mod present;
 /// A checked pass has a fixed layout and operations. Only the images
 /// selected by loads depend on the preceding writes at submission.
 pub(crate) struct Pass {
-    /// Bounds and stream coordinates used during collection.
-    pub(super) info: RenderInfo,
     /// Dimensions and primary clear values, including the window depth.
     pub(super) frame: FrameInfo,
     /// Format and normalized clear for each occupied location.
@@ -71,14 +69,7 @@ fn clear_color(format: GpuTextureFormat, ops: GpuColorOps) -> Result<GpuClearCol
 /// Validate presence, initialization and typed values for every attachment.
 /// DontCare is initialized to zero to protect untouched pixels.
 fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo) -> Result<Pass, NcStatus> {
-    let render = RenderInfo {
-        size: pass.size,
-        invocation: pass.invocation,
-        block_count: pass.block_count,
-        clear: 0,
-    };
-    blocks::validate_info(render)?;
-    if pass.size != info.size || !matches!(pass.depth, ComOption::None) || !matches!(pass.stencil, ComOption::None) {
+    if !matches!(pass.depth, ComOption::None) || !matches!(pass.stencil, ComOption::None) {
         return Err(NC_E_INVALID_ARG);
     }
     let mut colors = [None; 4];
@@ -105,17 +96,16 @@ fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo) -> Result<Pass, NcStatus> 
             GpuClearColor::Float(v) => v,
             _ => [0.; 4],
         };
-        let checked = FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), primary).map_err(|_| NC_E_INVALID_ARG)?;
+        let checked = FrameInfo::try_new_float(Dimensioni::new(info.size.width, info.size.height), primary).map_err(|_| NC_E_INVALID_ARG)?;
         frame.get_or_insert(checked);
         colors[i] = Some((format, clear));
         stores[i] = color.store;
     }
     // The ordinary frame also supplies dimensions for depth-only work.
     if frame.is_none() && (matches!(info.depth, ComOption::Some(_)) || matches!(info.stencil, ComOption::Some(_))) {
-        frame = Some(FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?);
+        frame = Some(FrameInfo::try_new_float(Dimensioni::new(info.size.width, info.size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?);
     }
     Ok(Pass {
-        info: render,
         frame: frame.ok_or(NC_E_INVALID_ARG)?,
         colors,
         loads,
@@ -127,7 +117,7 @@ fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo) -> Result<Pass, NcStatus> 
 }
 
 impl Pass {
-    /// Decode each attachment exactly once, before lending control to a stream.
+    /// Decode the attachment operations before accepting the pass.
     pub(super) fn target<B: NativeResources>(target: &attachment::Target<B>, mut pass: GpuPassInfo) -> Result<Self, NcStatus> {
         let (load, store, clear, stencil) = depth_ops(target, &mut pass)?;
         let color = color_pass(pass, target.info)?;
@@ -208,10 +198,10 @@ fn depth_ops<B: NativeResources>(target: &attachment::Target<B>, pass: &mut GpuP
 
 /// The window has no history. Both color and depth must be initialized
 /// before first use, and presentation consumes the stored color exactly once.
-pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<Pass, NcStatus> {
+pub(super) fn window_pass(size: Size, mut pass: GpuPassInfo) -> Result<Pass, NcStatus> {
     let ComOption::Some(depth) = pass.depth else { return Err(NC_E_INVALID_ARG) };
     pass.depth = ComOption::None;
-    let mut color = color_pass(pass, attachment::color_info(pass.size))?;
+    let mut color = color_pass(pass, attachment::color_info(size))?;
     if color.loads[0] {
         return Err(RENDER_E_STATE);
     }
@@ -387,10 +377,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             }
             self.driver.retire().map_err(failure)?;
             let cache = self.blit_resources(Some(to))?;
-            let block = self.blit_block(draw, &cache, &cache.target, size);
-            self.render.discard_dropped_frame();
-            let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-            let blocks = ValidatedBlocks::new(&snapshots, &cache.target)?;
+            let block = self.blit_commands(draw, &cache, &cache.target, size);
+            self.render.discard_dropped_pass();
+            let blocks = Work::Draw(block?);
             let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
             let prepared = self.driver.prepare(
                 frame,
@@ -483,13 +472,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             })
             .into()
     }
-    fn submit_result(
-        &mut self,
-        target: ComRef<'_, IRenderSurfaceAbi>,
-        pass: GpuPassInfo,
-        input: RenderBlocks<'_>,
-    ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.single_target(target, pass, input).into()
+    fn submit_result(&mut self, pass: ComMut<'_, IRenderPassAbi>, ops: GpuPassInfo) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
+        self.single_pass(pass, ops, None).into()
     }
 }
 

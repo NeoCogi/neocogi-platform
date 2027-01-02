@@ -32,14 +32,14 @@ and CPU writer without opening a display.
 The [device](../../crates/platform/src/gpu/device/mod.rs) owns the selected
 native driver and the [submission queue](../../crates/platform/src/gpu/device/completion.rs).
 Each window has its own extent observer. [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
-current frame, view, command storage and ordered submission scratch space.
+active pass, its commands and reusable scratch space for bindings and clipping.
 [ResourceManager](../../crates/platform/src/gpu/resource.rs) owns the initial
 framebuffer target, storage keys and private blit resources.
 Device methods have exclusive access to execution and mutation.
 
 Borrow the render host or encoder from the application host, or use `query_mut` on a graphics-only device. The host
-creates targets, maintains completed work and begins a frame.
-The encoder lets drawing code create resources, record commands and seal blocks.
+creates targets, maintains completed work and opens a pass.
+The encoder lets drawing code create resources and record commands into that pass.
 Lend one interface at a time. Borrowing the encoder gives a widget no access
 to presentation. Reentering the device from its own callback would require
 a second exclusive borrow. The device keeps both fields in place throughout
@@ -56,7 +56,7 @@ See [trusted COM handles](../architecture/RENDERER_RESOURCE_LIFETIME.md#trusted-
 Each handle owns its typed payload. Shared clones keep that same object
 alive. The device checks its concrete projection and physical owner directly
 without calling application code. A resource from another device fails with
-`RENDER_E_OWNER`. A genuine frame or view token from the same backend that
+`RENDER_E_OWNER`. A genuine pass token from the same backend that
 does not match the active recording scope fails with `NC_E_DROPPED`.
 A weak binding identifies one specific payload.
 No strong binding survives a provider callback. Final release immediately
@@ -169,7 +169,7 @@ A writable buffer can change versions only between recordings. Instance
 and uniform bindings check readiness when bound. A draw requires the
 public owner to remain live until capture. Later writes leave captured
 ranges and the descriptor unchanged. Ending or abandoning a recording
-releases its temporary bindings, even if a sealed block remains live.
+releases its temporary bindings, even if a batch still holds the captured draws.
 
 `create_texture` returns an exclusive `IGpuTexture`. Its `desc()` reports
 the visible usage subset, including on imports. Texture usage still
@@ -190,24 +190,17 @@ encoder lets the caller allocate resources on that device. Application-owned sce
 objects can release their handles independently. Geometry retains its
 vertex storage and sealed draws preserve the versions they captured.
 An expired binding cannot be reused to record another draw.
-If a storage or data provider drops the recording frame, the device discards
-its pending commands before returning, including on provider failure.
-Dropping a final GL owner can select its context and invoke the provider
-recursively. The device checks for abandonment after cleanup and observes
-any loss caused during selection. Draws
-recheck the frame and bindings after selection and preserve the first error.
-An earlier rejection or selection error takes precedence. Otherwise context
-loss returns `RENDER_E_BACKEND`, even if the same callback dropped the frame.
-Expiry alone returns `NC_E_DROPPED` for work that requires that frame.
-An independent resource operation can still succeed after discarding the frame.
+A storage or data provider can release a pass while performing an independent
+resource operation. The device discards abandoned commands on entry and after
+provider calls. Dropping a final GL owner can select its context recursively.
+The device checks health after cleanup. Draws resolve weak bindings after
+selection and preserve the first error. A context loss reports
+`RENDER_E_BACKEND`. A pass token has no native destructor.
 
-Block transfer, shader, pipeline and image creation finish callback-capable
-cleanup before publishing an owner. A failed block allocation leaves the
-committed view available for retry. Begin-view and command recording also
-check health after reclaiming released command and batch storage. Cancellation,
-expiration and frame abort take effect even if their cleanup reports loss.
-They cannot reverse an earlier rejection. Framebuffer size and target queries
-settle callbacks before returning.
+Shader, pipeline and image creation finish callback-capable cleanup before
+publishing an owner. A failed pass registration leaves the recorder idle.
+Framebuffer size and target queries settle callbacks before returning.
+
 
 Completion waits and polls preserve the queue result, including pending and
 failed proofs. They release abandoned recording after the observation and
@@ -274,7 +267,7 @@ a fresh content identity. A smaller slot grows to match the largest when
 selected. Each must be free of both logical and native users before reuse.
 Neither presentation nor the start of a recording invalidates a slice.
 
-A handle, geometry, pending transfer or replayable block can keep a whole
+A handle, geometry, pending transfer or recorded pass can keep a whole
 allocation alive. If all three slots are pinned, the renderer replaces
 the least recently selected slot. Prior users retain its allocation.
 A displaced CPU vector survives until upload acceptance or the last
@@ -559,7 +552,7 @@ nonempty interval for a subset.
 
 ```rust
 let selection = GpuTextureView { base_mip: 1, mip_count: 2, ..Default::default() };
-encoder.bind_texture(view.as_com_mut(), GpuShaderStage::Fragment, 0,
+encoder.bind_texture(pass.as_com_mut(), GpuShaderStage::Fragment, 0,
                      texture.as_com_ref(), selection, sampler.as_com_ref()).into_result()?;
 ```
 
@@ -626,11 +619,11 @@ for matrix in matrices {
         GpuBufferUsage::UNIFORM, NcCopyFromBufferOffset::new(0, matrix),
     ).into_result()?;
     encoder.bind_uniform_buffer(
-        view.as_com_mut(), GpuShaderStage::Vertex, 0,
+        pass.as_com_mut(), GpuShaderStage::Vertex, 0,
         data.query_ref::<IGpuBufferAbi>()?,
         GpuBufferRange { offset: 0, byte_len: matrix.len() as u64 },
     ).into_result()?;
-    encoder.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
+    encoder.draw(pass.as_com_mut(), 3, 1, 0).into_result()?;
 }
 ```
 
@@ -910,8 +903,7 @@ operation without an implementation has status `RENDER_E_UNSUPPORTED`
 
 Query `IRenderTargets` on the same exclusive device. A host attachment identifies renderable
 storage. A target selects which slots and subresources a pass writes.
-Two targets may share storage. Blocks still belong to the exact surface
-passed to begin_view.
+Two targets may share storage. A pass belongs to the exact surface selected by `begin_pass`.
 
 ```rust
 use neocogi_platform::gpu::source::TargetDesc;
@@ -1028,7 +1020,7 @@ let depth = targets.create_attachment(desc).into_result()?;
 let z = GpuAttachmentInfo { point: GpuAttachmentPoint::Depth, mip: 0, layer: 0 };
 let source = TargetDesc { attachments: vec![(z, depth.clone())] }.source()?;
 let prepass = targets.create_target(source.as_com_ref()).into_result()?;
-let mut pass = GpuPassInfo::color(info.size, 1, block_count, [0.0; 4]);
+let mut pass = GpuPassInfo::color([0.0; 4]);
 pass.colors.fill(ComOption::None);
 pass.depth = ComOption::Some(GpuDepthOps {
     load: GpuLoad::Clear, store: GpuStore::Store, clear: 1.0,
@@ -1044,7 +1036,7 @@ depth attachment is selected.
 
 To reuse the result, select the same depth storage alongside a color
 attachment of equal size and use `GpuLoad::Load` on depth. The new
-target needs blocks recorded against it. Alternatively, export the stored
+target needs its own pass. Alternatively, export the stored
 depth with `completed_attachment` and import the immutable snapshot on
 the same device. A color-only target and `RenderSurfaceDesc::Image` can
 sample this snapshot as `texture_depth` or `texture_shadow`. Sampling
@@ -1075,8 +1067,8 @@ Specify both `pass.depth` and `pass.stencil` for packed storage. Each
 aspect has independent load, clear and store operations. `DontCare`
 initializes stencil to zero and depth to one. A stored stencil can be
 loaded after discarding depth, and a stored depth can be loaded after
-discarding stencil. Loading either discarded aspect fails before the
-first stream callback. When `SAMPLED` is supported, a packed export
+discarding stencil. Loading either discarded aspect fails during pass planning.
+When `SAMPLED` is supported, a packed export
 requires stored depth. The sampling view exposes depth alone. Raw
 packed copies and pixel reads from rendered storage are unavailable.
 
@@ -1095,7 +1087,7 @@ let face = GpuStencilFace {
 pipeline.stencil = ComOption::Some(GpuStencilState { front: face, back: face });
 ```
 
-Record `encoder.clear_stencil(view.as_com_mut(), 5, 0x0f)` before
+Record `encoder.clear_stencil(pass.as_com_mut(), 5, 0x0f)` before
 drawing. Only pixels in the current clip change from `0xa0` to `0xa5`.
 The example test accepts those pixels and stores `0xa6` on depth
 success. A regional clear uses its own mask independently of the
@@ -1174,7 +1166,7 @@ let source = TargetDesc {
     attachments: vec![(at(2), normal.clone()), (at(0), color.clone())],
 }.source()?;
 let pair = targets.create_target(source.as_com_ref()).into_result()?;
-let mut pass = GpuPassInfo::color(size, 1, block_count, [0.0, 0.0, 0.0, 1.0]);
+let mut pass = GpuPassInfo::color([0.0, 0.0, 0.0, 1.0]);
 pass.colors[2] = ComOption::Some(GpuColorOps {
     load: GpuLoad::Clear,
     clear: GpuClearColor::Float([0.5, 0.5, 1.0, 1.0]),
@@ -1195,7 +1187,7 @@ A slot without a corresponding output keeps its initialized contents.
 A regional `clear_color` requires a normalized color at location zero
 and affects only that location. Every occupied
 location requires its own pass operations even when no draws use it.
-The device validates every load before calling the stream. It reserves
+The device validates every load before issue. It reserves
 every destination before execution and accepts all stores and discards
 together after successful submission. A busy attachment or a driver
 failure preserves all previous revisions.
@@ -1224,27 +1216,16 @@ pass.colors[2] = ComOption::Some(GpuColorOps {
 for the normalized outputs while integer outputs bypass blending.
 The global channel write mask still applies to every output.
 
-Release the targets borrow before recording views.
-After closing the frame, choose the input for this pass. The same three
-forms apply to synchronous rendering, receipt submissions and batch adds.
-Supply the exact positive extent and a nonzero invocation for each form.
-
-| Input | `block_count` | Borrow |
-| --- | --- | --- |
-| `RenderBlocks::Empty` | 0 | No provider or block is required |
-| `RenderBlocks::One(block.as_com_ref())` | 1 | The caller owns the sealed block through the call |
-| `RenderBlocks::Stream(stream.as_com_ref())` | Any count, including zero | The provider lends each occurrence in order through `view(invocation, index)` |
-
-A mismatched direct count returns `NC_E_INVALID_ARG` before reserving block
-storage or reading the provider. Direct and streamed blocks share the same
-handle, bounds, target and dependency checks. Only captured versions survive
-the call. Rebuild providers and consumers together for these ABI signatures.
+Release the targets borrow. Open a pass with the exact positive extent.
+Record any draws before submitting. An empty pass still applies the attachment
+operations. Rebuild both sides of the COM interface together.
 
 ```rust
-let pass = GpuPassInfo::color(info.size, 1, 1, [0.1, 0.2, 0.3, 1.0]);
+let mut pass = device.begin_pass(target.as_com_ref(), info.size).into_result()?;
+// Record draws here, or leave the pass empty for a clear.
+let ops = GpuPassInfo::color([0.1, 0.2, 0.3, 1.0]);
 let mut targets = device.query_mut::<IRenderTargetsAbi>()?;
-let work = targets.submit_result(target.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()))
-    .into_result()?;
+let work = targets.submit_result(pass.as_com_mut(), ops).into_result()?;
 check_outcome(&work, "offscreen pass")?;
 let image = targets.completed_attachment(color.as_com_ref()).into_result()?;
 let exported = targets.image_info(image.as_com_ref()).into_result()?;
@@ -1297,51 +1278,34 @@ A resizable image surface remains a standalone destination. A submitted batch mu
 
 ```rust
 let mut batch = device.create_batch().into_result()?;
-let shadow_index = device.add_pass(
-    batch.as_com_mut(), shadow_target.as_com_ref(), shadow, RenderBlocks::Stream(casters.as_com_ref()),
-).into_result()?;
-let camera_index = device.add_window_pass(
-    batch.as_com_mut(), window_surface.as_com_ref(), camera, RenderBlocks::Stream(scene.as_com_ref()), ComOption::None,
-).into_result()?;
-let work = device.submit_batch_result(batch.as_com_mut()).into_result()?;
-```
-
-During camera recording, bind the stored output of the shadow pass by
-its ordinal and exact attachment. The camera stream can be
-recorded ahead of time when the application knows the order.
-
-```rust
+let mut casters = device.begin_pass(shadow_target.as_com_ref(), shadow_size).into_result()?;
+// Record the depth draws in casters.
+let shadow_index = device.add_pass(batch.as_com_mut(), casters.as_com_mut(), shadow).into_result()?;
+let mut scene = device.begin_pass(window_surface.as_com_ref(), size).into_result()?;
 device.bind_pass_texture(
-    view.as_com_mut(), GpuShaderStage::Fragment, 0, shadow_index,
+    scene.as_com_mut(), GpuShaderStage::Fragment, 0, shadow_index,
     GpuAttachmentPoint::Depth, depth.as_com_ref(), GpuTextureView::default(),
     comparison.as_com_ref(),
 ).into_result()?;
+// Record the scene draws using the selected depth attachment.
+let camera_index = device.add_window_pass(
+    batch.as_com_mut(), scene.as_com_mut(), camera, ComOption::None,
+).into_result()?;
+let work = device.submit_batch_result(batch.as_com_mut()).into_result()?;
 ```
 
 This binding needs a sampled single-level, single-sample 2D attachment.
 Use the corresponding color point for a color input. A future, discarded,
 missing or mismatched output fails validation. A subsequent write to
-the same storage does not redirect a binding. Replaying the block needs
-a compatible producer at the same ordinal in that batch. Use an ordinary
-texture import to retain pixels from an earlier submission.
+the same storage does not redirect a binding. Use an ordinary texture import
+to retain pixels from an earlier submission.
 
-Each streamed add reads the supplied stream once, passing the caller's nonzero
-invocation unchanged. The device authenticates and retains the immutable
-blocks during the receiver borrow. A failure preserves all earlier indices.
-Dropping the builder cancels unsubmitted work. Submission consumes the
-builder on success or rejection. Recreate it before retrying.
-
-The device checks the local implementation and physical owner of each
-borrowed block before retaining it. A peer window can share the same core,
-format and size, so a matching device alone cannot authorize replay.
-Pass construction checks the exact target, declared bounds and dependencies
-of each block against the accepted operations. The list only grows, so these
-guarantees hold until submission. The builder retains the decoded attachment
-operations and ordered blocks. It reserves their list before reading the
-stream. Each occurrence replays independently, even when several
-entries share one immutable block. Dropping a builder releases its list
-immediately. The final release of a GL dependency may synchronously call
-the context provider, which can itself release another builder.
+Each successful add returns a `PassIndex` in batch order. Blits count too.
+Use the returned value when binding a previous output. An add authenticates
+both handles before taking the pass. Once taken, an error consumes that pass
+and preserves the accepted batch prefix. Record a new pass to retry.
+A window pass must be last. Dropping a builder before submission releases
+the captured inputs and destinations. No window is acquired while recording.
 
 Submission consumes the builder. The renderer prepares each operation
 against the staged outputs of preceding operations. It seals the captured
@@ -1351,15 +1315,11 @@ request publishes no outputs. If a failure occurs after native work may
 have started, the executor retains every required owner until it observes
 completion or establishes that teardown is safe.
 
-All pass types use the same collection step. An invalid contribution or
-failed callback releases the entire prefix before returning. Only a complete
-list moves into pass construction. No stream callback is repeated. After lowering, native
-commands and uploads keep the actual resources they use, independently
-of the original stream, public blocks and submission receipt.
+After lowering, native commands and uploads retain the resources they use
+independently of the pass token, batch and submission receipt.
 
-A standalone pass checks every required color, depth and stencil load
-against committed contents before asking the stream for any blocks.
-An explicit list checks loads against the preceding stores in order.
+A standalone pass checks every required color, depth and stencil load against
+committed contents. A batch checks loads against preceding stores in order.
 A packed depth/stencil blit can supply a later depth sample from the
 same storage and plane. It grants no stencil sampling capability.
 
@@ -1372,8 +1332,7 @@ publishes none of these new heads.
 
 A stale window at add returns `RENDER_E_WINDOW_RETRY` before any draw.
 A stale window at submit rejects the whole list. Only a device size or
-acquisition check can produce this retry. A stream returning the same
-code yields `RENDER_E_STATE`.
+acquisition check can produce this retry.
 
 ### Graphics submissions in flight
 
@@ -1390,7 +1349,7 @@ issuing new work. A receipt request that still cannot proceed returns
 `accepted() == false` and status `RENDER_E_BUSY`. A native synchronous
 call can wait for the oldest submission. WebGL returns `RENDER_E_BUSY`
 even for synchronous calls. Yield to the browser before retrying.
-Rebuild any consumed batch from the retained blocks. Never retry work
+Record a fresh pass and rebuild any consumed batch. Never retry work
 that may already have issued.
 
 Vulkan records ordered passes in one command buffer. Offscreen-only
@@ -1415,7 +1374,7 @@ native device. These rules do not authorize escaping application lifetime.
 Keep the receipt until terminal observation to collect errors, captures,
 query values or feedback. `GpuResultIndex.pass_index` selects the operation
 including blits in the numbering. Use `camera_index` in the example above
-and zero for the single-pass methods.
+and `PassIndex::STANDALONE` for single-pass methods.
 
 ### Submit a window pass
 
@@ -1427,11 +1386,12 @@ The Vulkan and wgpu drivers choose a format the contract can
 represent. An unknown GLES default framebuffer format prevents explicit
 submission. The host chooses a finite normalized depth clear. All views share the
 resulting depth until another authorized clear or draw changes it.
-The following example uses the full drawable extent and one recorded block.
+The following example clears the full drawable.
 
 ```rust
-let pass = GpuPassInfo::window(size, invocation, 1, [0.08, 0.1, 0.12, 1.]);
-let receipt = device.submit_window_result(window_surface.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()), ComOption::None)
+let mut pass = device.begin_pass(window_surface.as_com_ref(), size).into_result()?;
+let ops = GpuPassInfo::window([0.08, 0.1, 0.12, 1.]);
+let receipt = device.submit_window_result(pass.as_com_mut(), ops, ComOption::None)
     .into_result()?;
 let status = receipt.status().into_result()?;
 ```
@@ -1488,7 +1448,7 @@ host can still draw a normal frame or blit to the window.
 The chosen path applies to all window submissions for that surface
 configuration. The intermediate requires a full color image. After preparing
 both passes, the device executes the
-executes the input blocks once into the intermediate and records the
+executes the recorded commands once into the intermediate and records the
 requested copy there. A single fullscreen draw samples that version into
 the acquired image, followed by one presentation. An sRGB attachment
 decodes when sampled and the final sRGB destination encodes once.
@@ -1647,7 +1607,7 @@ invalidates noncoherent staging memory after the fence signals. wgpu
 waits for both the queue and the mapping callback. A failed mapping
 produces a stable failed completion and exposes no partial data.
 
-## Queries on submitted blocks
+## Queries on submitted passes
 
 The renderer supports `GpuQuery::AnySamplesPassed`,
 `AnySamplesPassedConservative` and `PrimitivesWritten`. Check the matching
@@ -1659,36 +1619,36 @@ complete primitives emitted into transform feedback. With no active
 capture its answer is zero, even when the draw produces visible pixels.
 
 Start and end
-queries on the same view. Either visibility test may
+queries on the same pass. Either visibility test may
 overlap one primitives-written query. Opening two visibility tests or
-two primitive counts rejects the view. A push or pop preserves both
+two primitive counts rejects the pass. A push or pop preserves both
 scopes. Reset and end_view require balanced scopes. Cancellation, expiration
 and frame abort discard open scopes.
 
 ```rust
-let operation = device.begin_query(view.as_com_mut(), GpuQuery::AnySamplesPassed).into_result()?;
-device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
-device.end_query(view.as_com_mut(), operation).into_result()?;
+let operation = device.begin_query(pass.as_com_mut(), GpuQuery::AnySamplesPassed).into_result()?;
+device.draw(pass.as_com_mut(), 3, 1, 0).into_result()?;
+device.end_query(pass.as_com_mut(), operation).into_result()?;
 ```
 
-Seal the block and submit it through `IRenderTargets::submit_result` or
+Submit the pass through `IRenderTargets::submit_result` or
 `IRenderDevice::submit_window_result`. The convenience methods without a
-submission receipt return `RENDER_E_STATE` for a block containing queries.
+submission receipt return `RENDER_E_STATE` for a pass containing queries.
 Check immediate acceptance and observe successful completion before reading.
 A pending result returns `RENDER_E_BUSY`. A result read never polls the GPU.
 Window capture and query results can share a receipt.
 
 ```rust
 let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
-let index = GpuResultIndex { pass_index:0, block_index: 1, operation };
+let index = GpuResultIndex { pass_index: PassIndex::STANDALONE, operation };
 let visible = completion.query_result(work.as_com_ref(), index).into_result()? != 0;
 ```
 
-The operation is local to the block. The block index is its zero-based
-position in this invocation. Submitting `[B, A, A]` where only `A` has
-operation 0 creates results at `(1, 0)` and `(2, 0)`. Those results can
-differ when the first execution writes depth. A subsequent `[A]` has only
-`(0, 0)` on its own receipt. Invalid indices return `NC_E_OUT_OF_RANGE`.
+Save the `PassOperationIndex` returned by each begin call. Queries and feedback
+share a sequence across every root in that pass. Draws and clears do not count.
+For a batch, pair it with the `PassIndex` returned by the successful add.
+Both types wrap one `u32` in a named `value` field. Neither identifies a receipt.
+Keep them with the matching receipt. An invalid index returns `NC_E_OUT_OF_RANGE`.
 Dropping scene handles leaves completed results readable. The device
 retains accepted work through retirement. When abandoning a receipt, use
 `maintain` to retire completed native work.
@@ -1738,13 +1698,13 @@ desc.feedback_varyings = vec![GpuFeedbackVarying::Location(16), GpuFeedbackVaryi
 let source = desc.source()?;
 let pipeline = device.create_pipeline(surface.as_com_ref(), source.as_com_ref(),
     vertex.as_com_ref(), fragment.as_com_ref()).into_result()?;
-device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
+device.bind_pipeline(pass.as_com_mut(), pipeline.as_com_ref()).into_result()?;
 let operation = device.begin_transform_feedback(
-    view.as_com_mut(), GpuFeedbackPrimitive::Triangles,
+    pass.as_com_mut(), GpuFeedbackPrimitive::Triangles,
     NcCopyFromBufferOffset::new(0, &[144]),
 ).into_result()?;
-device.draw(view.as_com_mut(), 4, 2, 0).into_result()?;
-device.end_transform_feedback(view.as_com_mut(), operation).into_result()?;
+device.draw(pass.as_com_mut(), 4, 2, 0).into_result()?;
+device.end_transform_feedback(pass.as_com_mut(), operation).into_result()?;
 ```
 
 Each instance contributes three complete vertices. Its fourth vertex
@@ -1761,7 +1721,7 @@ topologies, program changes and regional clears are invalid during active
 capture. `pause_transform_feedback` permits ordinary draws, clears and
 pipeline changes. Bind the original live pipeline before
 `resume_transform_feedback`. End can close either state. Queries and
-captures share operation numbers. A block can contain both, with separate
+captures share operation numbers. A pass can contain both, with separate
 limits.
 
 On active draws the device invokes a specialized vertex stage with
@@ -1775,11 +1735,11 @@ range. GLES and Vulkan with stream queries verify the emitted primitive
 count after completion. The fixed list calculation supplies the count
 on Vulkan devices without this query capability.
 
-Use the same submission and block index as for [query results](#queries-on-submitted-blocks).
+Use the same submission and pass index as for [query results](#queries-on-submitted-passes).
 After successful completion, the application can reuse each nonempty stream.
 
 ```rust
-let index = GpuResultIndex { pass_index:0, block_index: 0, operation };
+let index = GpuResultIndex { pass_index: PassIndex::STANDALONE, operation };
 let mut completion = device.query_mut::<IRenderCompletionAbi>()?;
 let info = completion.feedback_info(work.as_com_ref(), index, 0).into_result()?;
 if info.element_count != 0 {
@@ -1904,7 +1864,7 @@ with the original stride and count. This preserves the validated index
 bounds. A change of stream shape requires new geometry. Layout belongs
 to the pipeline. A failed validation leaves the previous stream installed.
 After a successful swap the mesh borrow ends before releasing the old
-stream. An abandoned frame is discarded independently. Context loss during
+stream. An abandoned pass is discarded independently. Context loss during
 release reports `RENDER_E_BACKEND` and leaves the new stream installed.
 
 Each geometry requires a nonempty range table that stays fixed for its lifetime.
@@ -2154,7 +2114,7 @@ key or explicit destruction call exists.
 moves it into `texture_frame`; successful `finish` returns `Some(image)` for that
 output and `None` for a window. Failure or abandonment publishes no image. An
 immutable image cannot be passed back as a draw target. The exact image and
-framebuffer follow every actual native use, including a zero-block host clear
+framebuffer follow every actual native use, including a clear-only pass
 and uncertain submission. A retained completed image never changes on later
 frames, resize, or surface release.
 
@@ -2501,100 +2461,60 @@ A pipeline cannot bind another target, sample UI attachments, change submission
 order or acquire native frame state. The graphics profile exposes no storage
 writes or compute that could bypass attachment scissoring.
 
-Aborting releases pending command storage. Ending the frame preserves
-transferred immutable blocks. Invocation-bound painter and view objects
-cannot regain authority through a later widget's valid public token.
+The host selects each root through `IRenderHost`. A painter receives only
+the encoder and a mutable pass borrow. It cannot choose a different target
+or expand the root.
 
 Choose an [application resource policy](RENDER_SURFACES.md#application-resource-policy).
 Create a surface for each destination. The surface supplied to
 `create_pipeline` determines a detached output layout, while the surface
-passed to `begin_view` identifies the actual recording target.
+passed to `begin_pass` identifies the actual recording target.
 Pipeline state selects attachment writes, comparisons and masks. A
 convenience window pass clears the whole depth attachment to one. An
 explicit pass chooses its own load operations. All subsequent views share
 that depth until a clear or draw changes it. Convenience images are color-only.
 
 A view records no implicit clear. To reset a 3D region, immediately call
-`clear_depth(view.as_com_mut(), 1.0)`. A UI overlay can preserve scene depth by omitting that command
+`clear_depth(pass.as_com_mut(), 1.0)`. A UI overlay can preserve scene depth by omitting that command
 and using `Always` with depth writes disabled. The application is responsible
 for enforcing its widget policy when lending an encoder.
 
-## Frame and view lifetime
+## Pass lifetime
 
-The [viewer](../../examples/viewer/implementation/src/presentation.rs) shows
-the complete owner loop. An application can repeat the view steps for multiple
-widgets in painter order.
+[Triangle](../../examples/native/triangle.rs) shows the single-window path.
+The device admits one active recording. A pass starts with the full destination
+as its local and physical root. No command acquires a window during recording.
 
-1. Observe or synchronize the drawable size while idle. Call `maintain` and
-   `begin_frame` on the device or a temporary host borrow. The returned
-   `ComBox<IRenderRecordingFrameAbi>` owns this recording's lifetime.
-2. Borrow the encoder. Call `begin_view(frame, surface, root)` and lend
-   the encoder and the returned view to the drawing code. The application
-   keeps the frame, surface and device. Only one view may be active.
-3. Call `end_view(view)` with a balanced stack to seal the commands. Use
-   `view_state(frame)` to inspect the result and `take_block(frame)` to take
-   the immutable block once. Keep it alive through submission. A healthy
-   `cancel_view(view)` releases unfinished commands and leaves no block.
-4. Call `end_frame(frame)` after resolving the last view. If recording or
-   `end_frame` fails, discard any blocks collected by the application and
-   call `abort_frame(frame)` or drop the frame.
-5. Once `end_frame` succeeds, return the encoder borrow. Submit the stream
-   with `render_window` or `render_image`. Recording is already idle if
-   submission fails. On `RENDER_E_WINDOW_RETRY`, synchronize the drawable
-   size and record a fresh frame. A positive window extent that disagrees
-   with the physical drawable before issue qualifies even if it was wrong
-   from the start. Wait while the drawable is zero. Invalid pass arguments
-   and failures after issue never request a retry. See [window submission](RENDER_SURFACES.md).
+```rust
+let size = device.synchronize_size(surface.as_com_ref()).into_result()?;
+let mut pass = device.begin_pass(surface.as_com_ref(), size).into_result()?;
+device.bind_pipeline(pass.as_com_mut(), pipeline.as_com_ref()).into_result()?;
+device.draw(pass.as_com_mut(), 3, 1, 0).into_result()?;
+device.render_window(pass.as_com_mut(), 0xff101010)?;
+```
 
-`FrameKey` and `ViewKey` are weak references to individual private handles.
-A live handle also needs the matching active recording state. The state machine replaces them on a
-transition and releases them on reset. A dropped frame invalidates all its
-pending work. The next device operation that checks recording state discards
-it. Geometry creation and index updates perform this check on entry,
-including when the encoder rejects a nonzero creation offset. Arguments
-rejected by the generated decoder never enter the encoder. Resource
-calls check again after storage selection and static buffer reads,
-before propagating any failure. Dropping the last view owner releases its handle. The frame still knows whether the view was unfinished,
-committed, cancelled or rejected. An expired view carries no recording authority.
+The host can call `set_view_root` between widgets. The new target rectangle
+must fit the pass. Balance the viewport and clip stack and end all queries
+and feedback before changing roots or finishing. A root change clears bindings
+and resets the stack. Earlier commands keep their physical coordinates, exact
+resource versions and positions in painter order. `reset` within a root restores
+its mapping and clip while keeping bindings. `view_info` reports local coordinates.
 
-An unfinished or untaken committed view prevents `end_frame`. Use
-`expire_view(frame)` to discard it explicitly. The first command error
-rejects the view and releases its pending commands. Cancellation cannot erase
-that error. A rejected frame requires abort or drop.
+A recording error rejects the whole pass and preserves the first status.
+Propagate independent widget errors and abandon the pass by dropping its box.
+The next device cleanup reclaims the draft. Unsubmitted work never executes.
+Retaining a consumed box gives no authority over the next pass.
 
-The device reuses the view stack and temporary binding tables. Each begin
-installs a fresh root. Stack and command arrays grow with fallible
-reservations. Ending or abandoning recording releases temporary bindings.
-`reset(view)` restores the root mapping and clip and keeps bindings and
-recorded commands intact. Immutable blocks own captured resources independently.
-
-Each block stores its vertex streams, sampled pairs and uniform ranges in
-three contiguous arrays. A draw names only its own ranges, including private
-shader inputs. A clear contributes no bindings. Empty draws still validate
-bindings. They leave no producer or resource references behind. In Rust,
-use `block.draw_at(command_index)` or `block.draws()` to borrow the captured slices.
-
-The root in `encoder.view_info(view)` gives the visible rectangle in widget-local
-coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.
-The runtime derives both from committed content geometry and clipping; caller
-tokens or supplied painter rectangles cannot redefine them. Direct input
-borrows a sealed block for the call. `IRenderStream::view` lends a block
-for one receiver borrow. The renderer owns a snapshot before requesting the
-next occurrence, so a later callback can release the previous block.
-
-A UI compositor owns its shader, packed vertex layout and geometry expansion. It records
-UI triangles and ordinary immutable images through the same generic command
-vocabulary as callers. Shared triangle-aligned vertex buffers span UI operations;
-drawing contributions seal the preceding UI block and retain their original painter
-positions. A UI overlay that skips depth clears, tests and writes preserves
-the depth from earlier draws. Image surfaces accept only blocks bound to
-that exact target. The device authenticates each borrowed block and checks its
-bounds. Recorded draws retain the immutable pipeline and its
-[linked shaders](SHADER_COMPILATION.md#linked-raster-stages). A callback may release original scene handles without revoking
-captured commands. The last drawable check still applies. Vulkan checks
-the actual swapchain size during native preparation. Failed collection
-drops the partial list. Successful collection moves its allocation through
-pass construction to native preparation.
+The six terminal methods are `render_image_result`, `render_window_result`,
+`submit_result`, `submit_window_result`, `add_pass` and `add_window_pass`.
+An authenticated attempt takes the draft even if a later check, allocation
+or driver call fails. Authentication failure leaves the current pass alone.
+Each batch owns the command arrays it takes. There is no provider callback
+to determine order at submission and no operation for replaying a completed pass.
+At submission the device seals captured uploads, resolves attachment versions
+and checks the current drawable and driver. An earlier draw already captured
+its [linked shaders](SHADER_COMPILATION.md#linked-raster-stages) and its input
+versions. The original scene handles can be released after recording.
 
 Normalized graphics positions use positive Y upward and depth in `[0,1]`.
 Sampled texture row zero and fragment-position Y use the top-left convention.
@@ -2631,7 +2551,7 @@ Moving beyond 1.1 also requires changing the instance request.
 
 Vulkan prepares buffers, sampled images, descriptor sets and compatible
 pipelines before target acquisition. Native allocations retain the physical
-device core. Submitted blocks remain alive through their graphics fence,
+device core. Submitted passes remain alive through their graphics fence,
 including presentation failure. Physical allocation and sampler counts
 decrease only after native destruction. Each buffer version owns its native storage. The
 final-prepared-owner rule still permits at most 32 idle descriptor pools and
@@ -2646,7 +2566,7 @@ fallible rather than invalid Vulkan calls.
 Each Vulkan graphics slot has a persistent command buffer, fence and
 acquire semaphore. Its current use owns all recorded draws, attachment
 images, staging, capture and descriptor allocations. Four descriptor
-sets per draw are allocated in one call per block, in painter order.
+sets per draw are allocated in one call per pass, in painter order.
 Planning deduplicates uploads by exact source revision. For appends,
 mapped bytes are already written. Flushes and copy commands follow
 admission of the entire batch. Publication
@@ -2719,7 +2639,7 @@ metadata. wgpu creates each nonempty bind group for its exact resources
 and shares only empty groups on the pipeline. The last owner releases the
 prepared arrays along with their native resources.
 
-Preparation reserves arrays for the actual submitted blocks and attachment
+Preparation reserves arrays for the actual submitted passes and attachment
 references. Each submitted operation retains its native owners until
 completion, including an upload issued before a later draw failed.
 
@@ -2741,7 +2661,7 @@ faults. Applications must plan for both host and native memory use.
 
 ## Immutable native preparation data and identity
 
-Captured versions, admitted block roots/commands and shared uniform storage expose
+Captured versions, recorded pass commands and shared uniform storage expose
 only read access. Dropping public COM ownership or obtaining a unique Rc never
 allows descriptors, shader artifacts, byte storage or command authority to change.
 Encoder uploads select a writable slot. Earlier captures retain their exact
@@ -2760,7 +2680,7 @@ in-place writes. The device borrows each handle's typed payload directly.
 Small host-only regional-clear variants are driver state, with no application
 resource identities.
 
-Every source, imported image, prepared block and consumed output checks its actual
+Every source, imported image, prepared pass and consumed output checks its actual
 retained core against the selected driver. Peer windows share a core. A
 separately opened driver has its own core even on the same GPU. Terminal
 native loss invalidates previously Ready slots and rejects future native realization.
@@ -2827,7 +2747,7 @@ precheck failures preserve a complete existing assembly and return errors.
 
 ## Vulkan presentation failure boundary
 
-Vulkan selects a complete swapchain generation before specializing window blocks.
+Vulkan selects a complete swapchain generation before specializing window passes.
 The internal Rust frame accepts authenticated logical snapshots via `draw_block`.
 It checks device and destination even for empty work. Offscreen recordings must
 select the exact output. Rust applications replay through SDK/COM streams.
