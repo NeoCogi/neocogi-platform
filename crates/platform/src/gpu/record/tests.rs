@@ -2232,7 +2232,7 @@ fn pipeline_reuses_layout_without_retaining_the_original_target() {
             .unwrap()
     };
     let original = image(&mut device, 32);
-    let target = Rc::downgrade(&device.resources().get(original.as_com_ref()).unwrap().read().target);
+    let target = Rc::downgrade(&device.resources().get(original.as_com_ref()).unwrap().borrow().target);
     let pipeline = make_pipeline(&mut device, &original, PROCEDURAL, vec![], vec![], vec![]);
     drop(original);
     device.maintain().unwrap();

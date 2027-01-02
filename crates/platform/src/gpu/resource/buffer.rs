@@ -40,6 +40,29 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
     }
 }
 
+/// All input bindings must observe the same type, including transient
+/// inputs whose public allocation must succeed before advancing a cursor.
+/// Once published the binding is permanent. Only writable destinations
+/// replace their current version through a shared input projection.
+pub(crate) struct BufferBinding<B: NativeResources>(std::cell::OnceCell<RefCell<BufferObject<B>>>);
+
+impl<B: NativeResources> BufferBinding<B> {
+    /// Ordinary buffers are complete before the COM object is issued.
+    pub(crate) fn ready(value: BufferObject<B>) -> Rc<Self> {
+        Rc::new(Self(RefCell::new(value).into()))
+    }
+
+    /// Only published owners can reach an input or recording.
+    pub(crate) fn read(&self) -> std::cell::Ref<'_, BufferObject<B>> {
+        self.0.get().expect("published buffer").borrow()
+    }
+
+    /// The device holds the exclusive writable projection during transfer.
+    pub(crate) fn edit(&self) -> std::cell::RefMut<'_, BufferObject<B>> {
+        self.0.get().expect("published buffer").borrow_mut()
+    }
+}
+
 /// Logical slice and current storage. Only the writable projection can replace it.
 pub(crate) struct BufferObject<B: NativeResources> {
     /// Public length and permitted shader bindings.
@@ -213,10 +236,26 @@ impl<B: NativeResources> BufferVersion<B> {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
+    /// Reserve the COM owner and its weak binding before moving the cursor.
+    /// Failure cannot publish a partial slice. Only this path initializes
+    /// a binding after allocating its handle.
+    pub(crate) fn append(
+        &mut self,
+        desc: GpuBufferDesc,
+        data: &[u8],
+        reserve: impl FnOnce(&BufferVersion<B>) -> Result<(), NcStatus>,
+    ) -> Result<ComBox<ITransientGpuBufferAbi>, NcStatus> {
+        let binding = Rc::new(BufferBinding(std::cell::OnceCell::new()));
+        let public = self.issue::<ITransientGpuBufferAbi>(desc, binding.clone())?;
+        let input = self.append_slice(desc, data, reserve)?;
+        assert!(binding.0.set(RefCell::new(input)).is_ok());
+        Ok(public)
+    }
+
     /// Extend the current open prefix or start another one at offset zero.
     /// Only the latter path inspects the other two slots. No reservation
     /// failure can change the current cursor or invalidate an older slice.
-    pub(crate) fn append(
+    fn append_slice(
         &mut self,
         desc: GpuBufferDesc,
         data: &[u8],

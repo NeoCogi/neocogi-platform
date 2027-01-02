@@ -401,7 +401,7 @@ impl GLRenderer {
     fn lower_fixture(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
         self.generic.prepare(block, offscreen)
     }
-    /// Synchronize before the device drops its standalone work and tables.
+    /// Synchronize before the device drops its recording and pending work.
     /// The remaining native owners need only the physical deletion binding.
     pub(crate) fn shutdown(&mut self) {
         self.generic.shutdown();

@@ -21,7 +21,7 @@ struct Receipt {
     /// Default acceptance or rejection report.
     immediate: ComArc<IRenderOutcomeAbi>,
     /// Unique issuing queue for accepted work.
-    issuer: Option<Rc<()>>,
+    issuer: Option<DriverIdentity>,
     /// Single owner once the reservation has returned.
     report: Rc<Report>,
 }
@@ -229,12 +229,12 @@ pub(super) fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, 
 /// The receipt and its private result share a completion boundary.
 pub(super) type Payload<F> = (F, Option<transfer::Readback>);
 
-/// Pending proofs, a fallback diagnostic and the unique issuer token.
-pub(super) struct Queue<F>(Vec<Work<F>>, Option<ComArc<IRenderOutcomeAbi>>, Rc<()>);
+/// Pending proofs, a fallback diagnostic and the issuing device identity.
+pub(super) struct Queue<F>(Vec<Work<F>>, Option<ComArc<IRenderOutcomeAbi>>, DriverIdentity);
 impl<F: Fence> Queue<F> {
     /// All receipts from this queue share one issuing identity.
-    pub(super) fn new() -> Self {
-        Self(Vec::new(), None, Rc::new(()))
+    pub(super) fn new(identity: DriverIdentity) -> Self {
+        Self(Vec::new(), None, identity)
     }
 
     /// Allocate the return object and table space before issuing any work.
@@ -342,7 +342,7 @@ impl<F: Fence> Queue<F> {
         // SAFETY: the original live object/table pair is required by the trusted
         // ABI. Only a boxed Receipt has this exact private dispatch table.
         let receipt: &'a Receipt = unsafe { Receipt::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)? };
-        if !receipt.issuer.as_ref().is_some_and(|id| Rc::ptr_eq(id, &self.2)) {
+        if !receipt.issuer.as_ref().is_some_and(|id| id.as_raw().object == self.2.as_raw().object) {
             return Err(RENDER_E_OWNER);
         }
         Ok(&receipt.report)
@@ -493,7 +493,7 @@ mod tests {
             }
         }
         let success = operation_result(Ok(()));
-        let mut queue = Queue::<Fault>::new();
+        let mut queue = Queue::<Fault>::new(new_driver_identity());
         let rejected = queue.issue(&success, || Err(RENDER_E_STATE.into())).unwrap();
         assert_eq!(rejected.status().into_result(), Ok(RENDER_E_STATE.code()));
         assert_eq!(queue.wait(rejected.as_com_ref(), 0), Err(RENDER_E_OWNER));
@@ -536,7 +536,7 @@ mod tests {
             }
         }
         let success = operation_result(Ok(()));
-        let mut queue = Queue::new();
+        let mut queue = Queue::new(new_driver_identity());
         let token = Rc::new(());
         let receipt = queue
             .issue_result(&success, |_| Ok((InvalidMap(token.clone()), Some(transfer::Readback(vec![0; 4])))))
@@ -576,7 +576,7 @@ mod tests {
                 Ok(())
             }
         }
-        let mut queue = Queue::new();
+        let mut queue = Queue::new(new_driver_identity());
         let success = operation_result(Ok(()));
         let mut held = Vec::new();
         for byte in 0..64u8 {
@@ -614,7 +614,7 @@ mod tests {
                 Ok(())
             }
         }
-        let mut queue = Queue::new();
+        let mut queue = Queue::new(new_driver_identity());
         let success = operation_result(Ok(()));
         let held = Rc::new(());
         let reservation = queue.reserve(&success).unwrap();

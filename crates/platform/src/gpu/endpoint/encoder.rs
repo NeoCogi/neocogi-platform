@@ -8,6 +8,7 @@ use crate::gpu::{
 };
 use crate::gpu::native::NativeSlot;
 use crate::render::shader;
+use std::cell::RefCell;
 use neocogi_com_sdk::{ComOption, ComMut, NcCopyFromBufferOffset, NC_E_OUT_OF_RANGE};
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
@@ -30,7 +31,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Authorize storage before allocating or reading data. The final check
     /// follows the last source callback and precedes registration of any bytes.
     fn allocate_buffer<I>(&mut self, desc: GpuBufferDesc, source: Option<ComRef<'_, IGpuDataSourceAbi>>) -> Result<ComBox<I>, NcStatus>
-    where I: handle::Class<B, Data = BufferObject<B>, Metadata = (DriverIdentity, GpuBufferDesc), Object = ComBox<I>> {
+    where
+        I: handle::Class<B, Data = Rc<BufferBinding<B>>, Metadata = GpuBufferDesc, Object = ComBox<I>>,
+    {
         self.render.discard_dropped_frame();
         desc.checked_len()?;
         self.select_storage()?;
@@ -52,8 +55,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         });
         let registered = (|| {
             self.reserve_slots(std::slice::from_ref(&buffer.current))?;
-            let pending = self.resources.prepare::<I>((self.identity.clone(), desc))?;
-            Ok(pending.commit(buffer))
+            self.resources.issue::<I>(desc, BufferBinding::ready(buffer))
         })().inspect_err(|_| self.collect());
         #[cfg(any(test, feature = "test-support"))]
         if let (Ok(_), Some(event)) = (&registered, event) {
@@ -117,11 +119,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         );
         let geometry = self.finish_local(geometry)?;
         (|| {
-            // The provisional shell is empty until all storage is ready.
-            // Cancellation drops it without issuing work.
-            let pending = self.resources.prepare::<IGpuGeometryAbi>(self.identity.clone())?;
             self.reserve_slots(geometry.index_slots())?;
-            let registered = pending.commit(geometry);
+            let registered = self.resources.issue::<IGpuGeometryAbi>((), RefCell::new(geometry))?;
             #[cfg(any(test, feature = "test-support"))]
             crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Geometry);
             Ok(registered)
@@ -136,7 +135,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         self.render.discard_dropped_frame();
         let owner = self.resources.get(handle)?;
         self.select_storage()?;
-        owner.with(apply)
+        apply(&mut owner.borrow_mut())
     }
 
     /// Select storage and revalidate
@@ -145,7 +144,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // Validate the live frame and range before selecting a provider.
         self.render.command(view, |_| {
             if let DrawRequest::Geometry { geometry, range_index, .. } = &request {
-                self.resources.get(*geometry)?.with(|mesh| mesh.count(*range_index))?;
+                self.resources.get(*geometry)?.borrow().count(*range_index)?;
             }
             Ok(())
         })?;
@@ -155,10 +154,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // between feedback capture and raster emission.
         self.render.command(view, |r| match request {
             DrawRequest::Procedural { first, count, instances } => r.draw(&mut self.resources, DrawRequest::Procedural { first, count, instances }),
-            DrawRequest::Geometry { geometry, range_index, instances } => self
-                .resources
-                .get(geometry)?
-                .with(|mesh| r.draw(&mut self.resources, DrawRequest::Geometry { geometry: mesh, range_index, instances })),
+            DrawRequest::Geometry { geometry, range_index, instances } => {
+                let mesh = self.resources.get(geometry)?.borrow();
+                r.draw(&mut self.resources, DrawRequest::Geometry { geometry: &mesh, range_index, instances })
+            }
         })
     }
 
@@ -173,7 +172,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 native: NativeSlot::default(),
                 desc,
             });
-            self.resources.register_sampler(self.identity.clone(), SamplerObject { current })
+            self.resources.issue::<IGpuSamplerAbi>((), Rc::new(SamplerObject { current }))
         })
     }
     /// Validate compiler output and physical binding limits before registration.
@@ -252,9 +251,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // calls the provider again. Finish both before publishing.
 
             let current = self.finish_resource(imported)?;
-            self.resources
-                .register_shader(self.identity.clone(), ShaderObject { current })
-                .map_err(RenderError::from)
+            self.resources.issue::<IGpuShaderAbi>((), current).map_err(RenderError::from)
         })();
         // Rejection on loss or registration failure drops the candidate.
         if result.is_err() {
@@ -280,7 +277,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // Even a failing descriptor read can release a native program.
 
             let pipeline = self.finish_local(pipeline)?;
-            self.resources.register_pipeline(self.identity.clone(), pipeline)
+            self.resources.issue::<IGpuPipelineAbi>((), Rc::new(pipeline))
         })
     }
     /// Synthetic host blits and authenticated user views share recorder construction.
@@ -362,7 +359,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let bytes = data.as_slice();
             let desc = GpuBufferDesc { usage, byte_len: bytes.len() as u64 };
             desc.checked_len()?;
-            let pending = self.resources.prepare::<ITransientGpuBufferAbi>((self.identity.clone(), desc))?;
             // Growth reserves the replacement before releasing the old store.
             // Either operation can select a GL context and run a provider.
             let input = self.resources.append(desc, bytes, |slot| self.driver.reserve_buffer(slot).map_err(|_| RENDER_E_BACKEND));
@@ -371,7 +367,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             if usage.contains(GpuBufferUsage::UNIFORM) {
                 crate::gpu::testing::uniform_uploaded(bytes.len());
             }
-            Ok(pending.commit(input))
+            Ok(input)
         })
     }
     fn create_texture(&mut self, desc: GpuTextureDesc, initial_data: ComOption<ComRef<'_, IGpuDataSourceAbi>>) -> ComResult<ComBox<IGpuTextureAbi>, NcStatus> {
@@ -391,7 +387,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             if source.is_some() {
                 self.select_storage()?;
             }
-            self.resources.register_gpu_texture(self.identity.clone(), value)
+            self.resources.register_gpu_texture(value)
         })
     }
     fn upload_texture(
@@ -405,14 +401,14 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let handle = texture.as_com_ref();
             let entry = self.resources.get(handle)?;
 
-            let desc = entry.read().texture()?.desc();
+            let desc = entry.borrow().texture()?.desc();
             self.select_storage()?;
             let upload = TextureUpload::read(desc, region, layout, data, || self.finish_local(Ok(()))).inspect_err(|_| {
                 self.render.discard_dropped_frame();
             })?;
             self.select_storage()?;
             self.collect_storage()?;
-            entry.edit().upload(upload)
+            entry.borrow_mut().upload(upload)
         })
     }
     fn create_sampler(&mut self, desc: GpuSamplerDesc) -> ComResult<ComBox<IGpuSamplerAbi>, NcStatus> {
@@ -434,7 +430,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         fragment: ComRef<'_, IGpuShaderAbi>,
     ) -> ComResult<ComBox<IGpuPipelineAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            let layout = self.resources.get(surface)?.read().target.pipeline_target()?;
+            let layout = self.resources.get(surface)?.borrow().target.pipeline_target()?;
             self.pipeline_for(layout, desc, vertex, fragment).into_result()
         })
     }
@@ -451,7 +447,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
             let previous = self
                 .resources
                 .get(geometry.as_com_ref())?
-                .with(|mesh| mesh.set_stream(slot, &input.read(), stream))?;
+                .borrow_mut()
+                .set_stream(slot, &input.read(), stream)?;
             // The edit is committed. Release the old stream outside both
             // borrows, then settle any nested destruction before returning.
             drop(previous);
@@ -495,7 +492,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         root: RenderViewRoot,
     ) -> ComResult<ComBox<IRenderViewAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            let target = self.resources.get(surface)?.read().target.clone();
+            let target = self.resources.get(surface)?.borrow().target.clone();
             self.begin_view_on(frame, root, target).into_result()
         })
     }

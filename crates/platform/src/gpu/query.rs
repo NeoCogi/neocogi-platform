@@ -2,7 +2,7 @@
 //! assigns new slots per execution, even for two occurrences of that block.
 //! Only user draws consume native slots. Clears, including those implemented
 //! by drawing a triangle, cannot affect an occlusion result.
-use super::{abi::*, command::Command, native::NativeResources, record::Block, resource::Payload, feedback};
+use super::{abi::*, command::Command, native::NativeResources, record::Block, resource::PipelineObject, feedback};
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_TAG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{
     ops::Range,
@@ -29,7 +29,7 @@ struct Active<B: NativeResources> {
     /// Local operation number.
     operation: u32,
     /// Original pipeline, protected against address reuse.
-    pipeline: Weak<Payload<crate::gpu::resource::PipelineObject<B>>>,
+    pipeline: Weak<PipelineObject<B>>,
     /// Paused scopes allow arbitrary intervening draws.
     paused: bool,
 }
@@ -93,13 +93,7 @@ impl<B: NativeResources> Scopes<B> {
         Ok(())
     }
     /// Append a capture with no native state. Empty captures retain typed metadata.
-    pub(crate) fn begin_capture(
-        &mut self,
-
-        pipeline: Weak<Payload<crate::gpu::resource::PipelineObject<B>>>,
-        plan: feedback::Plan,
-        start: usize,
-    ) -> Result<u32, NcStatus> {
+    pub(crate) fn begin_capture(&mut self, pipeline: Weak<PipelineObject<B>>, plan: feedback::Plan, start: usize) -> Result<u32, NcStatus> {
         if self.capture.is_some() {
             return Err(RENDER_E_STATE);
         }
@@ -130,7 +124,7 @@ impl<B: NativeResources> Scopes<B> {
         Ok(())
     }
     /// Resume only the original, still-live registration.
-    pub(crate) fn resume(&mut self, pipeline: &Weak<Payload<crate::gpu::resource::PipelineObject<B>>>) -> Result<(), NcStatus> {
+    pub(crate) fn resume(&mut self, pipeline: &Weak<PipelineObject<B>>) -> Result<(), NcStatus> {
         let c = self.capture.as_mut().ok_or(RENDER_E_STATE)?;
         if !c.paused || !c.pipeline.ptr_eq(pipeline) || pipeline.strong_count() == 0 {
             return Err(RENDER_E_STATE);
@@ -139,7 +133,7 @@ impl<B: NativeResources> Scopes<B> {
         Ok(())
     }
     /// Reject internal clear programs and pipeline changes during active capture.
-    pub(crate) fn check_binding(&self, pipeline: Option<&Weak<Payload<crate::gpu::resource::PipelineObject<B>>>>) -> Result<(), NcStatus> {
+    pub(crate) fn check_binding(&self, pipeline: Option<&Weak<PipelineObject<B>>>) -> Result<(), NcStatus> {
         if let Some(c) = &self.capture
             && !c.paused
             && pipeline.is_none_or(|p| !c.pipeline.ptr_eq(p))

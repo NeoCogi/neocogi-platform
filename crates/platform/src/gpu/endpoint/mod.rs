@@ -47,7 +47,7 @@ struct Identity;
 impl IRenderDriverIdentity for Identity {}
 
 /// Minted exactly once when a device is assembled.
-fn new_driver_identity() -> DriverIdentity {
+pub(crate) fn new_driver_identity() -> DriverIdentity {
     ComArc::new(Identity)
 }
 
@@ -150,7 +150,8 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
 
 #[com_object(persist=false,interfaces(IRenderDevice,IRenderCompletion,IRenderTransfer,IRenderTargets),ownership=exclusive)]
 /// Own one renderer directly. Field order keeps the driver and extent alive
-/// until command payloads and surviving handles have released their references.
+/// through release of recording state and pending submissions. An escaped
+/// resource independently retains its own native dependencies.
 pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     /// Immutable public ceilings negotiated before the device is exposed.
     limits: GpuLimits,
@@ -158,14 +159,12 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     sampled_formats: capabilities::SampledFormats,
     /// Exclusive CPU recorder and frame scratch space.
     render: RenderState<B>,
-    /// Device identity, shutdown observers and private resource state.
+    /// Device identity and private resource state.
     resources: ResourceManager<B>,
     /// Submitted operations outlive their public handles and retire before the driver.
     work: completion::Queue<transfer::SubmissionFence<B, D::Fence>>,
     /// The concrete renderer, fixed for the lifetime of this object.
     driver: D,
-    /// Stable child metadata, minted only by this device.
-    identity: DriverIdentity,
     /// Bound to the selected writer before opening this device.
     compiler: ComArc<ShaderCompilerAbi>,
     /// Separate projection for callback-safe metadata observation.
@@ -189,8 +188,6 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
         self.extent_source.take();
         // Retain all resources and standalone proofs through final synchronization.
         self.driver.shutdown();
-        // Field order now revokes every public payload and drops private
-        // work before releasing the driver. Each native owner retains its core.
     }
 }
 
@@ -318,11 +315,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             self.check_health()?;
-            let export = if window {
-                None
-            } else {
-                Some(self.resources.prepare::<ITextureAbi>((self.identity.clone(), info.size))?)
-            };
             let batch = submission.validate(self.driver.core_ref(), target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window && !D::VALIDATES_WINDOW_SIZE {
@@ -344,8 +336,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             let mut passes = crate::gpu::resource::batch::reserve(if window { 2 } else { 1 })?;
             let source = D::prepared_images(&prepared).colors[0].clone();
             passes.push(prepared);
-            let handle = if let Some(pending) = export {
-                Some(pending.commit(Rc::new(TextureRecord::output(source.ok_or(RENDER_E_BACKEND)?))))
+            // The prepared image is available before issue. Allocate its
+            // complete public owner now so a failure cannot submit any work.
+            let handle = if !window {
+                let record = TextureRecord::output(source.ok_or(RENDER_E_BACKEND)?);
+                Some(self.resources.issue::<ITextureAbi>(info.size, Rc::new(record))?)
             } else {
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
                 if let Some(image) = source {
@@ -395,7 +390,7 @@ pub(crate) fn identity<I: ComInterface>(value: &ComArc<I>) -> usize {
 
 impl<B: NativeResources, D: Driver<B>> IRenderDriverBound for Device<B, D> {
     fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.identity.clone())
+        ComResult::Ok(self.resources.images.identity.clone())
     }
 }
 impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
@@ -513,8 +508,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
             }
             self.select_resource_storage().map_err(|error| error.status)?;
             let buffer = self.captured_buffer(output)?;
-            let pending = self.resources.prepare::<IImmutableGpuBufferAbi>((self.identity.clone(), buffer.desc))?;
-            Ok(pending.commit(buffer))
+            self.resources
+                .issue::<IImmutableGpuBufferAbi>(buffer.desc, crate::gpu::resource::BufferBinding::ready(buffer))
         })
     }
     fn store_feedback_result(
@@ -542,12 +537,11 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
     fn create_surface(&mut self, desc: RenderSurfaceDesc) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
-            self.resources
-                .create_surface(self.identity.clone(), self.driver.core_ref().clone(), desc, &self.limits)
+            self.resources.create_surface(self.driver.core_ref().clone(), desc, &self.limits)
         })
     }
     fn surface_size(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<Size, NcStatus> {
-        let result = self.resources.get(surface).and_then(|record| match record.read().image_size {
+        let result = self.resources.get(surface).and_then(|record| match record.borrow().image_size {
             Some(size) => Ok(size),
             None => self.extent.size().into_result(),
         });
@@ -558,7 +552,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             self.render.require_idle()?;
             self.check_health().map_err(|error| error.status)?;
             let record = self.resources.get(surface)?;
-            let mut record = record.edit();
+            let mut record = record.borrow_mut();
             if record.target.kind() != RenderSurfaceKind::Image {
                 return Err(NC_E_INVALID_ARG);
             }
@@ -572,7 +566,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         let result = self
             .resources
             .get(surface)
-            .and_then(|record| record.read().completed.clone().ok_or(NC_E_NOT_FOUND));
+            .and_then(|record| record.borrow().completed.clone().ok_or(NC_E_NOT_FOUND));
         self.finish_local(result).into()
     }
     fn render_image_result(
@@ -584,7 +578,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         let result = (|| -> Result<(), RenderError> {
             self.render.require_idle()?;
             let owner = self.resources.get(surface)?;
-            let record = owner.read();
+            let record = owner.borrow();
             if record.target.kind() != RenderSurfaceKind::Image || record.image_size != Some(info.size) || info.clear.to_le_bytes()[3] != 255 {
                 return Err(NC_E_INVALID_ARG.into());
             }
@@ -593,7 +587,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             let image = self.submit(SubmissionTarget::Exact(&target), info, stream)?.ok_or(RENDER_E_BACKEND)?;
             // Commit before dropping the displaced image. Its destructor may
             // select GL. Late loss stays latched for the next operation.
-            let previous = owner.edit().completed.replace(image);
+            let previous = owner.borrow_mut().completed.replace(image);
             drop(previous);
             Ok(())
         })();
@@ -609,7 +603,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             self.select_resource_storage()?;
             self.collect_storage()?;
-            Ok(self.resources.import_texture(self.identity.clone(), self.driver.core_ref(), &record)?)
+            Ok(self.resources.import_texture(self.driver.core_ref(), &record)?)
         })();
         ComResult::Ok(texture_import_result(result.map_err(|e| e.context("import texture"))))
     }
@@ -617,7 +611,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         let result = (|| -> Result<_, RenderError> {
             self.render.discard_dropped_frame();
             let buffer = self.resources.get(texture)?;
-            let version = buffer.read().texture()?.clone();
+            let version = buffer.borrow().texture()?.clone();
             self.select_resource_storage()?;
             let result = self.driver.prepare_image(&mut IssueState::default(), version);
             self.cleanup(result)?;
@@ -669,7 +663,7 @@ impl NativeDevice {
 impl NativeDevice {
     /// Pin the revision a draw would capture without allocating a pipeline.
     pub(crate) fn pin_texture(&self, image: ComRef<'_, IGpuTextureAbi>) -> Rc<TextureVersion<execute::Backend>> {
-        self.resources.get(image).unwrap().read().texture().unwrap().clone()
+        self.resources.get(image).unwrap().borrow().texture().unwrap().clone()
     }
     /// Reject the first handle reservation after physical storage was created.
     pub(crate) fn fail_next_buffer_registration(&mut self) {
@@ -718,12 +712,12 @@ impl NativeDevice {
     /// Read the installed stream after loss without reselecting the context.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_stream(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> GpuVertexStreamInfo {
-        self.resources.get(mesh).unwrap().with(|mesh| mesh.stream(0)).unwrap()
+        self.resources.get(mesh).unwrap().borrow().stream(0).unwrap()
     }
     /// Copy the committed index identity, contents and dirty bit.
     #[cfg(all(test, feature = "glow", target_os = "linux"))]
     pub(crate) fn audit_indices(&self, mesh: ComRef<'_, IGpuGeometryAbi>) -> (usize, Vec<u8>, bool) {
-        self.resources.get(mesh).unwrap().with(|mesh| Ok(mesh.audit_indices())).unwrap()
+        self.resources.get(mesh).unwrap().borrow().audit_indices()
     }
 
     /// Inspect the completed physical image for a native pixel comparison.

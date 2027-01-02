@@ -284,7 +284,7 @@ impl Handle<'_> {
                 true
             }
             Self::Texture(handle) => {
-                let desc = resources.get(handle)?.read().texture()?.desc;
+                let desc = resources.get(handle)?.borrow().texture()?.desc;
                 match access {
                     Access::Read => desc.usage.contains(GpuTextureUsage::COPY_SRC),
                     Access::Write => desc.update == GpuTextureUpdate::Device && desc.usage.contains(GpuTextureUsage::COPY_DST),
@@ -299,7 +299,7 @@ impl Handle<'_> {
             Self::Input(b) => Capture::buffer(&resources.input(b)?.read()),
             Self::Writable(b) => Capture::buffer(&resources.get(b)?.read()),
             Self::Immutable(b) => Capture::buffer(&resources.get(b)?.read()),
-            Self::Texture(t) => Capture::Texture(resources.get(t)?.read().texture()?.clone()),
+            Self::Texture(t) => Capture::Texture(resources.get(t)?.borrow().texture()?.clone()),
         })
     }
 }
@@ -479,7 +479,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 let (offset, target, len, area) = op.layout(&source, &previous, D::LINEAR_ALIGNMENT)?;
                 let preserve = len != previous.len()?;
                 let written = match dst {
-                    Handle::Texture(handle) => Capture::Texture(self.resources.get(handle)?.read().replacement()?),
+                    Handle::Texture(handle) => Capture::Texture(self.resources.get(handle)?.borrow().replacement()?),
                     Handle::Writable(handle) => {
                         let next = self.resources.get(handle)?.read().replacement(len)?;
                         let extent = next.byte_len();
@@ -500,7 +500,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 let proof = match (dst, &written) {
                     (Handle::Texture(handle), Capture::Texture(next)) => {
                         let record = self.resources.get(handle)?;
-                        let mut head = record.edit();
+                        let mut head = record.borrow_mut();
                         let result = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
                         if result.is_ok() { head.install_copy(next.clone()); }
                         result

@@ -22,7 +22,7 @@ formats, mip count or sampled-slot limits.
 
 ## One device owns execution and resources
 
-The application owns a single [exclusive window](RENDER_SURFACES.md#window-and-device-identity).
+The host owns a single [exclusive window](RENDER_SURFACES.md#window-and-device-identity).
 Its rendering methods lend one interface at a time. [Linked hosts](RENDER_SURFACES.md#linked-host-attachment)
 can open a graphics-only device without input registration. No child
 object or extent observer can recover the device. A backend-specific compiler
@@ -34,7 +34,7 @@ native driver, the sole public identity, the extent observer and the
 [submission queue](../../crates/platform/src/gpu/endpoint/completion.rs). [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
 [ResourceManager](../../crates/platform/src/gpu/resource.rs) owns the local
-identity, shutdown observers, storage keys and private blit resources.
+driver identity, storage keys and private blit resources.
 Device methods have exclusive access to execution and mutation.
 
 Borrow the host or encoder from the window, or use `query_mut` on a graphics-only device. The host
@@ -78,12 +78,42 @@ failures. Recorded commands, native uploads and pending submissions can
 outlive a public handle. Ending a recording supplies no completion evidence.
 Release old results and avoid queuing work faster than the GPU can retire it.
 
-[Destroying the device](../architecture/COMPONENTS.md#device-destruction)
-ends execution and destroys all resources it owns. The driver settles
-pending work and the device revokes the payload of every surviving
-public handle before releasing the driver. A surviving image
-can report its size and driver identity. Only independent private owners
-can prolong the life of a native allocation. They cannot reopen execution.
+### Application lifetime and automatic release
+
+A [single-window host](../architecture/COMPONENTS.md#standalone-application-lifetime)
+owns the application and its window. The window owns the device. Each callback
+borrows the window and may borrow its device. Store resources as ordinary
+application fields. Final COM release happens automatically when their owners
+go out of scope. No explicit destruction calls or cleanup pass are required.
+
+**The host guarantees application destruction before window and device
+destruction.** This order also applies on failed initialization, forced
+release and unwinding. Only orderly shutdown promises drain and shutdown
+callbacks. A native host must keep the providers loaded through final release.
+Embedders managing independent windows or graphics-only devices must impose
+this order themselves.
+
+**The application must confine device-bound objects to that session.** This
+includes frames, recordings, batches, views, pending results and references
+captured by callbacks. Do not let globals, caches, tasks, cycles or returned
+values keep any of them alive beyond the application. Detach late callbacks.
+A count or a copied screenshot can outlive the session.
+
+[Device destruction](../architecture/COMPONENTS.md#device-destruction)
+ends execution, expires the extent, settles outstanding work according to
+the backend and releases device-owned state. With the contract satisfied
+there is no application resource left to pin the physical device. Actual
+GPU completion and the driver's return of memory follow backend rules.
+
+An escaped handle violates the contract. A short borrow cannot prevent a
+separate COM owner from escaping. Retention alone remains memory-safe under
+the existing ABI, owner-thread and provider requirements. An escaped handle
+can retain memory, a physical context, a hidden window or an exclusive
+drawable reservation. In that case the host cannot guarantee timely release
+or immediate reattachment. Metadata remains readable. Another device rejects the
+handle with `RENDER_E_OWNER`, even on the same physical core. Final release
+can select the original live GLES context. It cannot resume execution or
+revive a lost context.
 
 Pipeline, instance, uniform, texture and sampler bindings weakly observe
 public resources. Each draw checks current liveness and
@@ -103,8 +133,8 @@ The optional source is borrowed for this synchronous call. The caller retains
 ownership throughout the upload.
 
 The device, its extent and driver-bound child handles expose the
-same opaque `IRenderDriverIdentity` for one compatible native driver instance.
-Independent devices/contexts return distinct retained tokens. Tokens own no native
+same opaque `IRenderDriverIdentity` for one device. Independent devices
+return distinct identities even when sharing a physical core. Tokens own no native
 core or renderer authority and are process-local metadata, not persistent IDs.
 Only the issuing device may access a handle’s payload. Portable byte sources and compiler artifacts
 remain independent of a driver.
@@ -2082,16 +2112,15 @@ framebuffer follow every actual native use, including a zero-block host clear
 and uncertain submission. A retained completed image never changes on later
 frames, resize, or surface release.
 
-A public COM image owns a revocable texture record. Closing the device
-releases the record even if the application retains its public metadata.
-Import borrows that record directly and captures the native pixels.
-Internal imports and directly owned Rust images can retain physical
-storage independently. The imported pixels stay alive through the last native use.
+A public COM image owns its immutable texture record. Import borrows that
+record directly and captures the native pixels. Each native use retains
+the backing independently through its last use.
 
-Synchronous image rendering reserves the COM wrapper and shutdown observer
-before native preparation. The new record stays private until execution
-and mandatory cleanup succeed. A failed attempt preserves the previously
-completed image, including its identity and contents.
+Synchronous image rendering prepares the output and allocates its complete
+COM owner before issuing work. Publication waits for successful execution
+and mandatory cleanup. A failed attempt preserves the previously completed
+image, including its identity and contents.
+
 `IRenderHost::prepare_texture` completes fallible native preparation before a
 compositor publishes a candidate asset revision.
 

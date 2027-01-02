@@ -407,7 +407,7 @@ fn shutdown_with_unobserved_queries_capture_and_idle_buffer() {
 
     let probe = fixture.probe.clone();
     drop(fixture);
-    assert!(!probe.is_alive() && !probe.native_alive());
-
+    assert!(!probe.is_alive() && probe.native_alive());
     drop((receipt, batch, surface, commands, image, first, colors, buffer));
+    assert!(!probe.native_alive());
 }

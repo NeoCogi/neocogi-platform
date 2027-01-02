@@ -1,8 +1,8 @@
-//! Exercise final release and revocation through generated interfaces.
+//! Exercise final release and ownership through generated interfaces.
 use super::*;
 use neocogi_com_sdk::ComOption;
 
-/// Repeat a full lifecycle. Every observer must expire on final release
+/// Repeat a full lifecycle. Every family must release its public state immediately
 /// even when no device call intervenes.
 #[test]
 fn every_family_expires_immediately_without_collection() {
@@ -12,10 +12,10 @@ fn every_family_expires_immediately_without_collection() {
     let size = Size { width: 2, height: 2 };
 
     macro_rules! release {
-        ($owner:ident) => {{
-            let observer = gpu.resources().observe($owner.as_com_ref()).unwrap();
+        ($owner:ident, $interface:ty) => {{
+            assert_eq!(gpu.resources().occupied::<$interface>(), 1);
             drop($owner);
-            assert!(observer.upgrade().is_none());
+            assert_eq!(gpu.resources().occupied::<$interface>(), 0);
         }};
     }
 
@@ -48,7 +48,7 @@ fn every_family_expires_immediately_without_collection() {
         let sampler = gpu.create_sampler(GpuSamplerDesc::default()).into_result().unwrap();
         let batch = gpu.create_batch().into_result().unwrap();
         let attachment = gpu.targets().create_attachment(GpuAttachmentDesc::color(size)).into_result().unwrap();
-        let pin = gpu.resources().get(attachment.as_com_ref()).unwrap().read().clone();
+        let pin = gpu.resources().get(attachment.as_com_ref()).unwrap().clone();
         let image = crate::gpu::testing::Image::ordinary(gpu.core(), size, 1);
         let exported = gpu.export_native(image).unwrap();
         assert_eq!(exported.size().into_result().unwrap(), size);
@@ -64,28 +64,28 @@ fn every_family_expires_immediately_without_collection() {
         let observed = Rc::downgrade(gpu.resources().input(page.as_com_ref()).unwrap());
         drop(page);
         assert!(observed.upgrade().is_none());
-        release!(mesh);
-        release!(texture);
-        release!(sampler);
-        release!(shader);
-        release!(pipeline);
-        release!(batch);
-        release!(surface);
-        release!(exported);
-        release!(block);
-        release!(frame);
-        release!(view);
-        release!(attachment);
+        release!(mesh, IGpuGeometryAbi);
+        release!(texture, IGpuTextureAbi);
+        release!(sampler, IGpuSamplerAbi);
+        release!(shader, IGpuShaderAbi);
+        release!(pipeline, IGpuPipelineAbi);
+        release!(batch, IRenderBatchAbi);
+        release!(surface, IRenderSurfaceAbi);
+        release!(exported, ITextureAbi);
+        release!(block, IRenderViewBlockAbi);
+        release!(frame, IRenderRecordingFrameAbi);
+        release!(view, IRenderViewAbi);
+        release!(attachment, IRenderAttachmentAbi);
         let observer = Rc::downgrade(&pin);
         drop(pin);
         assert_eq!(observer.strong_count(), 0);
     }
 }
 
-/// Device destruction must release storage and recorded work even while
-/// application handles survive. The view shell retains only its own count.
+/// An escaped mesh, input and surface keep their physical dependencies.
+/// Frame and view tokens alone do not retain any native storage.
 #[test]
-fn device_drop_reclaims_resources_before_surviving_handles_are_released() {
+fn escaped_resources_own_storage_until_release_but_tokens_do_not() {
     let mut gpu = new_device(ComArc::new(
         neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
@@ -99,11 +99,13 @@ fn device_drop_reclaims_resources_before_surviving_handles_are_released() {
     let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
     gpu.clear_color(view.as_com_mut(), 0).into_result().unwrap();
 
-    drop(sampler); // Mix expired observers and surviving owners.
-    drop(gpu);
+    drop((sampler, gpu));
+    assert!(core.upgrade().is_some());
+    drop((page, surface));
+    assert!(core.upgrade().is_some(), "the mesh still owns its vertex input");
+    drop(geometry);
     assert!(core.upgrade().is_none());
-
-    drop((view, frame, geometry, page, surface));
+    drop((view, frame));
 }
 
 /// An unused instance does not participate in capture. A required uniform
@@ -187,12 +189,7 @@ fn indexed_draws_retain_only_the_captured_versions() {
         },
     )
     .unwrap();
-    let index = gpu
-        .resources()
-        .get(mesh.as_com_ref())
-        .unwrap()
-        .with(|g| Ok(Rc::downgrade(&g.index_slots()[0])))
-        .unwrap();
+    let index = Rc::downgrade(&gpu.resources().get(mesh.as_com_ref()).unwrap().borrow().index_slots()[0]);
     let selected = Rc::downgrade(&gpu.pipeline_snapshot(pipeline.as_com_ref()).unwrap());
     let vertex = Rc::downgrade(&gpu.input_snapshot(page.as_com_ref()).unwrap());
     let mut frame = gpu.begin_frame().into_result().unwrap();

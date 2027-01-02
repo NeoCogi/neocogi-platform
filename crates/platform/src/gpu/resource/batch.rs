@@ -54,7 +54,7 @@ impl<B: NativeResources> Builder<B> {
 
 impl<B: NativeResources> ResourceManager<B> {
     /// Never expose an unauthenticated registration even if allocation fails.
-    pub(crate) fn new_batch(&mut self, identity: DriverIdentity) -> Result<ComBox<IRenderBatchAbi>, NcStatus> {
-        Ok(self.prepare::<IRenderBatchAbi>(identity)?.commit(Builder { list: Some(Vec::new()) }))
+    pub(crate) fn new_batch(&mut self) -> Result<ComBox<IRenderBatchAbi>, NcStatus> {
+        self.issue::<IRenderBatchAbi>((), RefCell::new(Builder { list: Some(Vec::new()) }))
     }
 }

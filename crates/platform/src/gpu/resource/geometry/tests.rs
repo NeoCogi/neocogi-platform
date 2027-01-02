@@ -17,7 +17,8 @@ fn snapshot(gpu: &mut Fixture, handle: &ComBox<IGpuGeometryAbi>) -> Rc<BufferVer
     gpu.resources()
         .get(handle.as_com_ref())
         .unwrap()
-        .with(|mesh| mesh.capture(0, 1))
+        .borrow()
+        .capture(0, 1)
         .unwrap()
         .1
         .unwrap()
@@ -247,7 +248,7 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     };
     assert_eq!(append(&mut gpu, &mut mesh, &[4]), Err(NC_E_INVALID_ARG));
     append(&mut gpu, &mut mesh, &[2, 1, 0]).unwrap();
-    let (range, binding) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
+    let (range, binding) = gpu.resources().get(mesh.as_com_ref()).unwrap().borrow().capture(0, 1).unwrap();
     assert!(matches!(range, DrawRange::Indices { first: 0, count: 3, .. }));
     assert!(!Rc::ptr_eq(&binding.unwrap().buffer, &a));
     let mut retained = vec![a];
@@ -596,7 +597,7 @@ fn maximum_disabled_restart_index_survives_physical_conversion() {
 
 /// Decode just the submitted slice. Prefix and tail capacity stay private.
 fn physical(gpu: &mut Fixture, mesh: &ComBox<IGpuGeometryAbi>, ordinal: u32) -> Vec<u32> {
-    let (range, binding) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(ordinal, 1)).unwrap();
+    let (range, binding) = gpu.resources().get(mesh.as_com_ref()).unwrap().borrow().capture(ordinal, 1).unwrap();
     let DrawRange::Indices { first, count, .. } = range else {
         panic!("expected indexed list")
     };
@@ -640,7 +641,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
             },
         )
         .unwrap();
-        let (range, index) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(0, 1)).unwrap();
+        let (range, index) = gpu.resources().get(mesh.as_com_ref()).unwrap().borrow().capture(0, 1).unwrap();
         let DrawRange::Indices { first, count, .. } = range else {
             panic!("indexed points")
         };
@@ -671,7 +672,7 @@ fn index_ranges_select_elements_in_the_whole_allocation() {
     )
     .unwrap();
     for (ordinal, expected) in [(0, 0), (1, 4)] {
-        let (range, _) = gpu.resources().get(mesh.as_com_ref()).unwrap().with(|mesh| mesh.capture(ordinal, 1)).unwrap();
+        let (range, _) = gpu.resources().get(mesh.as_com_ref()).unwrap().borrow().capture(ordinal, 1).unwrap();
         assert!(matches!(range, DrawRange::Indices { first, count: 4, .. } if first == expected));
         assert_eq!(
             gpu.geometry_range(mesh.as_com_ref(), ordinal).into_result().unwrap().first,

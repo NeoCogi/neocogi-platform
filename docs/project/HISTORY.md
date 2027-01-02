@@ -7,6 +7,11 @@ a payload, return a result from the close hook and accept a window borrow in
 drain and shutdown. Keep resources in application state until automatic release.
 Only detached CPU data may leave the session.
 
+Device destruction no longer empties application-owned GPU handles.
+An escaped handle can delay native release and reattachment. See the
+[application lifetime contract](../contracts/GPU_RENDERING.md#application-lifetime-and-automatic-release)
+for the guarantees, including the rules for embedded hosts.
+
 Linked Rust callers should replace `neocogi_platform::render::compiler` with
 `neocogi_platform::gpu::compiler`. The SDK now re-exports the contracts
 crate's `render` module directly. Shader types remain in `render::shader`.

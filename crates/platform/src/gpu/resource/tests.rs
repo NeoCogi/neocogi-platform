@@ -523,7 +523,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
     let surface = device.framebuffer().unwrap();
     let vertex = shader(&mut device, GpuShaderStage::Vertex, b"vs");
     let fragment = shader(&mut device, GpuShaderStage::Fragment, b"fs");
-    let weak_vertex = device.resources().observe(vertex.as_com_ref()).unwrap();
+    assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 2);
     let layout: ComArc<IGpuPipelineSourceAbi> = ComArc::new(PipelineSource {
         info: GpuPipelineInfo {
             vertex_buffer_count: 1,
@@ -544,7 +544,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
         .unwrap();
     drop(vertex);
     drop(fragment);
-    assert!(weak_vertex.strong_count() == 0);
+    assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
     let captured = device.pipeline_snapshot(pipeline.as_com_ref()).unwrap();
     assert_eq!(captured.vertex.artifact.entry, "vs");
     assert_eq!(captured.fragment.artifact.entry, "fs");
@@ -613,7 +613,7 @@ fn pipeline_retains_shader_artifacts_after_exclusive_shader_owners_expire() {
 
     assert_eq!(core.created(), MAX_PIPELINE_VARIANTS + 2);
     assert_eq!(core.destroyed(), core.created());
-    assert!(weak_vertex.strong_count() == 0);
+    assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);
 }
 
 /// Correctly typed but inconsistent descriptors cannot defer validation to a native driver.
@@ -1171,7 +1171,7 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
     for header in [false, true] {
         let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
         let owner = device.framebuffer().unwrap();
-        let weak = Rc::downgrade(&device.resources().get(owner.as_com_ref()).unwrap().read().target);
+        let weak = Rc::downgrade(&device.resources().get(owner.as_com_ref()).unwrap().borrow().target);
 
         let mode = if header {
             ReadMode::ReleaseOnHeader(Cell::new(Some(owner)))

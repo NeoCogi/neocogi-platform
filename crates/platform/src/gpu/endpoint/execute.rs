@@ -152,13 +152,12 @@ impl NativeDevice {
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
-            work: completion::Queue::new(),
+            work: completion::Queue::new(identity.clone()),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
-            resources: ResourceManager::new(driver.core_ref())?,
+            resources: ResourceManager::new(driver.core_ref(), identity)?,
             driver,
-            identity,
             compiler,
             extent,
             extent_source: Some(source),
@@ -199,13 +198,12 @@ impl NativeDevice {
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
-            work: completion::Queue::new(),
+            work: completion::Queue::new(identity.clone()),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
-            resources: ResourceManager::new(driver.core_ref())?,
+            resources: ResourceManager::new(driver.core_ref(), identity)?,
             driver,
-            identity,
             compiler,
             extent,
             extent_source: Some(source),

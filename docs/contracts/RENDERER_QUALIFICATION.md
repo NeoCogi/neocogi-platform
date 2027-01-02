@@ -89,17 +89,19 @@ The Glow `gpu_allocations` test `sampler_release_burst_needs_no_allocation`
 drops 512 public samplers in two groups and repeats on the same device.
 Release and observation must allocate nothing.
 
-`device_drop_reclaims_resources_before_surviving_handles_are_released`
-destroys a device with an unfinished view and live geometry, buffer and
-surface handles. The physical core must expire. Releasing surviving
-handles must remain safe. See [device destruction](../architecture/COMPONENTS.md#device-destruction).
+`escaped_resources_own_storage_until_release_but_tokens_do_not` checks that
+geometry can pin the physical core after close while frame and view tokens
+alone cannot. `retained_block_owns_its_snapshot_but_cannot_authorize_replay`
+checks rejection by a new device on the same core. See
+[device destruction](../architecture/COMPONENTS.md#device-destruction).
 
 On Linux, run `platform::window::egl::tests::callbacks::` with Glow and
 `--include-ignored --test-threads=1`. Check weak expiry inside selection,
 abandonment, allocation failure and terminal context loss. Require
 idle destruction and nested releases to finish during drop. Exercise
 `observe_all_syncs_before_destructor_selection` on SDL GLES. Test shutdown
-separately with live public shells.
+with escaped textures and indexed meshes. Require `PLATFORM_E_BUSY` before
+their last release and successful EGL reacquisition afterward.
 On wgpu, check immutable uploads, rejected and uncertain submissions
 and the distinction between public release and actual queue completion.
 

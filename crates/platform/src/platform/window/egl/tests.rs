@@ -162,7 +162,7 @@ impl Drop for Pbuffer {
     }
 }
 
-/// Keeping a public texture cannot delay release or trigger a later GL call.
+/// A retained texture delays reuse and selects the original GL binding on release.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn supplied_egl_selects_swaps_once_and_outlives_endpoint() {
@@ -183,14 +183,15 @@ fn supplied_egl_selects_swaps_once_and_outlives_endpoint() {
     assert_eq!(size, Size { width: 32, height: 24 });
     drop((endpoint, root));
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
-    let mut next = source.acquire_result(binding::profile().drawable).into_result().unwrap();
-    let acquired = next.take_drawable().into_result().unwrap();
-    drop((acquired, next, source));
-    assert!(counts.closed.get());
+    let acquire = || source.acquire_result(binding::profile().drawable).into_result().unwrap();
+    assert_eq!(acquire().take_drawable().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert!(!counts.closed.get());
     assert_eq!(texture.size().into_result().unwrap(), Size { width: 2, height: 2 });
     let before = counts.selections.get();
     drop(texture);
-    assert_eq!(counts.selections.get(), before);
+    assert!(counts.selections.get() > before);
+    let acquired = acquire().take_drawable().into_result().unwrap();
+    drop((acquired, source));
     assert!(counts.closed.get());
     assert_eq!(counts.swaps.get(), 1);
 }

@@ -20,7 +20,7 @@ pub fn requirements(_root: &PlatformObject) -> Result<DrawableRequest, NcStatus>
 /// ensure exclusive use across independent Wasm instances and JavaScript.
 ///
 /// A ready result transfers once. After context loss the old renderer is
-/// terminal. Release it before attaching a restored generation.
+/// terminal. Release it and its resources before attaching a restored generation.
 pub fn attach_canvas(root: &PlatformObject, canvas: &HtmlCanvasElement) -> Result<ComBox<IRenderDeviceResultAbi>, NcStatus> {
     let services = root.selection.services()?;
     let target = match target(canvas) {

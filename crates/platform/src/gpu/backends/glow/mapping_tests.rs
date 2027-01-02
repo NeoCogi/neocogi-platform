@@ -118,7 +118,8 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
                     .resources()
                     .get(mesh.as_com_ref())
                     .unwrap()
-                    .with(|mesh| mesh.capture(0, 1))
+                    .borrow()
+                    .capture(0, 1)
                     .unwrap()
                     .1
                     .unwrap()

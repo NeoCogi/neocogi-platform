@@ -30,11 +30,13 @@ checks that host, encoder, targets, transfer and completion refer to the exact
 The extent reports this token through a distinct read-only identity.
 Neither an owning query on the window nor the token can recover execution.
 
-Close revokes input and listeners, expires extent reads, releases recording
-and resources under the owning driver and retires native work before the
-physical target goes away. A texture can retain size and identity, a
-receipt can retain its outcome and a clipboard can outlive the window.
-None keeps a usable context. Recreate the whole window on terminal loss.
+Close revokes input and listeners, expires extent reads and ends execution.
+The driver retires native work under its backend rules. Follow the
+[application lifetime contract](GPU_RENDERING.md#application-lifetime-and-automatic-release).
+A texture can retain size and identity, a receipt can retain its outcome
+and a clipboard can outlive the window. An escaped resource may keep the
+physical target reserved until final release. Recreate the whole window
+on terminal loss.
 
 ## Linked host attachment
 
@@ -102,9 +104,12 @@ store with CSS pixels and device pixel ratio. Restoring attributes after a faile
 restore discarded pixels. Each Wasm instance rejects duplicate live attachments.
 The page must ensure exclusive access across instances and JavaScript.
 Let context loss events reach the canvas. The reservation begins before mounting
-or requesting a context and lasts through removal of a Platform-owned
-canvas. Even after restoration the old device is terminal. Drop it before
-reattaching a page-owned canvas. Create fresh resources for the new driver.
+or requesting a context. Closing a Platform-owned window unmounts the
+canvas. An escaped surface can keep the canvas reserved after removal.
+Even after restoration the original device is terminal. Release the old
+device and all its resources before reattaching a page-owned canvas.
+An active reservation returns `PLATFORM_E_BUSY`. Create fresh resources
+for the new device.
 
 ### Canvas creation failures
 

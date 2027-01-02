@@ -54,7 +54,7 @@ reflection. The [backends](../../crates/platform/src/gpu/backends)
 own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and
 WGPU owns WGSL. The [device](../../crates/platform/src/gpu/endpoint) owns one
 native driver and its identity. It keeps CPU recording in `RenderState` and
-device-local storage identities and shutdown observers in `ResourceManager`. The following ownership rules apply to every backend.
+storage keys and the shared driver identity in `ResourceManager`. The following ownership rules apply to every backend.
 
 ### Window and rendering lifetime
 
@@ -74,8 +74,8 @@ the visible window had closed.
   Use a previously acquired extent to read dimensions during callbacks.
 * Validate every interface before registering input. On failure unwind
   partial setup. On close unregister input, expire size observations,
-  release work and resources under the owning driver and release the
-  drawable last. Respect backend retirement requirements. A retained
+  release recording and driver-owned work. Physical dependencies
+  retain the drawable until final release. Respect backend retirement requirements. A retained
   extent returns `NC_E_DROPPED` after close. Recreate a lost full window.
 * Platform hides its own SDL window when its owner closes, including
   failed construction. A surviving native image may retain the physical
@@ -97,12 +97,10 @@ Only trusted [window adapters](../../crates/platform/src/platform/window)
 transport native handle pairs or GLES entry points. See
 [drawing targets and embedding](../contracts/RENDER_SURFACES.md).
 
-Public texture and sealed block handles own their typed payloads directly.
-Submitted work can retain captured versions through retirement.
-[Device destruction](#device-destruction) revokes all surviving payloads.
-A handle alone can never extend native execution beyond device teardown.
-Texture size and identity remain readable.
-This also applies to graphics-only attachments.
+Public textures and sealed blocks own their typed state. Submitted work
+can retain captured versions through retirement. [Device destruction](#device-destruction)
+ends execution even if an application retains a handle. The same rules
+apply to graphics-only attachments.
 
 ### Standalone application lifetime
 
@@ -179,7 +177,7 @@ current context and use a final completion marker.
 
 Four lifetimes matter when changing the renderer.
 
-1. A public handle owns its state until final release or device destruction.
+1. A public handle owns its state until final release.
    Bindings expire as soon as the last public owner releases that state.
 2. A sealed block owns immutable revisions and compact draw ranges. Those
    ranges address arrays in that same block. Three reusable append buffers
@@ -227,8 +225,8 @@ typed payload directly from the SDK object. It checks the concrete
 projection and issuing device locally. A buffer from another window is
 still a programming error. There is no address lookup, resource ID,
 free list or per-handle message. Bindings are weak and cannot prolong
-ownership across callbacks. The device holds weak shutdown observers
-solely to take the contents of handles that survive it.
+ownership across callbacks. Attachments, submissions and handles all use
+the original driver identity. Shutdown never scans application objects.
 
 Under the [backend contract](RENDERER_RESOURCE_LIFETIME.md#final-native-release),
 the final native owner releases its backing immediately. Recorded commands,
@@ -239,21 +237,22 @@ and select the owning GL context synchronously, including during recording.
 
 #### Device destruction
 
-**Destroying the device destroys all resources it owns, even when application
-handles still exist.** Closing the owning window or dropping a graphics-only
-device ends execution. No final release, maintenance call or extra frame is
-needed to reclaim the device's resources.
+**Execution ends with the device. Storage follows ownership.** Keep all
+application resources in the session as required by the
+[application contract](../contracts/GPU_RENDERING.md#application-lifetime-and-automatic-release).
 
 1. [Device teardown](../../crates/platform/src/gpu/endpoint/mod.rs) revokes
    the extent and shuts down submission while resources are still alive.
    Native backends settle outstanding work according to their
    [completion rules](../contracts/GPU_RENDERING.md#one-device-owns-execution-and-resources).
    WebGL leaves completion to the browser.
-2. The device drops recording state and takes the typed payload from
-   each surviving handle once. Expired observers own no payload.
-   Remaining submission and transfer state drops before the driver.
-3. Any independent private owner releases its final backing through the
-   retained physical dependencies when it drops. It cannot submit or present.
+2. The device releases its recording, private caches, submission and
+   transfer state before the driver. Applications that follow the contract
+   have already released their own resources automatically.
+3. Any remaining native owner retains what it needs for safe final release.
+   An escaped public handle can delay reclamation and drawable reuse. Final
+   release can select the original GLES context. No handle can resume
+   execution on the closed device.
 
 The runner drops the application before the window. Tick results only carry
 scheduling decisions. Linked shutdown output must be detached CPU data, such

@@ -7,7 +7,7 @@ use neocogi_com_sdk::ComOption;
 /// work. Only the issuing device may advance its committed contents.
 pub(crate) struct Storage<B: NativeResources> {
     /// Distinguishes identical content keys issued by different devices.
-    domain: Weak<()>,
+    domain: DriverIdentity,
     /// Shared targets can alias planes. Only the exclusive device writes.
     contents: RefCell<Contents<B>>,
 }
@@ -16,21 +16,23 @@ pub(crate) struct Storage<B: NativeResources> {
 pub(crate) type Attachment<B> = Rc<Storage<B>>;
 
 /// Authority for this device's private attachments. Owns no images.
-#[derive(Default)]
-pub(crate) struct Images(Rc<()>);
+pub(crate) struct Images {
+    /// Shared with handles and receipts, including when two devices share one core.
+    pub(crate) identity: DriverIdentity,
+}
 
 impl Images {
     /// No reservation or registration is needed for private storage.
     fn own<B: NativeResources>(&self, contents: Contents<B>) -> Attachment<B> {
         Rc::new(Storage {
-            domain: Rc::downgrade(&self.0),
+            domain: self.identity.clone(),
             contents: RefCell::new(contents),
         })
     }
 
     /// Authenticate the domain before borrowing any committed planes.
     pub(crate) fn contents_mut<'a, B: NativeResources>(&self, id: &'a Attachment<B>) -> Result<std::cell::RefMut<'a, Contents<B>>, NcStatus> {
-        if id.domain.as_ptr() != Rc::as_ptr(&self.0) {
+        if id.domain.as_raw().object != self.identity.as_raw().object {
             return Err(RENDER_E_OWNER);
         }
         Ok(id.contents.borrow_mut())
@@ -251,11 +253,10 @@ pub(crate) fn color_info(size: Size) -> GpuTargetInfo {
 
 impl<B: NativeResources> ResourceManager<B> {
     /// The public owner and derived targets share the committed history.
-    pub(crate) fn attachment(&mut self, identity: DriverIdentity, desc: GpuAttachmentDesc) -> Result<ComArc<IRenderAttachmentAbi>, NcStatus> {
+    pub(crate) fn attachment(&mut self, desc: GpuAttachmentDesc) -> Result<ComArc<IRenderAttachmentAbi>, NcStatus> {
         let key = self.content_key()?;
-        let public = self.prepare::<IRenderAttachmentAbi>(identity)?;
         let pin = self.images.own(Contents::new(desc, key)?);
-        Ok(public.commit(pin))
+        self.issue::<IRenderAttachmentAbi>((), pin)
     }
 
     /// Copy and authenticate each provider row before the next callback.
@@ -270,7 +271,7 @@ impl<B: NativeResources> ResourceManager<B> {
         for index in 0..count {
             let info = source.info(index).into_result()?;
             let handle = source.attachment(index).into_result()?;
-            rows.push((info, self.get(handle)?.read().clone()));
+            rows.push((info, self.get(handle)?.clone()));
         }
         let mut slots = 0u8;
         let mut size = None;
@@ -363,7 +364,7 @@ pub(crate) trait Heads<B: NativeResources> {
 
 impl<B: NativeResources> Heads<B> for Images {
     fn contents<'a>(&'a self, id: &'a Attachment<B>) -> Result<impl std::ops::Deref<Target = Contents<B>> + 'a, NcStatus> {
-        if id.domain.as_ptr() != Rc::as_ptr(&self.0) {
+        if id.domain.as_raw().object != self.identity.as_raw().object {
             return Err(RENDER_E_OWNER);
         }
         Ok(id.contents.borrow())
@@ -506,8 +507,12 @@ mod tests {
     #[test]
     fn staged_blit_pins_only_selected_storage_and_validates_before_deduplication() {
         let size = Size { width: 2, height: 2 };
-        let mut actual = Images::default();
-        let mut foreign = Images::default();
+        let mut actual = Images {
+            identity: crate::gpu::endpoint::new_driver_identity(),
+        };
+        let mut foreign = Images {
+            identity: crate::gpu::endpoint::new_driver_identity(),
+        };
         let create = |images: &mut Images| {
             let state = Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 1, revision: 0 }).unwrap();
             Selection {
@@ -549,7 +554,9 @@ mod tests {
         use crate::gpu::native::physical::Device;
         let size = Size { width: 2, height: 2 };
         let core = Core::new();
-        let actual = Images::default();
+        let actual = Images {
+            identity: crate::gpu::endpoint::new_driver_identity(),
+        };
         let mut planned = StagedHeads::default();
 
         let targets = [1, 2].map(|storage| {
@@ -593,7 +600,9 @@ mod tests {
     fn failed_issue_preserves_the_committed_revision() {
         let size = Size { width: 2, height: 2 };
         let core = Core::new();
-        let actual = Images::default();
+        let actual = Images {
+            identity: crate::gpu::endpoint::new_driver_identity(),
+        };
 
         let id = actual.own::<Backend>(Contents::new(GpuAttachmentDesc::color(size), ContentKey { storage: 2, revision: 0 }).unwrap());
         let target = Target {

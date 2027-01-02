@@ -224,10 +224,10 @@ impl<B: NativeResources> TestDevice<B> {
                 total_bindings: 2 * bindings.total(),
                 ..capabilities::limits(16_384)
             },
-            work: completion::Queue::new(),
+            work: completion::Queue::new(identity.clone()),
             alive: Rc::new(()),
             sampled_formats,
-            resources: ResourceManager::new(&core).expect("fixture append buffers"),
+            resources: ResourceManager::new(&core, identity).expect("fixture append buffers"),
             driver: Cpu {
                 core,
                 #[cfg(test)]
@@ -242,7 +242,6 @@ impl<B: NativeResources> TestDevice<B> {
             compiler,
             extent,
             extent_source: Some(source),
-            identity,
             render: RenderState::new(),
             success: operation_result(Ok(())),
             #[cfg(feature = "glow")]
@@ -353,7 +352,7 @@ impl<B: NativeResources> TestDevice<B> {
         if target.kind() != RenderSurfaceKind::Image || !Rc::ptr_eq(&target.core, &device.driver.core) {
             return Err(RENDER_E_OWNER);
         }
-        device.resources.register_surface(device.identity.clone(), target.clone(), Some(size))
+        device.resources.register_surface(target.clone(), Some(size))
     }
 
     /// Inspect the exact block the driver would prepare.
@@ -401,7 +400,7 @@ impl<B: NativeResources> TestDevice<B> {
     /// Capture the same immutable version used in command validation.
     pub fn texture_snapshot(&mut self, handle: ComRef<'_, IGpuTextureAbi>) -> Result<Rc<TextureVersion<B>>, NcStatus> {
         let value = self.local()?.resources.get(handle)?;
-        value.read().texture().cloned()
+        value.borrow().texture().cloned()
     }
     /// Exercise the same selected-range admission used by a recorded draw.
     #[cfg(all(test, feature = "wgpu"))]
@@ -413,17 +412,16 @@ impl<B: NativeResources> TestDevice<B> {
     /// Capture the same immutable version used in command validation.
     pub fn sampler_snapshot(&mut self, handle: ComRef<'_, IGpuSamplerAbi>) -> Result<Rc<SamplerVersion<B>>, NcStatus> {
         let value = self.local()?.resources.get(handle)?;
-        Ok(value.read().current.clone())
+        Ok(value.current.clone())
     }
     /// Capture the same immutable version used in command validation.
     pub fn shader_snapshot(&mut self, handle: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
-        let value = self.local()?.resources.get(handle)?;
-        Ok(value.read().current.clone())
+        Ok(self.local()?.resources.get(handle)?.clone())
     }
     /// Capture the same immutable version used in command validation.
     pub fn pipeline_snapshot(&mut self, handle: ComRef<'_, IGpuPipelineAbi>) -> Result<Rc<PipelineVersion<B>>, NcStatus> {
         let value = self.local()?.resources.get(handle)?;
-        Ok(value.read().current.clone())
+        Ok(value.current.clone())
     }
 }
 
@@ -1124,10 +1122,10 @@ fn render_target_dimensions_are_distinct_from_texture_limits() {
     assert_eq!(row(&caps), GpuSupport::Native);
 }
 
-/// Export-only workloads reclaim stale entries on the next export. A live
-/// registration cannot retain the physical allocation beyond device teardown.
+/// Final release frees each image independently. Metadata remains readable
+/// if an application retains an image past execution shutdown.
 #[test]
-fn completed_texture_metadata_does_not_retain_native_storage() {
+fn completed_texture_owns_its_image_until_final_release() {
     use crate::gpu::testing::{Backend, Core, Image};
     let size = Size { width: 7, height: 3 };
     let mut device = TestDevice::<Backend>::new(Core::new()).unwrap();
@@ -1148,12 +1146,14 @@ fn completed_texture_metadata_does_not_retain_native_storage() {
     }
     let handle = last.unwrap();
     drop(device);
-    assert!(core.upgrade().is_none() && previous.upgrade().is_none());
+    assert!(core.upgrade().is_some() && previous.upgrade().is_some());
     assert_eq!(handle.size().into_result().unwrap(), size);
     assert_eq!(handle.driver_identity().into_result().unwrap().as_raw().object, driver.as_raw().object);
+    drop(handle);
+    assert!(core.upgrade().is_none() && previous.upgrade().is_none());
 }
 
-/// A failed table insertion must drop provisional image ownership and leave
+/// A failed allocation must drop provisional image ownership and leave
 /// an already sealed contribution committed for exactly one successful retry.
 #[test]
 fn registration_failure_releases_image_and_preserves_pending_block() {
@@ -1217,7 +1217,7 @@ fn bad_blit_retains_no_list_allocation() {
         Err(RENDER_E_UNSUPPORTED)
     );
     let batch = gpu.local().unwrap().resources.get(builder.as_com_ref()).unwrap();
-    let batch = batch.read();
+    let batch = batch.borrow();
     let list = batch.list.as_ref().unwrap();
     assert_eq!(list.capacity(), 0);
 }

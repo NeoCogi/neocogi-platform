@@ -278,7 +278,7 @@ fn native_order_ownership_reentry_and_final_release() {
     check_outcome(&submission, "submit").unwrap();
     drop(foreign);
     assert!(!foreign_device.is_alive());
-    assert!(!foreign_device.native_alive());
+    assert!(foreign_device.native_alive());
     assert_eq!(
         window.completion().into_result().unwrap().poll(submission.as_com_ref()).into_result(),
         Err(RENDER_E_OWNER)
@@ -292,12 +292,13 @@ fn native_order_ownership_reentry_and_final_release() {
     let failure = device.render_window(info(), foreign_stream.as_com_ref()).unwrap_err();
     assert_eq!(failure.status, RENDER_E_OWNER);
     drop((foreign_resources, foreign_stream));
+    assert!(!foreign_device.native_alive());
     device.render_window(info(), stream.as_com_ref()).unwrap();
     let open = device.begin_frame().into_result().unwrap();
     drop((window, platform));
     assert_ne!(retained.window_flags() & sdl2::sys::SDL_WindowFlags::SDL_WINDOW_HIDDEN as u32, 0);
     assert!(!probe.is_alive());
-    assert!(!probe.native_alive());
+    assert!(probe.native_alive());
     assert_eq!(background.size().into_result().unwrap(), Size { width: 1, height: 1 });
     assert_eq!(identity(&driver), identity(&background.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));

@@ -140,10 +140,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             return Err(NC_E_INVALID_ARG.into());
         }
         let surface = self.resources.get(src)?;
-        if surface.read().target.samples() != 1 {
+        if surface.borrow().target.samples() != 1 {
             return Err(RENDER_E_UNSUPPORTED.into());
         }
-        let source = stored(&self.resources, &surface.read(), region.src)?.ok_or(NC_E_NOT_FOUND)?;
+        let source = stored(&self.resources, &surface.borrow(), region.src)?.ok_or(NC_E_NOT_FOUND)?;
         let from = B::image_format(&source);
         if from.info()?.class != GpuTextureClass::Float {
             return Err(RENDER_E_UNSUPPORTED.into());
@@ -174,7 +174,6 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let d = blit.region.dst_rect;
         let uniform = self.append_buffer(GpuBufferUsage::UNIFORM, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &blit.uniforms())).into_result()?;
         let imported = self.resources.import_texture(
-            self.identity.clone(),
             self.driver.core_ref(),
             &TextureRecord {
                 image: blit.source,

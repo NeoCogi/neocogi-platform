@@ -100,34 +100,34 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
 }
 
 /// Weak proof of a frame issued by this device.
-pub(crate) type FrameKey = Weak<Payload<FrameToken>>;
+pub(crate) type FrameKey = Weak<FrameToken>;
 /// Keep the two recording domains distinct even with no mutable payload.
 pub(crate) struct FrameToken;
 /// A view cannot authenticate a frame or vice versa.
 pub(crate) struct ViewToken;
 /// The current view registration, including its original generation.
-pub(crate) type ViewKey = Weak<Payload<ViewToken>>;
+pub(crate) type ViewKey = Weak<ViewToken>;
 
 impl<B: NativeResources> ResourceManager<B> {
     /// A new handle is allocated for every frame, including reuse of a COM address.
     pub(crate) fn create_frame_handle(&mut self) -> Result<(ComBox<IRenderRecordingFrameAbi>, FrameKey), NcStatus> {
-        let pending = self.prepare::<IRenderRecordingFrameAbi>(())?;
-        let key = pending.observer();
-        Ok((pending.commit(FrameToken), key))
+        let token = Rc::new(FrameToken);
+        let key = Rc::downgrade(&token);
+        Ok((self.issue::<IRenderRecordingFrameAbi>((), token)?, key))
     }
     /// Create a view handle for this recording.
     pub(crate) fn create_view_handle(&mut self) -> Result<(ComBox<IRenderViewAbi>, ViewKey), NcStatus> {
-        let pending = self.prepare::<IRenderViewAbi>(())?;
-        let key = pending.observer();
-        Ok((pending.commit(ViewToken), key))
+        let token = Rc::new(ViewToken);
+        let key = Rc::downgrade(&token);
+        Ok((self.issue::<IRenderViewAbi>((), token)?, key))
     }
     /// Prepare a separate registration before removing the frame's copy.
     pub(crate) fn register_block(&mut self, block: Rc<Block<B>>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
-        Ok(self.prepare::<IRenderViewBlockAbi>(())?.commit(block))
+        self.issue::<IRenderViewBlockAbi>((), block)
     }
     /// The snapshot outlives its wrapper without keeping that wrapper registered.
     pub(crate) fn block_snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
-        Ok(self.get(block)?.read().clone())
+        Ok(self.get(block)?.clone())
     }
 }
 
@@ -443,7 +443,7 @@ pub(crate) enum DrawRequest<M> {
 /// A weak view binding. Geometry can retain the same storage independently.
 struct BoundInstance<B: NativeResources> {
     /// Exact public registration at the time of binding.
-    object: Weak<Payload<BufferObject<B>>>,
+    object: Weak<BufferBinding<B>>,
     /// Byte offset, stride and count, independent of the shader's instance ID.
     stream: GpuVertexStreamInfo,
 }
@@ -452,7 +452,7 @@ struct BoundInstance<B: NativeResources> {
 /// registered attachment identity and defers resolution until submission.
 enum Source<B: NativeResources> {
     /// Revalidate liveness at draw time.
-    Texture(Weak<Payload<crate::gpu::resource::TextureObject<B>>>),
+    Texture(Weak<std::cell::RefCell<TextureObject<B>>>),
     /// Fixed producer, output and descriptor.
     Pass(Rc<PassInput<B>>),
 }
@@ -469,7 +469,7 @@ struct BoundTexture<B: NativeResources> {
     /// Base and length validated against immutable storage at bind.
     selection: GpuTextureView,
     /// Checked weak sampler construction proof.
-    sampler: Weak<Payload<SamplerObject<B>>>,
+    sampler: Weak<SamplerObject<B>>,
 }
 
 /// Uniform buffer observation does not retain its public owner before a draw.
@@ -479,7 +479,7 @@ struct BoundUniform<B: NativeResources> {
     /// Validated stage-local uniform index.
     slot: u32,
     /// Actual registered buffer; wrappers pass their underlying driver resource.
-    object: Weak<Payload<BufferObject<B>>>,
+    object: Weak<BufferBinding<B>>,
     /// Aligned fixed-allocation byte base.
     offset: usize,
     /// Exact reflected shader byte extent.
@@ -554,7 +554,7 @@ pub(crate) struct Recorder<'a, B: NativeResources> {
 /// Captures and metadata belonging to exactly one view.
 struct ViewData<B: NativeResources> {
     /// Pipeline binding is observed weakly until each draw captures it.
-    pipeline: Option<Weak<Payload<crate::gpu::resource::PipelineObject<B>>>>,
+    pipeline: Option<Weak<PipelineObject<B>>>,
     /// Most recent lowered procedural sequence, released with the view.
     ramp: Option<Ramp<B>>,
     /// Last captured private block per stage, scoped to this recording.
@@ -646,7 +646,7 @@ impl<B: NativeResources> Recorder<'_, B> {
             };
             if let Some(segment) = plan.append(operation, count, instances)? {
                 let original = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?.upgrade().ok_or(NC_E_DROPPED)?;
-                let discard = original.read().current.info.rasterization.discard;
+                let discard = original.current.info.rasterization.discard;
                 let clip = self.scratch.stack.current().clip;
                 let raster = !discard && clip.width != 0 && clip.height != 0;
 
@@ -667,7 +667,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         feedback: Option<crate::gpu::feedback::Segment>,
     ) -> Result<(), NcStatus> {
         let pipeline = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?.upgrade().ok_or(NC_E_DROPPED)?;
-        let pipeline = pipeline.read().current.clone();
+        let pipeline = pipeline.current.clone();
         let pipeline = if feedback.is_some() { pipeline.feedback.sibling()?.clone() } else { pipeline };
         let primitive = pipeline.info().primitive;
         let (geometry, range, index) = match request {
@@ -802,11 +802,11 @@ impl<B: NativeResources> Recorder<'_, B> {
                     let sampler = bound.sampler.upgrade().ok_or(NC_E_DROPPED)?;
                     if empty {
                         if let Source::Texture(binding) = &bound.texture {
-                            binding.upgrade().ok_or(NC_E_DROPPED)?.read().texture()?;
+                            binding.upgrade().ok_or(NC_E_DROPPED)?.borrow().texture()?;
                         }
                         continue;
                     }
-                    let sampler = sampler.read().current.clone();
+                    let sampler = sampler.current.clone();
                     let texture = match &bound.texture {
                         Source::Pass(input) => SampleSource::Pass(input.clone()),
                         Source::Texture(binding) => SampleSource::Texture(resources.select_mips(binding, bound.selection)?),
@@ -873,7 +873,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     pub(crate) fn begin_capture(&mut self, primitive: GpuFeedbackPrimitive, capacities: &[u64]) -> Result<u32, NcStatus> {
         let binding = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?;
         let pipeline = binding.upgrade().ok_or(NC_E_DROPPED)?;
-        let plan = crate::gpu::feedback::Plan::new(&pipeline.read().current, primitive, capacities)?;
+        let plan = crate::gpu::feedback::Plan::new(&pipeline.current, primitive, capacities)?;
         self.data.scopes.begin_capture(binding.clone(), plan, self.data.commands.len())
     }
     /// Permit ordinary draws and program changes.
@@ -906,7 +906,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     pub(crate) fn bind_pipeline(&mut self, resources: &ResourceManager<B>, pipeline: ComRef<'_, IGpuPipelineAbi>) -> Result<(), NcStatus> {
         let pipeline = resources.get(pipeline)?;
         let observer = Rc::downgrade(pipeline);
-        if pipeline.read().current.target_layout != self.data.layout {
+        if pipeline.current.target_layout != self.data.layout {
             return Err(NC_E_INVALID_ARG);
         }
         self.data.scopes.check_binding(Some(&observer))?;
@@ -945,7 +945,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         let texture = Rc::downgrade(image);
         let state = resources.get(sampler)?;
         let sampler = Rc::downgrade(state);
-        let desc = image.read().texture()?.desc();
+        let desc = image.borrow().texture()?.desc();
         selection.validate(desc)?;
         if !desc.usage.contains(GpuTextureUsage::SAMPLED) {
             return Err(RENDER_E_PERMISSION);
@@ -955,7 +955,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         if desc.update == GpuTextureUpdate::Static && selection.mip_count != desc.mip_count {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        self.set_texture(state.read().current.desc(), stage, slot, Source::Texture(texture), desc, selection, sampler)
+        self.set_texture(state.current.desc(), stage, slot, Source::Texture(texture), desc, selection, sampler)
     }
     /// Describe an exact earlier single-sample producer. No image is imported
     /// or read while recording, including before the first frame.
@@ -972,7 +972,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot, B::binding_limits(&self.data.target.core).textures)?;
-        let storage = resources.get(attachment)?.read().clone();
+        let storage = resources.get(attachment)?.clone();
         let allocation = resources.images.contents(&storage)?.desc;
         let desc = allocation.texture;
         if allocation.samples != 1 || desc.dimension != GpuTextureDimension::D2 || desc.mip_count != 1 {
@@ -992,7 +992,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         let sampler = Rc::downgrade(state);
 
         let input = PassInput { producer, point, storage, desc };
-        self.set_texture(state.read().current.desc(), stage, slot, Source::Pass(Rc::new(input)), desc, selection, sampler)
+        self.set_texture(state.current.desc(), stage, slot, Source::Pass(Rc::new(input)), desc, selection, sampler)
     }
     /// Both sources use exactly the same binding and sampler rules.
     #[allow(clippy::too_many_arguments)]
@@ -1004,7 +1004,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         texture: Source<B>,
         desc: GpuTextureDesc,
         selection: GpuTextureView,
-        sampler: Weak<Payload<SamplerObject<B>>>,
+        sampler: Weak<SamplerObject<B>>,
     ) -> Result<(), NcStatus> {
         let sampled = sampled_type(desc, selection, sampler_desc)?;
         let next = BoundTexture {

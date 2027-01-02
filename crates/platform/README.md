@@ -127,8 +127,20 @@ An unused immutable wgpu buffer has no pending copy. Its first use uploads the b
 If rendering pauses, use `maintain()` on the host to poll for completed
 work. A single call can leave work pending. Drop does not wait for that
 work or guarantee that the driver has returned memory to the system.
-Closing the device settles outstanding work according to the backend and
-revokes surviving public resources.
+
+`render::app::SingleWindow` and `ApplicationSession` destroy application
+state before the window and its device. Store resources as application
+fields for automatic release. Embedded hosts must provide the same order.
+Never retain handles in globals, caches, callbacks or results beyond the
+application. Return detached data such as copied pixels instead.
+
+Closing the device ends execution and settles work according to the backend.
+An escaped handle violates the contract. It stays safe under the existing
+COM, thread and native provider requirements, but can retain memory, a
+hidden window or a drawable reservation until final release. No timely
+reclamation or immediate reattachment is guaranteed in that case. A new
+device rejects the old handle. Keep provider libraries loaded through
+final release, including the original GLES context for late deletion.
 
 ## Feature selection
 

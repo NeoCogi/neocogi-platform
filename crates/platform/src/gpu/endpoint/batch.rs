@@ -82,7 +82,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     pub(super) fn create_batch_handle(&mut self) -> Result<ComBox<IRenderBatchAbi>, NcStatus> {
         self.render.require_idle()?;
         self.collect_storage()?;
-        self.resources.new_batch(self.identity.clone())
+        self.resources.new_batch()
     }
     /// Standalone loads must already be possible at the first callback.
     /// A builder may load a plane stored by an earlier operation in the same list.
@@ -156,7 +156,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.single(|device| {
-            let target = device.resources.get(surface)?.read().target.clone();
+            let target = device.resources.get(surface)?.borrow().target.clone();
             target.selection.as_ref().ok_or(NC_E_INVALID_ARG)?;
             let dest = Destination::Target(target);
             let info = device.pass_info(&dest, pass, true)?;
@@ -202,7 +202,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
         let blocks = self.snapshot_pass(&dest, info, stream)?;
         let builder = self.resources.get(batch.as_com_ref())?;
-        let mut builder = builder.edit();
+        let mut builder = builder.borrow_mut();
         let entries = &builder.list.as_ref().ok_or(RENDER_E_STATE)?;
         let target = match &dest {
             Destination::Window(_) => SubmissionTarget::Framebuffer,
@@ -225,8 +225,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.read().check()?;
-        let surface = self.resources.get(surface)?.read().target.clone();
+        self.resources.get(batch.as_com_ref())?.borrow().check()?;
+        let surface = self.resources.get(surface)?.borrow().target.clone();
         if pass.size != target(&surface)?.info.size {
             return Err(NC_E_INVALID_ARG);
         }
@@ -241,9 +241,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         blit: GpuBlit,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.read().check()?;
-        let src = self.resources.get(src)?.read().target.clone();
-        let dst = self.resources.get(dst)?.read().target.clone();
+        self.resources.get(batch.as_com_ref())?.borrow().check()?;
+        let src = self.resources.get(src)?.borrow().target.clone();
+        let dst = self.resources.get(dst)?.borrow().target.clone();
         crate::gpu::blit::check_rect(blit.src_rect, target(&src)?.info.size)?;
         crate::gpu::blit::check_rect(blit.dst_rect, target(&dst)?.info.size)?;
         if dst.samples() != 1 {
@@ -251,7 +251,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         self.collect_storage()?;
         let builder = self.resources.get(batch.as_com_ref())?;
-        let mut builder = builder.edit();
+        let mut builder = builder.borrow_mut();
 
         builder.push(Op::Blit(src, dst, blit))
     }
@@ -264,7 +264,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         capture: ComOption<Rect>,
     ) -> Result<u32, NcStatus> {
         self.render.require_idle()?;
-        self.resources.get(batch.as_com_ref())?.read().check()?;
+        self.resources.get(batch.as_com_ref())?.borrow().check()?;
         let capture = match capture {
             ComOption::None => None,
             ComOption::Some(rect) => {
@@ -280,7 +280,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
     /// Consume a registered builder, including on preflight rejection.
     pub(super) fn submit_batch(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let entries = match self.resources.get(batch.as_com_ref()).and_then(|b| b.edit().list.take().ok_or(RENDER_E_STATE)) {
+        let entries = match self
+            .resources
+            .get(batch.as_com_ref())
+            .and_then(|b| b.borrow_mut().list.take().ok_or(RENDER_E_STATE))
+        {
             Ok(entries) => entries,
             Err(e) => return completion::rejected(e.into()),
         };

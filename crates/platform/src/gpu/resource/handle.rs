@@ -1,123 +1,36 @@
-//! A resource lives in its COM owner. The only device-wide collection is
-//! a weak shutdown notification list. No operation resolves an object by ID.
+//! A resource lives in its COM owner. Only a binding that must expire
+//! with that owner needs a weak reference. Final release drops the typed
+//! state, while recorded versions retain their own physical dependencies.
 use super::*;
-use crate::gpu::{
-    record::{FrameToken, ViewToken},
-};
+use crate::gpu::record::{FrameToken, ViewToken};
 use neocogi_com_sdk::{ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner, __ComSharedInner};
-use std::{
-    cell::{Ref, RefMut},
-    ffi::c_void,
-    ptr::NonNull,
-};
+use std::{ffi::c_void, ptr::NonNull};
 
-/// A public object owns the only long-lived strong reference. Commands
-/// snapshot versions, never this cell. Device teardown takes the value from
-/// any surviving shells, which is why access requires interior mutability.
-pub(crate) struct Payload<T> {
-    /// Empty before publication or after revocation.
-    value: RefCell<Option<T>>,
-    /// Only tests count live owners of an individual interface.
-    #[cfg(test)]
-    interface: neocogi_com_sdk::NcInterfaceId,
-}
-
-impl<T> Payload<T> {
-    /// The caller has a live handle or has just upgraded a binding.
-    pub(crate) fn read(&self) -> Ref<'_, T> {
-        Ref::map(self.value.borrow(), |v| v.as_ref().unwrap())
-    }
-
-    /// The exclusive device serializes mutations. Never lend this to a provider.
-    pub(crate) fn edit(&self) -> RefMut<'_, T> {
-        RefMut::map(self.value.borrow_mut(), |v| v.as_mut().unwrap())
-    }
-
-    /// Limit a geometry edit to one local operation.
-    pub(crate) fn with<R>(&self, apply: impl FnOnce(&mut T) -> Result<R, NcStatus>) -> Result<R, NcStatus> {
-        apply(&mut self.edit())
-    }
-}
-
-/// Implemented only by typed payloads. The device can release a value at
-/// shutdown without knowing its type or extending the public owner's life.
-trait Revoke {
-    /// Leave metadata readable, but release every device dependency.
-    fn revoke(&self);
-    #[cfg(test)]
-    fn interface(&self) -> neocogi_com_sdk::NcInterfaceId;
-}
-impl<T> Revoke for Payload<T> {
-    fn revoke(&self) {
-        drop(self.value.take());
-    }
-    #[cfg(test)]
-    fn interface(&self) -> neocogi_com_sdk::NcInterfaceId {
-        self.interface
-    }
-}
-
-/// One per device, including when two devices use the same driver.
-#[derive(Default)]
-pub(super) struct Lifetime {
-    /// Local ownership identity. A surviving shell cannot retain the device.
-    issuer: Rc<()>,
-    /// Never searched. Prune dead observers only when appending at capacity.
-    shutdown: Vec<Weak<dyn Revoke>>,
-    /// Inject a failure before issuing work or transferring ownership.
-    #[cfg(test)]
-    fail: Option<neocogi_com_sdk::NcInterfaceId>,
-}
-impl Drop for Lifetime {
-    fn drop(&mut self) {
-        for owner in self.shutdown.drain(..).filter_map(|w| w.upgrade()) {
-            owner.revoke();
-        }
-    }
-}
-
-/// Construction can precede an external read or GPU issue. On cancellation
-/// the unpublished shell disappears and only a dead weak observer remains.
-pub(crate) struct Pending<T, O> {
-    /// Completed COM allocation, never handed out until commit.
-    object: O,
-    /// Shared with that allocation for the duration of construction.
-    payload: Rc<Payload<T>>,
-}
-impl<T, O> Pending<T, O> {
-    /// Frame and view state may observe the generation before delivery.
-    pub(crate) fn observer(&self) -> Weak<Payload<T>> {
-        Rc::downgrade(&self.payload)
-    }
-    /// No allocation, lookup or callback after native acceptance.
-    pub(crate) fn commit(self, value: T) -> O {
-        self.payload.value.replace(Some(value));
-        self.object
-    }
-}
-
-/// All concrete shells have fixed metadata and one directly owned payload.
-struct Handle<B: NativeResources, I: Class<B>> {
-    /// Does not confer access to the device.
-    issuer: Rc<()>,
-    /// Usable after shutdown, e.g. image size.
+/// Local state is reachable only through its authenticated COM projection.
+pub(crate) struct Handle<B: NativeResources, I: Class<B>> {
+    /// The device's public identity owns no execution or native context.
+    identity: DriverIdentity,
+    /// Descriptors are accessible even during a mutation of the current version.
     meta: I::Metadata,
-    /// Weak bindings expire on the final release of this object.
-    payload: Rc<Payload<I::Data>>,
+    /// Interior mutability is restricted to state edited via shared projections.
+    data: I::Data,
+    /// Test-only observation of final release, independent of the resource data.
+    #[cfg(test)]
+    _class: Rc<neocogi_com_sdk::NcInterfaceId>,
 }
 
 /// Associates an ABI projection with its one local implementation for B.
 pub(crate) trait Class<B: NativeResources>: ComInterface + Sized + 'static {
-    /// Revoked when the issuing device is destroyed.
+    /// Owned until the last public reference is released.
     type Data: 'static;
-    /// Read-only shell state.
+    /// Immutable public metadata.
     type Metadata;
     /// Exclusive or shared owner according to the ABI.
     type Object;
     /// Construct the exact SDK allocation used by this class.
-    fn allocate(issuer: Rc<()>, meta: Self::Metadata, payload: Rc<Payload<Self::Data>>) -> Result<Self::Object, NcStatus>;
+    fn allocate(handle: Handle<B, Self>) -> Result<Self::Object, NcStatus>;
     /// Project a live, matching local COM borrow onto its typed state.
-    fn borrow<'a>(object: ComRef<'a, Self>, issuer: &Rc<()>) -> Result<&'a Rc<Payload<Self::Data>>, NcStatus>;
+    fn borrow<'a>(object: ComRef<'a, Self>, identity: &DriverIdentity) -> Result<&'a Self::Data, NcStatus>;
 }
 
 // Keep the generated thunks and ownership policy. A generated const vtable
@@ -211,15 +124,15 @@ macro_rules! classes {
             type Data = $data;
             type Metadata = $metadata;
             type Object = $owner<Self>;
-            fn allocate(issuer: Rc<()>, meta: Self::Metadata, payload: Rc<Payload<Self::Data>>) -> Result<Self::Object, NcStatus> {
+            fn allocate(handle: Handle<B, Self>) -> Result<Self::Object, NcStatus> {
                 // The SDK selects the initial projection at compile time. Only
                 // the IUnknown entry is const-readable. Select the private
                 // root from the same catalog at runtime, before publication.
                 // SAFETY: the catalog above selects this storage and projection.
-                let object = unsafe { $storage::$allocate::<neocogi_com_sdk::IUnknown>(Handle::<B, Self> { issuer, meta, payload }) }?;
+                let object = unsafe { $storage::$allocate::<neocogi_com_sdk::IUnknown>(handle) }?;
                 project!($owner, object)
             }
-            fn borrow<'a>(object: ComRef<'a, Self>, issuer: &Rc<()>) -> Result<&'a Rc<Payload<Self::Data>>, NcStatus> {
+            fn borrow<'a>(object: ComRef<'a, Self>, identity: &DriverIdentity) -> Result<&'a Self::Data, NcStatus> {
                 let raw = object.as_raw();
                 if raw.vtable != B::$name {
                     return Err(RENDER_E_OWNER);
@@ -230,10 +143,10 @@ macro_rules! classes {
                 let handle: &'a Handle<B, Self> = unsafe {
                     Handle::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)?
                 };
-                if !Rc::ptr_eq(&handle.issuer, issuer) {
+                if handle.identity.as_raw().object != identity.as_raw().object {
                     return Err(RENDER_E_OWNER);
                 }
-                Ok(&handle.payload)
+                Ok(&handle.data)
             }
         }
         )*
@@ -241,35 +154,30 @@ macro_rules! classes {
 }
 
 classes! {
-    IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (BufferObject<B>, (DriverIdentity, GpuBufferDesc)) => IMMUTABLE_INPUT + IRenderDriverBoundVtblFor;
-    WRITABLE IWritableGpuBufferAbi IWritableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (BufferObject<B>, (DriverIdentity, GpuBufferDesc)) => WRITABLE_INPUT + IRenderDriverBoundVtblFor;
-    TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (BufferObject<B>, (DriverIdentity, GpuBufferDesc)) => TRANSIENT_INPUT + IRenderDriverBoundVtblFor;
-    MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (Geometry<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (TextureObject<B>, (DriverIdentity, GpuTextureDesc)) + IRenderDriverBoundVtblFor;
-    SAMPLER IGpuSamplerAbi IGpuSamplerVtblFor __ComBoxedInner try_into_exclusive ComBox (SamplerObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    SHADER IGpuShaderAbi IGpuShaderVtblFor __ComBoxedInner try_into_exclusive ComBox (ShaderObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    PIPELINE IGpuPipelineAbi IGpuPipelineVtblFor __ComBoxedInner try_into_exclusive ComBox (PipelineObject<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    BATCH IRenderBatchAbi IRenderBatchVtblFor __ComBoxedInner try_into_exclusive ComBox (batch::Builder<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    ATTACHMENT IRenderAttachmentAbi IRenderAttachmentVtblFor __ComSharedInner try_into_shared ComArc (attachment::Attachment<B>, DriverIdentity) + IRenderDriverBoundVtblFor;
-    SURFACE IRenderSurfaceAbi IRenderSurfaceVtblFor __ComSharedInner try_into_shared ComArc (SurfaceRecord<B>, (DriverIdentity, RenderSurfaceKind)) + IRenderDriverBoundVtblFor;
-    IMAGE ITextureAbi ITextureVtblFor __ComSharedInner try_into_shared ComArc (Rc<TextureRecord<B>>, (DriverIdentity, Size)) + IRenderDriverBoundVtblFor;
-    FRAME IRenderRecordingFrameAbi IRenderRecordingFrameVtblFor __ComBoxedInner try_into_exclusive ComBox (FrameToken, ());
-    VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (ViewToken, ());
+    IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => IMMUTABLE_INPUT + IRenderDriverBoundVtblFor;
+    WRITABLE IWritableGpuBufferAbi IWritableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => WRITABLE_INPUT + IRenderDriverBoundVtblFor;
+    TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => TRANSIENT_INPUT + IRenderDriverBoundVtblFor;
+    MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<Geometry<B>>, ()) + IRenderDriverBoundVtblFor;
+    TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<RefCell<TextureObject<B>>>, GpuTextureDesc) + IRenderDriverBoundVtblFor;
+    SAMPLER IGpuSamplerAbi IGpuSamplerVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<SamplerObject<B>>, ()) + IRenderDriverBoundVtblFor;
+    SHADER IGpuShaderAbi IGpuShaderVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ShaderVersion<B>>, ()) + IRenderDriverBoundVtblFor;
+    PIPELINE IGpuPipelineAbi IGpuPipelineVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<PipelineObject<B>>, ()) + IRenderDriverBoundVtblFor;
+    BATCH IRenderBatchAbi IRenderBatchVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<batch::Builder<B>>, ()) + IRenderDriverBoundVtblFor;
+    ATTACHMENT IRenderAttachmentAbi IRenderAttachmentVtblFor __ComSharedInner try_into_shared ComArc (attachment::Attachment<B>, ()) + IRenderDriverBoundVtblFor;
+    SURFACE IRenderSurfaceAbi IRenderSurfaceVtblFor __ComSharedInner try_into_shared ComArc (RefCell<SurfaceRecord<B>>, RenderSurfaceKind) + IRenderDriverBoundVtblFor;
+    IMAGE ITextureAbi ITextureVtblFor __ComSharedInner try_into_shared ComArc (Rc<TextureRecord<B>>, Size) + IRenderDriverBoundVtblFor;
+    FRAME IRenderRecordingFrameAbi IRenderRecordingFrameVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<FrameToken>, ());
+    VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ViewToken>, ());
     BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<Block<B>>, ());
 }
 
-/// Keep descriptors in the shell so queries survive payload revocation.
+/// Descriptor and identity queries never borrow mutable recording state.
 macro_rules! described {
     ($abi:ident, $interface:ident, $desc:ident $(, $leaf:ident)?) => {
         $(impl<B: NativeResources> $leaf for Handle<B, $abi> {})?
         impl<B: NativeResources> $interface for Handle<B, $abi> {
             fn desc(&self) -> ComResult<$desc, NcStatus> {
-                ComResult::Ok(self.meta.1)
-            }
-        }
-        impl<B: NativeResources> IRenderDriverBound for Handle<B, $abi> {
-            fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-                ComResult::Ok(self.meta.0.clone())
+                ComResult::Ok(self.meta)
             }
         }
     };
@@ -282,7 +190,7 @@ described!(ITransientGpuBufferAbi, IGpuBuffer, GpuBufferDesc, ITransientGpuBuffe
 impl<B: NativeResources> ResourceManager<B> {
     /// Authenticate the concrete allocation before accessing its shared input.
     /// No client-supplied getter participates in identity or bounds checks.
-    pub(crate) fn input<'a>(&self, object: ComRef<'a, IGpuBufferAbi>) -> Result<&'a Rc<Payload<BufferObject<B>>>, NcStatus> {
+    pub(crate) fn input<'a>(&self, object: ComRef<'a, IGpuBufferAbi>) -> Result<&'a Rc<BufferBinding<B>>, NcStatus> {
         let raw = object.as_raw();
         macro_rules! accept {
             ($table:ident, $leaf:ident) => {
@@ -292,10 +200,10 @@ impl<B: NativeResources> ResourceManager<B> {
                     let handle: &'a Handle<B, $leaf> = unsafe {
                         Handle::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)?
                     };
-                    if !Rc::ptr_eq(&handle.issuer, &self.lifetime.issuer) {
+                    if handle.identity.as_raw().object != self.images.identity.as_raw().object {
                         return Err(RENDER_E_OWNER);
                     }
-                    return Ok(&handle.payload);
+                    return Ok(&handle.data);
                 }
             };
         }
@@ -306,92 +214,81 @@ impl<B: NativeResources> ResourceManager<B> {
     }
 }
 
-macro_rules! bound {
-    ($($interface:ident $abi:ident),*) => {$(
-        impl<B: NativeResources> $interface for Handle<B, $abi> {}
-        impl<B: NativeResources> IRenderDriverBound for Handle<B, $abi> {
-            fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-                ComResult::Ok(self.meta.clone())
-            }
-        }
-    )*};
+// Only driver-bound interfaces install this projection in their COM catalog.
+// Frame, view and block markers use the same identity privately.
+impl<B: NativeResources, I: Class<B>> IRenderDriverBound for Handle<B, I> {
+    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
+        ComResult::Ok(self.identity.clone())
+    }
 }
-bound!(IGpuGeometry IGpuGeometryAbi,
-    IGpuSampler IGpuSamplerAbi, IGpuShader IGpuShaderAbi,
-    IGpuPipeline IGpuPipelineAbi, IRenderBatch IRenderBatchAbi, IRenderAttachment IRenderAttachmentAbi);
+impl<B: NativeResources> IGpuGeometry for Handle<B, IGpuGeometryAbi> {}
+impl<B: NativeResources> IGpuSampler for Handle<B, IGpuSamplerAbi> {}
+impl<B: NativeResources> IGpuShader for Handle<B, IGpuShaderAbi> {}
+impl<B: NativeResources> IGpuPipeline for Handle<B, IGpuPipelineAbi> {}
+impl<B: NativeResources> IRenderBatch for Handle<B, IRenderBatchAbi> {}
+impl<B: NativeResources> IRenderAttachment for Handle<B, IRenderAttachmentAbi> {}
 impl<B: NativeResources> IRenderRecordingFrame for Handle<B, IRenderRecordingFrameAbi> {}
 impl<B: NativeResources> IRenderView for Handle<B, IRenderViewAbi> {}
 impl<B: NativeResources> IRenderViewBlock for Handle<B, IRenderViewBlockAbi> {}
-impl<B: NativeResources> IRenderDriverBound for Handle<B, ITextureAbi> {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.meta.0.clone())
-    }
-}
 impl<B: NativeResources> ITexture for Handle<B, ITextureAbi> {
     fn size(&self) -> ComResult<Size, NcStatus> {
-        ComResult::Ok(self.meta.1)
-    }
-}
-impl<B: NativeResources> IRenderDriverBound for Handle<B, IRenderSurfaceAbi> {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.meta.0.clone())
+        ComResult::Ok(self.meta)
     }
 }
 impl<B: NativeResources> IRenderSurface for Handle<B, IRenderSurfaceAbi> {
     fn kind(&self) -> ComResult<RenderSurfaceKind, NcStatus> {
-        ComResult::Ok(self.meta.1)
+        ComResult::Ok(self.meta)
     }
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Allocate and subscribe before issue. Leave room for transient churn
-    /// when most objects survive a sweep. This keeps append amortized O(1).
-    pub(crate) fn prepare<I: Class<B>>(&mut self, meta: I::Metadata) -> Result<Pending<I::Data, I::Object>, NcStatus> {
-        let lifetime = &mut self.lifetime;
+    /// Return a complete owner or drop the supplied state on allocation failure.
+    pub(crate) fn issue<I: Class<B>>(&mut self, meta: I::Metadata, data: I::Data) -> Result<I::Object, NcStatus> {
         #[cfg(test)]
-        if lifetime.fail == Some(I::INTERFACE_ID) {
-            lifetime.fail = None;
-            return Err(NC_E_OUT_OF_MEMORY);
-        }
-        let list = &mut lifetime.shutdown;
-        if list.len() == list.capacity() {
-            list.retain(|weak| weak.strong_count() > 0);
-            list.try_reserve(list.len().max(1)).map_err(|_| NC_E_OUT_OF_MEMORY)?;
-        }
-        let payload = Rc::new(Payload {
-            value: RefCell::new(None),
+        let class = {
+            if self.fail == Some(I::INTERFACE_ID) {
+                self.fail = None;
+                return Err(NC_E_OUT_OF_MEMORY);
+            }
+            if let Some(id) = self.classes.iter().find(|id| id.as_ref() == &I::INTERFACE_ID) {
+                id.clone()
+            } else {
+                let id = Rc::new(I::INTERFACE_ID);
+                self.classes.push(id.clone());
+                id
+            }
+        };
+        I::allocate(Handle {
+            identity: self.images.identity.clone(),
+            meta,
+            data,
             #[cfg(test)]
-            interface: I::INTERFACE_ID,
-        });
-        let object = I::allocate(lifetime.issuer.clone(), meta, payload.clone())?;
-        let weak = Rc::downgrade(&payload);
-        list.push(weak);
-        Ok(Pending { object, payload })
+            _class: class,
+        })
     }
 
-    /// Borrow directly for the lifetime of the input. No address lookup,
-    /// callback, or strong increment is needed.
-    pub(crate) fn get<'a, I: Class<B>>(&self, object: ComRef<'a, I>) -> Result<&'a Rc<Payload<I::Data>>, NcStatus> {
-        I::borrow(object, &self.lifetime.issuer)
+    /// Borrow for exactly the input lifetime without invoking a client getter.
+    pub(crate) fn get<'a, I: Class<B>>(&self, object: ComRef<'a, I>) -> Result<&'a I::Data, NcStatus> {
+        I::borrow(object, &self.images.identity)
     }
 
-    /// Bind without extending the owner's lifetime.
-    pub(crate) fn observe<I: Class<B>>(&self, object: ComRef<'_, I>) -> Result<Weak<Payload<I::Data>>, NcStatus> {
+    /// A later command must reject a binding whose public owner was released.
+    pub(crate) fn observe<T: 'static, I: Class<B, Data = Rc<T>>>(&self, object: ComRef<'_, I>) -> Result<Weak<T>, NcStatus> {
         self.get(object).map(Rc::downgrade)
     }
 
+    /// Each live test object holds one class reference besides our own.
     #[cfg(test)]
     pub(crate) fn occupied<I: Class<B>>(&self) -> usize {
-        self.lifetime
-            .shutdown
+        self.classes
             .iter()
-            .filter_map(Weak::upgrade)
-            .filter(|p| p.interface() == I::INTERFACE_ID)
-            .count()
+            .find(|id| id.as_ref() == &I::INTERFACE_ID)
+            .map_or(0, |id| Rc::strong_count(id) - 1)
     }
 
+    /// Exercise a failure before publication without changing production allocation.
     #[cfg(test)]
     pub(crate) fn fail_next_reservation<I: Class<B>>(&mut self) {
-        self.lifetime.fail = Some(I::INTERFACE_ID);
+        self.fail = Some(I::INTERFACE_ID);
     }
 }

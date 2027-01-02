@@ -86,7 +86,7 @@ fn pending_creation_cannot_hide_release_from_the_source_read() {
         let next = immutable(&mut fixture, &source, 5);
         let registered = local(&mut fixture).buffer_registrations();
         if fail_read {
-            // The old shell and unpublished candidate have both expired.
+            // The old handle and unpublished candidate have both been released.
             assert_eq!(next.err(), Some(NC_E_OUT_OF_RANGE));
             assert_eq!(registered, 0);
         } else if reject {

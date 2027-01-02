@@ -267,7 +267,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         ComResult::from_fn(|| {
             self.collect_storage()?;
             self.sampled_formats.validate_attachment(desc, &self.limits)?;
-            self.resources.attachment(self.identity.clone(), desc)
+            self.resources.attachment(desc)
         })
     }
     fn create_target(&mut self, source: ComRef<'_, IRenderTargetSourceAbi>) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
@@ -283,13 +283,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             self.sampled_formats.validate_colors(&selected.info, &self.limits)?;
             let size = selected.info.size;
             let target = SurfaceTarget::explicit(self.driver.core_ref().clone(), selected);
-            self.resources.register_surface(self.identity.clone(), target, Some(size))
+            self.resources.register_surface(target, Some(size))
         })
     }
     fn target_info(&mut self, target: ComRef<'_, IRenderSurfaceAbi>) -> ComResult<GpuTargetInfo, NcStatus> {
         ComResult::from_fn(|| {
             let record = self.resources.get(target)?;
-            let record = record.read();
+            let record = record.borrow();
             if let Some(selected) = &record.target.selection {
                 return Ok(selected.info);
             }
@@ -308,8 +308,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn completed_attachment(&mut self, attachment: ComRef<'_, IRenderAttachmentAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
         let record = (|| {
             let id = self.resources.get(attachment)?;
-            let id = id.read().clone();
-            let contents = self.resources.images.contents(&id)?;
+            let contents = self.resources.images.contents(id)?;
             if contents.desc.samples != 1 || contents.desc.texture.format == GpuTextureFormat::Stencil8 {
                 return Err(RENDER_E_UNSUPPORTED);
             }
@@ -340,13 +339,13 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         dst: ComRef<'_, IRenderSurfaceAbi>,
         blit: GpuBlit,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        if self.resources.get(src).is_ok_and(|s| s.read().target.selection.is_some())
-            && self.resources.get(dst).is_ok_and(|s| s.read().target.selection.is_some())
+        if self.resources.get(src).is_ok_and(|s| s.borrow().target.selection.is_some())
+            && self.resources.get(dst).is_ok_and(|s| s.borrow().target.selection.is_some())
         {
             return self
                 .single(|device| {
-                    let src = device.resources.get(src)?.read().target.clone();
-                    let dst = device.resources.get(dst)?.read().target.clone();
+                    let src = device.resources.get(src)?.borrow().target.clone();
+                    let dst = device.resources.get(dst)?.borrow().target.clone();
                     if dst.samples() != 1 {
                         return Err(RENDER_E_UNSUPPORTED.into());
                     }
@@ -369,8 +368,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         let mut previous_handle = None;
         let result = (|| {
             self.render.require_idle()?;
-            let samples = self.resources.get(src)?.read().target.samples();
-            if self.resources.get(dst)?.read().target.samples() != 1 {
+            let samples = self.resources.get(src)?.borrow().target.samples();
+            if self.resources.get(dst)?.borrow().target.samples() != 1 {
                 return Err(RENDER_E_UNSUPPORTED.into());
             }
             if !matches!(blit.src, GpuAttachmentPoint::Color(_)) || !matches!(blit.dst, GpuAttachmentPoint::Color(_)) {
@@ -379,17 +378,17 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 }
                 return Err(NC_E_INVALID_ARG.into());
             }
-            let source = stored(&self.resources, &self.resources.get(src)?.read(), blit.src)?.ok_or(NC_E_NOT_FOUND)?;
+            let source = stored(&self.resources, &self.resources.get(src)?.borrow(), blit.src)?.ok_or(NC_E_NOT_FOUND)?;
             let destination = self.resources.get(dst)?;
-            let size = destination.read().image_size.ok_or(RENDER_E_UNSUPPORTED)?;
-            let surface = destination.read().target.clone();
+            let size = destination.borrow().image_size.ok_or(RENDER_E_UNSUPPORTED)?;
+            let surface = destination.borrow().target.clone();
             let from = B::image_format(&source);
             let to = surface.color_format(blit.dst)?;
             if samples != 1 && (from != to || blit.src_rect != blit.dst_rect || blit.flip_x || blit.flip_y || blit.filter != GpuFilter::Nearest) {
                 return Err(NC_E_INVALID_ARG.into());
             }
             // A resized destination has no initialized pixels in its new extent.
-            let previous = match stored(&self.resources, &destination.read(), blit.dst) {
+            let previous = match stored(&self.resources, &destination.borrow(), blit.dst) {
                 Err(RENDER_E_STATE) => None,
                 value => value?,
             };
@@ -425,7 +424,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
                 None
             };
             let destination = self.resources.get(dst)?;
-            let mut destination = destination.edit();
+            let mut destination = destination.borrow_mut();
             let plane = surface.selection.as_ref().map(|target| target.color(blit.dst)).transpose()?;
             let mut contents = plane.map(|p| self.resources.images.contents_mut(&p.storage)).transpose()?;
             let write = contents
@@ -484,10 +483,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             .issue_result(&self.success, |failed| {
                 self.render.require_idle()?;
                 let surface = self.resources.get(src)?;
-                if surface.read().target.samples() != 1 {
+                if surface.borrow().target.samples() != 1 {
                     return Err(RENDER_E_UNSUPPORTED.into());
                 }
-                let image = stored(&self.resources, &surface.read(), point)?.ok_or(NC_E_NOT_FOUND)?;
+                let image = stored(&self.resources, &surface.borrow(), point)?.ok_or(NC_E_NOT_FOUND)?;
                 let read = crate::gpu::readback::PixelRead::color(B::image_size(&image), B::image_format(&image), rect, layout)?;
                 let result = transfer::Readback(crate::gpu::resource::zeroed(read.len)?);
                 self.driver.retire().map_err(failure)?;

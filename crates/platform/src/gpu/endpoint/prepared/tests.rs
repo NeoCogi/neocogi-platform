@@ -128,20 +128,25 @@ fn direct_replay_preserves_three_owners_and_exact_image_identity() {
     drop((other, owner, abandoned));
 }
 
-/// A sealed command handle is usable for replay until the device goes away.
-/// A retained public block cannot retain its private snapshot or native context.
+/// Escaped blocks keep immutable snapshots without authorizing replay,
+/// even on a new device attached to the very same physical core.
 #[test]
-fn retained_block_is_inert_after_device_teardown() {
+fn retained_block_owns_its_snapshot_but_cannot_authorize_replay() {
     let mut device = fixture();
     let core = Rc::downgrade(&device.core());
     let resources = device.framebuffer().unwrap();
     let owner = block(&mut device, &resources, ROOT);
     let snapshot = Rc::downgrade(&device.resources().block_snapshot(owner.as_com_ref()).unwrap());
     assert!(snapshot.upgrade().is_some());
-    drop(device);
+    drop((device, resources));
+    assert!(snapshot.upgrade().is_some());
+    let mut next = Fixture::new(core.upgrade().unwrap()).unwrap();
+    assert_eq!(next.resources().block_snapshot(owner.as_com_ref()).err(), Some(RENDER_E_OWNER));
+    drop(next);
+    assert!(core.upgrade().is_some());
+    drop(owner);
     assert!(snapshot.upgrade().is_none());
     assert!(core.upgrade().is_none());
-    assert_eq!(fixture().resources().block_snapshot(owner.as_com_ref()).err(), Some(RENDER_E_OWNER));
 }
 
 /// Empty, malformed and oversized frames are checked before any stream entry.
@@ -359,8 +364,8 @@ fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
     let mut other = Fixture::new(device.core()).unwrap();
     let image = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
     let second = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
-    let selected = device.resources().get(image.as_com_ref()).unwrap().read().target.clone();
-    let wrong = device.resources().get(second.as_com_ref()).unwrap().read().target.clone();
+    let selected = device.resources().get(image.as_com_ref()).unwrap().borrow().target.clone();
+    let wrong = device.resources().get(second.as_com_ref()).unwrap().borrow().target.clone();
     assert!(selected.pipeline_target().unwrap() == wrong.pipeline_target().unwrap());
     let owner = image.clone();
     let resources = owner.clone();

@@ -1130,7 +1130,10 @@ fn check_retirement(device: &mut IRenderDeviceWrapper, counts: &Counts, lost: bo
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
 fn framebuffer_queries_finish_abandoned_recordings() {
     let _session = native_session();
-    let foreign = surface(&mut fixture().0);
+    // A retained surface now pins its physical owner. Keep this foreign
+    // surface independent of the Mesa display each pbuffer terminates.
+    use crate::gpu::testing::{Backend, Core, TestDevice};
+    let foreign = TestDevice::<Backend>::new(Core::new()).unwrap().framebuffer().unwrap();
     for info in [false, true] {
         for (release, fail_extent, lose_gl) in [
             (false, false, false),

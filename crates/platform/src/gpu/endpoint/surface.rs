@@ -17,13 +17,7 @@ pub(super) fn validate_size(limits: &GpuLimits, size: Size) -> Result<(), NcStat
 }
 impl<B: NativeResources> ResourceManager<B> {
     /// Record the physical target and initial size without allocating image storage.
-    pub(super) fn create_surface(
-        &mut self,
-        identity: DriverIdentity,
-        core: Rc<B::Core>,
-        desc: RenderSurfaceDesc,
-        limits: &GpuLimits,
-    ) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
+    pub(super) fn create_surface(&mut self, core: Rc<B::Core>, desc: RenderSurfaceDesc, limits: &GpuLimits) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         let (kind, image_size) = match desc {
             RenderSurfaceDesc::Framebuffer => (RenderSurfaceKind::Framebuffer, None),
             RenderSurfaceDesc::Image(size) => {
@@ -32,18 +26,12 @@ impl<B: NativeResources> ResourceManager<B> {
             }
         };
         let target = SurfaceTarget::new(core, kind)?;
-        self.register_surface(identity, target, image_size)
+        self.register_surface(target, image_size)
     }
 
     /// Install a surface only after the complete selection is validated.
-    pub(super) fn register_surface(
-        &mut self,
-        identity: DriverIdentity,
-        target: Rc<SurfaceTarget<B>>,
-        image_size: Option<Size>,
-    ) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
+    pub(super) fn register_surface(&mut self, target: Rc<SurfaceTarget<B>>, image_size: Option<Size>) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         let kind = target.kind();
-        let pending = self.prepare::<IRenderSurfaceAbi>((identity, kind))?;
-        Ok(pending.commit(SurfaceRecord { target, image_size, completed: None }))
+        self.issue::<IRenderSurfaceAbi>(kind, std::cell::RefCell::new(SurfaceRecord { target, image_size, completed: None }))
     }
 }

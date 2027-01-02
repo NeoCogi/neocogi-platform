@@ -14,9 +14,11 @@ object. Such a call can violate Rust memory safety. The interface is
 unsuitable as an isolation boundary for untrusted clients.
 
 Each [handle](../../crates/platform/src/gpu/resource/handle.rs) contains
-its metadata, an issuing-device token and a reference to its own typed
-payload. Each concrete backend and interface has a distinct, permanent
-dispatch table. The SDK catalog preserves that projection across interface
+its metadata, the original public driver identity and its typed state.
+The identity carries no execution authority. The queue and attachment
+storage use that same identity. Two devices sharing a physical core still
+have different identities. Each concrete backend and interface has a distinct,
+permanent dispatch table. The SDK catalog preserves that projection across interface
 queries and weak upgrades. A private named static supplies disjoint storage
 even when the compiler merges identical method bodies. Only its address
 is taken and the table is never written. The Rust `NativeResources` family
@@ -38,10 +40,10 @@ an idle allocation runs its destructor immediately on every backend.
 
 ## Common renderer responsibilities
 
-- Prepare the SDK object and its empty payload before any irreversible
-  issue. Commit fills it once. Cancelling construction releases the
-  unpublished owner. Keep payload borrows local to the exclusive operation
-  and never lend them to a provider. End a borrow before any callback
+- Allocate the complete SDK object before irreversible issue. An append
+  reserves the handle and its one-time buffer binding before advancing
+  the cursor. Cancellation drops the unpublished owner. Keep data borrows
+  local to the exclusive operation and never lend them to a provider. End a borrow before any callback
   that can access the same state. An exclusive device call can hold an
   edit during native issue if the caller lends the destination throughout
   and the provider cannot reach it.
@@ -52,13 +54,11 @@ an idle allocation runs its destructor immediately on every backend.
   abandonment, cancellation, expiry and first-error behavior. Sealed blocks,
   batches, surfaces and attachment histories retain their own dependencies.
   A backend never needs to resolve a public frame, mesh or binding.
-- Revoke every surviving resource at [device destruction](COMPONENTS.md#device-destruction).
-  A single vector of weak observers provides shutdown notification. It
-  is never searched for a handle. Publication prunes dead observers when
-  capacity fills. The remaining entries can retain the empty allocation
-  of a dead reference count until pruning, never its contents. A surviving
-  handle needs interior mutability so the device can take its payload
-  even when application code still owns the COM object.
+- [Destroy the application first](COMPONENTS.md#standalone-application-lifetime).
+  The host owns the order and the application confines handles to its run.
+  A resource carries no pointer to a live device. There is no subscription,
+  revocation list or shutdown walk. A late reference can delay reclamation
+  but must remain safe under the trusted ABI and provider contract.
 
 ## Contract for every backend
 
@@ -97,7 +97,7 @@ permission to overwrite the native allocation.
 | Issue | Once an operation may have reached the GPU, retain everything it can still access, even if issue reports an error or the caller discards the receipt. This includes initialization, copies, maps and readback. |
 | Retire | Release each use only on evidence covering that work. Reuse or destroy storage only after every remaining use and independent owner permits it. A handle drop, an unrelated fence or a fixed number of frames proves nothing about completion. |
 | Destroy | Release storage on final native drop through its retained physical dependencies. |
-| Shut down | Stop issue first. Keep dependencies alive while settling pending work or following the backend's loss rules. Revoke surviving payloads before releasing the driver. Late public drops cannot issue commands, present or call a dead provider. |
+| Shut down | Stop issue first. Keep dependencies alive while settling pending work or following the backend's loss rules. Release device-owned state before the driver. A late public drop can use a retained physical provider to destroy its storage. |
 
 The existing [native completion rules](../contracts/GPU_RENDERING.md#immutable-native-preparation-data-and-identity)
 apply. Vulkan retains allocations through queue completion. Native GLES
@@ -162,10 +162,10 @@ measured a benefit from sharing context selection across deletions.
 Immediate release accepts that cost to avoid keeping idle allocations
 alive until another device call.
 
-An independent [private native owner](COMPONENTS.md#device-destruction)
-can outlive the renderer. Its final drop uses the same retained physical
-device or original live context. It cannot submit, present or repeat a
-shutdown wait. Late public shells have already been revoked and do nothing.
+An independent [native owner](COMPONENTS.md#device-destruction)
+can outlive the renderer, including through an escaped public handle. Its
+final drop uses the same retained physical device or original live context. It cannot submit, present or repeat a
+shutdown wait.
 
 ## Acceptance checks
 
@@ -180,8 +180,9 @@ shutdown wait. Late public shells have already been revoked and do nothing.
    unavailable for reuse. Retire the second and verify a single final release.
    Exercise cancellation before issue and failure after possible issue separately.
 3. Destroy a device with live handles, recorded work and pending transfers.
-   Verify revocation and exactly one release of each device-owned allocation.
-   Drop surviving public handles afterward without contacting the driver.
+   Verify execution ends while escaped handles retain their own storage.
+   Reject them on a replacement device. Verify exactly one final release
+   and test drawable reuse after that release.
    Separately retain a [private prepared block](../../crates/platform/src/gpu/backends/glow/tests.rs#L1003)
    or [native image](../../crates/platform/src/gpu/backends/wgpu/tests.rs#L159)
    through shutdown. Release it once with no further drain or submission.

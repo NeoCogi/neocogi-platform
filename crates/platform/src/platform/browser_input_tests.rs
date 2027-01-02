@@ -427,6 +427,11 @@ async fn restoration_requires_a_fresh_driver() {
     drop(object);
     assert!(!canvas.is_connected());
     assert_eq!(window.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
+    // Losing execution and unmounting the canvas cannot detach an escaped
+    // surface from its original context. Reuse follows its final release.
+    let mut blocked = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas).unwrap();
+    assert_eq!(blocked.take_device().into_result().err(), Some(PLATFORM_E_BUSY));
+    drop(framebuffer);
     web_sys::window().unwrap().document().unwrap().body().unwrap().append_child(&canvas).unwrap();
     let mut replacement = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
         .unwrap()

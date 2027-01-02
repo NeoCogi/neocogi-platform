@@ -38,11 +38,10 @@ fn nested_geometry_release_is_immediate_and_loss_is_sticky() {
     }
 }
 
-/// Retain only the indexed shell across shutdown. Reacquire the same
-/// drawable before the old handle is finally dropped.
+/// An escaped index allocation must not select a reissued EGL generation.
 #[test]
 #[ignore = "requires Mesa surfaceless EGL with ES3"]
-fn indexed_shell_is_inert_before_drawable_reacquisition() {
+fn indexed_mesh_pins_the_original_drawable_until_release() {
     let _session = native_session();
     let root = PlatformObject::new();
     let DrawableRequest::Gles3 { depth_bits } = requirements(&root).unwrap() else {
@@ -55,12 +54,14 @@ fn indexed_shell_is_inert_before_drawable_reacquisition() {
     let mut device = unsafe { attach_graphics(&root, source.as_com_ref()) }.unwrap().take_device().into_result().unwrap();
     let mesh = indexed_mesh(&mut device).unwrap();
     drop(device);
-    let mut next = source.acquire_result(binding::profile().drawable).into_result().unwrap();
-    let acquired = next.take_drawable().into_result().unwrap();
+    let acquire = || source.acquire_result(binding::profile().drawable).into_result().unwrap();
+    assert_eq!(acquire().take_drawable().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert!(!counts.closed.get());
     let before = counts.selections.get();
     drop(mesh);
-    assert_eq!(counts.selections.get(), before);
-    drop((acquired, next, source));
+    assert!(counts.selections.get() > before);
+    let acquired = acquire().take_drawable().into_result().unwrap();
+    drop((acquired, source));
     assert!(counts.closed.get());
 }
 

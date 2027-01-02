@@ -5,6 +5,9 @@
 **Historical proposal.** The implemented [final release contract](RENDERER_RESOURCE_LIFETIME.md#final-native-release)
 keeps the completion ownership described here and supersedes the proposal
 to batch deletions. The EGL measurements below explain the cost of that choice.
+The [application lifetime contract](../contracts/GPU_RENDERING.md#application-lifetime-and-automatic-release)
+also supersedes the proposed revocation of surviving handles. Applications
+release their state before the host destroys the device.
 
 **Keep the existing backend ownership model.** Recording a draw already
 increments local strong counts. Preparing it gives the backend its own

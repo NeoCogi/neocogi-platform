@@ -1,5 +1,5 @@
 //! Direct public ownership and immutable native resource versions.
-//! Each public object owns its state until final release or device shutdown.
+//! Each public object owns its state until final release, even if it escapes shutdown.
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
 mod link;
@@ -22,7 +22,7 @@ pub(crate) use geometry::{primitive_list, Ramp};
 pub(crate) mod attachment;
 pub(crate) mod batch;
 
-pub(crate) use buffer::BufferObject;
+pub(crate) use buffer::{BufferBinding, BufferObject};
 
 use crate::gpu::{abi::*};
 use crate::render::shader::Shader;
@@ -45,7 +45,6 @@ use crate::gpu::{target::SurfaceTarget, record::Block};
 use crate::render::source::DriverIdentity;
 
 pub(crate) mod handle;
-pub(crate) use handle::Payload;
 
 /// Mutable storage for one target. Existing returned images outlive this entry.
 pub(crate) struct SurfaceRecord<B: NativeResources> {
@@ -63,7 +62,7 @@ fn next_content_key(last: &mut u64) -> Result<ContentKey, NcStatus> {
     Ok(ContentKey { storage: *last, revision: 0 })
 }
 
-/// Private storage identities, shutdown notifications and reusable blits.
+/// Device-local storage allocation, attachment access and reusable blits.
 pub(crate) struct ResourceManager<B: NativeResources> {
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
@@ -73,9 +72,13 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     /// One private blit program for the window and at most one per output format.
     /// A window has a distinct coordinate convention and uses a separate program.
     pub(crate) blits: Vec<Rc<BlitResources<B>>>,
-    /// Revokes any surviving public owners during device teardown.
-    lifetime: handle::Lifetime,
-    /// The last accepted contents, shared by every use of the same storage.
+    /// Used exclusively by allocation failure tests.
+    #[cfg(test)]
+    fail: Option<neocogi_com_sdk::NcInterfaceId>,
+    /// One shared class reference per interface for test-only owner counts.
+    #[cfg(test)]
+    classes: Vec<Rc<neocogi_com_sdk::NcInterfaceId>>,
+    /// Shared driver identity authorizes access to attachment contents.
     pub(crate) images: attachment::Images,
 }
 
@@ -113,22 +116,11 @@ macro_rules! resource_object {
     };
 }
 resource_object!(SamplerObject, SamplerVersion);
-resource_object!(ShaderObject, ShaderVersion);
 resource_object!(PipelineObject, PipelineVersion);
-
-/// Allocate an exclusive inert handle and install its private value atomically.
-macro_rules! register {
-    ($method:ident,$abi:ident,$value:ident) => {
-        /// Move the value into the returned handle.
-        pub(crate) fn $method(&mut self, identity: DriverIdentity, value: $value<B>) -> Result<ComBox<$abi>, NcStatus> {
-            Ok(self.prepare::<$abi>(identity)?.commit(value))
-        }
-    };
-}
 
 impl<B: NativeResources> ResourceManager<B> {
     /// Reserve all three CPU buffers before the device reserves their native peers.
-    pub(crate) fn new(core: &Rc<B::Core>) -> Result<Self, NcStatus> {
+    pub(crate) fn new(core: &Rc<B::Core>, identity: DriverIdentity) -> Result<Self, NcStatus> {
         let mut last_storage = 0;
         let initial = buffer::initial_capacity::<B>(core);
         let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, initial);
@@ -137,8 +129,11 @@ impl<B: NativeResources> ResourceManager<B> {
             last_storage,
             appends,
             blits: Vec::new(),
-            lifetime: Default::default(),
-            images: Default::default(),
+            #[cfg(test)]
+            fail: None,
+            #[cfg(test)]
+            classes: Vec::new(),
+            images: attachment::Images { identity },
         })
     }
     /// Consume an identity before constructing storage. A failed admission leaves a gap.
@@ -148,28 +143,19 @@ impl<B: NativeResources> ResourceManager<B> {
     /// Authenticate the shader registration and the selected physical device.
     pub(crate) fn shader(&self, core: &Rc<B::Core>, shader: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
         let value = self.get(shader)?;
-        if !Rc::ptr_eq(core, &value.read().current.core) {
+        if !Rc::ptr_eq(core, &value.core) {
             return Err(RENDER_E_OWNER);
         }
-        Ok(value.read().current.clone())
+        Ok(value.clone())
     }
 
-    /// Publish the visible descriptor, including any restricted import rights.
-    pub(crate) fn register_gpu_texture(&mut self, identity: DriverIdentity, value: TextureObject<B>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
-        let desc = value.texture()?.desc();
-        Ok(self.prepare::<IGpuTextureAbi>((identity, desc))?.commit(value))
+    /// Preserve the admitted descriptor while uploads replace the current version.
+    pub(crate) fn register_gpu_texture(&mut self, value: TextureObject<B>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
+        self.issue::<IGpuTextureAbi>(value.texture()?.desc(), Rc::new(RefCell::new(value)))
     }
-    register!(register_sampler, IGpuSamplerAbi, SamplerObject);
-    register!(register_shader, IGpuShaderAbi, ShaderObject);
-    register!(register_pipeline, IGpuPipelineAbi, PipelineObject);
+
     /// Register a native image after the device has checked physical ownership.
-    pub(crate) fn import_texture(
-        &mut self,
-        identity: DriverIdentity,
-        core: &Rc<B::Core>,
-
-        record: &TextureRecord<B>,
-    ) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
+    pub(crate) fn import_texture(&mut self, core: &Rc<B::Core>, record: &TextureRecord<B>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         let desc = record.desc();
         if !desc.usage.valid() {
             return Err(RENDER_E_PERMISSION);
@@ -184,7 +170,7 @@ impl<B: NativeResources> ResourceManager<B> {
             contents,
             dirty: Cell::new(false),
         });
-        self.register_gpu_texture(identity, TextureObject::imported(current))
+        self.register_gpu_texture(TextureObject::imported(current))
     }
 }
 /// Reserves initialized bytes without panicking on allocation failure.

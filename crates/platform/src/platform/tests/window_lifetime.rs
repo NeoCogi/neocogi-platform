@@ -274,11 +274,20 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     };
     use sdl2::event::Event;
 
-    /// The output records each decision and each call to present.
-    #[derive(Default)]
+    /// Ordinary fields own the image across veto and presentation.
     struct Session {
+        image: ComArc<ITextureAbi>,
+        probe: testing::NativeProbe,
         decisions: usize,
         presentations: usize,
+    }
+    impl Drop for Session {
+        fn drop(&mut self) {
+            // The whole application, including this image, releases before
+            // the window. The weak probe never extends either lifetime.
+            assert!(self.probe.is_alive() && self.probe.native_alive());
+            assert_eq!(self.image.size().into_result().unwrap(), SIZE);
+        }
     }
     impl Application for Session {
         type Output = (usize, usize);
@@ -303,7 +312,16 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     let sink = ComArc::<IInputSinkAbi>::new(TextSink { text: text.clone() });
     while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     text.borrow_mut().clear();
-    let mut app = SingleWindow::new(window, |_| Ok(Session::default())).unwrap();
+    let mut app = SingleWindow::new(window, |window| {
+        let image = window.device().into_result()?.create_image(SIZE, InitialGpuData::None)?;
+        Ok(Session {
+            image,
+            probe: probe.clone(),
+            decisions: 0,
+            presentations: 0,
+        })
+    })
+    .unwrap();
     let empty = ComArc::<IRenderStreamAbi>::new(Empty);
     let update = |app: &mut Session, window: &mut WindowBorrow<'_>| -> Result<_, RenderError> {
         for _ in 0..64 {
