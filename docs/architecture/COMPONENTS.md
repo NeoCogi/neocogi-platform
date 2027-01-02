@@ -233,11 +233,12 @@ arbitrary native code.
 
 [Handle](../../crates/platform/src/gpu/resource/handle.rs) borrows the
 typed payload directly from the SDK object. It checks the concrete
-projection and issuing device locally. A buffer from another window is
-still a programming error. There is no address lookup, resource ID,
+projection and issuing device locally. All peer windows can use the same
+buffers. There is no address lookup, resource ID,
 free list or per-handle message. Bindings are weak and cannot prolong
-ownership across callbacks. Attachments, submissions and handles all use
-the original driver identity. Shutdown never scans application objects.
+ownership across callbacks. Pending receipts match their own queue entry
+directly. Completed results are detached. Feedback imports check the
+actual native buffer's device. Shutdown never scans application objects.
 
 Under the [backend contract](RENDERER_RESOURCE_LIFETIME.md#final-native-release),
 the final native owner releases its backing immediately. Recorded commands,

@@ -75,8 +75,9 @@ fn record(device: &mut Device, resources: &ComArc<IRenderSurfaceAbi>) -> ComBox<
 #[ignore = "requires a native display and graphics adapter"]
 fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() {
     let _session = native_session();
-    let mut native = window();
-    let device = &mut native.window.device;
+    let platform = PlatformObject::new();
+    let mut native = platform.window("feedback producer", SIZE).unwrap();
+    let device = &mut native.device;
     let caps = device.capabilities().into_result().unwrap();
     let limits = caps.limits().into_result().unwrap();
     if caps.feature(GpuFeature::TransformFeedback).into_result().unwrap() != GpuSupport::Native
@@ -118,6 +119,17 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
             Ok(1)
         );
     }
+    // Terminal CPU metadata is already detached. Exporting its native
+    // allocation through another live device must still fail.
+    let mut other = platform.window("foreign feedback consumer", SIZE).unwrap();
+    let mut foreign = other.device.query_mut::<IRenderCompletionAbi>().unwrap();
+    let index = GpuResultIndex {
+        pass_index: 0,
+        block_index: 0,
+        operation: 0,
+    };
+    assert_eq!(foreign.feedback_buffer(work.as_com_ref(), index, 0).into_result().err(), Some(RENDER_E_OWNER));
+    drop(other);
     let buffer = c
         .feedback_buffer(
             work.as_com_ref(),

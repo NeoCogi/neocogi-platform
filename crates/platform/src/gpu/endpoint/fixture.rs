@@ -227,7 +227,7 @@ impl<B: NativeResources> TestDevice<B> {
                 total_bindings: 2 * bindings.total(),
                 ..capabilities::limits(16_384)
             },
-            work: completion::Queue::new(identity.clone()),
+            work: completion::Queue::new(),
             alive: Rc::new(()),
             sampled_formats,
             resources: ResourceManager::new(&core, identity, &window_state).expect("fixture append buffers"),

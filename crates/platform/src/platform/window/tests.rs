@@ -469,7 +469,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     // Insert work through the linked COM entry point and keep an old receipt
     // alive while a second physical generation takes over the drawable.
     use crate::render::abi::{GpuFeature, GpuSupport, IRenderCompletionAbi, IRenderTransferAbi};
-    use crate::render::abi::{GpuCompletion, RENDER_E_BUSY, RENDER_E_OWNER};
+    use crate::render::abi::{GpuCompletion, RENDER_E_BUSY};
     let fence_support = report.feature(GpuFeature::Fence).into_result().unwrap();
     use crate::render::abi::IRenderEncoderAbi;
     let support = report.feature(GpuFeature::BufferAppend).into_result().unwrap();
@@ -667,9 +667,11 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert_eq!(report.limits().into_result().unwrap().max_2d, side);
     let endpoint = graphics().take_device().into_result().unwrap();
     let mut endpoint = endpoint;
+    // This fence had completed before the original device shut down.
+    // Its detached result requires no operation on the new driver.
     assert_eq!(
         endpoint.query_mut::<IRenderCompletionAbi>().unwrap().poll(fence.as_com_ref()).into_result(),
-        Err(RENDER_E_OWNER)
+        Ok(GpuCompletion::Complete)
     );
     assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
     assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());

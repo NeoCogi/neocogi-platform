@@ -120,7 +120,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<B>) -> Result<(), String>;
     /// Export only a verified capture from the issuing device. Drivers
     /// without transform feedback never publish a nonempty slot.
-    fn feedback_storage(_: &crate::gpu::feedback::Output) -> Result<Rc<B::Buffer>, NcStatus> {
+    fn feedback_storage(&self, _: &crate::gpu::feedback::Output) -> Result<Rc<B::Buffer>, NcStatus> {
         Err(RENDER_E_UNSUPPORTED)
     }
     /// Reclaim work only when completion is proven.
@@ -205,9 +205,9 @@ impl<B: NativeResources, D: Driver<B>> Drop for Device<B, D> {
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Each export owns an independent logical version of the same captured
-    /// allocation. Queue authentication precedes this operation.
+    /// allocation. Check the actual native owner before importing storage.
     fn captured_buffer(&mut self, output: &crate::gpu::feedback::Output) -> Result<crate::gpu::resource::BufferObject<B>, NcStatus> {
-        let native = D::feedback_storage(output)?;
+        let native = self.driver.feedback_storage(output)?;
         crate::gpu::resource::BufferObject::captured(self.driver.core_ref(), self.resources.content_key()?, output.info.byte_len, native)
     }
 

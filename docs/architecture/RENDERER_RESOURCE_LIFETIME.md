@@ -15,8 +15,7 @@ unsuitable as an isolation boundary for untrusted clients.
 
 Each [handle](../../crates/platform/src/gpu/resource/handle.rs) contains
 its metadata, the original public driver identity and its typed state.
-The identity carries no execution authority. The queue and attachment
-storage use that same identity. Two devices sharing a physical core still
+The identity carries no execution authority. Attachment storage uses that same identity. Two devices sharing a physical core still
 have different identities. Each concrete backend and interface has a distinct,
 permanent dispatch table. The SDK catalog preserves that projection across interface
 queries and weak upgrades. A private named static supplies disjoint storage

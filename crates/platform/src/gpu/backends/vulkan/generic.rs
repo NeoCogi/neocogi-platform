@@ -939,6 +939,12 @@ pub struct Buffer {
     /// Persistent initialized storage is destroyed after its final native owner retires.
     allocation: Allocation,
 }
+impl Buffer {
+    /// Native owner of an exported transform feedback buffer.
+    pub(in crate::gpu) fn core(&self) -> &Core {
+        self.allocation.core()
+    }
+}
 /// Cache-free native image can be shared by ordinary UI images and generic sampled bindings.
 pub(in crate::gpu::backends::vulkan) struct Image {
     /// Bound storage drops after this owner's view and image destruction.

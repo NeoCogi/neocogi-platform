@@ -20,10 +20,9 @@ use std::{cell::OnceCell, ffi::c_void, ptr::NonNull};
 struct Receipt {
     /// Default acceptance or rejection report.
     immediate: ComArc<IRenderOutcomeAbi>,
-    /// Unique issuing queue for accepted work.
-    issuer: Option<DriverIdentity>,
-    /// Single owner once the reservation has returned.
-    report: Rc<Report>,
+    /// Only accepted work has completion state. The queue already holds
+    /// a weak reference to this exact allocation while work is pending.
+    report: Option<Rc<Report>>,
 }
 
 /// Reserved before issue. Neither cell can be overwritten during retirement.
@@ -41,13 +40,6 @@ struct Completed {
     result: Option<transfer::Readback>,
     /// Resolved scalars and native capture allocations.
     queries: query::Results,
-}
-
-impl Report {
-    /// Access is repeatable and never polls the driver.
-    fn completed(&self) -> Result<&Completed, NcStatus> {
-        self.terminal.get().ok_or(RENDER_E_BUSY)?.as_ref().map_err(|_| RENDER_E_BACKEND)
-    }
 }
 
 /// A named, address-distinct table authenticates the concrete allocation.
@@ -76,6 +68,10 @@ unsafe impl neocogi_com_sdk::ComExclusiveObject for Receipt {
     }
 }
 impl Receipt {
+    /// A failure after acceptance overrides the reserved success.
+    fn immediate(&self) -> &ComArc<IRenderOutcomeAbi> {
+        self.report.as_ref().and_then(|r| r.immediate.get()).unwrap_or(&self.immediate)
+    }
     /// Select the private projection before issuing work.
     fn boxed(self) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         // SAFETY: the catalog contains the boxed class's IUnknown projection.
@@ -85,15 +81,15 @@ impl Receipt {
 }
 impl IRenderOutcome for Receipt {
     fn status(&self) -> ComResult<i32, NcStatus> {
-        self.report.immediate.get().unwrap_or(&self.immediate).status()
+        self.immediate().status()
     }
     fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
-        self.report.immediate.get().unwrap_or(&self.immediate).message()
+        self.immediate().message()
     }
 }
 impl IGpuSubmission for Receipt {
     fn accepted(&self) -> ComResult<bool, NcStatus> {
-        ComResult::Ok(self.issuer.is_some())
+        ComResult::Ok(self.report.is_some())
     }
 }
 
@@ -220,8 +216,7 @@ pub(super) struct Reservation {
 pub(super) fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
     Receipt {
         immediate: operation_result(Err(error)),
-        report: Rc::default(),
-        issuer: None,
+        report: None,
     }
     .boxed()
 }
@@ -229,12 +224,12 @@ pub(super) fn rejected(error: RenderError) -> Result<ComBox<IGpuSubmissionAbi>, 
 /// The receipt and its private result share a completion boundary.
 pub(super) type Payload<F> = (F, Option<transfer::Readback>);
 
-/// Pending proofs, a fallback diagnostic and the issuing device identity.
-pub(super) struct Queue<F>(Vec<Work<F>>, Option<ComArc<IRenderOutcomeAbi>>, DriverIdentity);
+/// Pending proofs and a fallback diagnostic reserved before issue.
+pub(super) struct Queue<F>(Vec<Work<F>>, Option<ComArc<IRenderOutcomeAbi>>);
 impl<F: Fence> Queue<F> {
-    /// All receipts from this queue share one issuing identity.
-    pub(super) fn new(identity: DriverIdentity) -> Self {
-        Self(Vec::new(), None, identity)
+    /// An empty queue owns no receipt or driver state.
+    pub(super) fn new() -> Self {
+        Self(Vec::new(), None)
     }
 
     /// Allocate the return object and table space before issuing any work.
@@ -281,8 +276,7 @@ impl<F: Fence> Queue<F> {
         let marker = Rc::downgrade(&report);
         let receipt = Receipt {
             immediate: success.clone(),
-            report,
-            issuer: Some(self.2.clone()),
+            report: Some(report),
         }
         .boxed()?;
         Ok(Reservation {
@@ -342,10 +336,21 @@ impl<F: Fence> Queue<F> {
         // SAFETY: the original live object/table pair is required by the trusted
         // ABI. Only a boxed Receipt has this exact private dispatch table.
         let receipt: &'a Receipt = unsafe { Receipt::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)? };
-        if !receipt.issuer.as_ref().is_some_and(|id| id.as_raw().object == self.2.as_raw().object) {
-            return Err(RENDER_E_OWNER);
+        receipt.report.as_ref().ok_or(RENDER_E_OWNER)
+    }
+    /// A pending report must still point into this queue. A detached
+    /// result can be inspected without looking up or driving a fence.
+    fn resolved<'a>(&self, work: ComRef<'a, IGpuSubmissionAbi>) -> Result<&'a Result<Completed, ComArc<IRenderOutcomeAbi>>, NcStatus> {
+        let report = self.report(work)?;
+        if let Some(result) = report.terminal.get() {
+            return Ok(result);
         }
-        Ok(&receipt.report)
+        self.pending(report)?;
+        Err(RENDER_E_BUSY)
+    }
+    /// A successful proof publishes immutable results for repeated reads.
+    fn completed<'a>(&self, work: ComRef<'a, IGpuSubmissionAbi>) -> Result<&'a Completed, NcStatus> {
+        self.resolved(work)?.as_ref().map_err(|_| RENDER_E_BACKEND)
     }
     /// Completed receipts never require a search.
     fn pending(&self, report: &Rc<Report>) -> Result<usize, NcStatus> {
@@ -386,14 +391,14 @@ impl<F: Fence> Queue<F> {
     }
     /// Retrieve the first terminal diagnostic, even during uncertain retirement.
     pub(super) fn outcome(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, success: &ComArc<IRenderOutcomeAbi>) -> Result<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        Ok(match self.report(work)?.terminal.get().ok_or(RENDER_E_BUSY)? {
+        Ok(match self.resolved(work)? {
             Ok(_) => success.clone(),
             Err(error) => error.clone(),
         })
     }
     /// Only a successful terminal proof makes individual results observable.
     pub(super) fn query_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex) -> Result<u64, NcStatus> {
-        self.report(work)?.completed()?.queries.at(index)?.get(index)
+        self.completed(work)?.queries.at(index)?.get(index)
     }
     /// Only completed occurrences may lend their immutable output storage.
     pub(super) fn feedback<'a>(
@@ -402,11 +407,11 @@ impl<F: Fence> Queue<F> {
         index: GpuResultIndex,
         slot: u32,
     ) -> Result<&'a crate::gpu::feedback::Output, NcStatus> {
-        self.report(work)?.completed()?.queries.at(index)?.output(index, slot)
+        self.completed(work)?.queries.at(index)?.output(index, slot)
     }
     /// Inspect a completed result without driving the native queue or revisiting the source.
     pub(super) fn readback(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, output: neocogi_com_sdk::NcOutputWriter<'_, u8>) -> Result<(), NcStatus> {
-        self.report(work)?.completed()?.result.as_ref().ok_or(RENDER_E_STATE)?.read(output)
+        self.completed(work)?.result.as_ref().ok_or(RENDER_E_STATE)?.read(output)
     }
     /// Keep unresolved proofs even if the public receipt has gone away.
     pub(super) fn maintain(&mut self) {
@@ -437,7 +442,7 @@ mod tests {
 
     /// Exercise the optional projection and all ownership checks across generated COM dispatch.
     #[test]
-    fn submission_is_device_local_and_repeatable() {
+    fn pending_proofs_are_queue_local_and_terminal_results_are_repeatable() {
         let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
         let mut other = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
         let handle = device.completion().fence_result().into_result().unwrap();
@@ -472,11 +477,17 @@ mod tests {
         assert_eq!(identity(&device.completion().completion_result(work).into_result().unwrap()), identity(&result));
         device.completion().wait_gpu(work).into_result().unwrap();
         drop(device);
+        // A detached status does not cause a fence call on the other queue.
+        assert_eq!(other.completion().poll(work).into_result(), Ok(GpuCompletion::Complete));
+        assert_eq!(
+            other.completion().completion_result(work).into_result().unwrap().status().into_result(),
+            Ok(NC_OK.code())
+        );
         assert_eq!(handle.status().into_result(), Ok(NC_OK.code()));
     }
 
     /// Only a failed operation has no table entry. An accepted submission that
-    /// later fails retains its diagnostic and driver ownership independently.
+    /// later fails retains its diagnostic while the queue tracks retirement.
     #[test]
     fn rejected_and_failed_submissions_have_distinct_lifetimes() {
         struct Fault(Rc<()>);
@@ -493,7 +504,7 @@ mod tests {
             }
         }
         let success = operation_result(Ok(()));
-        let mut queue = Queue::<Fault>::new(new_driver_identity());
+        let mut queue = Queue::<Fault>::new();
         let rejected = queue.issue(&success, || Err(RENDER_E_STATE.into())).unwrap();
         assert_eq!(rejected.status().into_result(), Ok(RENDER_E_STATE.code()));
         assert_eq!(queue.wait(rejected.as_com_ref(), 0), Err(RENDER_E_OWNER));
@@ -536,7 +547,7 @@ mod tests {
             }
         }
         let success = operation_result(Ok(()));
-        let mut queue = Queue::new(new_driver_identity());
+        let mut queue = Queue::new();
         let token = Rc::new(());
         let receipt = queue
             .issue_result(&success, |_| Ok((InvalidMap(token.clone()), Some(transfer::Readback(vec![0; 4])))))
@@ -576,7 +587,7 @@ mod tests {
                 Ok(())
             }
         }
-        let mut queue = Queue::new(new_driver_identity());
+        let mut queue = Queue::new();
         let success = operation_result(Ok(()));
         let mut held = Vec::new();
         for byte in 0..64u8 {
@@ -593,7 +604,7 @@ mod tests {
         for (byte, receipt) in held.into_iter().enumerate() {
             let report = queue.report(receipt.as_com_ref()).unwrap();
             let witness = Rc::downgrade(report);
-            let Some(transfer::Readback(bytes)) = &report.completed().unwrap().result else {
+            let Some(transfer::Readback(bytes)) = &queue.completed(receipt.as_com_ref()).unwrap().result else {
                 panic!()
             };
             assert_eq!(bytes, &[byte as u8; 17]);
@@ -614,7 +625,7 @@ mod tests {
                 Ok(())
             }
         }
-        let mut queue = Queue::new(new_driver_identity());
+        let mut queue = Queue::new();
         let success = operation_result(Ok(()));
         let held = Rc::new(());
         let reservation = queue.reserve(&success).unwrap();

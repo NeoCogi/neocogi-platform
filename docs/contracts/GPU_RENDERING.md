@@ -1368,6 +1368,12 @@ One receipt covers every operation. Read `accepted()` even when `status()`
 reports an error. A preflight rejection has no pollable entry. An
 accepted failure keeps its first error and a registered failed completion.
 The device retains unproven work until it obtains proof or shuts down.
+Rejected receipts have no completion state. Only the queue holding the
+corresponding proof can advance pending work. After resolution the receipt
+owns its immutable CPU result. Reading that result never drives a queue.
+Sharing or copying a nonempty feedback buffer still requires the original
+native device. These rules do not authorize escaping application lifetime.
+
 Keep the receipt until terminal observation to collect errors, captures,
 query values or feedback. `GpuResultIndex.pass_index` selects the operation
 including blits in the numbering. Use `camera_index` in the example above
@@ -1806,8 +1812,10 @@ and wait for independent fences, and wgpu
 uses its single ordered queue. This covers rendering work, not scanout.
 
 `completion_result` returns `RENDER_E_BUSY` until completion has been
-observed, then returns the same immutable outcome. The immediate status
-never changes. The device rejects a foreign or rejected handle with
+observed. Once resolved, the receipt always reports the same status and
+data. A successful observation can use the observing device's shared
+success object. The immediate status never changes. A rejected receipt,
+an unknown implementation or a pending receipt from another queue returns
 `RENDER_E_OWNER`. Retaining a completed receipt does not prevent another submission.
 The backend records the first actual native fence attempt. A failure
 before it returns an unaccepted receipt without a report or fallback

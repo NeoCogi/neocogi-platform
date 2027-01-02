@@ -404,6 +404,12 @@ pub struct Buffer {
     /// Buffer name in that generation.
     pub(super) raw: glow::Buffer,
 }
+impl Buffer {
+    /// Native owner of an exported transform feedback buffer.
+    pub(in crate::gpu) fn core(&self) -> &Core {
+        &self.core
+    }
+}
 impl Drop for Buffer {
     fn drop(&mut self) {
         if self.core.for_drop() {

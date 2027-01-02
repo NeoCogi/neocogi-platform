@@ -211,7 +211,7 @@ impl NativeDevice {
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
-            work: completion::Queue::new(identity.clone()),
+            work: completion::Queue::new(),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -257,7 +257,7 @@ impl NativeDevice {
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
-            work: completion::Queue::new(identity.clone()),
+            work: completion::Queue::new(),
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
@@ -449,15 +449,21 @@ impl Driver<Backend> for Renderer {
         self.presentation_info(size)
     }
     #[cfg(not(feature = "wgpu"))]
-    fn feedback_storage(output: &crate::gpu::feedback::Output) -> Result<Rc<<Backend as NativeResources>::Buffer>, NcStatus> {
+    fn feedback_storage(&self, output: &crate::gpu::feedback::Output) -> Result<Rc<<Backend as NativeResources>::Buffer>, NcStatus> {
         use crate::gpu::feedback::Storage;
-        match &output.storage {
-            Storage::Empty => Err(RENDER_E_BACKEND),
+        let buffer = match &output.storage {
+            Storage::Empty => return Err(RENDER_E_BACKEND),
             #[cfg(any(feature = "glow", feature = "webgl"))]
-            Storage::Gl(buffer) => Ok(buffer.clone()),
+            Storage::Gl(buffer) => buffer,
             #[cfg(feature = "vulkan")]
-            Storage::Vulkan(buffer) => Ok(buffer.clone()),
+            Storage::Vulkan(buffer) => buffer,
+        };
+        // The completed capture pins its physical device. Compare before
+        // publishing a writable copy or immutable vertex alias.
+        if !std::ptr::eq(buffer.core(), self.core_ref().as_ref()) {
+            return Err(RENDER_E_OWNER);
         }
+        Ok(buffer.clone())
     }
     fn reserve_buffer(&mut self, buffer: &crate::gpu::resource::BufferVersion<Backend>) -> Result<(), String> {
         self.reserve_linear(buffer)
