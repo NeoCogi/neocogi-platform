@@ -582,6 +582,7 @@ impl VulkanRenderer {
         };
         Ok(Output {
             state: Rc::new(OutputState {
+                #[cfg(any(test, feature = "test-support"))]
                 target: replay::identity::<Backend>(&self.context.core, &image),
                 image,
                 colors: Some(set),
@@ -1030,6 +1031,7 @@ impl RendererBackend for VulkanRenderer {
         let image = self.executor.own_image(native, size);
         Ok(Output {
             state: Rc::new(OutputState {
+                #[cfg(any(test, feature = "test-support"))]
                 target: replay::identity::<Backend>(&self.context.core, &image),
                 image,
                 colors: None,
@@ -1101,6 +1103,7 @@ impl Output {
 /// Private completed/uncertain work shares the actual framebuffer/image aggregate.
 struct OutputState {
     /// The logical destination distinguishes sibling outputs of equal dimensions.
+    #[cfg(any(test, feature = "test-support"))]
     target: Rc<crate::gpu::target::SurfaceTarget<Backend>>,
     /// Field order destroys the framebuffer and pass before any attachment.
     framebuffer: FramebufferAllocation,

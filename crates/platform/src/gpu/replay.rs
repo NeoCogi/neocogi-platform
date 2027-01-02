@@ -1,9 +1,14 @@
 //! Direct Rust frames clear their destination. Only linked test fixtures
 //! can supply one recorded pass to exercise the native lowering path.
-use crate::gpu::{abi::Size, device::backend_driver::Backend, native::NativeResources, record::PassCommands, target::SurfaceTarget};
+use crate::gpu::{abi::Size, device::backend_driver::Backend, record::PassCommands};
 use neocogi_platform::render::{FrameError, FrameInfo};
+#[cfg(any(test, feature = "test-support"))]
+use crate::gpu::{native::NativeResources, target::SurfaceTarget};
+#[cfg(any(test, feature = "test-support"))]
 use std::rc::Rc;
+
 /// A fresh physical output gets an equally fresh logical identity.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn identity<B: NativeResources>(core: &Rc<B::Core>, image: &B::Image) -> Rc<SurfaceTarget<B>> {
     SurfaceTarget::blit(core.clone(), B::image_format(image))
 }

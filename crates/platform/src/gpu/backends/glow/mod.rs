@@ -102,6 +102,7 @@ impl Drop for FramebufferAllocation {
 /// Internal shared target lifetime retained by immediate/submitted work, including clear-only frames.
 struct OutputState {
     /// The logical destination distinguishes sibling outputs of equal dimensions.
+    #[cfg(any(test, feature = "test-support"))]
     target: Rc<crate::gpu::target::SurfaceTarget<Backend>>,
     /// Field order releases every framebuffer before its attached images.
     allocation: FramebufferAllocation,
@@ -499,6 +500,7 @@ impl GLRenderer {
         }
         Ok(Output {
             state: Rc::new(OutputState {
+                #[cfg(any(test, feature = "test-support"))]
                 target: replay::identity::<Backend>(&image.core, &image),
                 image,
                 colors: Some(MultiColor { set, reads, depth_read, region_read }),
@@ -945,6 +947,7 @@ impl RendererBackend for GLRenderer {
         };
         Ok(Output {
             state: Rc::new(OutputState {
+                #[cfg(any(test, feature = "test-support"))]
                 target: replay::identity::<Backend>(&image.core, &image),
                 colors: None,
                 allocation: FramebufferAllocation {

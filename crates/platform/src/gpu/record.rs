@@ -101,6 +101,7 @@ impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
     }
     /// Direct replay and backend fixtures receive raw snapshots without the
     /// device handle boundary. Empty passes also require the issuing core.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn admit_on(&self, core: &Rc<B::Core>) -> Result<(), NcStatus> {
         if !Rc::ptr_eq(&self.target.core, core) {
             return Err(RENDER_E_OWNER);

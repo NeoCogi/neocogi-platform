@@ -199,6 +199,7 @@ pub struct Image {
 /// Single-use unpublished destination; only successful finish returns its initialized immutable image.
 pub struct Output {
     /// Recording against a sibling output of the same shape is invalid.
+    #[cfg(any(test, feature = "test-support"))]
     target: Rc<crate::gpu::target::SurfaceTarget<Backend>>,
     /// Exact native pixels, retained independently of any public image or driver facade.
     image: Rc<Image>,
@@ -593,6 +594,7 @@ impl WgpuRenderer {
         self.configure_surface(size.width as u32, size.height as u32).map_err(|e| e.to_string())?;
         let image = self.executor.color_image(Size { width: size.width, height: size.height }, format, 1)?;
         Ok(Output {
+            #[cfg(any(test, feature = "test-support"))]
             target: replay::identity::<Backend>(&image.core, &image),
             image,
             colors: None,
@@ -604,6 +606,7 @@ impl WgpuRenderer {
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
         let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| self.executor.color_image(size, format, samples))?;
         Ok(Output {
+            #[cfg(any(test, feature = "test-support"))]
             target: replay::identity::<Backend>(&image.core, &image),
             image,
             colors: Some(Box::new(set)),
@@ -1082,6 +1085,7 @@ impl RendererBackend for WgpuRenderer {
         self.executor
             .image(size, wgpu::TextureFormat::Rgba8Unorm, None, true)
             .map(|image| Output {
+                #[cfg(any(test, feature = "test-support"))]
                 target: replay::identity::<Backend>(&image.core, &image),
                 image,
                 colors: None,
