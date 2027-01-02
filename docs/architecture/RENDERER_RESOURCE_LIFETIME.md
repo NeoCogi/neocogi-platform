@@ -84,9 +84,9 @@ an idle allocation runs its destructor immediately on every backend.
 
 **No backend resource table.** Keep typed references in the existing
 prepared work, submission or transfer that uses them. The submission
-records in [Glow](../../crates/platform/src/gpu/backends/glow/generic.rs#L515),
-[Vulkan](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1375) and
-[wgpu](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L627)
+records in [Glow](../../crates/platform/src/gpu/backends/glow/renderer.rs#L504),
+[Vulkan](../../crates/platform/src/gpu/backends/vulkan/renderer.rs#L1407) and
+[wgpu](../../crates/platform/src/gpu/backends/wgpu/renderer.rs#L687)
 already retain those dependencies alongside completion evidence.
 
 If two submissions use the same buffer, each retains it directly or through

@@ -38,7 +38,7 @@ impl NativeWindow {
     }
     /// Ask for current physical pixels. Zero means suspension, while a
     /// negative extent is never representable by a native surface.
-    pub(crate) fn size(&self) -> Result<crate::render::abi::Size, crate::gpu::attachment::OpenError> {
+    pub(crate) fn size(&self) -> Result<crate::render::abi::Size, crate::gpu::open_error::OpenError> {
         let size = self._owner.pixel_size().into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err("negative native window extent".into());

@@ -307,7 +307,7 @@ fn logical_uniform_spans_use_private_native_extents() {
                 let logical_len = offset as usize + members as usize * 4;
                 let native_len = logical_len.next_multiple_of(16);
                 let source = gpu.input_snapshot(fixture.buffer.as_com_ref()).unwrap();
-                let backing = source.native(&mut Preparation { executor: &mut renderer.generic }).unwrap();
+                let backing = source.native(&mut Preparation { executor: &mut renderer.executor }).unwrap();
                 // SAFETY: inspect initialized storage only after checking the actual allocation size.
                 unsafe {
                     gl.bind_buffer(glow::UNIFORM_BUFFER, Some(backing.raw));

@@ -1,11 +1,41 @@
 //! One lexical walk for both text languages. Native spellings and generated
 //! entry adapters are selected statically with the writer's dialect.
-use super::{Context, output::Output};
+use super::Context;
 use crate::gpu::{compiler::CompileError, semantics::*};
 use neocogi_platform_contracts::render::shader::{access, ir::*};
 use ProgramExprKind as E;
 use ProgramStatement as S;
 use std::fmt::Write;
+
+/// Bounded output owns the first failure; formatting never silently truncates successful code.
+struct Output {
+    /// Complete initialized output prefix; never exported after failure.
+    text: String,
+    /// Maximum code bytes after subtracting the selected entry name.
+    limit: usize,
+    /// First quota/allocation error is retained across formatting calls.
+    error: Option<CompileError>,
+}
+impl Write for Output {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if self.error.is_some() {
+            return Err(std::fmt::Error);
+        }
+        let Some(size) = self.text.len().checked_add(s.len()).filter(|n| *n <= self.limit) else {
+            self.error = Some(CompileError::Limit);
+            return Err(std::fmt::Error);
+        };
+        if size > self.text.capacity() {
+            let capacity = size.max(self.text.capacity().saturating_mul(2)).min(self.limit);
+            if self.text.try_reserve_exact(capacity - self.text.len()).is_err() {
+                self.error = Some(CompileError::Allocation);
+                return Err(std::fmt::Error);
+            }
+        }
+        self.text.push_str(s);
+        Ok(())
+    }
+}
 
 /// A dialect owns the target-specific declarations and expressions.
 /// Operands passed as strings have already been lowered in evaluation order.

@@ -662,8 +662,8 @@ fn rebuilt_window_composition_is_admitted_before_native_creation() {
 
 /// Read actual native pixels through a completed transfer, preserving the source layout.
 fn pixels(renderer: &VulkanRenderer, image: &Image) -> Vec<u8> {
-    crate::gpu::backends::vulkan::generic::tests::readback(
-        &renderer.generic,
+    crate::gpu::backends::vulkan::renderer::tests::readback(
+        &renderer.executor,
         &image.native,
         <Backend as crate::gpu::native::NativeResources>::image_size(image),
     )
@@ -691,7 +691,7 @@ fn late_image_output_and_marker_share_one_final_idle() {
     for _ in 0..2 {
         let before = core.live_allocations();
         let mut proof = renderer.issue_read_pixels(&mut Default::default(), &image, read).unwrap();
-        let witness = Rc::downgrade(&renderer.generic.proofs.borrow()[0]);
+        let witness = Rc::downgrade(&renderer.executor.proofs.borrow()[0]);
         assert_eq!(core.live_allocations(), before + 1);
         assert!(proof.wait(5_000_000_000).unwrap());
         let mut pixels = [0; 16];
@@ -1162,7 +1162,7 @@ fn earlier_observation_error_does_not_mask_device_loss() {
             .observations
             .extend([vk::Result::ERROR_OUT_OF_HOST_MEMORY, vk::Result::ERROR_DEVICE_LOST]);
     });
-    let error = renderer.generic.collect().unwrap_err();
+    let error = renderer.executor.collect().unwrap_err();
     assert!(error.contains("ERROR_OUT_OF_HOST_MEMORY"), "{error}");
     assert!(renderer.context.core.check().is_err());
     assert!(renderer.select_slot(Delivery::Receipt).is_err());

@@ -10,8 +10,31 @@ use std::{
     rc::{Rc, Weak},
 };
 
-mod storage;
-use storage::Bindings;
+/// Bindings in recorded command order. Each version is owned once per captured use.
+struct Bindings<B: NativeResources> {
+    /// Direct vertex and instance streams captured in pipeline declaration order.
+    vertices: Vec<VertexBinding<B>>,
+    /// Exact source and sampler, in shader binding order.
+    textures: Vec<SampledBinding<B>>,
+    /// Includes backend metadata after the public ranges.
+    uniforms: Vec<UniformBinding<B>>,
+}
+
+impl<B: NativeResources> Bindings<B> {
+    /// Independent recordings allocate only the binding kinds they actually use.
+    fn new() -> Self {
+        Self {
+            vertices: Vec::new(),
+            textures: Vec::new(),
+            uniforms: Vec::new(),
+        }
+    }
+
+    /// Elements consumed so far, in the same order as the range header.
+    fn lengths(&self) -> [usize; 3] {
+        [self.vertices.len(), self.textures.len(), self.uniforms.len()]
+    }
+}
 
 /// Immutable captured commands, including a destination for empty work.
 pub struct Block<B: crate::gpu::native::NativeResources> {
@@ -562,6 +585,23 @@ struct ViewData<B: NativeResources> {
     layout: crate::gpu::target::PipelineTarget,
 }
 impl<B: NativeResources> ViewData<B> {
+    /// Grow each column before appending a command. A failed reservation leaves
+    /// all initialized lengths unchanged. A clipped draw stores no bindings.
+    fn reserve_command(&mut self, [vertices, textures, uniforms]: [usize; 3], empty: bool) -> Result<(), NcStatus> {
+        if empty {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self.commands.len() == self.commands.capacity() {
+            crate::gpu::testing::reservation()?;
+        }
+        self.commands.try_reserve(1).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.bindings.vertices.try_reserve(vertices).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.bindings.textures.try_reserve(textures).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        self.bindings.uniforms.try_reserve(uniforms).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        Ok(())
+    }
+
     /// Reserve all binding and stack capacity before exposing the view.
     fn new(root: RenderViewRoot, target: Rc<crate::gpu::target::SurfaceTarget<B>>, scratch: &mut RecorderScratch<B>) -> Result<Self, NcStatus> {
         let limits = B::binding_limits(&target.core);

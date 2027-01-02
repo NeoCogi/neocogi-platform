@@ -8,7 +8,7 @@ use crate::render::{
 #[cfg(not(target_arch = "wasm32"))]
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::gpu::attachment::OpenError;
+use crate::gpu::open_error::OpenError;
 use std::{cell::RefCell, rc::Rc};
 #[cfg(target_arch = "wasm32")]
 use std::cell::Cell;

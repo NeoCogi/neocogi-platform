@@ -23,12 +23,12 @@ pub(crate) const UNIFORM_ALIGNMENT: u32 = 256;
 ))]
 pub(crate) mod device;
 
-pub(crate) mod attachment;
+pub(crate) mod open_error;
 mod blit;
 
 pub mod command;
 pub mod compiler;
-mod direct;
+mod replay;
 mod feedback;
 pub mod native;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "vulkan", feature = "wgpu")))]
@@ -38,11 +38,11 @@ mod query;
 mod readback;
 mod semantics;
 mod vertex;
-// Native construction cleanup is crate-private; callers receive concrete completed resources.
 pub mod record;
 pub mod resource;
+// Only completed resources escape native construction.
 #[cfg(any(test, feature = "glow", feature = "webgl", feature = "vulkan"))]
-mod resource_guard;
+mod construction_guard;
 pub mod scope;
 pub mod target;
 /// Opt-in concrete probe family for CPU ownership tests; never selected by production activation.

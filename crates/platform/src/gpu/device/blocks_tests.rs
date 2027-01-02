@@ -78,7 +78,7 @@ const ROOT: Rect = Rect { x: 0, y: 0, width: 10, height: 10 };
 /// rejecting a later occurrence returns its entire outstanding reservation.
 #[test]
 fn direct_replay_preserves_three_owners_and_exact_image_identity() {
-    use crate::gpu::direct::Replay;
+    use crate::gpu::replay::Replay;
     let mut device = fixture();
     let core = device.core();
     let size = info(0).size;

@@ -20,7 +20,7 @@ impl Limits {
                 GpuTextureClass::Float if info.color_renderable => {}
                 _ => return 0,
             }
-            let Some(internal) = generic::renderbuffer_format(format) else { return 0 };
+            let Some(internal) = renderer::renderbuffer_format(format) else { return 0 };
             #[cfg(not(target_arch = "wasm32"))]
             let supported = unsafe {
                 // SAFETY: a current ES3 context writes at most the supplied
@@ -104,7 +104,7 @@ impl Raster {
                         let Some(d) = &set.depth else { continue };
                         (attachment_point(&d.image), d.init.format)
                     };
-                    let internal = generic::renderbuffer_format(format).ok_or("unsupported renderbuffer format")?;
+                    let internal = renderer::renderbuffer_format(format).ok_or("unsupported renderbuffer format")?;
                     *plane = Some(gl.create_renderbuffer()?);
                     gl.bind_renderbuffer(glow::RENDERBUFFER, *plane);
                     gl.renderbuffer_storage_multisample(glow::RENDERBUFFER, set.samples as i32, internal, size.width, size.height);

@@ -428,18 +428,18 @@ fn native_completion_retains_native_resources() {
             frame.draw_block(&block).unwrap();
             frame.draw_block(&block).unwrap();
 
-            frame.backend.generic.fail_after_write = true;
+            frame.backend.executor.fail_after_write = true;
             let pending = WaitOverride::pending();
             let error = frame.finish().err().unwrap();
             assert!(error.to_string().contains("injected failure after first GL upload"), "{error}");
             drop((view, recording, owner, block, pipeline, vs, fs));
-            renderer.generic.collect().unwrap();
+            renderer.executor.collect().unwrap();
             assert!(pending.calls() > 0);
 
             drop(pending);
             // SAFETY: The renderer has selected the owning live context.
             unsafe { gl.finish() };
-            renderer.generic.collect().unwrap();
+            renderer.executor.collect().unwrap();
 
             continue;
         }
@@ -453,10 +453,10 @@ fn native_completion_retains_native_resources() {
             CompletionPath::Finish | CompletionPath::Abandon => {
                 // Retire preparation uploads first, so their capacity receipts
                 // cannot hide a missing owner for the subsequently issued draw.
-                renderer.generic.complete().unwrap();
+                renderer.executor.complete().unwrap();
                 // SAFETY: This live current context owns the preparatory uploads.
                 unsafe { gl.finish() };
-                renderer.generic.collect().unwrap();
+                renderer.executor.collect().unwrap();
                 let mut frame = renderer.begin_window(info).unwrap();
                 frame.apply_native(&prepared);
                 drop(prepared);
@@ -469,7 +469,7 @@ fn native_completion_retains_native_resources() {
                 assert_eq!(pixel(&gl, 4, 4), [255, 0, 0, 255]);
                 // Readback completes these draws. An eager poll is legal here;
                 // it must not make retention assertions depend on driver timing.
-                renderer.generic.collect().unwrap();
+                renderer.executor.collect().unwrap();
             }
             CompletionPath::FailedUpload => unreachable!(),
             CompletionPath::UploadOnly => {
@@ -478,11 +478,11 @@ fn native_completion_retains_native_resources() {
         }
         // Finish immediate draws, seal any abandoned batch, then observe its fence. Tests avoid
         // assuming that an immediately issued fence has already signaled on every native driver.
-        renderer.generic.complete().unwrap();
+        renderer.executor.complete().unwrap();
         unsafe {
             gl.finish();
         }
-        renderer.generic.collect().unwrap();
+        renderer.executor.collect().unwrap();
     }
 }
 
@@ -1225,10 +1225,10 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
         // are legal inputs and must return false before any name reuse.
         unsafe { is_array(array.0.get()) != 0 }
     };
-    let name = |frame: &NativeFrame<'_>| frame.backend.as_ref().unwrap().generic.frame_array().unwrap();
+    let name = |frame: &NativeFrame<'_>| frame.backend.as_ref().unwrap().executor.frame_array().unwrap();
     renderer.fail_begin = true;
     assert!(renderer.begin_window(info).is_err());
-    assert!(renderer.generic.frame_array().is_none());
+    assert!(renderer.executor.frame_array().is_none());
     let mut prepare = |renderer: &mut GLRenderer| {
         let owner = crate::gpu::testing::sampled::zero_storage_block(&mut gpu, &resources);
         let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
@@ -1316,7 +1316,7 @@ fn frame_arrays_end_before_indexed_buffer_retirement() {
     let started = std::time::Instant::now();
     for _ in 0..256 {
         let frame = renderer.begin_window(info).unwrap();
-        assert!(frame.backend.as_ref().unwrap().generic.frame_array().is_some());
+        assert!(frame.backend.as_ref().unwrap().executor.frame_array().is_some());
         frame.finish().unwrap();
     }
     eprintln!("clear-only frame including array lifecycle: {:?} average", started.elapsed() / 256);

@@ -42,15 +42,15 @@ pub(crate) use completion::CompletionFence;
 mod feedback;
 mod queries;
 pub(crate) use queries::QueryPool;
-mod generic;
-pub use generic::Backend;
-pub(crate) use generic::PreparedBlock;
-use crate::gpu::direct::{self, Replay};
+mod renderer;
+pub use renderer::Backend;
+pub(crate) use renderer::PreparedBlock;
+use crate::gpu::replay::{self, Replay};
 use std::{io, rc::Rc};
 use glow::*;
 use neocogi_platform::render::{prelude::*, abi::Size};
 
-use crate::gpu::resource_guard::ResourceGuard;
+use crate::gpu::construction_guard::ResourceGuard;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -227,7 +227,7 @@ pub struct GLRenderer {
     #[cfg(all(test, feature = "glow"))]
     pub(crate) reject_retirement: bool,
     /// Settle issued work before releasing a forgotten frame's target.
-    generic: generic::Executor,
+    executor: renderer::Executor,
     /// Exclusive current target retained until the executor shuts down.
     target: DrawTarget,
 }
@@ -235,7 +235,7 @@ impl GLRenderer {
     /// Check the presentation target before any immediate draw, preserving
     /// host bindings even on an incomplete default framebuffer.
     pub(crate) fn begin_batch(&mut self, window: bool, delivery: crate::gpu::backends::Delivery) -> Result<(), FrameError> {
-        self.generic.admit_graphics(delivery)?;
+        self.executor.admit_graphics(delivery)?;
         self.core.current()?;
         if window {
             let restore = bindings::Framebuffer::Draw.save(&self.core)?;
@@ -251,21 +251,21 @@ impl GLRenderer {
                 return Err("incomplete default draw framebuffer".into());
             }
         }
-        self.generic.batching = true;
+        self.executor.batching = true;
         Ok(())
     }
     /// Let browser fixtures yield between direct frames without losing
     /// the single-use output they are about to submit.
     #[cfg(all(any(test, feature = "test-support"), target_arch = "wasm32"))]
     pub(crate) fn check_graphics_slot(&mut self) -> Result<(), crate::gpu::abi::RenderError> {
-        self.generic.admit_graphics(crate::gpu::backends::Delivery::Receipt).map_err(Into::into)
+        self.executor.admit_graphics(crate::gpu::backends::Delivery::Receipt).map_err(Into::into)
     }
 
     /// Seal both success and partial work before releasing its last owners.
     pub(crate) fn end_batch(&mut self) -> Result<(), String> {
-        self.generic.batching = false;
-        let arrays = self.generic.discard_arrays();
-        arrays.and(self.generic.maintain())
+        self.executor.batching = false;
+        let arrays = self.executor.discard_arrays();
+        arrays.and(self.executor.maintain())
     }
     /// An offscreen transfer may now draw as well as copy. Restore the
     /// host's draw framebuffer after the last command even if setup or
@@ -298,7 +298,7 @@ impl GLRenderer {
     /// selection. There are no GL calls or provider callbacks here.
     pub(crate) fn from_current(core: Rc<Core>, width: u32, height: u32) -> Self {
         let gl = core.dispatch().clone();
-        let generic = generic::Executor::new(core.clone());
+        let executor = renderer::Executor::new(core.clone());
         Self {
             gl,
             core,
@@ -313,7 +313,7 @@ impl GLRenderer {
             #[cfg(all(test, feature = "glow"))]
             reject_retirement: false,
             target: DrawTarget::Window,
-            generic,
+            executor,
         }
     }
     /// Shares hardware lifetime without rendering/submission or input authority.
@@ -387,9 +387,9 @@ impl GLRenderer {
         state: &mut crate::gpu::native::IssueState,
         compile: impl FnOnce(&mut Self) -> Result<T, crate::gpu::abi::RenderError>,
     ) -> Result<T, crate::gpu::abi::RenderError> {
-        self.generic.begin_plan().map_err(FrameError::new)?;
+        self.executor.begin_plan().map_err(FrameError::new)?;
         let compiled = compile(self);
-        self.generic.end_plan(passes, state, compiled)
+        self.executor.end_plan(passes, state, compiled)
     }
 
     /// Prepare without consulting any completed public attachment.
@@ -399,17 +399,17 @@ impl GLRenderer {
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
-        self.generic.prepare_inputs(block, output.is_some(), outputs)
+        self.executor.prepare_inputs(block, output.is_some(), outputs)
     }
     /// Realizes exact immutable objects, checking driver ownership even for empty/clear-only blocks.
     #[cfg(all(test, feature = "glow"))]
     fn lower_fixture(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
-        self.generic.prepare(block, offscreen)
+        self.executor.prepare(block, offscreen)
     }
     /// Synchronize before the device drops its recording and pending work.
     /// The remaining native owners need only the physical deletion binding.
     pub(crate) fn shutdown(&mut self) {
-        self.generic.shutdown();
+        self.executor.shutdown();
         self.target = DrawTarget::Window;
     }
 
@@ -417,27 +417,27 @@ impl GLRenderer {
     /// still current. No provider callback occurs between allocations.
     pub(crate) fn reserve_appends(&mut self, slots: &[Rc<crate::gpu::resource::BufferVersion<Backend>>]) -> Result<(), String> {
         for slot in slots {
-            self.generic.reserve_current_buffer(slot)?;
+            self.executor.reserve_current_buffer(slot)?;
         }
         Ok(())
     }
 
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
-        self.generic.reserve_buffer(source)
+        self.executor.reserve_buffer(source)
     }
     /// Exclusively observe native writes during a standalone transfer.
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
-        &mut self.generic.upload_state
+        &mut self.executor.upload_state
     }
     /// Prepares an owned imported image without acquiring or clearing any target.
     pub fn prepare_texture(&mut self, source: Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<(), String> {
-        self.generic.prepare_texture(source)
+        self.executor.prepare_texture(source)
     }
     /// Build the complete sparse framebuffer before issuing clears or draws.
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
-        self.generic.maintain()?;
-        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, _| self.generic.color_image(size, format))?;
+        self.executor.maintain()?;
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, _| self.executor.color_image(size, format))?;
         let mut reads: crate::gpu::blit::Colors<FramebufferAllocation> = Default::default();
         for (i, color) in set.init.iter().enumerate() {
             if let Some(source) = color.as_ref().and_then(|c| c.previous.as_ref()) {
@@ -493,13 +493,13 @@ impl GLRenderer {
             self.gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER)
         };
         restore();
-        self.generic.check()?;
+        self.executor.check()?;
         if status != glow::FRAMEBUFFER_COMPLETE {
             return Err(format!("incomplete color framebuffer: 0x{status:04x}"));
         }
         Ok(Output {
             state: Rc::new(OutputState {
-                target: direct::identity::<Backend>(&image.core, &image),
+                target: replay::identity::<Backend>(&image.core, &image),
                 image,
                 colors: Some(MultiColor { set, reads, depth_read, region_read }),
                 allocation,
@@ -586,7 +586,7 @@ impl GLRenderer {
 
     /// Complete host-owned output clear. The caller installs target work ownership before issuing it.
     fn begin(&mut self, info: FrameInfo) -> Result<(), FrameError> {
-        self.generic.begin_array().map_err(FrameError::new)?;
+        self.executor.begin_array().map_err(FrameError::new)?;
         #[cfg(test)]
         if std::mem::take(&mut self.fail_begin) {
             return Err(FrameError::new("injected frame setup failure"));
@@ -604,7 +604,7 @@ impl GLRenderer {
                 self.bind_target(self.full_clip());
                 // Every valid attachment set has a color or depth operation
                 // below. There are no fallible calls until its clear or copy.
-                self.generic.begin_graphics();
+                self.executor.begin_graphics();
                 for (i, init) in colors.set.init.iter().enumerate() {
                     let Some(init) = init else { continue };
                     self.gl.draw_buffers(&draw_buffers(1 << i));
@@ -669,7 +669,7 @@ impl GLRenderer {
                     }
                 }
                 restore();
-                return self.generic.check().map_err(FrameError::new);
+                return self.executor.check().map_err(FrameError::new);
             }
             self.bind_target(self.full_clip());
             self.gl.clear_color(r, g, b, a);
@@ -680,10 +680,10 @@ impl GLRenderer {
                 self.gl.clear_depth_f32(info.clear_depth());
                 attachments |= glow::DEPTH_BUFFER_BIT;
             }
-            self.generic.begin_graphics();
+            self.executor.begin_graphics();
             self.gl.clear(attachments);
         }
-        self.generic.check().map_err(FrameError::new)
+        self.executor.check().map_err(FrameError::new)
     }
 }
 /// Exclusively borrowed immediate frame. Drop abandons publication and services already-issued work.
@@ -717,7 +717,7 @@ impl NativeFrame<'_> {
             height: backend.height as i32,
         };
         let offscreen = matches!(&backend.target, DrawTarget::Texture(_));
-        if let Err(error) = backend.generic.execute(block, size, size, offscreen) {
+        if let Err(error) = backend.executor.execute(block, size, size, offscreen) {
             self.error = Some(FrameError::new(error));
         }
     }
@@ -737,7 +737,7 @@ impl RendererFrame for NativeFrame<'_> {
             }
         };
         // Always service issued work and observe context loss, even with a primary draw error.
-        let retirement = backend.generic.maintain().map_err(FrameError::new);
+        let retirement = backend.executor.maintain().map_err(FrameError::new);
         self.backend = None;
         result.and_then(|image| retirement.map(|()| image))
     }
@@ -747,7 +747,7 @@ impl Drop for NativeFrame<'_> {
     fn drop(&mut self) {
         let Some(backend) = self.backend.take() else { return };
         backend.target = DrawTarget::Window;
-        let _ = backend.generic.maintain();
+        let _ = backend.executor.maintain();
     }
 }
 impl GLRenderer {
@@ -791,11 +791,11 @@ impl GLRenderer {
     }
     /// Apply an already-prepared pass to the default framebuffer.
     pub(crate) fn begin_window(&mut self, info: FrameInfo) -> Result<NativeFrame<'_>, FrameError> {
-        self.generic.collect().map_err(FrameError::new)?;
+        self.executor.collect().map_err(FrameError::new)?;
         self.target = DrawTarget::Window;
         if let Err(error) = self.begin(info) {
             self.target = DrawTarget::Window;
-            let _ = self.generic.maintain();
+            let _ = self.executor.maintain();
             return Err(error);
         }
         Ok(NativeFrame { backend: Some(self), error: None })
@@ -812,13 +812,13 @@ impl GLRenderer {
         {
             return Err(FrameError::new("incompatible output driver or extent"));
         }
-        self.generic.collect().map_err(FrameError::new)?;
-        self.generic.retain_target(output.state.clone()).map_err(FrameError::new)?;
+        self.executor.collect().map_err(FrameError::new)?;
+        self.executor.retain_target(output.state.clone()).map_err(FrameError::new)?;
         self.target = DrawTarget::Texture(output.state);
         if let Err(error) = self.begin(info) {
-            self.generic.cancel_unissued_target();
+            self.executor.cancel_unissued_target();
             self.target = DrawTarget::Window;
-            let _ = self.generic.maintain();
+            let _ = self.executor.maintain();
             return Err(error);
         }
         Ok(NativeFrame { backend: Some(self), error: None })
@@ -844,7 +844,7 @@ impl GlFrame<'_> {
     pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> Result<(), FrameError> {
         self.replay.push(
             &self.backend.core,
-            direct::size(self.info),
+            replay::size(self.info),
             self.output.as_ref().map(|output| &output.state.target),
             block,
         )
@@ -869,8 +869,8 @@ impl RendererFrame for GlFrame<'_> {
     fn finish(self) -> Result<Option<Rc<Image>>, FrameError> {
         self.replay.check()?;
         let Self { backend, info, output, replay } = self;
-        backend.generic.collect()?;
-        if output.is_none() && backend.core.drawable_size()? != direct::size(info) {
+        backend.executor.collect()?;
+        if output.is_none() && backend.core.drawable_size()? != replay::size(info) {
             return Err(FrameError::window_retry("GL drawable changed before issue"));
         }
         backend.begin_batch(output.is_none(), crate::gpu::backends::Delivery::Synchronous)?;
@@ -910,9 +910,9 @@ impl RendererBackend for GLRenderer {
 
     fn create_render_texture(&mut self, size: Size) -> Result<Output, TextureError> {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
-        self.generic.maintain().map_err(TextureError::backend)?;
+        self.executor.maintain().map_err(TextureError::backend)?;
         // The image stays inaccessible in the single-use Output until the complete host clear.
-        let image = self.generic.create_image(size, glow::RGBA8, None, false).map_err(TextureError::backend)?;
+        let image = self.executor.create_image(size, glow::RGBA8, None, false).map_err(TextureError::backend)?;
         let gl = self.gl.clone();
         let core = self.core.clone();
         // SAFETY: The matching current context owns both the guarded framebuffer and image.
@@ -941,7 +941,7 @@ impl RendererBackend for GLRenderer {
         };
         Ok(Output {
             state: Rc::new(OutputState {
-                target: direct::identity::<Backend>(&image.core, &image),
+                target: replay::identity::<Backend>(&image.core, &image),
                 colors: None,
                 allocation: FramebufferAllocation {
                     core,
@@ -954,7 +954,7 @@ impl RendererBackend for GLRenderer {
     }
     fn texture_frame(&mut self, info: FrameInfo, output: Output) -> Result<GlFrame<'_>, FrameError> {
         self.core.ensure_live()?;
-        if !Rc::ptr_eq(&self.core, &output.state.image.core) || output.state.image.size != direct::size(info) {
+        if !Rc::ptr_eq(&self.core, &output.state.image.core) || output.state.image.size != replay::size(info) {
             return Err(FrameError::new("incompatible output driver or extent"));
         }
         Ok(GlFrame {
@@ -969,7 +969,7 @@ impl RendererBackend for GLRenderer {
         if std::mem::take(&mut self.reject_retirement) {
             return Err(FrameError::new("injected retirement failure"));
         }
-        self.generic.maintain().map_err(FrameError::new)
+        self.executor.maintain().map_err(FrameError::new)
     }
     fn create_texture(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<Image>, TextureError> {
         match pixels {
@@ -984,8 +984,8 @@ impl RendererBackend for GLRenderer {
             }
         }
         // Observe completed uploads before admitting another image.
-        self.generic.maintain().map_err(TextureError::backend)?;
-        self.generic.create_image(size, glow::RGBA8, pixels, true).map_err(TextureError::backend)
+        self.executor.maintain().map_err(TextureError::backend)?;
+        self.executor.create_image(size, glow::RGBA8, pixels, true).map_err(TextureError::backend)
     }
 }
 

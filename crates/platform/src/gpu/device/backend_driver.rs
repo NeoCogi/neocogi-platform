@@ -23,7 +23,7 @@ pub(crate) use neocogi_platform::gpu::backends::glow::{Backend, Core, GLRenderer
 #[cfg(feature = "webgl")]
 pub(crate) use neocogi_platform::gpu::backends::glow::{CompletionFence, QueryPool};
 
-use crate::gpu::attachment::OpenError;
+use crate::gpu::open_error::OpenError;
 
 /// A WebGL device can present only to the canvas it was created with.
 #[cfg(feature = "webgl")]

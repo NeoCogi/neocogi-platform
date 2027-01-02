@@ -43,10 +43,10 @@ mod completion;
 pub(crate) use completion::CompletionFence;
 mod queries;
 pub(crate) use queries::QueryPool;
-mod generic;
-pub(crate) use generic::PreparedBlock;
-pub use generic::Backend;
-use crate::gpu::direct::{self, Replay};
+mod renderer;
+pub(crate) use renderer::PreparedBlock;
+pub use renderer::Backend;
+use crate::gpu::replay::{self, Replay};
 /// One fixed native depth format is an executor detail, never drawing authority.
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
 
@@ -222,16 +222,16 @@ impl Output {
 }
 impl Output {
     /// The signature must agree during both pipeline preparation and replay.
-    fn signature(&self) -> generic::Signature {
+    fn signature(&self) -> renderer::Signature {
         if let Some(set) = &self.colors {
             let colors = set.images.each_ref().map(|image| image.as_ref().map(|image| image._texture.format()));
             let depth = set.depth.as_ref().map(|d| d.image._texture.format());
-            return generic::Signature { colors, depth, samples: set.samples };
+            return renderer::Signature { colors, depth, samples: set.samples };
         }
         if self.window_depth {
-            return generic::Signature::single(self.image._texture.format(), true);
+            return renderer::Signature::single(self.image._texture.format(), true);
         }
-        generic::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false)
+        renderer::Signature::single(wgpu::TextureFormat::Rgba8Unorm, false)
     }
 }
 /// Exclusively acquired window or consumed unpublished image.
@@ -280,7 +280,7 @@ impl Presentation {
 /// One native device executes UI and recorded blocks through the same executor.
 pub struct WgpuRenderer {
     /// Sole native graphics execution/cache/completion owner.
-    generic: generic::Executor,
+    executor: renderer::Executor,
     /// Presentation, independent of shared execution and staging.
     window: WindowTarget,
     /// Adapter selection remains fixed when adding a surface.
@@ -495,7 +495,7 @@ impl WgpuRenderer {
         }
         let core = Core::with_flags(device, adapter.get_downlevel_capabilities().flags);
         let window = Self::window_target(&core, &adapter, drawable, width, height)?;
-        let generic = generic::Executor::new(core.clone(), queue);
+        let executor = renderer::Executor::new(core.clone(), queue);
         let renderer = Self {
             window,
             instance,
@@ -509,7 +509,7 @@ impl WgpuRenderer {
             height,
             clear_color: [0., 0., 0., 1.],
             clear_depth: 1.,
-            generic,
+            executor,
         };
         Ok(renderer)
     }
@@ -591,9 +591,9 @@ impl WgpuRenderer {
     pub(crate) fn create_window_target(&mut self, frame: FrameInfo, format: crate::gpu::abi::GpuTextureFormat) -> Result<Output, String> {
         let size = frame.dimensions();
         self.configure_surface(size.width as u32, size.height as u32).map_err(|e| e.to_string())?;
-        let image = self.generic.color_image(Size { width: size.width, height: size.height }, format, 1)?;
+        let image = self.executor.color_image(Size { width: size.width, height: size.height }, format, 1)?;
         Ok(Output {
-            target: direct::identity::<Backend>(&image.core, &image),
+            target: replay::identity::<Backend>(&image.core, &image),
             image,
             colors: None,
             window_depth: true,
@@ -602,9 +602,9 @@ impl WgpuRenderer {
 
     /// Prepare one native image in each selected format before submission.
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output, String> {
-        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| self.generic.color_image(size, format, samples))?;
+        let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| self.executor.color_image(size, format, samples))?;
         Ok(Output {
-            target: direct::identity::<Backend>(&image.core, &image),
+            target: replay::identity::<Backend>(&image.core, &image),
             image,
             colors: Some(Box::new(set)),
             window_depth: false,
@@ -621,43 +621,43 @@ impl WgpuRenderer {
     ) -> Result<PreparedBlock, String> {
         let signature = match output {
             Some(output) => output.signature(),
-            None => generic::Signature::single(self.window.presentation.config().format, true),
+            None => renderer::Signature::single(self.window.presentation.config().format, true),
         };
-        self.generic.prepare_inputs(block, signature, outputs)
+        self.executor.prepare_inputs(block, signature, outputs)
     }
 
     /// Drain callbacks before releasing any presentation or resource dependencies.
     pub(crate) fn shutdown(&mut self) {
-        self.generic.shutdown();
+        self.executor.shutdown();
     }
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
-        self.generic.reserve_buffer(source)
+        self.executor.reserve_buffer(source)
     }
     /// Test only. Defer collection of completed graphics submissions.
     #[cfg(test)]
     pub(crate) fn hold_graphics(&mut self, hold: bool) {
-        self.generic.hold_graphics = hold;
+        self.executor.hold_graphics = hold;
     }
     /// The COM endpoint checks the RGBA size and input length. The upload owns staging through completion.
     pub(crate) fn upload_rgba(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<Image>, String> {
-        self.generic.image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, false)
+        self.executor.image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, false)
     }
     /// Read once at the public error boundary. Every fresh operation clears it.
     pub(crate) fn take_upload_status(&mut self) -> Option<neocogi_com_sdk::NcStatus> {
-        self.generic.upload_status.take()
+        self.executor.upload_status.take()
     }
     /// Exclusively observe native writes during a standalone transfer.
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
-        &mut self.generic.upload_state
+        &mut self.executor.upload_state
     }
     /// Stage a request-local aligned interval and retain it until mapping completes.
     pub(crate) fn read_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>, offset: usize, len: usize) -> Result<CompletionFence, String> {
-        self.generic.read_linear(source, offset, len)
+        self.executor.read_linear(source, offset, len)
     }
     /// Imported images complete their native error transaction before resource publication.
     pub fn prepare_texture(&mut self, texture: std::rc::Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<(), String> {
-        self.generic.prepare_texture(texture)
+        self.executor.prepare_texture(texture)
     }
 
     /// Keep the selected target metadata for encoding.
@@ -670,7 +670,7 @@ impl WgpuRenderer {
     /// occurrence first, then acquire and submit the copies and draws together.
     fn finish(&mut self, output: Option<Output>, replay: &Replay<Backend>) -> Result<Option<Rc<Image>>, FrameError> {
         replay.check()?;
-        self.generic.begin_batch(crate::gpu::backends::Delivery::Synchronous)?;
+        self.executor.begin_batch(crate::gpu::backends::Delivery::Synchronous)?;
         let mut attachments = Vec::new();
         let encoded = (|| -> Result<_, FrameError> {
             attachments = crate::gpu::resource::batch::reserve(14).map_err(crate::gpu::abi::RenderError::from)?;
@@ -695,7 +695,7 @@ impl WgpuRenderer {
         })();
         let (target, command, blocks) = match encoded {
             Err(error) => {
-                self.generic.cancel_batch();
+                self.executor.cancel_batch();
                 if let Some(status) = self.take_upload_status() {
                     return Err(crate::gpu::abi::RenderError::new(status, error.to_string()).into());
                 }
@@ -703,7 +703,7 @@ impl WgpuRenderer {
             }
             Ok(parts) => parts,
         };
-        self.generic.end_batch(Some(command), blocks, attachments)?.ok_or("missing WGPU submission")?;
+        self.executor.end_batch(Some(command), blocks, attachments)?.ok_or("missing WGPU submission")?;
         match target {
             FrameTarget::Window(frame) => {
                 self.present(frame)?;
@@ -727,7 +727,7 @@ impl WgpuRenderer {
             assert!(rejected.is_err(), "fixture requires an acquired output");
         }
         let result = self.core.scoped(|| {
-            self.generic.queue.present(frame);
+            self.executor.queue.present(frame);
             Ok(())
         });
         if result.is_err() {
@@ -746,11 +746,11 @@ impl WgpuRenderer {
         attachments: &mut Vec<Rc<Image>>,
     ) -> Result<(), FrameError> {
         let signature = match target {
-            FrameTarget::Window(frame) => generic::Signature::single(frame.texture.format(), true),
+            FrameTarget::Window(frame) => renderer::Signature::single(frame.texture.format(), true),
             FrameTarget::Texture(output) => output.signature(),
         };
         for block in commands {
-            self.generic.admit(block, signature)?;
+            self.executor.admit(block, signature)?;
         }
         let view = match target {
             FrameTarget::Window(frame) => frame.texture.create_view(&Default::default()),
@@ -825,7 +825,7 @@ impl WgpuRenderer {
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
         }
-        Self::record_commands(&self.generic, commands, [self.width, self.height], encoder, &colors[..span], depth)?;
+        Self::record_commands(&self.executor, commands, [self.width, self.height], encoder, &colors[..span], depth)?;
         Ok(())
     }
 
@@ -842,7 +842,7 @@ impl WgpuRenderer {
         let mut attachments = Vec::new();
         let mut blocks = Vec::new();
         let start = (|| -> Result<_, crate::gpu::abi::RenderError> {
-            self.generic.begin_batch(delivery)?;
+            self.executor.begin_batch(delivery)?;
             let last = passes.last().ok_or_else(|| FrameError::new("empty render batch"))?;
             let size = last.frame_info.dimensions();
 
@@ -857,14 +857,14 @@ impl WgpuRenderer {
                 pass.compile(self, outputs)?;
             }
             if copy.is_some() {
-                self.generic.reserve_uploads(1).map_err(FrameError::new)?;
+                self.executor.reserve_uploads(1).map_err(FrameError::new)?;
             }
             let window = if window { Some(self.acquire_surface_frame()?) } else { None };
             Ok((window, copy))
         })();
         let (mut window, copy) = match start {
             Err(mut e) => {
-                self.generic.cancel_batch();
+                self.executor.cancel_batch();
                 if let Some(status) = self.take_upload_status() {
                     e.status = status;
                 }
@@ -912,20 +912,20 @@ impl WgpuRenderer {
         });
         let command = match encoded.and_then(|command| {
             if let Some(request) = &copy {
-                self.generic.hold_read(request)?;
+                self.executor.hold_read(request)?;
             }
             Ok(command)
         }) {
             Ok(command) => command,
             Err(error) => {
-                self.generic.cancel_batch();
+                self.executor.cancel_batch();
                 return Issue::Rejected(FrameError::new(error).into());
             }
         };
-        let index = match self.generic.end_batch(Some(command), blocks, attachments) {
+        let index = match self.executor.end_batch(Some(command), blocks, attachments) {
             Ok(Some(index)) => index,
             Ok(None) => return Issue::Rejected(FrameError::new("missing encoded batch").into()),
-            Err(error) if !self.generic.upload_state.attempted() => return Issue::Rejected(FrameError::new(error).into()),
+            Err(error) if !self.executor.upload_state.attempted() => return Issue::Rejected(FrameError::new(error).into()),
             Err(error) => return Issue::Failed(FrameError::new(error).into(), None),
         };
         let fence = match copy {
@@ -942,7 +942,7 @@ impl WgpuRenderer {
 
     /// One pass preserves depth and painter order; each block establishes complete native state.
     fn record_commands(
-        generic: &generic::Executor,
+        executor: &renderer::Executor,
         commands: &[PreparedBlock],
         [width, height]: [u32; 2],
         encoder: &mut wgpu::CommandEncoder,
@@ -980,7 +980,7 @@ impl WgpuRenderer {
                 height: height as i32,
             };
             for command in commands {
-                generic.record(&mut pass, command, size, size).map_err(FrameError::new)?;
+                executor.record(&mut pass, command, size, size).map_err(FrameError::new)?;
             }
             // The GL backend can use a framebuffer blit at end of pass.
             // Neither a clipped final draw nor rasterizer discard may
@@ -1052,7 +1052,7 @@ impl Drop for WgpuFrame<'_> {
     /// Observe earlier work on abandonment without submitting the captured blocks.
     fn drop(&mut self) {
         self.output.take();
-        let _ = self.backend.generic.collect();
+        let _ = self.backend.executor.collect();
     }
 }
 impl RendererBackend for WgpuRenderer {
@@ -1060,8 +1060,8 @@ impl RendererBackend for WgpuRenderer {
     type Output = Output;
     type Frame<'a> = WgpuFrame<'a>;
     fn frame(&mut self, info: FrameInfo) -> Result<Self::Frame<'_>, FrameError> {
-        self.generic.collect().map_err(FrameError::new)?;
-        let dimensions = direct::size(info);
+        self.executor.collect().map_err(FrameError::new)?;
+        let dimensions = replay::size(info);
         self.configure_surface(dimensions.width as u32, dimensions.height as u32)?;
         self.begin(dimensions.width, dimensions.height, info.clear());
         self.clear_depth = info.clear_depth();
@@ -1075,10 +1075,10 @@ impl RendererBackend for WgpuRenderer {
     /// Allocates a private single-use destination without an unnecessary CPU zero image.
     fn create_render_texture(&mut self, size: Size) -> Result<Output, TextureError> {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
-        self.generic
+        self.executor
             .image(size, wgpu::TextureFormat::Rgba8Unorm, None, true)
             .map(|image| Output {
-                target: direct::identity::<Backend>(&image.core, &image),
+                target: replay::identity::<Backend>(&image.core, &image),
                 image,
                 colors: None,
                 window_depth: false,
@@ -1087,11 +1087,11 @@ impl RendererBackend for WgpuRenderer {
     }
     /// Consumes only a compatible destination; a completed image cannot be passed here again.
     fn texture_frame(&mut self, info: FrameInfo, output: Output) -> Result<WgpuFrame<'_>, FrameError> {
-        let size = direct::size(info);
+        let size = replay::size(info);
         if !Rc::ptr_eq(&self.core, &output.image.core) || (size.width, size.height) != (output.image.size.width, output.image.size.height) {
             return Err(FrameError::new("invalid WGPU output"));
         }
-        self.generic.collect().map_err(FrameError::new)?;
+        self.executor.collect().map_err(FrameError::new)?;
         self.begin(size.width, size.height, info.clear());
         self.clear_depth = info.clear_depth();
         Ok(WgpuFrame {
@@ -1102,7 +1102,7 @@ impl RendererBackend for WgpuRenderer {
     }
     /// Completion and retirement never acquire, clear or present a target.
     fn maintain(&mut self) -> Result<(), FrameError> {
-        self.generic.collect().map_err(FrameError::new)
+        self.executor.collect().map_err(FrameError::new)
     }
     /// Absent ordinary contents have WGPU's guaranteed defined zero initialization.
     fn create_texture(&mut self, size: Size, pixels: Option<&[u8]>) -> Result<Rc<Image>, TextureError> {
@@ -1116,7 +1116,7 @@ impl RendererBackend for WgpuRenderer {
         } else {
             neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         }
-        self.generic
+        self.executor
             .image(size, wgpu::TextureFormat::Rgba8Unorm, pixels, false)
             .map_err(TextureError::backend)
     }

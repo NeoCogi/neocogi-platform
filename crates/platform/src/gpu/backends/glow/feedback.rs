@@ -3,7 +3,7 @@
 //! leaves no program, query or destination bound across unrelated commands.
 use super::{
     Core,
-    generic::Buffer,
+    renderer::Buffer,
     bindings::{TransferBuffer, save_feedback},
 };
 use crate::gpu::{

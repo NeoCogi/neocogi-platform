@@ -87,7 +87,7 @@ pub(super) fn reserved(
     window: &Window,
     presentation: Presentation,
     context: Option<Rc<sdl2::video::GLContext>>,
-) -> Result<ComArc<IDrawableAbi>, crate::gpu::attachment::OpenError> {
+) -> Result<ComArc<IDrawableAbi>, crate::gpu::open_error::OpenError> {
     let context = match context {
         Some(context) => context,
         None => Rc::new(window.gl_create_context()?),

@@ -12,8 +12,6 @@ pub(crate) use texture::depth::planes;
 pub(crate) use texture::{TextureObject, TextureUpload, texture_bytes};
 pub(crate) use texture::{sampled_format, sampled_support, sampled_type};
 pub(crate) use texture::{partial_blocks, physical_format};
-mod storage;
-pub(crate) use storage::ContentKey;
 mod geometry;
 #[cfg(test)]
 pub(crate) use geometry::VALIDATED;
@@ -25,7 +23,7 @@ pub(crate) mod batch;
 
 pub(crate) use buffer::BufferObject;
 
-use crate::gpu::{abi::*, attachment::OpenError};
+use crate::gpu::{abi::*, open_error::OpenError};
 use crate::render::shader::Shader;
 #[cfg(test)]
 use neocogi_com_sdk::com_object;
@@ -54,6 +52,25 @@ pub(crate) struct SurfaceRecord<B: NativeResources> {
     pub(crate) image_size: Option<Size>,
     /// Updated only after rendering and retirement both succeed.
     pub(crate) completed: Option<ComArc<ITextureAbi>>,
+}
+
+/// Identifies the exact contents, including after reuse of the same native allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ContentKey {
+    /// Allocated once for this logical storage on the issuing device.
+    pub(crate) storage: u64,
+    /// Incremented only when a complete edit becomes visible.
+    pub(crate) revision: u64,
+}
+
+impl ContentKey {
+    /// Advance a committed head without changing the storage identity.
+    fn next(self) -> Result<Self, NcStatus> {
+        Ok(Self {
+            revision: self.revision.checked_add(1).ok_or(NC_E_OUT_OF_RANGE)?,
+            ..self
+        })
+    }
 }
 
 /// Mint a storage identity independently of any handle or payload borrow.

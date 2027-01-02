@@ -20,10 +20,10 @@ the driver calls triggered by final native release at frame end.
 
 1. **Bind.** The current pipeline binding observes its public owner weakly.
    Dropping that owner prevents a subsequent draw from using the binding.
-2. **Record.** [`emit_draw`](../../crates/platform/src/gpu/record.rs#L819)
+2. **Record.** [`emit_draw`](../../crates/platform/src/gpu/record.rs#L691)
    clones the selected pipeline. Geometry supplies the
-   [vertex stream](../../crates/platform/src/gpu/resource/geometry.rs#L264)
-   and [index version](../../crates/platform/src/gpu/resource/geometry.rs#L488).
+   [vertex stream](../../crates/platform/src/gpu/resource/geometry.rs#L239)
+   and [index version](../../crates/platform/src/gpu/resource/geometry.rs#L428).
    The draw and its binding rows own the captured versions. The same principle
    applies to the uniforms, textures and samplers that the pipeline uses.
 3. **Prepare and issue.** The backend resolves the captured versions to native
@@ -80,7 +80,7 @@ error after possible issue. The last `Rc` drop can then enqueue the deletion.
 as one. In this renderer a CPU version and its prepared native buffer have
 separate owners. A recording may pin only the former, and pending native
 work may pin only the latter. Keep the existing eligibility test in
-[`LinearStorage::fresh`](../../crates/platform/src/gpu/resource/buffer.rs#L228).
+[`LinearStorage::fresh`](https://github.com/NeoCogi/neocogi-platform/blob/6b2c079/crates/platform/src/gpu/resource/buffer.rs#L228).
 
 ```rust
 (!preserve || i != self.current)
@@ -90,9 +90,9 @@ work may pin only the latter. Keep the existing eligibility test in
 ```
 
 Preserving a previous revision excludes the current page. `Rc::get_mut`
-requires the absence of weak observers too. [`NativeSlot::idle`](../../crates/platform/src/gpu/native.rs#L257)
+requires the absence of weak observers too. [`NativeSlot::idle`](../../crates/platform/src/gpu/native.rs#L279)
 accepts unprepared storage or an exclusively owned native value and rejects
-a conflicting borrow. [Versioned textures](../../crates/platform/src/gpu/resource/storage.rs#L134)
+a conflicting borrow. [Versioned textures](https://github.com/NeoCogi/neocogi-platform/blob/6b2c079/crates/platform/src/gpu/resource/storage.rs#L134)
 make the same distinction. Keep weak bindings on the revocable public object
 so they do not prevent the renderer from rewriting an otherwise free version.
 
@@ -109,14 +109,14 @@ pages. These references simulated two native owners. No GPU timing was involved.
 | 0 | 1 | Exclusive per `idle()` | Succeeds |
 
 Removing only `v.native.idle()` in a disposable checkout made the existing
-[epoch test](../../crates/platform/src/gpu/resource/buffer/tests.rs#L150)
+[epoch test](https://github.com/NeoCogi/neocogi-platform/blob/6b2c079/crates/platform/src/gpu/resource/buffer/tests.rs#L150)
 fail at line 161. Acquisition succeeded with a native owner still alive.
 Restoring the check made the test pass. This is why a single check on the
 CPU version cannot replace the two existing checks.
 
 A single version count would work for ownership only if every independent
 native user also retained that version. That would keep
-[CPU bytes and upload state](../../crates/platform/src/gpu/resource.rs#L502)
+[CPU bytes and upload state](../../crates/platform/src/gpu/resource.rs#L378)
 alive for the lifetime of the native work. Keeping the two existing checks
 avoids adding that dependency to every backend.
 
@@ -124,10 +124,10 @@ avoids adding that dependency to every backend.
 
 | Backend | Where ownership goes | When it can end |
 | --- | --- | --- |
-| Native GLES via Glow | [Resolve vertex and index buffers](../../crates/platform/src/gpu/backends/glow/generic.rs#L931). [Retain the prepared block](../../crates/platform/src/gpu/backends/glow/generic.rs#L1354) before issuing commands. [Fence the work](../../crates/platform/src/gpu/backends/glow/generic.rs#L815) with uploads and targets. | [Poll the fence](../../crates/platform/src/gpu/backends/glow/generic.rs#L774). A timeout leaves owners intact. Failed fence creation leaves them pending. [Shutdown](../../crates/platform/src/gpu/backends/glow/generic.rs#L1648) finishes work on the live issuing context. |
-| WebGL 2 | [Shares the Glow implementation](../../crates/platform/src/gpu/backends/webgl/mod.rs#L1), including prepared blocks and fences. | [Yield to the browser and run maintenance](../../crates/platform/src/platform/browser_input_tests.rs#L833) when busy. Avoid blocking waits and native `finish` on shutdown. Never delete objects through a replacement context. |
-| Vulkan | [Prepare typed buffer references](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1654). [Install the batch and fence](../../crates/platform/src/gpu/backends/vulkan/mod.rs#L826) before queue submission. | [Check that batch's fence](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L1490). Keep uncertain work through [final synchronization](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L2354). [Allocation drop](../../crates/platform/src/gpu/backends/vulkan/generic.rs#L913) releases the native storage. |
-| wgpu | [Capture native buffers in prepared rows](../../crates/platform/src/gpu/backends/wgpu/generic/rows.rs#L96). [Retain blocks, uploads, charges and attachments](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L859) before submitting. | [Poll the device](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L690) for the [queue callback](../../crates/platform/src/gpu/backends/wgpu/generic.rs#L912) and outstanding query or upload maps. Cancelled work can still need remapping. Uncertain submissions stay owned through shutdown. |
+| Native GLES via Glow | [Resolve vertex and index buffers](../../crates/platform/src/gpu/backends/glow/renderer.rs#L917). [Retain the prepared block](../../crates/platform/src/gpu/backends/glow/renderer.rs#L1360) before issuing commands. [Fence the work](../../crates/platform/src/gpu/backends/glow/renderer.rs#L823) with uploads and targets. | [Poll the fence](../../crates/platform/src/gpu/backends/glow/renderer.rs#L783). A timeout leaves owners intact. Failed fence creation leaves them pending. [Shutdown](../../crates/platform/src/gpu/backends/glow/renderer.rs#L1645) finishes work on the live issuing context. |
+| WebGL 2 | [Shares the Glow implementation](../../crates/platform/src/gpu/backends/mod.rs#L70), including prepared blocks and fences. | [Yield to the browser and run maintenance](../../crates/platform/src/platform/browser_input_tests.rs#L897) when busy. Avoid blocking waits and native `finish` on shutdown. Never delete objects through a replacement context. |
+| Vulkan | [Prepare typed buffer references](../../crates/platform/src/gpu/backends/vulkan/renderer.rs#L1673). [Install the batch and fence](../../crates/platform/src/gpu/backends/vulkan/mod.rs#L859) before queue submission. | [Check that batch's fence](../../crates/platform/src/gpu/backends/vulkan/renderer.rs#L1525). Keep uncertain work through [final synchronization](../../crates/platform/src/gpu/backends/vulkan/renderer.rs#L2350). [Allocation drop](../../crates/platform/src/gpu/backends/vulkan/renderer.rs#L932) releases the native storage. |
+| wgpu | [Capture native buffers in prepared rows](../../crates/platform/src/gpu/backends/wgpu/renderer/rows.rs#L61). [Retain blocks, uploads and attachments](../../crates/platform/src/gpu/backends/wgpu/renderer.rs#L926) before submitting. | [Poll the device](../../crates/platform/src/gpu/backends/wgpu/renderer.rs#L748) for the [queue callback](../../crates/platform/src/gpu/backends/wgpu/renderer.rs#L980) and outstanding query or upload maps. Cancelled work can still need remapping. Uncertain submissions stay owned through shutdown. |
 
 The [earlier wgpu implementation](https://github.com/NeoCogi/neocogi-platform/blob/8787aa5/crates/platform/src/gpu/backends/wgpu/generic/creation.rs#L89)
 used reference counts to choose an initialization to wait for. Immutable
@@ -136,8 +136,8 @@ before releasing storage used by submitted work.
 
 ## Frame-end deletion on EGL
 
-The current [Glow buffer destructor](../../crates/platform/src/gpu/backends/glow/generic.rs#L395)
-[selects the context](../../crates/platform/src/gpu/backends/glow/context.rs#L614)
+The current [Glow buffer destructor](../../crates/platform/src/gpu/backends/glow/renderer.rs#L408)
+[selects the context](../../crates/platform/src/gpu/backends/glow/context.rs#L607)
 on every deletion. An idle mesh can trigger it during recording. I measured
 the cost in an isolated build of `f114fb4` using the
 [EGL indexed mesh fixture](../../crates/platform/src/platform/window/egl/tests/callbacks.rs#L60).
@@ -223,7 +223,7 @@ must never force unrelated GPU work to finish.
    stop issue, settle native work, revoke every payload and release device
    resources before the driver goes away. A surviving COM shell is inert.
    Detach state before dropping it because GL deletion can reenter the provider.
-4. Remove [release polling and drains](../../crates/platform/src/gpu/resource.rs#L251)
+4. Remove [release polling and drains](https://github.com/NeoCogi/neocogi-platform/blob/6b2c079/crates/platform/src/gpu/resource.rs#L251)
    when the last registration family is gone. Keep [selection and health checks](../../crates/platform/src/gpu/device/mod.rs#L230),
    and completion processing. Rerun the
    [recording benchmark](../benchmarks/renderer-handle-mpsc-2026-12-30.md#cost-of-checking-empty-channels).

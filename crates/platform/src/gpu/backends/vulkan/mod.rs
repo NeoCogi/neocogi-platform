@@ -38,25 +38,25 @@
 use neocogi_platform::render::abi::{RenderError, Size};
 use std::rc::Rc;
 
-use crate::gpu::{attachment::OpenError, native_window::NativeWindow};
+use crate::gpu::{open_error::OpenError, native_window::NativeWindow};
 use ash::{Entry, khr, vk};
 use neocogi_platform::render::prelude::*;
 
-use crate::gpu::resource_guard::ResourceGuard;
+use crate::gpu::construction_guard::ResourceGuard;
 
 mod completion;
 pub(crate) use completion::CompletionFence;
 mod queries;
 pub(crate) use queries::QueryPool;
 mod dispatch;
-mod generic;
+mod renderer;
 mod offscreen;
 mod pass;
-use crate::gpu::direct::{self, Replay};
+use crate::gpu::replay::{self, Replay};
 #[cfg(test)]
 use crate::gpu::sampled_fixture as sampled;
-pub(crate) use generic::PreparedBlock;
-pub use generic::{Backend, Core, Texture as Image};
+pub(crate) use renderer::PreparedBlock;
+pub use renderer::{Backend, Core, Texture as Image};
 #[cfg(test)]
 pub(crate) mod surface_tests;
 
@@ -267,7 +267,7 @@ enum RebuildPoint {
 /// Prepared commands never expose the device, render pass or command buffer to callers.
 pub struct VulkanRenderer {
     /// Generic caches and completion owners drop before context-owned fences and presentation.
-    generic: generic::Executor,
+    executor: renderer::Executor,
     /// Lazy render pass only. All targets use the same graphics slots.
     offscreen: Option<offscreen::Offscreen>,
     /// Native Vulkan state owned exclusively by the backend.
@@ -310,9 +310,9 @@ impl VulkanRenderer {
     /// Creates native presentation and a private generic executor on the same device.
     pub(crate) fn from_window(window: NativeWindow, width: u32, height: u32) -> std::result::Result<Self, OpenError> {
         let context = VulkanContext::new(window, width, height)?;
-        let generic = generic::Executor::new(context.core.clone())?;
+        let executor = renderer::Executor::new(context.core.clone())?;
 
-        Ok(Self { offscreen: None, context, generic })
+        Ok(Self { offscreen: None, context, executor })
     }
 
     /// Retains only physical device lifetime; queued work and input remain with their existing owners.
@@ -328,7 +328,7 @@ impl VulkanRenderer {
     /// Previously issued proofs can still be observed after a presentation failure.
     pub(crate) fn insert_fence(&mut self, state: &mut crate::gpu::native::IssueState) -> Result<CompletionFence> {
         self.ensure_usable()?;
-        CompletionFence::insert(&mut self.generic, state)
+        CompletionFence::insert(&mut self.executor, state)
     }
 
     /// Reserve the source, staging and synchronization before issuing the copy.
@@ -339,12 +339,12 @@ impl VulkanRenderer {
         read: crate::gpu::readback::PixelRead,
     ) -> Result<CompletionFence> {
         self.ensure_usable()?;
-        CompletionFence::read_pixels(&mut self.generic, image, read, state)
+        CompletionFence::read_pixels(&mut self.executor, image, read, state)
     }
     /// Every public native-work entry checks the genuine retained lifecycle owners.
     /// Collection, diagnostics and destruction remain available after terminal failure.
     pub(crate) fn ensure_usable(&self) -> Result<()> {
-        if self.context.is_unusable() || self.generic.unusable() {
+        if self.context.is_unusable() || self.executor.unusable() {
             Err("Vulkan renderer is unavailable after a native lifecycle failure".into())
         } else {
             Ok(())
@@ -502,13 +502,13 @@ impl VulkanRenderer {
     /// Allocation guards keep all failures private, including FBO rejection.
     pub(crate) fn create_attachments(&mut self, size: Size, init: crate::gpu::blit::PassInit<Image>) -> Result<Output> {
         self.ensure_usable()?;
-        self.generic.collect()?;
+        self.executor.collect()?;
         let core = &self.context.core;
         if self.offscreen.is_none() {
             self.offscreen = Some(offscreen::Offscreen::new(core)?);
         }
         let (image, set) = crate::gpu::blit::AttachmentSet::new(init, |format, samples| {
-            let storage = generic::sampled_format(format).ok_or("unsupported Vulkan attachment format")?;
+            let storage = renderer::sampled_format(format).ok_or("unsupported Vulkan attachment format")?;
             let (usage, aspect) = if !format.info().map_err(|_| "invalid attachment format")?.color_renderable {
                 // A depth-only view exposes no stencil to samplers. For render
                 // pass attachments Vulkan uses the aspects of the format.
@@ -517,11 +517,11 @@ impl VulkanRenderer {
                 (output_usage(), vk::ImageAspectFlags::COLOR)
             };
             let native = if samples > 1 {
-                generic::Image::multisample(core, size, storage, aspect)?
+                renderer::Image::multisample(core, size, storage, aspect)?
             } else {
-                generic::Image::allocate(core, size, storage, usage, aspect)?
+                renderer::Image::allocate(core, size, storage, usage, aspect)?
             };
-            Ok(self.generic.own_color(native, size, format))
+            Ok(self.executor.own_color(native, size, format))
         })?;
         let depth_regions = set
             .depth
@@ -547,7 +547,7 @@ impl VulkanRenderer {
         let pass = ResourceGuard::new(
             pass::with_loads(
                 device,
-                generic::Signature::colors(&set),
+                renderer::Signature::colors(&set),
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 depth_final,
                 loads,
@@ -582,7 +582,7 @@ impl VulkanRenderer {
         };
         Ok(Output {
             state: Rc::new(OutputState {
-                target: direct::identity::<Backend>(&self.context.core, &image),
+                target: replay::identity::<Backend>(&self.context.core, &image),
                 image,
                 colors: Some(set),
                 depth_regions,
@@ -609,7 +609,7 @@ impl VulkanRenderer {
             }
             None => (self.context.window.render_pass, self.context.signature()),
         };
-        self.generic.prepare_checked(block, pass, signature, outputs)
+        self.executor.prepare_checked(block, pass, signature, outputs)
     }
     #[cfg(test)]
     /// Compiles immutable resources before acquiring or clearing a presentation target.
@@ -619,28 +619,28 @@ impl VulkanRenderer {
             if self.offscreen.is_none() {
                 self.offscreen = Some(offscreen::Offscreen::new(&self.context.core)?);
             }
-            return self.generic.prepare(
+            return self.executor.prepare(
                 block,
                 self.offscreen.as_ref().expect("initialized above").render_pass,
-                generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
+                renderer::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
             );
         }
-        self.generic.prepare(block, self.context.window.render_pass, self.context.signature())
+        self.executor.prepare(block, self.context.window.render_pass, self.context.signature())
     }
 
     /// Reserve capacity before publishing a new buffer or geometry.
     pub(crate) fn reserve_linear(&mut self, source: &crate::gpu::resource::BufferVersion<Backend>) -> std::result::Result<(), String> {
         self.ensure_usable()?;
-        self.generic.reserve_buffer(source)
+        self.executor.reserve_buffer(source)
     }
     /// Exclusively observe native writes during a standalone transfer.
     pub(crate) fn upload_state(&mut self) -> &mut crate::gpu::native::IssueState {
-        &mut self.generic.upload_state
+        &mut self.executor.upload_state
     }
     /// Trusted UI resource preparation never acquires or clears a rendering target.
     pub fn prepare_texture(&mut self, texture: Rc<crate::gpu::resource::TextureVersion<Backend>>) -> Result<()> {
         self.ensure_usable()?;
-        self.generic.prepare_texture(texture)
+        self.executor.prepare_texture(texture)
     }
 
     /// Leave final conversion to the attachment format.
@@ -686,9 +686,9 @@ struct Batch {
     /// In painter order, including clear-only attachments and query owners.
     passes: Passes,
     /// Physical allocations and any staging used by this invocation.
-    uploads: generic::Uploads,
+    uploads: renderer::Uploads,
     /// Remains independently readable after the slot retires.
-    capture: Option<Rc<generic::readback::Readback>>,
+    capture: Option<Rc<renderer::readback::Readback>>,
     /// Observed only by weak references in receipts.
     generation: Rc<()>,
 }
@@ -735,21 +735,21 @@ impl VulkanRenderer {
     /// Retire a previous generation before any new upload, acquire or fence reset.
     fn select_slot(&mut self, delivery: Delivery) -> std::result::Result<usize, RenderError> {
         self.ensure_usable().map_err(FrameError::new)?;
-        self.generic.collect().map_err(FrameError::new)?;
+        self.executor.collect().map_err(FrameError::new)?;
         let first = self.context.current_frame;
-        if self.generic.slots[first].is_none() {
+        if self.executor.slots[first].is_none() {
             return Ok(first);
         }
         let other = (first + 1) % SLOTS;
-        if self.generic.slots[other].is_none() {
+        if self.executor.slots[other].is_none() {
             return Ok(other);
         }
         if delivery == Delivery::Receipt {
             return Err(RENDER_E_BUSY.into());
         }
         self.context.wait_for_frame_slot().map_err(FrameError::new)?;
-        self.generic.collect().map_err(FrameError::new)?;
-        if self.generic.slots[first].is_some() {
+        self.executor.collect().map_err(FrameError::new)?;
+        if self.executor.slots[first].is_some() {
             return Err(RENDER_E_BUSY.into());
         }
         Ok(first)
@@ -769,11 +769,11 @@ impl VulkanRenderer {
             Ok(frame) => frame,
             Err(error) => return Issue::Rejected(error),
         };
-        self.generic.begin_uploads();
+        self.executor.begin_uploads();
         let ready = (|| -> std::result::Result<_, RenderError> {
             let last = passes.items().last().ok_or(RENDER_E_BACKEND)?;
             let window = last.target.is_none();
-            let size = direct::size(last.frame_info);
+            let size = replay::size(last.frame_info);
             if window {
                 let extent = self.context.window.extent;
                 if self.context.window.reconfigure
@@ -790,7 +790,7 @@ impl VulkanRenderer {
                     let bgra = self.context.window.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
                         && presentation_bgra(self.context.window.swapchain_format).ok_or("unsupported presentation capture")?;
                     let read = if bgra { out.read.blue_first() } else { out.read };
-                    Ok(Rc::new(generic::readback::Readback::new(&self.context.core, read)?))
+                    Ok(Rc::new(renderer::readback::Readback::new(&self.context.core, read)?))
                 })
                 .transpose()
                 .map_err(FrameError::new)?;
@@ -815,12 +815,12 @@ impl VulkanRenderer {
                     Some(output) => output.state.signature(),
                 };
                 for block in &pass.blocks {
-                    self.generic.admit(block, signature).map_err(FrameError::new)?;
+                    self.executor.admit(block, signature).map_err(FrameError::new)?;
                 }
             }
             Ok((window, pixels))
         })();
-        let uploads = self.generic.end_uploads();
+        let uploads = self.executor.end_uploads();
         let (window, capture) = match ready {
             Ok(v) => v,
             Err(e) => return Issue::Rejected(e),
@@ -846,7 +846,7 @@ impl VulkanRenderer {
             None
         };
         let command = context.graphics[frame].command;
-        if let Err(message) = context.record_command_buffer(command, acquired.as_ref(), &self.generic, &batch) {
+        if let Err(message) = context.record_command_buffer(command, acquired.as_ref(), &self.executor, &batch) {
             context.cancel_recording(command);
             return Issue::Rejected(FrameError::new(message).into());
         }
@@ -856,12 +856,12 @@ impl VulkanRenderer {
         }
         // A failed real queue call may still have consumed any of these
         // owners. Keep the slot occupied and deny all subsequent issue.
-        self.generic.slots[frame] = Some(generic::Submitted { fence, batch });
-        if let Err(message) = context.submit_slot(self.generic.queue, command, acquired.as_ref(), fence) {
+        self.executor.slots[frame] = Some(renderer::Submitted { fence, batch });
+        if let Err(message) = context.submit_slot(self.executor.queue, command, acquired.as_ref(), fence) {
             context.presentation = PresentationState::Unavailable;
             return Issue::Failed(FrameError::new(message).into(), None);
         }
-        self.generic.slots[frame].as_mut().expect("installed above").batch.uploads.publish();
+        self.executor.slots[frame].as_mut().expect("installed above").batch.uploads.publish();
         context.current_frame = (frame + 1) % SLOTS;
         if let Some(acquired) = acquired {
             let presented = context.present(acquired);
@@ -879,7 +879,7 @@ impl VulkanRenderer {
             // Wait on this generation alone. A wait error leaves the slot
             // occupied, and the caller must withhold the unpublished image.
             match crate::gpu::native::Fence::wait(&mut proof, u64::MAX) {
-                Ok(true) => self.generic.slots[frame] = None,
+                Ok(true) => self.executor.slots[frame] = None,
                 Ok(false) => return Issue::Failed(RENDER_E_BACKEND.into(), Some(proof)),
                 Err(error) => return Issue::Failed(FrameError::new(error).into(), Some(proof)),
             }
@@ -900,7 +900,7 @@ impl VulkanRenderer {
             neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         }
         self.ensure_usable().map_err(TextureError::backend)?;
-        self.generic
+        self.executor
             .create_image(size, vk::Format::R8G8B8A8_UNORM, pixels)
             .map_err(TextureError::backend)
     }
@@ -911,7 +911,7 @@ impl VulkanRenderer {
     /// independent proofs and every submitted owner are still live here.
     pub(crate) fn shutdown(&mut self) {
         self.context.presentation = PresentationState::Unavailable;
-        self.generic.shutdown();
+        self.executor.shutdown();
         self.offscreen.take();
     }
 }
@@ -946,7 +946,7 @@ impl VulkanFrame<'_> {
     pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> std::result::Result<(), FrameError> {
         self.replay.push(
             &self.backend.context.core,
-            direct::size(self.info),
+            replay::size(self.info),
             self.output.as_ref().map(|o| &o.state.target),
             block,
         )
@@ -971,7 +971,7 @@ impl RendererFrame for VulkanFrame<'_> {
         );
         let backend = self.backend;
         let outcome = backend.submit_graphics(Passes::Direct(pass), &[], None, Delivery::Synchronous, Some(&self.replay));
-        let retirement = backend.generic.collect().map_err(FrameError::new);
+        let retirement = backend.executor.collect().map_err(FrameError::new);
         match outcome {
             Issue::Submitted(_) => retirement.map(|()| image),
             Issue::Rejected(error) if error.status == neocogi_platform::render::abi::RENDER_E_WINDOW_RETRY => retirement.and(Err(error.into())),
@@ -986,7 +986,7 @@ impl RendererBackend for VulkanRenderer {
     type Frame<'a> = VulkanFrame<'a>;
 
     fn frame(&mut self, info: FrameInfo) -> std::result::Result<Self::Frame<'_>, FrameError> {
-        self.prepare_window(direct::size(info)).map_err(FrameError::from)?;
+        self.prepare_window(replay::size(info)).map_err(FrameError::from)?;
         Ok(VulkanFrame {
             replay: Default::default(),
             backend: self,
@@ -1001,11 +1001,11 @@ impl RendererBackend for VulkanRenderer {
     fn create_render_texture(&mut self, size: Size) -> std::result::Result<Output, TextureError> {
         neocogi_platform::render::checked_rgba_len(size.width, size.height)?;
         self.ensure_usable().map_err(TextureError::backend)?;
-        self.generic.collect().map_err(TextureError::backend)?;
+        self.executor.collect().map_err(TextureError::backend)?;
         if self.offscreen.is_none() {
             self.offscreen = Some(offscreen::Offscreen::new(&self.context.core).map_err(TextureError::backend)?);
         }
-        let native = generic::Image::allocate(
+        let native = renderer::Image::allocate(
             &self.context.core,
             size,
             vk::Format::R8G8B8A8_UNORM,
@@ -1028,10 +1028,10 @@ impl RendererBackend for VulkanRenderer {
             raw,
             pass: None,
         };
-        let image = self.generic.own_image(native, size);
+        let image = self.executor.own_image(native, size);
         Ok(Output {
             state: Rc::new(OutputState {
-                target: direct::identity::<Backend>(&self.context.core, &image),
+                target: replay::identity::<Backend>(&self.context.core, &image),
                 image,
                 colors: None,
                 depth_regions: Vec::new(),
@@ -1060,7 +1060,7 @@ impl RendererBackend for VulkanRenderer {
     }
     /// Completion collection never acquires or clears a target.
     fn maintain(&mut self) -> std::result::Result<(), FrameError> {
-        self.generic.collect().map_err(FrameError::new)
+        self.executor.collect().map_err(FrameError::new)
     }
     /// Creates initialized native pixels; no global image ID or explicit destruction API exists.
     fn create_texture(&mut self, size: Size, pixels: Option<&[u8]>) -> std::result::Result<Rc<Image>, TextureError> {
@@ -1114,10 +1114,10 @@ struct OutputState {
 }
 impl OutputState {
     /// One signature for compilation, admission and command encoding.
-    fn signature(&self) -> generic::Signature {
+    fn signature(&self) -> renderer::Signature {
         self.colors
             .as_ref()
-            .map_or(generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None), generic::Signature::colors)
+            .map_or(renderer::Signature::single(vk::Format::R8G8B8A8_UNORM, None), renderer::Signature::colors)
     }
     /// Sparse framebuffers own their compatible native render pass.
     fn color_pass(&self) -> Result<vk::RenderPass> {
@@ -1152,7 +1152,7 @@ impl Drop for FramebufferAllocation {
 /// Host image metadata keeps one shared native owner; prepared graphics can retain that same image.
 struct ImageResource {
     /// Present while live; explicit host retirement takes only this reference.
-    native: Option<Rc<generic::Image>>,
+    native: Option<Rc<renderer::Image>>,
 }
 
 impl ImageResource {
@@ -1368,7 +1368,7 @@ impl Drop for WindowTarget {
 /// Owns the graphics slots and the current presentation generation.
 pub(in crate::gpu::backends::vulkan) struct VulkanContext {
     /// Native image and output owners can outlive presentation.
-    core: Rc<generic::Core>,
+    core: Rc<renderer::Core>,
     device: ash::Device,
     queue_indices: QueueFamilyIndices,
     present_queue: vk::Queue,
@@ -1392,8 +1392,8 @@ pub(in crate::gpu::backends::vulkan) struct VulkanContext {
 
 impl VulkanContext {
     /// Pipeline compatibility is independent of swapchain extent and descriptor generations.
-    fn signature(&self) -> generic::Signature {
-        generic::Signature::single(self.window.swapchain_format, Some(self.depth_format))
+    fn signature(&self) -> renderer::Signature {
+        renderer::Signature::single(self.window.swapchain_format, Some(self.depth_format))
     }
 
     /// Creates the Vulkan instance/device state and the first set of swapchain-dependent resources.
@@ -1438,8 +1438,8 @@ impl VulkanContext {
 
         let (physical_device, queue_indices) = Self::select_physical_device(bootstrap.instance(), bootstrap.surface_loader(), surface)?;
 
-        let features = generic::device_features(bootstrap.instance(), physical_device);
-        let feedback = generic::feedback::Support::probe(bootstrap.instance(), physical_device);
+        let features = renderer::device_features(bootstrap.instance(), physical_device);
+        let feedback = renderer::feedback::Support::probe(bootstrap.instance(), physical_device);
         let device = Self::create_logical_device(&entry, bootstrap.instance(), physical_device, &queue_indices, &features, feedback)?;
         bootstrap.device = Some(device);
         let present_queue = unsafe { bootstrap.device().get_device_queue(queue_indices.present_family, 0) };
@@ -1447,7 +1447,7 @@ impl VulkanContext {
         let depth_format = Self::find_depth_format(bootstrap.instance(), physical_device)?;
         let (instance, surface_loader, surface, device) = bootstrap.commit();
         let swapchain_loader = Swapchain::new(&instance, &device);
-        let core = generic::Core::new(
+        let core = renderer::Core::new(
             entry,
             instance.clone(),
             physical_device,
@@ -1498,7 +1498,7 @@ impl VulkanContext {
         let devices = unsafe { instance.enumerate_physical_devices() }.map_err(|err| format!("enumerate_physical_devices failed: {err:?}"))?;
 
         for device in devices {
-            if !generic::supports_inputs(instance, device) {
+            if !renderer::supports_inputs(instance, device) {
                 continue;
             }
             if let Some(indices) = Self::find_queue_families(instance, surface_loader, surface, device) {
@@ -1553,7 +1553,7 @@ impl VulkanContext {
         physical_device: vk::PhysicalDevice,
         indices: &QueueFamilyIndices,
         device_features: &vk::PhysicalDeviceFeatures,
-        feedback: generic::feedback::Support,
+        feedback: renderer::feedback::Support,
     ) -> Result<ash::Device> {
         let unique_indices = if indices.graphics_family == indices.present_family {
             vec![indices.graphics_family]
@@ -2004,7 +2004,7 @@ impl VulkanContext {
         &self,
         command_buffer: vk::CommandBuffer,
         acquired: Option<&AcquiredVulkanFrame>,
-        generic: &generic::Executor,
+        executor: &renderer::Executor,
         work: &Batch,
     ) -> Result<()> {
         #[cfg(test)]
@@ -2024,7 +2024,7 @@ impl VulkanContext {
         work.uploads.record(command_buffer)?;
         let passes = work.passes.items();
         let images = if acquired.is_some() { &passes[..passes.len() - 1] } else { passes };
-        offscreen::Offscreen::record_batch(&self.device, work.default_pass, command_buffer, generic, images)?;
+        offscreen::Offscreen::record_batch(&self.device, work.default_pass, command_buffer, executor, images)?;
         if let Some(acquired) = acquired {
             let image_index = acquired.image_index;
             let last = passes.last().ok_or("empty window sequence")?;
@@ -2060,7 +2060,7 @@ impl VulkanContext {
                 height: self.window.extent.height as i32,
             };
             for block in commands {
-                generic.record(command_buffer, block, extent, extent, self.signature())?;
+                executor.record(command_buffer, block, extent, extent, self.signature())?;
             }
 
             unsafe {
@@ -2197,7 +2197,7 @@ impl VulkanContext {
             width: extent.width as i32,
             height: extent.height as i32,
         };
-        let native = generic::Image::allocate(&self.core, size, self.depth_format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, aspect)?;
+        let native = renderer::Image::allocate(&self.core, size, self.depth_format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT, aspect)?;
         Ok(ImageResource { native: Some(native) })
     }
 

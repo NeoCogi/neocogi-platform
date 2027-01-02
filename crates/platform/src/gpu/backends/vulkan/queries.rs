@@ -14,13 +14,13 @@ pub(crate) struct QueryPool {
     /// Number of active draw segments in this pass.
     count: u32,
     /// Per-execution vertex capture streams and optional counters.
-    pub(super) feedback: super::generic::feedback::Buffers,
+    pub(super) feedback: super::renderer::feedback::Buffers,
 }
 impl QueryPool {
     /// Create the whole set before acquiring any swapchain image.
     pub(crate) fn new(core: Rc<Core>, count: u32, batch: crate::gpu::feedback::Batch) -> Result<Rc<Self>, String> {
         core.check()?;
-        let feedback = super::generic::feedback::Buffers::new(core.clone(), batch)?;
+        let feedback = super::renderer::feedback::Buffers::new(core.clone(), batch)?;
         if count == 0 {
             return Ok(Rc::new(Self {
                 core,

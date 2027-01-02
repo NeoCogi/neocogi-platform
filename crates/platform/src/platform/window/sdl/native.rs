@@ -311,7 +311,7 @@ fn zero_extent_precedes_native_pair_lookup() {
 mod delayed {
     use super::*;
     use crate::{
-        gpu::attachment::OpenError,
+        gpu::open_error::OpenError,
         platform::{binding, tests::native_session},
     };
     use neocogi_com_sdk::NC_E_DROPPED;

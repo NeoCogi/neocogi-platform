@@ -9,7 +9,7 @@ mod rows;
 mod stencil;
 pub(crate) use rows::NativeRows;
 mod uploads;
-use crate::gpu::resource_guard::ResourceGuard;
+use crate::gpu::construction_guard::ResourceGuard;
 use crate::gpu::{abi::*, command::DrawRange, native::NativeResources, scope::physical_rect};
 use std::{cell::Cell, ffi::CString, ptr::NonNull, rc::Rc};
 pub(super) use uploads::Uploads;
@@ -2484,7 +2484,7 @@ fn blend_equation(value: GpuBlendEquation) -> (vk::BlendFactor, vk::BlendFactor,
 }
 
 #[cfg(test)]
-#[path = "generic_tests.rs"]
+#[path = "renderer_tests.rs"]
 pub(in crate::gpu::backends::vulkan) mod tests;
 
 impl PreparedBlock {

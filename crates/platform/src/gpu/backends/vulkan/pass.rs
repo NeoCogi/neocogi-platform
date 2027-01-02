@@ -6,7 +6,7 @@ use super::*;
 /// layouts. Readback finals preserve depth; ordinary presentation may discard it after the pass.
 pub(super) fn create(
     device: &ash::Device,
-    signature: generic::Signature,
+    signature: renderer::Signature,
     color_final: vk::ImageLayout,
     depth_final: Option<vk::ImageLayout>,
 ) -> Result<vk::RenderPass> {
@@ -18,7 +18,7 @@ pub(super) fn create(
 /// for render pass compatibility with existing framebuffers and pipelines.
 pub(super) fn with_loads(
     device: &ash::Device,
-    signature: generic::Signature,
+    signature: renderer::Signature,
     color_final: vk::ImageLayout,
     depth_final: Option<vk::ImageLayout>,
     loads: u8,

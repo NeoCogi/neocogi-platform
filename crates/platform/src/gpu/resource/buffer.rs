@@ -307,4 +307,5 @@ impl<B: NativeResources> ResourceManager<B> {
 }
 
 #[cfg(test)]
+#[path = "buffer_tests.rs"]
 mod tests;

@@ -5,16 +5,16 @@ use super::*;
 /// Only the default single-color pass is shared by these destinations.
 pub(super) struct Offscreen {
     /// Physical owner survives until the pass is destroyed.
-    core: Rc<generic::Core>,
+    core: Rc<renderer::Core>,
     /// Compatible with RGBA8 framebuffers and no depth attachment.
     pub(super) render_pass: vk::RenderPass,
 }
 impl Offscreen {
     /// Building an image target does not create a command pool or fence.
-    pub(super) fn new(core: &Rc<generic::Core>) -> Result<Self> {
+    pub(super) fn new(core: &Rc<renderer::Core>) -> Result<Self> {
         let render_pass = pass::create(
             &core.device,
-            generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
+            renderer::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             None,
         )?;
@@ -25,7 +25,7 @@ impl Offscreen {
         device: &ash::Device,
         default_pass: vk::RenderPass,
         command: vk::CommandBuffer,
-        executor: &generic::Executor,
+        executor: &renderer::Executor,
         passes: &[crate::gpu::device::backend_driver::Prepared],
     ) -> Result<()> {
         for pass in passes {
@@ -51,7 +51,7 @@ impl Offscreen {
         device: &ash::Device,
         default_pass: vk::RenderPass,
         command: vk::CommandBuffer,
-        executor: &generic::Executor,
+        executor: &renderer::Executor,
         output: &Rc<OutputState>,
         clear: vk::ClearValue,
         width: u32,

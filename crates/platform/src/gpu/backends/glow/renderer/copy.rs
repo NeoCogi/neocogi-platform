@@ -18,13 +18,13 @@ impl GLRenderer {
     /// Materialize the append alone so the browser can count its actual GL allocations.
     #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
     pub(crate) fn upload_test_append(&mut self, source: &BufferVersion) -> Result<(), String> {
-        self.generic.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))
+        self.executor.standalone_upload(|executor| source.native(&mut Preparation { executor }).map(drop))
     }
 
 
     /// Count a lazy source upload and its ordered snapshot as one issue attempt.
     pub(crate) fn read_linear(&mut self, source: &BufferVersion, offset: usize, len: usize) -> Result<CompletionFence, String> {
-        self.generic.standalone_upload(|executor| {
+        self.executor.standalone_upload(|executor| {
             let source = source.native(&mut Preparation { executor })?;
             CompletionFence::read_linear(executor.core.clone(), source.raw, offset, len, &mut executor.upload_state)
         })
@@ -33,8 +33,8 @@ impl GLRenderer {
     /// The submission pins both native slots. GL retains command references
     /// to the temporary read framebuffer after its name is released.
     pub(crate) fn direct_copy(&mut self, copy: DirectCopy<'_, Backend>) -> Result<CompletionFence, String> {
-        self.generic.standalone_upload(|executor| executor.copy(copy))?;
-        CompletionFence::insert(self.generic.core.clone(), &mut self.generic.upload_state)
+        self.executor.standalone_upload(|executor| executor.copy(copy))?;
+        CompletionFence::insert(self.executor.core.clone(), &mut self.executor.upload_state)
     }
 }
 

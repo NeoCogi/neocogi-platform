@@ -1,7 +1,7 @@
 //! Import and presentation failures on a real, retained GLES generation.
 use super::*;
 use crate::{
-    gpu::{attachment::OpenError, backends::glow::WaitOverride},
+    gpu::{open_error::OpenError, backends::glow::WaitOverride},
     render::abi::IGpuCapabilitiesAbi,
     platform::{binding, tests::native_session},
 };

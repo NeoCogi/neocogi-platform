@@ -5,7 +5,7 @@
 //! The ordinary Platform COM root never exposes this construction authority.
 use super::*;
 use crate::{
-    gpu::attachment::OpenError,
+    gpu::open_error::OpenError,
     render::{backend::abi::*, platform::assembly::*},
 };
 use neocogi_com_sdk::{ComBox, SharedBorrow, ComInterface};

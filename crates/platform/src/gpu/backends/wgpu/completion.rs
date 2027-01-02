@@ -139,11 +139,11 @@ impl Drop for CompletionFence {
 impl super::WgpuRenderer {
     /// The renderer owns the only submission queue. Fences can observe its progress.
     pub(crate) fn issue_fence(&mut self, state: &mut IssueState) -> Result<CompletionFence, String> {
-        CompletionFence::insert(&self.generic.queue, self.core.clone(), state)
+        CompletionFence::insert(&self.executor.queue, self.core.clone(), state)
     }
     /// Copy from the selected snapshot on the same ordered queue as rendering.
     pub(crate) fn issue_read_pixels(&mut self, state: &mut IssueState, image: &Rc<Image>, read: PixelRead) -> Result<CompletionFence, String> {
-        self.generic.collect()?;
+        self.executor.collect()?;
         let core = self.core.clone();
         let staging = Staging::new(&core, read)?;
         let command = core.scoped(|| {
@@ -155,11 +155,11 @@ impl super::WgpuRenderer {
         // recorded blocks. Callers check their own pixel and staging limits.
         let mut attachments = crate::gpu::resource::batch::reserve(1).map_err(|e| e.to_string())?;
         attachments.push(image.clone());
-        self.generic.reserve_submission()?;
-        self.generic.hold_read(&staging)?;
-        self.generic.upload_state = IssueState::default();
-        let issued = self.generic.submit(Some(command), Vec::new(), attachments);
-        if std::mem::take(&mut self.generic.upload_state).attempted() {
+        self.executor.reserve_submission()?;
+        self.executor.hold_read(&staging)?;
+        self.executor.upload_state = IssueState::default();
+        let issued = self.executor.submit(Some(command), Vec::new(), attachments);
+        if std::mem::take(&mut self.executor.upload_state).attempted() {
             state.begin();
         }
         Ok(staging.map(core, issued?))
@@ -379,7 +379,7 @@ fn abandoned_maps_keep_their_own_progress() {
 #[ignore = "requires a native WGPU adapter"]
 fn detached_pixel_readback_only_retires_after_its_own_proof() {
     use crate::gpu::abi::{Rect, Size};
-    use super::generic::Executor;
+    use super::renderer::Executor;
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     let (native, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();

@@ -1813,7 +1813,7 @@ impl super::WgpuRenderer {
     pub(crate) fn direct_copy(&mut self, copy: crate::gpu::device::DirectCopy<'_, Backend>) -> Result<super::CompletionFence, String> {
         use crate::gpu::device::CopyStorage::{Buffer, Image};
         let offset = copy.offset as u64;
-        self.generic.preflight(|executor| {
+        self.executor.preflight(|executor| {
             let core = executor.core.clone();
             let command = core.scoped(|| {
                 let mut encoder = core.device.create_command_encoder(&Default::default());

@@ -67,7 +67,9 @@ pub mod glow;
 pub mod vulkan;
 /// Browser canvas adapter sharing the GL executor and concrete resource family.
 #[cfg(feature = "webgl")]
-pub mod webgl;
+pub mod webgl {
+    pub use super::glow::{Backend, Core, Image, Output};
+}
 /// Native WGPU execution, scoped validation and queue-completion retirement.
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
 pub mod wgpu;

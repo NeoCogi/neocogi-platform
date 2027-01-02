@@ -72,7 +72,7 @@ fn texture_upload_failures_are_returned_without_poisoning_later_uploads() {
     // An outer scope catches any validation error the helper accidentally lets escape. A real
     // existing texture remains owned while each invalid replacement candidate is rejected.
     let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(device.clone()), queue.clone());
+    let mut executor = crate::gpu::backends::wgpu::renderer::Executor::new(Core::new(device.clone()), queue.clone());
     depth_limits(
         &mut crate::gpu::testing::TestDevice::<Backend>::new(executor.core.clone()).unwrap(),
         wgpu::DownlevelFlags::empty(),
@@ -147,7 +147,7 @@ fn texture_pixels(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Te
 fn pixels(renderer: &WgpuRenderer, image: &Image) -> Vec<u8> {
     texture_pixels(
         &renderer.core.device,
-        &renderer.generic.queue,
+        &renderer.executor.queue,
         &image._texture,
         Dimensioni::new(image.size.width, image.size.height),
     )
@@ -398,8 +398,8 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     }
 }
 
-#[path = "generic_tests.rs"]
-mod generic;
+#[path = "renderer_tests.rs"]
+mod renderer;
 
 use crate::gpu::sampled_fixture as sampled;
 

@@ -2,7 +2,7 @@
 //! Raw drawable import must never be reachable through a generic safe
 //! COM projection supplied with an arbitrary compiler or drawable.
 use super::*;
-use crate::gpu::attachment::OpenError;
+use crate::gpu::open_error::OpenError;
 
 /// Empty outside the single generated call. The backend consumes its
 /// authorization before invoking a provider, so nested opens are independent.

@@ -264,4 +264,5 @@ pub fn physical_rect(rect: Rect, logical: Size, physical: Size) -> Result<Option
 }
 
 #[cfg(test)]
+#[path = "scope_tests.rs"]
 mod tests;

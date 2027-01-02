@@ -5,7 +5,7 @@ use crate::gpu::{
 };
 use super::{
     Core, Image,
-    generic::{Executor, readback::Readback},
+    renderer::{Executor, readback::Readback},
 };
 use ash::vk;
 use std::{
@@ -46,7 +46,7 @@ pub(super) struct Independent {
     pixels: Option<Rc<Readback>>,
     source: Option<Rc<Image>>,
     /// A standalone GPU copy keeps both allocations even after an uncertain submit.
-    copy: Option<super::generic::copy::DeviceCopy>,
+    copy: Option<super::renderer::copy::DeviceCopy>,
     /// Set after the driver and its error observer both accepted the submit.
     issued: Cell<bool>,
 }
@@ -172,7 +172,7 @@ impl ReservedFence {
     }
 
     /// Arm the command and both resources before the first possible queue call.
-    pub(super) fn copy(mut self, executor: &mut Executor, copy: super::generic::copy::DeviceCopy, state: &mut IssueState) -> Result<CompletionFence, String> {
+    pub(super) fn copy(mut self, executor: &mut Executor, copy: super::renderer::copy::DeviceCopy, state: &mut IssueState) -> Result<CompletionFence, String> {
         Rc::get_mut(&mut self.0).expect("private unissued proof").copy = Some(copy);
         self.issue(executor, None, state, Ok)
     }

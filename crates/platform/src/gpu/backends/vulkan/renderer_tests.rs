@@ -1089,7 +1089,7 @@ fn private_output_uses_production_pass_upload_and_completion_paths() {
     let image = executor.own_image(native.clone(), size);
     let output = Rc::new(crate::gpu::backends::vulkan::OutputState {
         depth_regions: Vec::new(),
-        target: crate::gpu::direct::identity::<crate::gpu::backends::vulkan::Backend>(&core, &image),
+        target: crate::gpu::replay::identity::<crate::gpu::backends::vulkan::Backend>(&core, &image),
         colors: None,
         image,
         framebuffer: crate::gpu::backends::vulkan::FramebufferAllocation {
