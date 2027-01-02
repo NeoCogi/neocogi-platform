@@ -22,7 +22,7 @@ formats, mip count or sampled-slot limits.
 
 ## One device owns execution and resources
 
-The host owns a single [exclusive window](RENDER_SURFACES.md#window-and-device-identity).
+One application host serves all [peer windows](RENDER_SURFACES.md#window-and-device-identity).
 Its rendering methods lend one interface at a time. [Linked hosts](RENDER_SURFACES.md#linked-host-attachment)
 can open a graphics-only device without input registration. No child
 object or extent observer can recover the device. A backend-specific compiler
@@ -37,13 +37,13 @@ current frame, view, command storage and ordered submission scratch space.
 driver identity, storage keys and private blit resources.
 Device methods have exclusive access to execution and mutation.
 
-Borrow the host or encoder from the window, or use `query_mut` on a graphics-only device. The host
+Borrow the render host or encoder from the application host, or use `query_mut` on a graphics-only device. The host
 creates targets, maintains completed work and begins a frame.
 The encoder lets drawing code create resources, record commands and seal blocks.
 Lend one interface at a time. Borrowing the encoder gives a widget no access
 to presentation. Reentering the device from its own callback would require
 a second exclusive borrow. The device keeps both fields in place throughout
-the call. Read a saved extent during a callback. Borrow the window again
+the call. Read a saved extent during a callback. Borrow the application host again
 only after returning the projection. After close, extent reads fail with
 `NC_E_DROPPED`.
 
@@ -80,13 +80,13 @@ Release old results and avoid queuing work faster than the GPU can retire it.
 
 ### Application lifetime and automatic release
 
-A [single-window host](../architecture/COMPONENTS.md#standalone-application-lifetime)
-owns the application and its window. The window owns the device. Each callback
-borrows the window and may borrow its device. Store resources as ordinary
-application fields. Final COM release happens automatically when their owners
-go out of scope. No explicit destruction calls or cleanup pass are required.
+The [standalone host](../architecture/COMPONENTS.md#standalone-application-lifetime)
+runs one application on one logical device for its entire lifetime. Permanent
+device loss ends the run. The application owns its windows and borrows the device
+through the host. Store resources as ordinary application fields. COM owners release
+their references automatically on drop. No manual cleanup pass is required.
 
-**The host guarantees application destruction before window and device
+**The host guarantees application destruction before host and device
 destruction.** This order also applies on failed initialization, forced
 release and unwinding. Only orderly shutdown promises drain and shutdown
 callbacks. A native host must keep the providers loaded through final release.
@@ -1269,7 +1269,7 @@ let shadow_index = device.add_pass(
     batch.as_com_mut(), shadow_target.as_com_ref(), shadow, casters.as_com_ref(),
 ).into_result()?;
 let camera_index = device.add_window_pass(
-    batch.as_com_mut(), camera, scene.as_com_ref(), ComOption::None,
+    batch.as_com_mut(), window_surface.as_com_ref(), camera, scene.as_com_ref(), ComOption::None,
 ).into_result()?;
 let work = device.submit_batch_result(batch.as_com_mut()).into_result()?;
 ```
@@ -1387,7 +1387,7 @@ The following example uses the full drawable extent and one recorded block.
 
 ```rust
 let pass = GpuPassInfo::window(size, invocation, 1, [0.08, 0.1, 0.12, 1.]);
-let receipt = device.submit_window_result(pass, stream.as_com_ref(), ComOption::None)
+let receipt = device.submit_window_result(window_surface.as_com_ref(), pass, stream.as_com_ref(), ComOption::None)
     .into_result()?;
 let status = receipt.status().into_result()?;
 ```
@@ -1463,7 +1463,7 @@ triangle. It needs only a renderable window, including on a surface
 without transfer support. `window_capture` is independent.
 
 ```rust
-let work = device.blit_window_result(src.as_com_ref(), region).into_result()?;
+let work = device.blit_window_result(window_surface.as_com_ref(), src.as_com_ref(), region).into_result()?;
 check_outcome(&work, "present offscreen image")?;
 ```
 

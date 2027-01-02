@@ -149,7 +149,7 @@ impl IInputSink for Sink {
 
 /// A dependent access to a Device buffer needs a successful completion.
 /// Keep submission failure distinct from a timeout or asynchronous failure.
-fn wait_transfer(window: &mut ComBox<IPlatformWindowAbi>, work: &ComBox<crate::render::abi::IGpuSubmissionAbi>, label: &str) {
+fn wait_transfer(window: &mut ComBox<IApplicationHostAbi>, work: &ComBox<crate::render::abi::IGpuSubmissionAbi>, label: &str) {
     use crate::render::abi::GpuCompletion;
     check_outcome(work, label).unwrap();
     let mut queue = window.completion().into_result().unwrap();
@@ -163,7 +163,7 @@ fn wait_transfer(window: &mut ComBox<IPlatformWindowAbi>, work: &ComBox<crate::r
 /// Round-trip an aligned, nonzero append offset through all four copy directions.
 /// The odd width uses per-row native copies on wgpu. The same append
 /// must also work after the first transfer has released its upload data.
-fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
+fn direct_transfers(window: &mut ComBox<IApplicationHostAbi>) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcCopyFromBufferOffset, NcOutputBuffer};
     for width in [64u32, 63] {
@@ -230,7 +230,7 @@ fn direct_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
 
 /// Differentially check preservation, cold zero storage and byte alignment.
 /// Odd extents exercise physical tail isolation across all public usage sets.
-fn linear_revisions(window: &mut ComBox<IPlatformWindowAbi>) {
+fn linear_revisions(window: &mut ComBox<IApplicationHostAbi>) {
     use crate::render::abi::*;
     use neocogi_com_sdk::NcOutputBuffer;
     let mut random = 12345u32;
@@ -281,7 +281,7 @@ fn linear_revisions(window: &mut ComBox<IPlatformWindowAbi>) {
 
 /// Exercise ordered image work on a real driver. Release the source,
 /// texture and buffer owners before waiting for any completion.
-fn texture_transfers(window: &mut ComBox<IPlatformWindowAbi>) {
+fn texture_transfers(window: &mut ComBox<IApplicationHostAbi>) {
     use crate::render::abi::*;
     use neocogi_com_sdk::{ComOption, NcOutputBuffer};
     let desc = GpuTextureDesc {
@@ -376,7 +376,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let root = PlatformObject::new();
     let request = requirements(&root).unwrap();
     assert_eq!(request, binding::profile().drawable);
-    assert!(root.host.borrow().is_none());
+    assert!(root.host.borrow().upgrade().is_none());
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
     let physical = sdl::create(&video, "external", Size { width: 48, height: 48 }, request).unwrap();
@@ -407,15 +407,24 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     check_outcome(&unused, "attach").unwrap();
     assert!(state.active.get());
     assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
-    assert_eq!(attach().unwrap().take_window().into_result().err(), Some(PLATFORM_E_BUSY));
+    assert_eq!(attach().unwrap().take_host().into_result().err(), Some(PLATFORM_E_BUSY));
     assert_eq!(state.attempts.get(), 4);
     drop(unused);
     assert_eq!(hidden(), initial);
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 3);
     let mut result = attach().unwrap();
-    let window = Rc::new(result.take_window().into_result().unwrap());
-    assert_eq!(result.take_window().into_result().err(), Some(RENDER_E_STATE));
+    let mut application = result.take_host().into_result().unwrap();
+    let window = Rc::new(application.take_initial_window().into_result().unwrap());
+    assert_eq!(
+        application
+            .create_window(NcCopyFromBufferOffset::new(0, b"peer"), Size { width: 8, height: 8 })
+            .err()
+            .unwrap()
+            .status,
+        RENDER_E_UNSUPPORTED
+    );
+    assert_eq!(result.take_host().into_result().err(), Some(RENDER_E_STATE));
     assert!(state.active.get());
     assert_eq!(host.register_input().into_result().err(), Some(PLATFORM_E_BUSY));
     assert_eq!(window.clipboard().into_result().err(), Some(NC_E_INVALID_ARG));
@@ -428,21 +437,22 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     window.text_input(TextInputArea::None).into_result().unwrap();
     assert_eq!(state.ime.get(), Some(size));
     drop(sink);
-    let mut window = Rc::try_unwrap(window).ok().unwrap();
-    let original = window.as_raw().object;
-    let address = window.device().into_result().unwrap().as_raw().object;
+    let window = Rc::try_unwrap(window).ok().unwrap();
+    let drawable = window.surface().into_result().unwrap();
+    let original = application.as_raw().object;
+    let address = application.device().into_result().unwrap().as_raw().object;
     assert_ne!(address, original);
-    let first = window.device().into_result().unwrap().driver_identity().into_result().unwrap();
+    let first = application.device().into_result().unwrap().driver_identity().into_result().unwrap();
     // Each failed consuming query must restore the identical owner. Only
-    // a scoped window method can lend one of the device's six interfaces.
+    // a scoped application method can lend one of the device's six interfaces.
     macro_rules! projection {
         ($name:ident,$interface:ty) => {{
-            let (status, owner) = window.query::<$interface>().err().unwrap();
+            let (status, owner) = application.query::<$interface>().err().unwrap();
             assert_eq!(status, NC_E_NOINTERFACE);
             assert_eq!(owner.as_raw().object, original);
-            window = owner;
-            assert_eq!(window.query_mut::<$interface>().err(), Some(NC_E_NOINTERFACE));
-            let view = window.$name().into_result().unwrap();
+            application = owner;
+            assert_eq!(application.query_mut::<$interface>().err(), Some(NC_E_NOINTERFACE));
+            let view = application.$name().into_result().unwrap();
             assert_eq!(view.as_raw().object, address);
             assert_eq!(identity(&view.driver_identity().into_result().unwrap()), identity(&first));
         }};
@@ -453,7 +463,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     projection!(targets, IRenderTargetsAbi);
     projection!(transfer, IRenderTransferAbi);
     projection!(completion, IRenderCompletionAbi);
-    let report = window.device().into_result().unwrap().capabilities().into_result().unwrap();
+    let report = application.device().into_result().unwrap().capabilities().into_result().unwrap();
     let side = report.limits().into_result().unwrap().max_2d;
     assert!(side >= 2048);
     // Insert work through the linked COM entry point and keep an old receipt
@@ -463,8 +473,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let fence_support = report.feature(GpuFeature::Fence).into_result().unwrap();
     use crate::render::abi::IRenderEncoderAbi;
     let support = report.feature(GpuFeature::BufferAppend).into_result().unwrap();
-    let drawable = window.device().into_result().unwrap().create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let extent = window.device().into_result().unwrap().extent(drawable.as_com_ref()).into_result().unwrap();
+
+    let extent = application.device().into_result().unwrap().extent(drawable.as_com_ref()).into_result().unwrap();
     assert_ne!(extent.as_raw().object, address);
     assert_eq!(identity(&extent.driver_identity().into_result().unwrap()), identity(&first));
     assert!(extent.query::<IRenderEncoderAbi>().is_err());
@@ -480,13 +490,13 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 GpuSupport::Emulated
             }
         );
-        let projection = window.encoder().into_result().unwrap();
+        let projection = application.encoder().into_result().unwrap();
         assert_eq!(projection.as_raw().object, address);
         assert_eq!(identity(&first), identity(&projection.driver_identity().into_result().unwrap()));
         // Append through the borrowed encoder and use the final logical slice.
         use crate::render::abi::{GpuBufferDesc, IGpuBufferAbi, GpuBufferRange};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
-        let mut encoder = window.encoder().into_result().unwrap();
+        let mut encoder = application.encoder().into_result().unwrap();
         // Read two overlapping odd intervals of a cold, copy-only input.
         // Results belong to independent receipts and survive owner release.
         let data = crate::render::source::Bytes::source((0u8..14).collect());
@@ -494,20 +504,28 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             GpuBufferDesc { byte_len: 14, usage: GpuBufferUsage::NONE }, data.as_com_ref(),
         ).into_result().unwrap();
         drop(data);
-        let mut queue = window.transfer().into_result().unwrap();
-        let reads = [1, 7].map(|offset| queue.read_immutable_buffer_result(
-            cold.as_com_ref(), GpuBufferRange { offset, byte_len: 14 - offset },
-        ).into_result().unwrap());
+        let mut queue = application.transfer().into_result().unwrap();
+        let reads = [1, 7].map(|offset| {
+            queue
+                .read_immutable_buffer_result(cold.as_com_ref(), GpuBufferRange { offset, byte_len: 14 - offset })
+                .into_result()
+                .unwrap()
+        });
         drop(cold);
         for i in [1, 0, 1] {
-            wait_transfer(&mut window, &reads[i], "cold buffer snapshot");
+            wait_transfer(&mut application, &reads[i], "cold buffer snapshot");
             let start = [1u8, 7][i];
             let mut out = NcOutputBuffer::new();
-            window.completion().into_result().unwrap()
-                .readback(reads[i].as_com_ref(), out.output(0, (14 - start) as usize)).into_result().unwrap();
+            application
+                .completion()
+                .into_result()
+                .unwrap()
+                .readback(reads[i].as_com_ref(), out.output(0, (14 - start) as usize))
+                .into_result()
+                .unwrap();
             assert_eq!(out.as_slice(), (start..14).collect::<Vec<_>>());
         }
-        let mut encoder = window.encoder().into_result().unwrap();
+        let mut encoder = application.encoder().into_result().unwrap();
         let mut inputs = Vec::new();
         for value in 1..=3 {
             let mut input = [0; 16];
@@ -515,16 +533,21 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             inputs.push(encoder.append_buffer(GpuBufferUsage::UNIFORM, NcCopyFromBufferOffset::new(0, &input)).into_result().unwrap());
         }
         let buffer = inputs.pop().unwrap().upcast::<IGpuBufferAbi>();
-        texture_transfers(&mut window);
-        direct_transfers(&mut window);
-        linear_revisions(&mut window);
-        let issue = crate::gpu::testing::transfers::rectangles(&mut window.device().into_result().unwrap());
-        let reads = issue(&mut window.transfer().into_result().unwrap());
+        texture_transfers(&mut application);
+        direct_transfers(&mut application);
+        linear_revisions(&mut application);
+        let issue = crate::gpu::testing::transfers::rectangles(&mut application.device().into_result().unwrap());
+        let reads = issue(&mut application.transfer().into_result().unwrap());
         for (read, expected) in reads {
-            wait_transfer(&mut window, &read, "rectangular image snapshot");
+            wait_transfer(&mut application, &read, "rectangular image snapshot");
             let mut out = NcOutputBuffer::new();
-            window.completion().into_result().unwrap()
-                .readback(read.as_com_ref(), out.output(0, expected.len())).into_result().unwrap();
+            application
+                .completion()
+                .into_result()
+                .unwrap()
+                .readback(read.as_com_ref(), out.output(0, expected.len()))
+                .into_result()
+                .unwrap();
             assert_eq!(out.as_slice(), expected);
         }
         // Submit a partial copy and a disjoint self-copy through the
@@ -534,14 +557,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             byte_len: 13,
             usage: GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM,
         };
-        let mut dst = window
-            .device()
-            .into_result()
-            .unwrap()
-            .create_writable_buffer(desc)
-            .into_result()
-            .unwrap();
-        let mut transfer = window.transfer().into_result().unwrap();
+        let mut dst = application.device().into_result().unwrap().create_writable_buffer(desc).into_result().unwrap();
+        let mut transfer = application.transfer().into_result().unwrap();
         assert_eq!(transfer.as_raw().object, address);
         let first = transfer
             .copy_buffer_result(
@@ -556,11 +573,15 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .into_result()
             .unwrap();
         drop(buffer);
-        wait_transfer(&mut window, &first, "partial copy");
-        let prior = window.transfer().into_result().unwrap()
+        wait_transfer(&mut application, &first, "partial copy");
+        let prior = application
+            .transfer()
+            .into_result()
+            .unwrap()
             .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 1, byte_len: 11 })
-            .into_result().unwrap();
-        let second = window
+            .into_result()
+            .unwrap();
+        let second = application
             .transfer()
             .into_result()
             .unwrap()
@@ -575,8 +596,8 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .into_result()
             .unwrap();
         let current = dst;
-        wait_transfer(&mut window, &second, "disjoint self-copy");
-        let read = window
+        wait_transfer(&mut application, &second, "disjoint self-copy");
+        let read = application
             .transfer()
             .into_result()
             .unwrap()
@@ -584,9 +605,9 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .into_result()
             .unwrap();
         drop(current);
-        wait_transfer(&mut window, &read, "linear readback");
-        wait_transfer(&mut window, &prior, "prior revision");
-        let mut completion = window.completion().into_result().unwrap();
+        wait_transfer(&mut application, &read, "linear readback");
+        wait_transfer(&mut application, &prior, "prior revision");
+        let mut completion = application.completion().into_result().unwrap();
         let mut bytes = NcOutputBuffer::new();
         completion.readback(read.as_com_ref(), bytes.output(0, 13)).into_result().unwrap();
         assert_eq!(bytes.as_slice(), &[3, 3, 3, 0, 0, 0, 0, 0, 3, 3, 3, 0, 0]);
@@ -594,7 +615,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         assert_eq!(bytes.as_slice(), &[3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
         // Repeated copies rotate the existing device storage.
-        let mut small = window
+        let mut small = application
             .device()
             .into_result()
             .unwrap()
@@ -602,7 +623,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             .into_result()
             .unwrap();
         for _ in 0..9 {
-            let copy = window
+            let copy = application
                 .transfer()
                 .into_result()
                 .unwrap()
@@ -616,12 +637,12 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
                 )
                 .into_result()
                 .unwrap();
-            wait_transfer(&mut window, &copy, "bounded self-copy");
+            wait_transfer(&mut application, &copy, "bounded self-copy");
         }
     }
     let fence = {
         assert_eq!(fence_support, GpuSupport::Native);
-        let mut queue = window.completion().into_result().unwrap();
+        let mut queue = application.completion().into_result().unwrap();
         assert_eq!(address, queue.as_raw().object);
         let fence = queue.fence_result().into_result().unwrap();
         assert_eq!(fence.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));
@@ -635,9 +656,9 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         drop(queue.fence_result().into_result().unwrap());
         fence
     };
-    window.device().into_result().unwrap().maintain_result().into_result().unwrap();
+    application.device().into_result().unwrap().maintain_result().into_result().unwrap();
     assert_eq!(graphics().take_device().into_result().err(), Some(PLATFORM_E_BUSY));
-    drop((drawable, window));
+    drop((drawable, window, application));
     assert_eq!(hidden(), initial);
     assert!(!state.active.get());
     assert_eq!(state.released.get(), 4);
@@ -654,7 +675,7 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());
     assert!(endpoint.query_ref::<IHostWindowAbi>().is_err());
     assert_eq!(state.attempts.get(), 6);
-    assert!(root.host.borrow().is_none());
+    assert!(root.host.borrow().upgrade().is_none());
     let weak = source.downgrade();
     drop((source, host, root, physical));
     assert!(weak.upgrade().unwrap().is_none());
@@ -690,8 +711,14 @@ pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSo
         block_count: 0,
         clear: 0xff2030a0,
     };
-    assert!(endpoint.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..info }, stream.as_com_ref()).is_err());
-    endpoint.render_window(drawable.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap();
-    assert!(root.host.borrow().is_none());
+    assert!(
+        endpoint
+            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..info }, stream.as_com_ref())
+            .is_err()
+    );
+    endpoint
+        .render_window(drawable.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref())
+        .unwrap();
+    assert!(root.host.borrow().upgrade().is_none());
     endpoint
 }

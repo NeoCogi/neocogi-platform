@@ -34,7 +34,7 @@ struct Shape {
 }
 impl Shape {
     /// Each face owns four corners so its lighting is discontinuous at edges.
-    fn new(d: &mut Window, surface: &Surface, vertices: &Buffer, wire: bool) -> Result<Self> {
+    fn new(d: &mut Host, surface: &Surface, vertices: &Buffer, wire: bool) -> Result<Self> {
         let mut desc = PipelineDesc {
             vertex_buffers: vec![
                 GpuVertexBufferLayout {
@@ -115,7 +115,7 @@ pub(crate) struct Orbit {
 }
 impl Orbit {
     /// Compile both variants only on scene selection.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let data = corners();
         let vertices = gpu::buffer(
             &mut d.encoder().into_result()?,
@@ -128,7 +128,7 @@ impl Orbit {
         })
     }
     /// Rotate each vane around its tangent, then tilt the complete ring.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect) -> Result<()> {
         let params = settings(c, stage);
         self.sky.params.set(d, params)?;
         let mut data = Vec::with_capacity((COUNT * STRIDE) as usize);

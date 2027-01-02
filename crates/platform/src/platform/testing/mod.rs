@@ -36,10 +36,10 @@ pub struct Sample {
 use crate::gpu::endpoint::NativeDevice;
 use neocogi_com_sdk::{ComBox, ComExclusiveObject};
 
-/// One exclusive production window and an observer with no execution authority.
+/// One exclusive production host and an observer with no execution authority.
 pub struct NativeWindow {
-    /// Borrow the device through the window for each diagnostic.
-    pub window: ComBox<IPlatformWindowAbi>,
+    /// Borrow the device through the host for each diagnostic.
+    pub host: ComBox<IApplicationHostAbi>,
     /// Never holds a strong device or core reference.
     pub probe: NativeProbe,
 }
@@ -62,7 +62,7 @@ pub fn window(title: &str, size: Size) -> Result<NativeWindow, RenderError> {
     let mut native = PlatformObject::new().window(title, size)?;
     // SAFETY: the direct platform constructs the selected NativeDevice in this library.
     let probe = unsafe { NativeProbe::observe(&mut native.device) };
-    Ok(NativeWindow { window: ComBox::try_new(native)?, probe })
+    Ok(NativeWindow { host: native.publish()?, probe })
 }
 impl NativeProbe {
     /// Create test evidence from the direct built-in path only.

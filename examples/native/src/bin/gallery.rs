@@ -3,7 +3,7 @@
 mod native {
     use neocogi_com_sdk::{NC_E_INVALID_ARG, NcCopyFromBufferOffset};
     use neocogi_platform_examples::{Application, Assembly, Backend, parse_backend, sdk::render::abi::RenderError};
-    use neocogi_platform_examples::sdk::render::app::{CloseDecision, SingleWindow, Step, Update};
+    use neocogi_platform_examples::sdk::render::app::{QuitDecision, ApplicationRunner, Step, Update};
     use neocogi_render_gallery::{Gallery, Scene};
     use std::{
         io::{self, Write},
@@ -55,16 +55,16 @@ mod native {
         let frames = frames.or_else(|| (tour || output.is_some()).then_some(60));
         let mut assembly = Assembly::installed()?;
         let (platform, backend) = assembly.platform_with_backend(backend.map(Backend::name), Application::Standalone)?;
-        let window = platform.create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi rendering gallery"), Gallery::SIZE)?;
+        let host = platform.create_host(NcCopyFromBufferOffset::new(0, b"NeoCogi rendering gallery"), Gallery::SIZE)?;
         let single = [scene.unwrap_or(Scene::Orbit)];
         let scenes = if tour { &Scene::ALL[..] } else { &single };
-        let mut runner = SingleWindow::new(window, |window| Gallery::new(window, backend.name(), scenes[0], || CloseDecision::Accept))?;
+        let mut runner = ApplicationRunner::new(host, |host| Gallery::new(host, backend.name(), scenes[0], || QuitDecision::Accept))?;
         let mut index = 0;
         let mut select = true;
         let mut previous = Instant::now();
         let mut count = 0u64;
         loop {
-            let step = runner.tick(|app, window| {
+            let step = runner.tick(|app, host| {
                 if select {
                     app.select(scenes[index]);
                     app.set_alternate(alternate);
@@ -75,7 +75,7 @@ mod native {
                 let now = Instant::now();
                 let seconds = if frames.is_some() { 1. / 60. } else { (now - previous).as_secs_f32() };
                 let last = frames.is_some_and(|n| count + 1 == u64::from(n));
-                let step = app.update(window, seconds, last && output.is_some())?;
+                let step = app.update(host, seconds, last && output.is_some())?;
                 if !matches!(step, Update::Continue) {
                     return Ok(step);
                 }
@@ -90,7 +90,7 @@ mod native {
                     return Ok(Update::Complete);
                 }
                 if frames.is_some() {
-                    let image = app.finish(window)?;
+                    let image = app.finish(host)?;
                     if last {
                         println!("{} {} {}", backend.name(), app.scene().name(), app.detail());
                         if let (Some(dir), Some((size, rgba))) = (&output, image) {

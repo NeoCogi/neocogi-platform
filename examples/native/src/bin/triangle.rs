@@ -16,7 +16,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-/// Acquires one selected platform root and window, then runs the ordinary triangle drawing loop.
+/// Acquires one selected platform root and host, then runs the ordinary triangle drawing loop.
 #[cfg(not(target_arch = "wasm32"))]
 fn run() -> Result<(), neocogi_platform_examples::sdk::render::abi::RenderError> {
     use neocogi_com_sdk::NcCopyFromBufferOffset;
@@ -45,8 +45,8 @@ fn run() -> Result<(), neocogi_platform_examples::sdk::render::abi::RenderError>
     };
     let mut assembly = neocogi_platform_examples::Assembly::installed()?;
     let platform = assembly.platform(backend.map(Backend::name), neocogi_platform_examples::Application::Standalone)?;
-    let window = platform.create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi Platform triangle"), triangle::INITIAL_SIZE)?;
-    triangle::run(window, frames)
+    let host = platform.create_host(NcCopyFromBufferOffset::new(0, b"NeoCogi Platform triangle"), triangle::INITIAL_SIZE)?;
+    triangle::run(host, frames)
 }
 
 /// Browser builds have no native example entry point.

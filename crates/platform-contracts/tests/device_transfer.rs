@@ -16,9 +16,9 @@ struct Device {
     /// Identical for all three borrowed interfaces.
     identity: ComArc<IRenderDriverIdentityAbi>,
 }
-#[com_object(persist = false, interfaces(IPlatformWindow),ownership=exclusive)]
+#[com_object(persist = false, interfaces(IApplicationHost),ownership=exclusive)]
 /// Separate COM identity for the only execution owner.
-struct Window {
+struct Host {
     /// The only private execution object.
     device: ComBox<IRenderDeviceAbi>,
     /// The sentinel for the lifetime of the input endpoint.
@@ -403,42 +403,39 @@ impl IRenderDriverBound for Device {
         ComResult::Ok(self.identity.clone())
     }
 }
-impl IPlatformWindow for Window {
-    /// Borrow the private device interface for this window alone.
+impl IApplicationHost for Host {
+    /// Borrow the private device interface for this application.
     fn device(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, NcStatus> {
         ComResult::Ok(self.device.as_com_mut())
     }
-    /// Borrow the private host interface for this window alone.
+    /// Borrow the private host interface for this application.
     fn host(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderHostAbi>, NcStatus> {
         self.device.query_mut().into()
     }
-    /// Borrow the private encoder interface for this window alone.
+    /// Borrow the private encoder interface for this application.
     fn encoder(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderEncoderAbi>, NcStatus> {
         self.device.query_mut().into()
     }
-    /// Borrow the private targets interface for this window alone.
+    /// Borrow the private targets interface for this application.
     fn targets(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTargetsAbi>, NcStatus> {
         self.device.query_mut().into()
     }
-    /// Borrow the private transfer interface for this window alone.
+    /// Borrow the private transfer interface for this application.
     fn transfer(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTransferAbi>, NcStatus> {
         self.device.query_mut().into()
     }
-    /// Borrow the private completion interface for this window alone.
+    /// Borrow the private completion interface for this application.
     fn completion(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderCompletionAbi>, NcStatus> {
         self.device.query_mut().into()
     }
-    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
+    fn take_initial_window(&mut self) -> ComResult<ComBox<IPlatformWindowAbi>, NcStatus> {
+        ComResult::Err(RENDER_E_STATE)
     }
-    fn size(&self) -> ComResult<Size, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
+    fn poll_quit(&mut self) -> ComResult<bool, NcStatus> {
+        ComResult::Ok(false)
     }
-    fn poll(&self, _destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
-    }
-    fn text_input(&self, _area: TextInputArea) -> ComResult<(), NcStatus> {
-        ComResult::Err(NC_E_INVALID_ARG)
+    fn create_window_result(&mut self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+        ComResult::Err(RENDER_E_UNSUPPORTED)
     }
 }
 
@@ -449,9 +446,9 @@ fn device_owner(device: &Rc<()>) -> ComBox<IRenderDeviceAbi> {
         identity: ComArc::new(TestIdentity),
     })
 }
-fn owner(window: &Rc<()>, device: &Rc<()>) -> ComBox<IPlatformWindowAbi> {
-    ComBox::new(Window {
-        _alive: window.clone(),
+fn owner(host: &Rc<()>, device: &Rc<()>) -> ComBox<IApplicationHostAbi> {
+    ComBox::new(Host {
+        _alive: host.clone(),
         device: device_owner(device),
     })
 }
@@ -460,34 +457,37 @@ fn owner(window: &Rc<()>, device: &Rc<()>) -> ComBox<IPlatformWindowAbi> {
 fn one_transfer_and_exclusive_reborrows() {
     let w = Rc::new(());
     let d = Rc::new(());
-    let mut report = try_window_creation_result(Ok(owner(&w, &d))).unwrap();
-    check_outcome(&report, "pending window").unwrap();
-    let mut window = report.take_window().into_result().unwrap();
-    assert_eq!(report.take_window().into_result().err(), Some(RENDER_E_STATE));
+    let mut report = try_host_creation_result(Ok(owner(&w, &d))).unwrap();
+    check_outcome(&report, "pending host").unwrap();
+    let mut host = report.take_host().into_result().unwrap();
+    assert_eq!(report.take_host().into_result().err(), Some(RENDER_E_STATE));
     assert_eq!(report.status().into_result().err(), Some(RENDER_E_STATE));
     assert_eq!(report.message().into_result().err(), Some(RENDER_E_STATE));
     drop(report);
-    assert!(window.query_mut::<IRenderDeviceAbi>().is_err());
-    assert!(window.query_mut::<IRenderEncoderAbi>().is_err());
-    assert!(window.query_mut::<IRenderHostAbi>().is_err());
-    let device = window.device().into_result().unwrap();
+    assert!(host.query_mut::<IRenderDeviceAbi>().is_err());
+    assert!(host.query_mut::<IRenderEncoderAbi>().is_err());
+    assert!(host.query_mut::<IRenderHostAbi>().is_err());
+    let device = host.device().into_result().unwrap();
     let address = device.as_raw().object;
     let identity = device.driver_identity().into_result().unwrap();
-    assert_ne!(window.as_raw().object, address);
-    let host = window.host().into_result().unwrap();
-    assert_eq!(host.as_raw().object, address);
-    assert_eq!(host.driver_identity().into_result().unwrap().as_raw().object, identity.as_raw().object);
-    let encoder = window.encoder().into_result().unwrap();
+    assert_ne!(host.as_raw().object, address);
+    let render = host.host().into_result().unwrap();
+    assert_eq!(render.as_raw().object, address);
+    assert_eq!(render.driver_identity().into_result().unwrap().as_raw().object, identity.as_raw().object);
+    let encoder = host.encoder().into_result().unwrap();
     assert_eq!(encoder.as_raw().object, address);
     assert_eq!(encoder.driver_identity().into_result().unwrap().as_raw().object, identity.as_raw().object);
     // This partial fixture omits these three siblings. Each projection
     // must return the original query error without consuming the owner.
-    assert_eq!(window.targets().into_result().err(), Some(NC_E_NOINTERFACE));
-    assert_eq!(window.transfer().into_result().err(), Some(NC_E_NOINTERFACE));
-    assert_eq!(window.completion().into_result().err(), Some(NC_E_NOINTERFACE));
-    assert_eq!(window.device().into_result().unwrap().capabilities().into_result().err(), Some(RENDER_E_UNSUPPORTED));
+    assert_eq!(host.targets().into_result().err(), Some(NC_E_NOINTERFACE));
+    assert_eq!(host.transfer().into_result().err(), Some(NC_E_NOINTERFACE));
+    assert_eq!(host.completion().into_result().err(), Some(NC_E_NOINTERFACE));
+    assert_eq!(
+        host.device().into_result().unwrap().capabilities().into_result().err(),
+        Some(RENDER_E_UNSUPPORTED)
+    );
     assert_eq!((Rc::strong_count(&w), Rc::strong_count(&d)), (2, 2));
-    drop(window);
+    drop(host);
     assert_eq!((Rc::strong_count(&w), Rc::strong_count(&d)), (1, 1));
 }
 
@@ -495,7 +495,7 @@ fn one_transfer_and_exclusive_reborrows() {
 fn abandonment_and_failed_extraction_preserve_ownership() {
     let w = Rc::new(());
     let d = Rc::new(());
-    let report = window_creation_result(Ok(owner(&w, &d)));
+    let report = host_creation_result(Ok(owner(&w, &d)));
     assert_eq!((Rc::strong_count(&w), Rc::strong_count(&d)), (2, 2));
     drop(report);
     assert_eq!((Rc::strong_count(&w), Rc::strong_count(&d)), (1, 1));
@@ -505,10 +505,10 @@ fn abandonment_and_failed_extraction_preserve_ownership() {
     assert_eq!(only.take_device().into_result().err(), Some(RENDER_E_STATE));
     drop(render_device_result(Ok(device)).unwrap());
     assert_eq!(Rc::strong_count(&d), 1);
-    let mut rejected = window_creation_result(Err(RenderError::new(RENDER_E_BACKEND, "no drawable")));
+    let mut rejected = host_creation_result(Err(RenderError::new(RENDER_E_BACKEND, "no drawable")));
     let mut failed = render_device_result(Err(RenderError::new(RENDER_E_BACKEND, "no device"))).unwrap();
     for _ in 0..2 {
-        assert_eq!(rejected.take_window().into_result().err(), Some(RENDER_E_BACKEND));
+        assert_eq!(rejected.take_host().into_result().err(), Some(RENDER_E_BACKEND));
         assert_eq!(check_outcome(&rejected, "open").unwrap_err().message, "no drawable");
         assert_eq!(failed.take_device().into_result().err(), Some(RENDER_E_BACKEND));
         assert_eq!(check_outcome(&failed, "open").unwrap_err().message, "no device");

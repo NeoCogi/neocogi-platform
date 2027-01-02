@@ -23,7 +23,7 @@ impl IRenderStream for Blocks {
 /// throughout all white-box storage and backend assertions.
 struct Fixture {
     /// The complete built-in window.
-    window: WindowObject,
+    window: Opened,
     /// Observation never extends the device lifetime.
     probe: testing::NativeProbe,
 }

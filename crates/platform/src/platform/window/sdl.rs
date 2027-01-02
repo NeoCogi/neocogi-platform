@@ -125,14 +125,36 @@ impl Drop for Presentation {
 /// The SDL clone owns video without retaining input, a renderer or its host.
 #[com_object(persist = false, interfaces(IDrawableSource))]
 struct Source {
+    /// Present for platform-owned peers, absent for standalone attachments.
+    #[cfg(feature = "glow")]
+    context: Option<std::rc::Rc<sdl2::video::GLContext>>,
     /// Prepared by create for exactly this profile.
     window: Window,
     /// Required options cannot be changed on acquisition.
     request: DrawableRequest,
 }
+/// All drawables in a native application bind this same GLES context.
+#[cfg(feature = "glow")]
+pub(in crate::platform) fn shared_source(
+    window: &Window,
+    request: DrawableRequest,
+    context: std::rc::Rc<sdl2::video::GLContext>,
+) -> Result<ComArc<IDrawableSourceAbi>, NcStatus> {
+    ComArc::try_new(Source {
+        window: window.clone(),
+        request,
+        context: Some(context),
+    })
+}
 /// Expose only acquisition and let the host keep its own SDL clone.
+#[cfg(any(test, not(feature = "glow")))]
 pub(in crate::platform) fn source(window: &Window, request: DrawableRequest) -> Result<ComArc<IDrawableSourceAbi>, NcStatus> {
-    ComArc::try_new(Source { window: window.clone(), request })
+    ComArc::try_new(Source {
+        window: window.clone(),
+        request,
+        #[cfg(feature = "glow")]
+        context: None,
+    })
 }
 impl IDrawableSource for Source {
     /// Hold the reservation even when a successful result is never taken.
@@ -147,7 +169,7 @@ impl IDrawableSource for Source {
                 Err(status) => return Err(status),
             };
             #[cfg(feature = "glow")]
-            let owner = match gles::reserved(&self.window, presentation) {
+            let owner = match gles::reserved(&self.window, presentation, self.context.clone()) {
                 Ok(owner) => Ok(owner),
                 Err(error) => Err(error.report()?),
             };

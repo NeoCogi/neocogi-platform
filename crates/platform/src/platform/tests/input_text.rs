@@ -14,7 +14,8 @@ fn native_text_packets_keep_separate_admission_boundaries_through_com() {
     let platform = PlatformObject::new();
     let native = platform.window("native text packets", SIZE).unwrap();
     let id = native.sdl().window.id();
-    let window = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink = neocogi_com_sdk::ComArc::<IInputSinkAbi>::new(InputProbe {
         window: None,

@@ -124,7 +124,7 @@ enum PollStatus: u8 {
     /// Input was delivered or drawable/window state changed. Poll again before rendering
     /// unless a bounded polling budget is exhausted. Resume in order on the next iteration.
     Event = 1,
-    /// Application quit or this native window's close was requested.
+    /// Only this window received a close request. Application quit goes to the host.
     Close = 2,
 }
 

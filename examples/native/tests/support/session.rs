@@ -8,7 +8,7 @@ use std::path::Path;
 /// A fixed real window issued through the normal one-shot creation report.
 struct FixturePlatform {
     /// The shared Platform method must transfer this window only once.
-    window: Cell<Option<ComBox<IPlatformWindowAbi>>>,
+    window: Cell<Option<ComBox<IApplicationHostAbi>>>,
 }
 impl Platform for FixturePlatform {
     /// The viewer must not require audio services.
@@ -20,13 +20,13 @@ impl Platform for FixturePlatform {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     /// The host chooses the actual drawable size independently of the request.
-    fn create_window_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
-        ComResult::Ok(window_creation_result(self.window.take().ok_or_else(|| RENDER_E_STATE.into())))
+    fn create_host_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IApplicationHostResultAbi>, NcStatus> {
+        ComResult::Ok(host_creation_result(self.window.take().ok_or_else(|| RENDER_E_STATE.into())))
     }
 }
 
 /// Run the deployed viewer and keep its diagnostic after releasing the session.
-fn run(window: ComBox<IPlatformWindowAbi>, source: Source, asset: &Path) -> Result<u64, (NcStatus, String)> {
+fn run(window: ComBox<IApplicationHostAbi>, source: Source, asset: &Path) -> Result<u64, (NcStatus, String)> {
     let mut host = assembly::staged();
     let platform: ComArc<PlatformAbi> = ComArc::new(FixturePlatform { window: Cell::new(Some(window)) });
     let scene = launch::load_scene(&host.files(Files::Load(source)).unwrap(), asset).unwrap();
@@ -53,50 +53,15 @@ fn run(window: ComBox<IPlatformWindowAbi>, source: Source, asset: &Path) -> Resu
     })
 }
 
-#[com_object(persist = false, interfaces(IPlatformWindow),ownership=exclusive)]
-/// Replace input only. Every rendering operation belongs to the same real device.
+/// Script invalid input on the real initial peer.
 struct InputWindow {
-    /// Keeps the original input, clipboard and size services alive.
-    real: ComBox<IPlatformWindowAbi>,
     /// Whether to consume the first rejection locally and continue polling.
     recover: bool,
     /// Shared COM callbacks report progress to the test without holding a borrow across delivery.
     polls: Rc<Cell<u32>>,
 }
-impl IPlatformWindow for InputWindow {
-    fn device(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, NcStatus> {
-        self.real.device()
-    }
-    fn host(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderHostAbi>, NcStatus> {
-        self.real.host()
-    }
-    fn encoder(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderEncoderAbi>, NcStatus> {
-        self.real.encoder()
-    }
-    fn targets(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTargetsAbi>, NcStatus> {
-        self.real.targets()
-    }
-    fn transfer(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTransferAbi>, NcStatus> {
-        self.real.transfer()
-    }
-    fn completion(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderCompletionAbi>, NcStatus> {
-        self.real.completion()
-    }
-
-    /// Keep the original clipboard service.
-    fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
-        self.real.clipboard()
-    }
-    /// Report actual physical pixels.
-    fn size(&self) -> ComResult<Size, NcStatus> {
-        self.real.size()
-    }
-    /// Preserve text placement.
-    fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
-        self.real.text_input(area)
-    }
-    /// A malformed Escape must not close the viewer. A subsequent valid key must be accepted.
-    fn poll(&self, sink: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
+impl observer::Observe for InputWindow {
+    fn poll(&self, _: &IPlatformWindowWrapper, sink: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
         let poll = self.polls.get();
         self.polls.set(poll + 1);
         if poll >= 2 {
@@ -122,15 +87,16 @@ fn session_rejects_independent_invalid_escape() {
     #[cfg(feature = "test-support")]
     let _native = tests::NATIVE_SESSION.lock().unwrap();
     let mut host = assembly::staged();
-    let platform = host.platform(assembly::backend().as_deref(), Application::Viewer(Source::Gltf)).unwrap();
+
     let dir = tempfile::tempdir().unwrap();
     let asset = triangle_asset::write_triangle(dir.path(), None, None, |_, _, _| {});
     for recover in [false, true] {
+        let platform = host.platform(assembly::backend().as_deref(), Application::Viewer(Source::Gltf)).unwrap();
         let real = platform
-            .create_window(NcCopyFromBufferOffset::new(0, b"input"), Size { width: 64, height: 64 })
+            .create_host(NcCopyFromBufferOffset::new(0, b"input"), Size { width: 64, height: 64 })
             .unwrap();
         let polls = Rc::new(Cell::new(0));
-        let window = ComBox::new(InputWindow { real, recover, polls: polls.clone() });
+        let (window, _) = observer::observe_session(real, InputWindow { recover, polls: polls.clone() });
         let result = run(window, Source::Gltf, &asset);
         if recover {
             assert_eq!(result, Ok(1));
@@ -156,10 +122,10 @@ struct Capture {
 #[cfg(all(feature = "test-support", feature = "glow"))]
 impl observer::Observe for Capture {
     /// This single full-window view must use the pass's initial depth.
-    fn before(&mut self, name: &'static str) -> Result<(), NcStatus> {
+    fn before(&self, name: &'static str) -> Result<(), NcStatus> {
         if name == "clear_depth" { Err(RENDER_E_STATE) } else { Ok(()) }
     }
-    fn submitted(&mut self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) {
+    fn submitted(&self, device: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) {
         self.pixels.set(self.probe.pixels(device).unwrap());
     }
 }
@@ -190,19 +156,19 @@ fn lit_view_is_independent_of_scene_units() {
         for (provider, path) in [(Source::Gltf, asset.clone()), (Source::Ncb, asset.with_extension("ncb"))] {
             let native = neocogi_platform_examples::sdk::platform::testing::window("lit scale", Size { width: 64, height: 64 }).unwrap();
 
-            #[cfg(feature = "glow")]
-            let width = native.window.size().into_result().unwrap().width as usize;
-            let window = native.window;
+            let window = native.host;
             #[cfg(feature = "glow")]
             let captured = Rc::new(Cell::new(Vec::new()));
             #[cfg(feature = "glow")]
-            let window = observer::observe(
+            let (window, actual) = observer::observe_session(
                 window,
                 Capture {
                     probe: native.probe,
                     pixels: captured.clone(),
                 },
             );
+            #[cfg(feature = "glow")]
+            let width = actual.width as usize;
             assert_eq!(run(window, provider, &path), Ok(1));
             #[cfg(feature = "glow")]
             {

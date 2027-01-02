@@ -29,7 +29,7 @@ enum RenderSurfaceKind: u8 {
 
 /// Surface construction on the selected device; no native attachment is exposed.
 enum RenderSurfaceDesc: u8 {
-    /// View of the window's current framebuffer; dimensions follow the window.
+    /// Only a graphics-only attachment can create this view. Applications use window.surface().
     Framebuffer,
     /// Independent image dimensions; bounded nonnegative sizes allow zero for suspension.
     Image(Size),

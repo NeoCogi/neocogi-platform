@@ -72,6 +72,7 @@ fn target(window: Window, context: Rc<sdl2::video::GLContext>, presentation: Pre
 
 /// Bind a distinct drawable to the application context. Each window has
 /// an independent reservation, and dropping one cannot delete a peer's context.
+#[cfg(test)]
 pub(in crate::platform) fn shared(window: &Window, context: &Rc<sdl2::video::GLContext>) -> Result<ComArc<IDrawableAbi>, NcStatus> {
     ComArc::try_new(target(window.clone(), context.clone(), Presentation::reserve(window)?))
 }
@@ -79,11 +80,19 @@ pub(in crate::platform) fn shared(window: &Window, context: &Rc<sdl2::video::GLC
 /// Build a new dedicated context on the host's preconfigured window.
 #[cfg(test)]
 pub(crate) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, String> {
-    reserved(window, Presentation::reserve(window).map_err(|s| s.to_string())?).map_err(|error| RenderError::from(error).message)
+    reserved(window, Presentation::reserve(window).map_err(|s| s.to_string())?, None).map_err(|error| RenderError::from(error).message)
 }
 /// Drop the reservation if the native context or its projection fails.
-pub(super) fn reserved(window: &Window, presentation: Presentation) -> Result<ComArc<IDrawableAbi>, crate::gpu::attachment::OpenError> {
-    Ok(ComArc::try_new(target(window.clone(), Rc::new(window.gl_create_context()?), presentation))?)
+pub(super) fn reserved(
+    window: &Window,
+    presentation: Presentation,
+    context: Option<Rc<sdl2::video::GLContext>>,
+) -> Result<ComArc<IDrawableAbi>, crate::gpu::attachment::OpenError> {
+    let context = match context {
+        Some(context) => context,
+        None => Rc::new(window.gl_create_context()?),
+    };
+    Ok(ComArc::try_new(target(window.clone(), context, presentation))?)
 }
 #[cfg(test)]
 impl Core {

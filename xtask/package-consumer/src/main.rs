@@ -230,12 +230,13 @@ fn mixed_window(
     info: gpu_contracts::RenderInfo,
     stream: neocogi_com_sdk::ComRef<'_, gpu_contracts::IRenderStreamAbi>,
 ) {
-    let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<platform_contracts::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> = platform
-        .create_window_result(NcCopyFromBufferOffset::new(0, b"Preview"), gpu_contracts::Size { width: 64, height: 64 });
-    let mut window = result.into_result().unwrap().take_window().into_result().unwrap();
+    let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<platform_contracts::IApplicationHostResultAbi>, neocogi_com_sdk::NcStatus> =
+        platform.create_host_result(NcCopyFromBufferOffset::new(0, b"Preview"), gpu_contracts::Size { width: 64, height: 64 });
+    let mut window = result.into_result().unwrap().take_host().into_result().unwrap();
+    let peer = window.take_initial_window().into_result().unwrap();
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();
-    let surface = device.create_surface(gpu_contracts::RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let surface = peer.surface().into_result().unwrap();
     let _ = device.render_window_result(surface.as_com_ref(), info, stream);
 }
 
@@ -246,11 +247,15 @@ fn sdk_window(
     info: neocogi_platform::render::abi::RenderInfo,
     stream: neocogi_com_sdk::ComRef<'_, neocogi_platform::render::abi::IRenderStreamAbi>,
 ) {
-    let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<neocogi_platform::render::platform::IWindowCreationResultAbi>, neocogi_com_sdk::NcStatus> =
-        platform.create_window_result(NcCopyFromBufferOffset::new(0, b"Preview"), neocogi_platform::render::abi::Size { width: 64, height: 64 });
-    let mut window = result.into_result().unwrap().take_window().into_result().unwrap();
+    let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<neocogi_platform::render::platform::IApplicationHostResultAbi>, neocogi_com_sdk::NcStatus> =
+        platform.create_host_result(
+            NcCopyFromBufferOffset::new(0, b"Preview"),
+            neocogi_platform::render::abi::Size { width: 64, height: 64 },
+        );
+    let mut window = result.into_result().unwrap().take_host().into_result().unwrap();
+    let peer = window.take_initial_window().into_result().unwrap();
     drop(window.encoder().into_result().unwrap());
     let mut device = window.device().into_result().unwrap();
-    let surface = device.create_surface(neocogi_platform::render::abi::RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let surface = peer.surface().into_result().unwrap();
     let _ = device.render_window_result(surface.as_com_ref(), info, stream);
 }

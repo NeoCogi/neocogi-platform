@@ -60,7 +60,7 @@ pub unsafe fn attach_graphics(
     factory(root)?.attach_graphics_result(source).into_result()
 }
 
-/// Attach graphics and register input once, returning a one-shot window
+/// Attach graphics and register input once, returning a one-shot host
 /// result. The window owns registration separately from the retained host.
 ///
 /// # Safety
@@ -70,10 +70,7 @@ pub unsafe fn attach_graphics(
 /// only its own route on drop. Keep the clipboard independent of all host,
 /// renderer and bootstrap capabilities. Never retain call-scoped input sinks
 /// or extents. Use and release all projections on the owner thread.
-pub unsafe fn attach_window(
-    root: &PlatformObject,
-    window: &ComArc<IHostWindowAbi>,
-) -> Result<ComBox<IWindowCreationResultAbi>, NcStatus> {
+pub unsafe fn attach_window(root: &PlatformObject, window: &ComArc<IHostWindowAbi>) -> Result<ComBox<IApplicationHostResultAbi>, NcStatus> {
     factory(root)?.attach_window_result(SharedBorrow::from_arc(window)).into_result()
 }
 
@@ -104,7 +101,7 @@ impl IWindowAttachmentFactory for Factory {
             render_device_result(device)
         })
     }
-    fn attach_window_result(&self, host: SharedBorrow<'_, IHostWindowAbi>) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    fn attach_window_result(&self, host: SharedBorrow<'_, IHostWindowAbi>) -> ComResult<ComBox<IApplicationHostResultAbi>, NcStatus> {
         ComResult::from_fn(|| {
             let owner = host.try_retain()?;
             // SAFETY: the calling entry point vouches for this retained host.
@@ -112,7 +109,7 @@ impl IWindowAttachmentFactory for Factory {
                 Ok(window) => Ok(window),
                 Err(error) => Err(error.report()?),
             };
-            window_report(result)
+            host_report(result)
         })
     }
 }
@@ -122,15 +119,24 @@ impl IWindowAttachmentFactory for Factory {
 ///
 /// # Safety
 /// The host is dedicated, trusted and meets [`attach_window`]'s contract.
-pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>) -> Result<WindowObject, OpenError> {
+pub(super) unsafe fn assemble(services: &binding::Services, host: ComArc<IHostWindowAbi>) -> Result<Opened, OpenError> {
     let source = host.drawable_source().into_result()?;
     // SAFETY: the host owns the generation and implements exclusive acquisition.
     let opened = unsafe { services.acquire(source.as_com_ref()) }?;
     drop(source);
-    let extent = ComArc::try_new(Extent { observer: opened.extent })?;
-    let registration = host.register_input().into_result()?;
-    Ok(WindowObject {
+    let parts = register(host, opened.extent)?;
+    Ok(Opened {
+        parts,
         device: opened.device,
+        native: None,
+    })
+}
+
+/// Register only after native presentation setup has succeeded.
+pub(super) fn register(host: ComArc<IHostWindowAbi>, observer: ComArc<IRenderExtentAbi>) -> Result<WindowParts, OpenError> {
+    let extent = ComArc::try_new(Extent { observer })?;
+    let registration = host.register_input().into_result()?;
+    Ok(WindowParts {
         _registration: registration,
         _created: None,
         extent,
@@ -154,12 +160,15 @@ impl IWindowExtent for Extent {
 }
 
 impl IPlatformWindow for WindowObject {
-    window_render_interfaces!();
+    /// Surface handles do not prolong the window lifetime.
+    fn surface(&self) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        ComResult::Ok(self.binding.surface.clone())
+    }
     /// Validate each returned object before exposing it to an application.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         ComResult::from_fn(|| {
-            let clipboard = self.owner.clipboard().into_result()?;
-            if identity(&clipboard) == identity(&self.owner) {
+            let clipboard = self.parts.owner.clipboard().into_result()?;
+            if identity(&clipboard) == identity(&self.parts.owner) {
                 return Err(NC_E_INVALID_ARG);
             }
             forward::check_observer(&clipboard, &[&IRenderDriverBoundAbi::INTERFACE_ID, &IRenderExtentAbi::INTERFACE_ID])?;
@@ -168,22 +177,22 @@ impl IPlatformWindow for WindowObject {
     }
     /// Poll and IME use the same observer as the public size query.
     fn size(&self) -> ComResult<Size, NcStatus> {
-        self.extent.size()
+        self.parts.extent.size()
     }
     /// Release the reentrancy guard on success, rejection or transport failure.
     fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
-        if self.polling.replace(true) {
+        if self.parts.polling.replace(true) {
             return ComResult::Err(PLATFORM_E_BUSY);
         }
-        let _polling = Polling { active: &self.polling };
-        self.owner.poll(destination, self.extent.as_com_ref())
+        let _polling = Polling { active: &self.parts.polling };
+        self.parts.owner.poll(destination, self.parts.extent.as_com_ref())
     }
     /// Invalid placement fails before any host side effect.
     fn text_input(&self, area: TextInputArea) -> ComResult<(), NcStatus> {
         if matches!(area, TextInputArea::Area(Rect { width, height, .. }) if width<0 || height<0) {
             return ComResult::Err(NC_E_INVALID_ARG);
         }
-        self.owner.text_input(area, self.extent.as_com_ref())
+        self.parts.owner.text_input(area, self.parts.extent.as_com_ref())
     }
 }
 

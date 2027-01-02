@@ -67,9 +67,9 @@ fn large_finite_camera_frame_retains_native_triangle_coverage() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("finite glTF camera", Size { width: 64, height: 64 }).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
-    let size = owner.size().into_result().unwrap();
+    let size = target.window.size().into_result().unwrap();
     assert_eq!(size.width, size.height);
     let coverage = [(1, 1.0), (2, 2e36)].map(|(invocation, scale)| {
         let scene = camera_triangle(scale);
@@ -106,9 +106,9 @@ fn indexed_camera_reset_keeps_the_mesh_visible() {
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     for requested in [Size { width: 960, height: 720 }, Size { width: 8, height: 1024 }] {
         let native = neocogi_platform_examples::sdk::platform::testing::window("indexed glTF camera", requested).unwrap();
-        let mut owner = native.window;
+        let mut owner = native.host;
         let target = Target::new(&mut owner).unwrap();
-        let size = owner.size().into_result().unwrap();
+        let size = target.window.size().into_result().unwrap();
         // A window manager can widen the request enough to hide the old 250-radius far-plane failure.
         if requested.width == 8 {
             assert!(size.width > 0 && size.height / size.width >= 100, "expected a narrow drawable, got {size:?}");
@@ -176,9 +176,9 @@ fn unrepresentable_camera_frame_returns_owned_error_before_frame_entry() {
         assert!(radius.is_finite() && center.iter().all(|value| value.is_finite()));
         let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Environment);
         let native = neocogi_platform_examples::sdk::platform::testing::window("out of range glTF camera", Size { width: 64, height: 64 }).unwrap();
-        let mut owner = native.window;
+        let mut owner = native.host;
         let target = Target::new(&mut owner).unwrap();
-        let size = owner.size().into_result().unwrap();
+        let size = target.window.size().into_result().unwrap();
         assert_eq!(size.width, size.height);
         let camera = Camera::new(center, radius, size);
         let mut graphics = Graphics::new(
@@ -225,7 +225,7 @@ fn rigid_mesh_facing_follows_sampled_world_orientation() {
     );
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("rigid glTF facing", size).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
     let normal = [1., 1., 1.];
     let mirror = [-1., 1., 1.];
@@ -322,7 +322,7 @@ fn double_sided_materials_reverse_the_mapped_back_face_normal() {
     );
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("two-sided glTF material", size).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
     let mut render = |mirror: bool, reverse: bool, two_sided: bool, u: f32, v: f32, mapped: bool| {
         let scene = triangle_scene(None, None, |root, document, bytes| {
@@ -473,7 +473,7 @@ fn emissive_materials_render_their_factor_and_texture_independently_of_environme
     ] {
         let scene = emissive_scene(factor, pixel);
         let native = neocogi_platform_examples::sdk::platform::testing::window("emissive material regression", size).unwrap();
-        let mut owner = native.window;
+        let mut owner = native.host;
         let target = Target::new(&mut owner).unwrap();
         let mut graphics = Graphics::new(
             owner.encoder().into_result().unwrap(),
@@ -617,7 +617,7 @@ fn normals_preserve_rotation_mirroring_and_skin_interpolation() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let size = Size { width: 64, height: 64 };
     let native = neocogi_platform_examples::sdk::platform::testing::window("glTF normal transforms", size).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
     let vertex = include_str!("../../../viewer/implementation/src/viewer.sexp")
         .split_once("(struct Material")
@@ -835,9 +835,9 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
     for model in ["DamagedHelmet", "BrainStem"] {
         let scene = Scene::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("gltf/assets/{model}.glb"))).unwrap();
         let native = neocogi_platform_examples::sdk::platform::testing::window(model, SIZE).unwrap();
-        let mut owner = native.window;
+        let mut owner = native.host;
         let target = Target::new(&mut owner).unwrap();
-        let surface = owner.device().into_result().unwrap().create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+        let surface = target.surface.clone();
         let window = owner.device().into_result().unwrap().extent(surface.as_com_ref()).into_result().unwrap();
         let mut graphics = Graphics::new(
             owner.encoder().into_result().unwrap(),
@@ -979,7 +979,7 @@ fn models_render_animate_and_respond_to_arcball_pan_zoom() {
 #[cfg(all(feature = "test-support", feature = "glow"))]
 fn hdr_interpolation_probe() {
     let native = neocogi_platform_examples::sdk::platform::testing::window("RGBE interpolation", SIZE).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
     let region = environment::Region { x: 0, y: 0, width: 2, height: 1 };
     let data = Environment {
@@ -1038,7 +1038,7 @@ fn hdr_interpolation_probe() {
         .create_pipeline(target.surface.as_com_ref(), description.as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
         .into_result()
         .unwrap();
-    let size = owner.size().into_result().unwrap();
+    let size = target.window.size().into_result().unwrap();
     target
         .submit(&mut owner, size, 1, |mut encoder, mut view| {
             encoder.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result()?;
@@ -1112,7 +1112,7 @@ fn oversized_scene_texture_is_rejected_before_drawing_and_keeps_its_error() {
             Background::Hidden,
         );
         let native = neocogi_platform_examples::sdk::platform::testing::window("retained scene error", SIZE).unwrap();
-        let mut owner = native.window;
+        let mut owner = native.host;
         let target = Target::new(&mut owner).unwrap();
         Graphics::new(
             owner.encoder().into_result().unwrap(),
@@ -1218,9 +1218,9 @@ fn small_models_keep_the_same_pixel_coverage_after_reset_and_zoom() {
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     for requested in [Size { width: 48, height: 96 }, Size { width: 64, height: 64 }, Size { width: 96, height: 48 }] {
         let native = neocogi_platform_examples::sdk::platform::testing::window("scale fit", requested).unwrap();
-        let mut owner = native.window;
+        let mut owner = native.host;
         let target = Target::new(&mut owner).unwrap();
-        let size = owner.size().into_result().unwrap();
+        let size = target.window.size().into_result().unwrap();
         assert_eq!(size.width.cmp(&size.height), requested.width.cmp(&requested.height));
         let mut baseline = [None, None, None];
         for scale in [1e-8f32, 1., 1e20] {

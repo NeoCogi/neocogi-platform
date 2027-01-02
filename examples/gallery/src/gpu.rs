@@ -125,7 +125,7 @@ pub(crate) fn rgba(location: u32, slot: u32, offset: u32) -> GpuVertexAttribute 
     GpuVertexAttribute::stream(location, slot, offset, GpuVertexFormat::Unorm8x4)
 }
 /// Resolve the application-facing readback only after observing completion.
-pub(crate) fn readback(device: &mut Window, work: &Work, len: usize) -> Result<Vec<u8>> {
+pub(crate) fn readback(device: &mut Host, work: &Work, len: usize) -> Result<Vec<u8>> {
     let mut out = neocogi_com_sdk::NcOutputBuffer::new();
     device
         .completion()

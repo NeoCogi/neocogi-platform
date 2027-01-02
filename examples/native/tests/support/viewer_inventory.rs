@@ -51,9 +51,9 @@ fn unused_materials_do_not_change_visible_resources_or_pixels() {
 
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("viewer atlas inventory", Size { width: 64, height: 64 }).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
-    let size = owner.size().into_result().unwrap();
+    let size = target.window.size().into_result().unwrap();
     let mut draw = |source: ComArc<ISceneAbi>, invocation| {
         let scene = Scene::snapshot(source.as_com_ref()).unwrap();
         drop(source);
@@ -316,9 +316,9 @@ fn shared_material_records_once_per_frame_with_real_buffers() {
     let sources = compare_conversion(&shared_scene(dir.path()));
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("material capture", Size { width: 96, height: 64 }).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
-    let size = owner.size().into_result().unwrap();
+    let size = target.window.size().into_result().unwrap();
     let mut reference: Option<[Vec<u8>; 2]> = None;
     for source in sources {
         let mut scene = Scene::snapshot(source.as_com_ref()).unwrap();
@@ -378,9 +378,9 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     let scene = Scene::load(&shared_scene(dir.path())).unwrap();
     let (lighting, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let native = neocogi_platform_examples::sdk::platform::testing::window("material upload failure", Size { width: 64, height: 64 }).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
-    let size = owner.size().into_result().unwrap();
+    let size = target.window.size().into_result().unwrap();
     let mut graphics = Graphics::new(
         owner.encoder().into_result().unwrap(),
         &scene,
@@ -396,17 +396,17 @@ fn failed_material_upload_stops_before_any_palette_capture() {
     /// boundary per frame and let the next frame reach the real GPU.
     struct FailedUpload {
         /// The fourth append is the second material after lighting and camera.
-        appends: usize,
+        appends: std::cell::Cell<usize>,
         /// One armed method, reset as soon as the error is delivered.
         fail: Rc<std::cell::Cell<Option<&'static str>>>,
         /// Observations consumed after the expected error.
         calls: Rc<RefCell<Vec<&'static str>>>,
     }
     impl observer::Observe for FailedUpload {
-        fn before(&mut self, name: &'static str) -> Result<(), NcStatus> {
+        fn before(&self, name: &'static str) -> Result<(), NcStatus> {
             if name == "append_buffer" {
-                self.appends += 1;
-                if self.appends == 4 {
+                self.appends.set(self.appends.get() + 1);
+                if self.appends.get() == 4 {
                     self.calls.borrow_mut().push("uniform upload");
                     return Err(NC_E_INVALID_ARG);
                 }
@@ -427,7 +427,7 @@ fn failed_material_upload_stops_before_any_palette_capture() {
         owner,
         FailedUpload {
             fail: fail.clone(),
-            appends: 0,
+            appends: std::cell::Cell::new(0),
             calls: calls.clone(),
         },
     );
@@ -513,7 +513,7 @@ fn atlas_uploads_can_be_repeated() {
     let dir = tempfile::tempdir().unwrap();
     let scene = Scene::load(&shared_scene(dir.path())).unwrap();
     let native = neocogi_platform_examples::sdk::platform::testing::window("repeat atlas upload", Size { width: 64, height: 64 }).unwrap();
-    let mut window = native.window;
+    let mut window = native.host;
     let materials = upload_materials(window.encoder().into_result().unwrap(), prepare_materials(&scene).unwrap()).unwrap();
     drop(materials);
     let mut first = prepare_materials(&scene).unwrap();
@@ -533,7 +533,7 @@ fn failed_environment_upload_releases_scene_owners() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let scene = camera_triangle(1.);
     let native = neocogi_platform_examples::sdk::platform::testing::window("environment upload", Size { width: 64, height: 64 }).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
     for short in [true, false] {
         let (_, size, mut pixels) = camera_lighting(Background::Hidden);
@@ -572,7 +572,7 @@ fn loads_more_than_1024_independent_geometries() {
     assert_eq!(scene.primitives.len(), count as usize);
     assert_eq!(scene.materials.len(), 1);
     let native = neocogi_platform_examples::sdk::platform::testing::window("independent viewer geometries", Size { width: 64, height: 64 }).unwrap();
-    let mut owner = native.window;
+    let mut owner = native.host;
     let target = Target::new(&mut owner).unwrap();
     let (_, atlas_size, atlas_pixels) = camera_lighting(Background::Hidden);
     let result = Graphics::new(

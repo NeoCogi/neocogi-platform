@@ -91,15 +91,16 @@ impl IWidget for InvalidWidget {
 fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
     let _runtime = neocogi_com_host::initialize_runtime();
     let mut native = neocogi_platform::platform::testing::window("compositor", Size { width: 32, height: 24 }).unwrap();
-    let window = &mut native.window;
-    let target = window
+    let window = &mut native.host;
+    let peer = window.take_initial_window().into_result().unwrap();
+    let target = peer.surface().into_result().unwrap();
+    let size = window
         .device()
         .into_result()
         .unwrap()
-        .create_surface(RenderSurfaceDesc::Framebuffer)
+        .synchronize_size(target.as_com_ref())
         .into_result()
         .unwrap();
-    let size = window.device().into_result().unwrap().synchronize_size(target.as_com_ref()).into_result().unwrap();
     let mut compositor = ComBox::<ICompositorAbi>::new(Compositor { surface: target.clone(), atlas: None });
     let atlas = window
         .device()

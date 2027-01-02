@@ -158,17 +158,18 @@ fn native_order_ownership_reentry_and_final_release() {
     // Simulate the SDL clone held by a late physical allocation.
     let retained = native.sdl().window.clone();
     let input_route = (retained.clone(), native.sdl().host.clone());
-    let window = Rc::new(ComBox::<IPlatformWindowAbi>::new(native));
+    let mut application = native.publish().unwrap();
+    let window = Rc::new(application.take_initial_window().into_result().unwrap());
     assert_no_bootstrap(&window.clipboard().into_result().unwrap().query().unwrap());
     input_delivery(&window, input_route);
     let mut window = Rc::try_unwrap(window).ok().unwrap();
     assert!(window.query_mut::<IRenderDeviceAbi>().is_err());
-    let mut device = window.device().into_result().unwrap();
-    let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let mut device = application.device().into_result().unwrap();
+    let drawable = window.surface().into_result().unwrap();
     let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
     assert_no_bootstrap(&extent.query().unwrap());
     assert!(extent.query::<IPlatformWindowAbi>().is_err());
-    let resources = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let resources = window.surface().into_result().unwrap();
     let driver = device.driver_identity().into_result().unwrap();
     assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     assert_eq!(identity(&driver), identity(&resources.driver_identity().into_result().unwrap()));
@@ -217,7 +218,7 @@ fn native_order_ownership_reentry_and_final_release() {
     let mut foreign = platform.window("COM foreign resource owner", SIZE).unwrap();
     // SAFETY: the same direct constructor created this second native device.
     let foreign_device = unsafe { testing::NativeProbe::observe(&mut foreign.device) };
-    let mut other = foreign.device().into_result().unwrap();
+    let mut other = foreign.device.as_com_mut();
     assert!(probe.local(other.as_com_mut()).is_err());
     let foreign_resources = other.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let foreign_block = graphics(&foreign_resources, &mut other, RenderViewRoot { local: root, target: root });
@@ -258,15 +259,18 @@ fn native_order_ownership_reentry_and_final_release() {
     let target = other.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
 
     let supported = foreign
-        .targets()
-        .into_result()
+        .device
+        .query_mut::<IRenderTargetsAbi>()
         .unwrap()
         .target_info(target.as_com_ref())
         .into_result()
         .unwrap()
         .window_capture;
-    let mut other = foreign.device().into_result().unwrap();
-    let append = other.append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &[42; 4])).into_result().unwrap();
+    let mut other = foreign.device.as_com_mut();
+    let append = other
+        .append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &[42; 4]))
+        .into_result()
+        .unwrap();
     let capture = if supported == GpuSupport::Unsupported {
         ComOption::None
     } else {
@@ -281,10 +285,10 @@ fn native_order_ownership_reentry_and_final_release() {
     assert!(!foreign_device.is_alive());
     assert!(foreign_device.native_alive());
     assert_eq!(
-        window.completion().into_result().unwrap().poll(submission.as_com_ref()).into_result(),
+        application.completion().into_result().unwrap().poll(submission.as_com_ref()).into_result(),
         Err(RENDER_E_OWNER)
     );
-    let mut device = window.device().into_result().unwrap();
+    let mut device = application.device().into_result().unwrap();
     assert_eq!(append.desc().into_result().unwrap().byte_len, 4);
     let stale = untaken.take_texture().into_result().unwrap();
     assert_eq!(stale.size().into_result().unwrap(), Size { width: 1, height: 1 });
@@ -296,7 +300,7 @@ fn native_order_ownership_reentry_and_final_release() {
     assert!(!foreign_device.native_alive());
     device.render_window(drawable.as_com_ref(), info(), stream.as_com_ref()).unwrap();
     let open = device.begin_frame().into_result().unwrap();
-    drop((window, platform));
+    drop((window, application, platform));
     assert_ne!(retained.window_flags() & sdl2::sys::SDL_WindowFlags::SDL_WINDOW_HIDDEN as u32, 0);
     assert!(!probe.is_alive());
     assert!(probe.native_alive());
@@ -446,7 +450,7 @@ fn ordinary_image_source_reentry_cannot_acquire_the_native_renderer() {
     let _session = native_session();
     let platform = PlatformObject::new();
     let mut window = platform.window("initial source", SIZE).unwrap();
-    let mut device = window.device().into_result().unwrap();
+    let mut device = window.device.as_com_mut();
     let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let calls = Rc::new(Cell::new(0));
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();

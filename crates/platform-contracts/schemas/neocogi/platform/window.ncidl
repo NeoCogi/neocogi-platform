@@ -1,7 +1,6 @@
-/// One exclusive window owns one device and its rendering context. Dropping
-/// the window revokes input and ends rendering. No borrowed interface can
-/// outlive it or overlap a second mutable borrow. The host retains ownership
-/// of externally supplied native windows and page elements.
+/// An application-owned peer. Dropping it revokes input and presentation.
+/// A retained surface cannot keep the window open or grant device access.
+/// Caller-supplied physical windows and page elements remain caller-owned.
 interface IPlatformWindow {
     /// Creates a separate narrow clipboard identity safe to delegate to widget services.
     /// QueryInterface on this result cannot recover this window or its renderer/factories.
@@ -20,13 +19,30 @@ interface IPlatformWindow {
     /// A complete browser DOM commit can be admitted as one event.
     /// The per-window backlog admits 4096 entries and up to 8 MiB of owned text payload.
     /// Overflow retains the queued prefix and discards incoming input until an ordered UiInput::Cancel.
-    /// Native close and quit preserve their position even when ordinary input is full.
+    /// Close is local to this window and preserves its position even when input is full.
+    /// The application may keep this window, drop it or request application quit.
     fn poll(&self, destination: &IInputSink) -> ComResult<PollStatus, Status>;
     /// Enables or disables native text input and positions composition UI after a UI update.
     /// Calling repeatedly with the same editable focus preserves an active composition.
     fn text_input(&self, area: TextInputArea) -> ComResult<(), Status>;
 
-    /// Borrow the window's private device for one exclusive operation or phase.
+    /// The exact presentation target for recording, sizing and submitting.
+    fn surface(&self) -> ComResult<ComArc<IRenderSurface>, Status>;
+}
+
+/// One logical device survives all changes to the set of open windows.
+/// The runner lends this host exclusively and releases it after the application.
+interface IApplicationHost {
+    /// Move the preconfigured first peer into the application during initialization.
+    /// Repeating this operation fails with RENDER_E_STATE.
+    fn take_initial_window(&mut self) -> ComResult<ComBox<IPlatformWindow>, Status>;
+    /// Create another peer on this device. Single-canvas and supplied hosts
+    /// return RENDER_E_UNSUPPORTED. Title is zero-offset UTF-8 without NUL.
+    fn create_window_result(&mut self, title: &[u8], size: Size) -> ComResult<ComBox<IWindowCreationResult>, Status>;
+    /// The runner consumes a pending host quit request once before updating.
+    /// Windows receive their own close events separately.
+    fn poll_quit(&mut self) -> ComResult<bool, Status>;
+    /// Borrow the shared device for one exclusive operation or phase.
     fn device(&mut self) -> ComResult<&mut IRenderDevice, Status>;
     /// Begin or submit work on this same device.
     fn host(&mut self) -> ComResult<&mut IRenderHost, Status>;
@@ -46,23 +62,24 @@ interface IWindowCreationResult: IRenderOutcome {
     fn take_window(&mut self) -> ComResult<ComBox<IPlatformWindow>, Status>;
 }
 
-/// Constructible platform root for typed system services and independent native windows.
+/// One exclusive application host or its construction failure.
+interface IApplicationHostResult: IRenderOutcome {
+    /// Transfer the host once. Dropping an untaken success releases both owners.
+    fn take_host(&mut self) -> ComResult<ComBox<IApplicationHost>, Status>;
+}
+
+/// Constructible platform root for typed services and one application run.
 interface Platform {
     /// Queries the audio implementation and application PCM profile without opening a microphone or window.
     fn audio_capabilities(&self) -> ComResult<ComArc<IAudioCapabilities>, Status>;
     /// Opens the default PCM playback or capture device independently of windows and graphics.
     /// Browser capture requests permission asynchronously. A ready stream starts paused.
     fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> ComResult<ComBox<IAudioOpenRequest>, Status>;
-    /// Creates one window owning its private device and context.
+    /// Open the only application host with a device and its initial window.
     /// The UTF-8 title starts at offset zero and must not contain NUL.
-    /// Use one root for simultaneous SDL windows. Their input pump is released
-    /// with the last registration, including an abandoned window report.
-    /// Construction detail belongs to the returned report, never to shared platform state.
-    fn create_window_result(
-        &self,
-        title: &[u8],
-        size: Size,
-    ) -> ComResult<ComBox<IWindowCreationResult>, Status>;
+    /// Further successful runs require a fresh root. Construction failures
+    /// preserve their own diagnostic and allow retry.
+    fn create_host_result(&self, title: &[u8], size: Size) -> ComResult<ComBox<IApplicationHostResult>, Status>;
 }
 
 /// Completion of one bounded clipboard operation; implementations may deliver asynchronously.

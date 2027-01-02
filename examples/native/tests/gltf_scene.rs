@@ -41,7 +41,7 @@ impl Platform for WindowProbe {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     /// A valid path would attempt a window and fail through this probe.
-    fn create_window_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+    fn create_host_result(&self, _: NcCopyFromBufferOffset<'_, u8>, _: Size) -> ComResult<ComBox<IApplicationHostResultAbi>, NcStatus> {
         self.calls.set(self.calls.get() + 1);
         ComResult::Err(NC_E_INVALID_ARG)
     }

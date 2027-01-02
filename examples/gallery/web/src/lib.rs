@@ -2,7 +2,7 @@
 #![cfg(target_arch = "wasm32")]
 use neocogi_render_gallery::{Gallery, Scene};
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
-use neocogi_platform::render::app::{CloseDecision, SingleWindow, Step, Update};
+use neocogi_platform::render::app::{QuitDecision, ApplicationRunner, Step, Update};
 use neocogi_platform::render::platform::PlatformAbi;
 use wasm_bindgen::prelude::*;
 
@@ -22,8 +22,8 @@ extern "C" {
 #[wasm_bindgen]
 pub struct BrowserGallery {
     /// Shared public renderer consumer.
-    app: SingleWindow<Gallery>,
-    /// Retain the linked service through window release, including forced free.
+    app: ApplicationRunner<Gallery>,
+    /// Retain the linked service through host release, including forced free.
     _platform: ComArc<PlatformAbi>,
 }
 
@@ -41,16 +41,16 @@ impl BrowserGallery {
         // SAFETY: the provider and its descriptor stay linked for the Wasm instance lifetime.
         let plugin = unsafe { runtime.register_plugin_descriptor(descriptor) }.map_err(error)?;
         let platform = plugin.acquire_root::<PlatformAbi>().map_err(error)?;
-        let window = platform
-            .create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi rendering gallery"), Gallery::SIZE)
+        let host = platform
+            .create_host(NcCopyFromBufferOffset::new(0, b"NeoCogi rendering gallery"), Gallery::SIZE)
             .map_err(error)?;
         Ok(Self {
-            app: SingleWindow::new(window, |window| {
-                Gallery::new(window, "WEBGL 2", scene, || {
+            app: ApplicationRunner::new(host, |host| {
+                Gallery::new(host, "WEBGL 2", scene, || {
                     if matches!(accept_close(), Ok(true)) {
-                        CloseDecision::Accept
+                        QuitDecision::Accept
                     } else {
-                        CloseDecision::Cancel
+                        QuitDecision::Cancel
                     }
                 })
             })
@@ -62,11 +62,11 @@ impl BrowserGallery {
     pub fn tick(&mut self, seconds: f32, request_close: bool) -> Result<bool, JsValue> {
         let step = self
             .app
-            .tick(|app, window| {
+            .tick(|app, host| {
                 if request_close {
-                    Ok(Update::RequestClose)
+                    Ok(Update::RequestQuit)
                 } else {
-                    app.update(window, seconds, false)
+                    app.update(host, seconds, false)
                 }
             })
             .map_err(error)?;

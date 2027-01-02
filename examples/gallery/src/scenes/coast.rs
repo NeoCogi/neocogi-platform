@@ -49,7 +49,7 @@ pub(crate) struct Coast {
 }
 impl Coast {
     /// Offset only triangles, using whole units accepted across the native backends.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let mut state = GpuPipelineInfo {
             depth: GpuDepthState {
                 write: true,
@@ -71,7 +71,7 @@ impl Coast {
         })
     }
     /// Both surfaces use the same clock.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect) -> Result<()> {
         let data = settings(c, stage);
         self.land.params.set(d, data)?;
         self.water.params.set(d, data)

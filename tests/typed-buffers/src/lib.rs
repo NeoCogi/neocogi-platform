@@ -95,7 +95,7 @@ mod tests {
     fn typed_copies_and_odd_reads_preserve_native_bytes() {
         let _runtime = neocogi_com_host::initialize_runtime();
         let mut native = neocogi_platform::platform::testing::window("typed copies", Size { width: 32, height: 24 }).unwrap();
-        let window = &mut native.window;
+        let window = &mut native.host;
         let points = [Point { x: 3., y: 7. }; 4];
         let buffer = TypedGpuBuffer::append(window.encoder().into_result().unwrap(), GpuBufferUsage::VERTEX, &points).unwrap();
         let wrapper = ComBox::<IPointsAbi>::new(Points { inner: buffer });

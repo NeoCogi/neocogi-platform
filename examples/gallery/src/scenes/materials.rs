@@ -89,7 +89,7 @@ pub(crate) struct Materials {
 }
 impl Materials {
     /// Upload all layers at creation. Read the green channel as red in the volume.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let mut make = |dimension, width, depth_or_layers, mip_count| -> Result<_> {
             let desc = GpuTextureDesc {
                 dimension,
@@ -129,7 +129,7 @@ impl Materials {
         })
     }
     /// Roughness selects the reflection LOD in the shader.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect) -> Result<()> {
         self.screen.params.set(d, settings(c, stage))
     }
     /// No texture reallocations on mode changes.

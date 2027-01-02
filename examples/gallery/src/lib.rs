@@ -3,7 +3,7 @@
 #![deny(missing_docs)]
 use neocogi_com_sdk::{com_object, ComBox, ComArc, ComRef, ComOption, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_INVALID_ARG};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
-use neocogi_platform_contracts::render::app::{Application, CloseDecision, Update, WindowBorrow, WindowInput};
+use neocogi_platform_contracts::render::app::{Application, QuitDecision, Update, HostBorrow, WindowInput};
 use std::{collections::VecDeque, task::Poll};
 
 mod controls;
@@ -26,7 +26,7 @@ type Result<T> = std::result::Result<T, RenderError>;
 type Device = IRenderDeviceWrapper;
 /// Only the currently borrowed encoder is available to resource helpers.
 type Encoder<'a> = neocogi_com_sdk::ComMut<'a, IRenderEncoderAbi>;
-type Window = IPlatformWindowWrapper;
+type Host = IApplicationHostWrapper;
 type View = ComBox<IRenderViewAbi>;
 type Pipeline = ComBox<IGpuPipelineAbi>;
 type Buffer = ComBox<IImmutableGpuBufferAbi>;
@@ -48,8 +48,10 @@ pub struct Summary {
     pub image: Option<(Size, Vec<u8>)>,
 }
 
-/// Shared application. The standalone runner owns its window.
+/// Shared application. The gallery owns its window.
 pub struct Gallery {
+    /// Input and presentation lifetime belong to this application.
+    window: ComBox<IPlatformWindowAbi>,
     /// Own every receipt through completion, even across navigation.
     work: GalleryWork,
     /// Lazily created scene and its reset identity.
@@ -65,7 +67,7 @@ pub struct Gallery {
     /// Reuse the bounded event prefix until we know the post-poll layout.
     events: Vec<UiInput>,
     /// Application-local policy, called only after the update releases the window.
-    close: Box<dyn FnMut() -> CloseDecision>,
+    close: Box<dyn FnMut() -> QuitDecision>,
     /// Actual backend determined during host assembly.
     backend: &'static str,
     /// Immutable device capabilities for scene selection.
@@ -81,15 +83,17 @@ impl Gallery {
     pub const SIZE: Size = Size { width: 1280, height: 800 };
 
     /// Open the controls once. Individual demonstrations allocate on selection.
-    pub fn new(window: &mut Window, backend: &'static str, scene: Scene, close: impl FnMut() -> CloseDecision + 'static) -> Result<Self> {
-        let mut device = window.device().into_result()?;
+    pub fn new(window: &mut Host, backend: &'static str, scene: Scene, close: impl FnMut() -> QuitDecision + 'static) -> Result<Self> {
+        let peer = window.take_initial_window().into_result()?;
+        let device = window.device().into_result()?;
         let caps = device.capabilities().into_result()?;
         if caps.feature(GpuFeature::RenderBatch).into_result()? == GpuSupport::Unsupported {
             return Err(RenderError::new(RENDER_E_UNSUPPORTED, "Gallery requires ordered render batches"));
         }
-        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+        let surface = peer.surface().into_result()?;
         let overlay = overlay::Overlay::new(&mut window.encoder().into_result()?, &surface)?;
         Ok(Self {
+            window: peer,
             work: GalleryWork::default(),
             active: None,
             overlay,
@@ -134,7 +138,7 @@ impl Gallery {
 
     /// Observe intermediate tour and capture results while future frames are still allowed.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn finish(&mut self, window: &mut Window) -> Result<Option<(Size, Vec<u8>)>> {
+    pub fn finish(&mut self, window: &mut Host) -> Result<Option<(Size, Vec<u8>)>> {
         self.work.finish(window, &mut self.active)
     }
 
@@ -159,7 +163,7 @@ impl Gallery {
     /// Force a stale final extent after recording the offscreen prefix.
     /// False means a previous operation must complete before attempting this frame.
     #[cfg(feature = "test-support")]
-    pub fn tick_stale_window(&mut self, window: &mut Window, seconds: f32) -> Result<bool> {
+    pub fn tick_stale_window(&mut self, window: &mut Host, seconds: f32) -> Result<bool> {
         self.stale_window = true;
         let time = self.controls.time;
         let step = self.update(window, seconds, false);
@@ -171,7 +175,7 @@ impl Gallery {
 
     /// Process ordered input even while suspended or GPU-busy. A veto
     /// resumes at the next event. A close never advances the scene clock.
-    pub fn update(&mut self, device: &mut Window, seconds: f32, capture: bool) -> Result<Update> {
+    pub fn update(&mut self, device: &mut Host, seconds: f32, capture: bool) -> Result<Update> {
         if !seconds.is_finite() || seconds < 0. || (cfg!(target_arch = "wasm32") && capture) {
             return Err(NC_E_INVALID_ARG.into());
         }
@@ -180,7 +184,7 @@ impl Gallery {
         self.events.clear();
         let mut close = false;
         for _ in 0..256 {
-            let (status, event) = self.input.poll(device)?;
+            let (status, event) = self.input.poll(&self.window)?;
             if let Some(event) = event {
                 close = controls::requests_close(event);
                 self.events.try_reserve(1).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY)?;
@@ -195,7 +199,7 @@ impl Gallery {
             }
         }
         if close && self.events.is_empty() {
-            return Ok(Update::RequestClose);
+            return Ok(Update::RequestQuit);
         }
         let size = device.device().into_result()?.synchronize_size(self.surface.as_com_ref()).into_result()?;
         if size.width < 0 || size.height < 0 {
@@ -212,14 +216,14 @@ impl Gallery {
             }
         }
         if close {
-            return Ok(Update::RequestClose);
+            return Ok(Update::RequestQuit);
         }
         self.work.progress(device, &mut self.active)?;
         self.render(device, size, layout, seconds, capture)
     }
 
     /// Submit at most one visible frame, tracking picking and readback separately.
-    fn render(&mut self, device: &mut Window, size: Size, layout: Layout, seconds: f32, capture: bool) -> Result<Update> {
+    fn render(&mut self, device: &mut Host, size: Size, layout: Layout, seconds: f32, capture: bool) -> Result<Update> {
         let generation = self.controls.generation;
         if size.width < 2 || size.height < 2 || self.work.blocked(generation, self.controls.scene == Scene::Picking) {
             return Ok(Update::Idle);
@@ -299,15 +303,15 @@ impl Gallery {
 impl Application for Gallery {
     type Output = Summary;
 
-    fn on_close_requested(&mut self) -> Result<CloseDecision> {
+    fn on_quit_requested(&mut self) -> Result<QuitDecision> {
         Ok((self.close)())
     }
 
-    fn drain(&mut self, mut window: WindowBorrow<'_>) -> Result<Poll<()>> {
+    fn drain(&mut self, mut window: HostBorrow<'_>) -> Result<Poll<()>> {
         self.work.retire(&mut window, &mut self.active)
     }
 
-    fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<Summary> {
+    fn shutdown(&mut self, _: HostBorrow<'_>) -> Result<Summary> {
         Ok(Summary {
             scene: self.scene(),
             detail: self.detail().to_owned(),

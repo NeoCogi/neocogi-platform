@@ -5,42 +5,12 @@ use neocogi_platform_contracts::audio::{AudioConfig, AudioDirection, IAudioCapab
 use neocogi_platform::render::abi::*;
 use crate::gpu::endpoint::{self, identity};
 use forward::Attached;
-use neocogi_com_sdk::{ComResult, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
+use neocogi_com_sdk::{ComBox, ComResult, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
 use std::cell::Cell;
 #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-support"))]
 use std::rc::{Rc, Weak};
 #[cfg(any(not(target_arch = "wasm32"), test, feature = "test-support"))]
 use std::cell::RefCell;
-/// Both host implementations expose the same six exclusive projections.
-/// Keep the device private so owning queries cannot detach it from a window.
-macro_rules! window_render_interfaces {
-    () => {
-        /// Borrow the private device interface for this window alone.
-        fn device(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, NcStatus> {
-            ComResult::Ok(self.device.as_com_mut())
-        }
-        /// Borrow the private host interface for this window alone.
-        fn host(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderHostAbi>, NcStatus> {
-            self.device.query_mut().into()
-        }
-        /// Borrow the private encoder interface for this window alone.
-        fn encoder(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderEncoderAbi>, NcStatus> {
-            self.device.query_mut().into()
-        }
-        /// Borrow the private targets interface for this window alone.
-        fn targets(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTargetsAbi>, NcStatus> {
-            self.device.query_mut().into()
-        }
-        /// Borrow the private transfer interface for this window alone.
-        fn transfer(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTransferAbi>, NcStatus> {
-            self.device.query_mut().into()
-        }
-        /// Borrow the private completion interface for this window alone.
-        fn completion(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderCompletionAbi>, NcStatus> {
-            self.device.query_mut().into()
-        }
-    };
-}
 mod binding;
 mod clipboard;
 mod forward;
@@ -71,10 +41,13 @@ mod input;
 pub struct PlatformObject {
     /// Direct selection or the checked writer projection of the registered backend.
     selection: binding::Selection,
-    /// Video and clipboard may outlive the last input registration.
-    /// Reject recursive initialization while SDL is constructing the host.
-    #[cfg(not(target_arch = "wasm32"))]
-    host: RefCell<Option<Rc<NativeHost>>>,
+    /// Shared COM calls may reenter creation. Reserve the one application
+    /// slot through publication and allow retry only after failure.
+    started: Cell<bool>,
+    /// Private multi-device rejection tests share one SDL pump. Production
+    /// opens exactly one host and never caches it on the platform root.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    host: RefCell<Weak<NativeHost>>,
 }
 
 impl PlatformObject {
@@ -87,8 +60,9 @@ impl PlatformObject {
     fn selected(selection: binding::Selection) -> Self {
         Self {
             selection,
-            #[cfg(not(target_arch = "wasm32"))]
-            host: RefCell::new(None),
+            started: Cell::new(false),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            host: RefCell::default(),
         }
     }
 }
@@ -121,38 +95,150 @@ impl Platform for PlatformObject {
     fn open_audio(&self, direction: AudioDirection, config: AudioConfig) -> ComResult<neocogi_com_sdk::ComBox<IAudioOpenRequestAbi>, NcStatus> {
         crate::audio::open(direction, config).into()
     }
-    /// Validates input and publishes one complete native object only after the selected backend exists.
-    fn create_window_result(
-        &self,
-        title: NcCopyFromBufferOffset<'_, u8>,
-        size: Size,
-    ) -> ComResult<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
-        let result = (|| -> Result<_, RenderError> {
-            if title.offset() != 0 || size.width <= 0 || size.height <= 0 || title.as_slice().contains(&0) {
-                return Err(NC_E_INVALID_ARG.into());
-            }
-            let title = std::str::from_utf8(title.as_slice()).map_err(|_| NC_E_INVALID_ARG)?;
-            self.window(title, size)
-        })();
-        window_report(result.map_err(|error| error.context("create window"))).into()
+    /// Claim the run before invoking any native callbacks.
+    fn create_host_result(&self, title: NcCopyFromBufferOffset<'_, u8>, size: Size) -> ComResult<ComBox<IApplicationHostResultAbi>, NcStatus> {
+        if self.started.replace(true) {
+            return try_host_creation_result(Err(RENDER_E_STATE.into())).into();
+        }
+        let result = window_title(title, size).and_then(|title| self.window(title, size));
+        let failed = result.is_err();
+        let report = host_report(result.map_err(|error| error.context("create application host")));
+        if failed || report.is_err() {
+            self.started.set(false);
+        }
+        report.into()
     }
 }
 
-/// Both native attachment and ordinary creation transfer a single window.
-/// Keep final allocation failures outside the completed outcome. Failure at
-/// either boundary drops the whole window, starting with its registration.
-fn window_report(result: Result<WindowObject, RenderError>) -> Result<neocogi_com_sdk::ComBox<IWindowCreationResultAbi>, NcStatus> {
+/// Validate before acquiring SDL, a DOM mount or any GPU resources.
+fn window_title(title: NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<&str, RenderError> {
+    if title.offset() != 0 || size.width <= 0 || size.height <= 0 || title.as_slice().contains(&0) {
+        return Err(NC_E_INVALID_ARG.into());
+    }
+    Ok(std::str::from_utf8(title.as_slice()).map_err(|_| NC_E_INVALID_ARG)?)
+}
+
+/// Bootstrap keeps the graphics attachment and input route together until
+/// the first window can be published. No client can supply the device.
+struct Opened {
+    /// Input and native ownership for the initial drawable.
+    parts: WindowParts,
+    /// The built-in backend's unreplaced execution owner.
+    device: ComBox<IRenderDeviceAbi>,
+    /// Only SDL owns the authority to open additional physical peers.
+    #[cfg(not(target_arch = "wasm32"))]
+    native: Option<native::Desktop>,
+}
+
+impl Opened {
+    /// Move presentation authority out of the graphics attachment before
+    /// exposing a device borrow. No implicit window remains in the device.
+    fn publish(mut self) -> Result<ComBox<IApplicationHostAbi>, NcStatus> {
+        #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
+        WindowAllocation::Owner.check()?;
+        // SAFETY: only the private Builtin gate constructs Opened.
+        let binding = unsafe { local_device(&mut self.device) }?.take_window()?;
+        let initial = ComBox::try_new(WindowObject { parts: self.parts, binding })?;
+        ComBox::try_new(HostObject {
+            initial: Some(initial),
+            device: self.device,
+            #[cfg(not(target_arch = "wasm32"))]
+            native: self.native,
+        })
+    }
+}
+
+/// Access the concrete device under the unique owner held by this module.
+///
+/// # Safety
+/// The exclusive owner must originate from the local Builtin gate.
+unsafe fn local_device(device: &mut ComBox<IRenderDeviceAbi>) -> Result<&mut endpoint::NativeDevice, NcStatus> {
+    use neocogi_com_sdk::ComExclusiveObject;
+    let object = std::ptr::NonNull::new(device.as_com_mut().as_raw().object).ok_or(RENDER_E_OWNER)?;
+    // SAFETY: Services only opens the compiled Builtin through its private
+    // gate. The device never leaves Opened or HostObject by value and the
+    // returned borrow cannot outlive this exclusive projection.
+    unsafe { endpoint::NativeDevice::borrow_abi_mut(object) }
+}
+
+/// Allocation failure drops the whole provisional host before returning.
+fn host_report(result: Result<Opened, RenderError>) -> Result<ComBox<IApplicationHostResultAbi>, NcStatus> {
     let result = match result {
-        Ok(window) => {
-            #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
-            WindowAllocation::Owner.check()?;
-            Ok(neocogi_com_sdk::ComBox::try_new(window)?)
-        }
+        Ok(opened) => Ok(opened.publish()?),
         Err(error) => Err(error),
     };
     #[cfg(any(test, all(target_arch = "wasm32", feature = "test-support")))]
     WindowAllocation::Report.check()?;
-    try_window_creation_result(result)
+    try_host_creation_result(result)
+}
+
+#[com_object(persist = false, interfaces(IApplicationHost), ownership = exclusive)]
+/// One execution owner for the entire application. Windows cannot query it.
+struct HostObject {
+    /// Taken once by the application or dropped on failed initialization.
+    initial: Option<ComBox<IPlatformWindowAbi>>,
+    /// All resource creation, execution and completion share this owner.
+    device: ComBox<IRenderDeviceAbi>,
+    /// Survives even when the application has no open windows.
+    #[cfg(not(target_arch = "wasm32"))]
+    native: Option<native::Desktop>,
+}
+
+impl IApplicationHost for HostObject {
+    fn take_initial_window(&mut self) -> ComResult<ComBox<IPlatformWindowAbi>, NcStatus> {
+        self.initial.take().ok_or(RENDER_E_STATE).into()
+    }
+
+    fn create_window_result(&mut self, title: NcCopyFromBufferOffset<'_, u8>, size: Size) -> ComResult<ComBox<IWindowCreationResultAbi>, NcStatus> {
+        let peer: Result<WindowObject, RenderError> = window_title(title, size).and_then(|title| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(desktop) = &self.native {
+                // SAFETY: publish moved the private Builtin device intact.
+                return desktop.peer(unsafe { local_device(&mut self.device) }?, title, size);
+            }
+            let _ = title;
+            Err(RenderError::new(RENDER_E_UNSUPPORTED, "this host supports a single drawable"))
+        });
+        ComResult::from_fn(|| {
+            let outcome = match peer {
+                Ok(window) => Ok(ComBox::try_new(window)?),
+                Err(error) => Err(error.context("create peer window")),
+            };
+            try_window_creation_result(outcome)
+        })
+    }
+
+    fn poll_quit(&mut self) -> ComResult<bool, NcStatus> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(desktop) = &self.native {
+            return desktop.poll_quit().into();
+        }
+        ComResult::Ok(false)
+    }
+    /// Borrow the private device interface for the duration of this borrow.
+    fn device(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, NcStatus> {
+        ComResult::Ok(self.device.as_com_mut())
+    }
+    /// Borrow the private host interface for the duration of this borrow.
+    fn host(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderHostAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    /// Borrow the private encoder interface for the duration of this borrow.
+    fn encoder(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderEncoderAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    /// Borrow the private targets interface for the duration of this borrow.
+    fn targets(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTargetsAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    /// Borrow the private transfer interface for the duration of this borrow.
+    fn transfer(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderTransferAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
+    /// Borrow the private completion interface for the duration of this borrow.
+    fn completion(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderCompletionAbi>, NcStatus> {
+        self.device.query_mut().into()
+    }
 }
 
 /// Deterministic failures immediately before fallible owner construction.
@@ -194,9 +280,16 @@ impl WindowAllocation {
 }
 
 #[com_object(persist = false, interfaces(IPlatformWindow), ownership = exclusive)]
-/// The public identity exposes only a window. Drop input and observers first,
-/// then the complete device while its host or DOM mount still exists.
+/// Revoke input and hide the physical window before retiring presentation.
 struct WindowObject {
+    /// Physical owner, event route and observations.
+    parts: WindowParts,
+    /// Owns this peer's liveness and exact surface.
+    binding: endpoint::WindowBinding,
+}
+
+/// Platform input and physical lifetime independent of device ownership.
+struct WindowParts {
     /// Revoke input before any renderer projection or host is dropped.
     #[cfg(not(target_arch = "wasm32"))]
     _registration: neocogi_com_sdk::ComBox<crate::render::platform::assembly::IWindowRegistrationAbi>,
@@ -206,16 +299,14 @@ struct WindowObject {
     /// DOM registrations and committed text queue belong to the canvas COM object.
     #[cfg(target_arch = "wasm32")]
     input: input::BrowserInputHost,
-    /// The device and the input listener observe the same WebGL generation.
-    #[cfg(target_arch = "wasm32")]
+    /// WebGL tests inspect the same observer as the input listener.
+    #[cfg(all(target_arch = "wasm32", any(test, feature = "test-support")))]
     extent: ComArc<IRenderExtentAbi>,
     /// Only a Platform-created SDL window is hidden at logical close.
     /// Its physical lifetime can extend past this owner for late GL deletion.
     #[cfg(not(target_arch = "wasm32"))]
     _created: Option<native::CreatedWindow>,
-    /// The only execution owner. Sibling interfaces are short reborrows.
-    device: neocogi_com_sdk::ComBox<IRenderDeviceAbi>,
-    /// Unmount after the device shuts down. Native images can still pin the reservation.
+    /// Unmount on logical close. Native images can still pin the reservation.
     #[cfg(target_arch = "wasm32")]
     window: browser::MountedCanvas,
     /// Observe exact backend retention without extending the lifetime.

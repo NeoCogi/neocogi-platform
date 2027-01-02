@@ -9,7 +9,7 @@ use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
 use neocogi_platform_contracts::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
-use neocogi_platform_contracts::render::app::{Application as WindowApp, CloseDecision, SingleWindow, Step, Update, WindowBorrow, WindowInput};
+use neocogi_platform_contracts::render::app::{Application as WindowApp, QuitDecision, ApplicationRunner, Step, Update, HostBorrow, WindowInput};
 use std::time::{Duration, Instant};
 
 /// Initial physical viewport. Subsequent frames always query the current drawable extent.
@@ -117,7 +117,7 @@ struct Graphics {
     lighting: Uniform,
 }
 
-/// Validate all selected materials without allocating packed pixels or opening the window.
+/// Validate all selected materials without allocating packed pixels or opening the host.
 fn prepare_materials(scene: &Scene) -> scene::Result<Vec<AtlasLayout<'_>>> {
     scene.materials.iter().map(|material| AtlasLayout::prepare(material, &scene.images)).collect()
 }
@@ -483,23 +483,25 @@ fn texture(mut encoder: ComMut<'_, IRenderEncoderAbi>, size: Size, pixels: Vec<u
         .into_result()
 }
 
-/// The registered framebuffer target, independent of the runner's window borrow.
+/// The registered framebuffer target, independent of the runner's host borrow.
 struct Target {
+    /// The viewer owns its peer until shutdown.
+    window: ComBox<IPlatformWindowAbi>,
     /// Identifies the exact destination of recorded views.
     surface: ComArc<IRenderSurfaceAbi>,
 }
 impl Target {
     /// Select the framebuffer once for this session.
-    fn new(window: &mut IPlatformWindowWrapper) -> Result<Self, NcStatus> {
-        let mut device = window.device().into_result()?;
-        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-        Ok(Self { surface })
+    fn new(host: &mut IApplicationHostWrapper) -> Result<Self, NcStatus> {
+        let window = host.take_initial_window().into_result()?;
+        let surface = window.surface().into_result()?;
+        Ok(Self { window, surface })
     }
 
     /// Validate the camera before maintenance, recording or upload.
     fn render(
         &self,
-        window: &mut IPlatformWindowWrapper,
+        host: &mut IApplicationHostWrapper,
         graphics: &mut Graphics,
         camera: &Camera,
         seconds: f32,
@@ -507,7 +509,7 @@ impl Target {
         invocation: u64,
     ) -> Result<(), RenderError> {
         let camera = camera.frame()?;
-        self.submit(window, camera.drawable_size(), invocation, |encoder, view| {
+        self.submit(host, camera.drawable_size(), invocation, |encoder, view| {
             graphics.record(encoder, &camera, seconds, lighting, view)
         })
     }
@@ -515,16 +517,16 @@ impl Target {
     /// Owns the complete recording/sealing boundary for either a scene or a sky-only probe.
     fn submit(
         &self,
-        window: &mut IPlatformWindowWrapper,
+        host: &mut IApplicationHostWrapper,
         size: Size,
         invocation: u64,
         record: impl FnOnce(ComMut<'_, IRenderEncoderAbi>, ComMut<'_, IRenderViewAbi>) -> Result<(), NcStatus>,
     ) -> Result<(), RenderError> {
-        let mut device = window.device().into_result()?;
+        let mut device = host.device().into_result()?;
         device.maintain()?;
         let mut frame = device.begin_frame().into_result()?;
         let recording = (|| -> Result<_, NcStatus> {
-            let mut encoder = window.encoder().into_result()?;
+            let mut encoder = host.encoder().into_result()?;
             let bounds = Rect {
                 x: 0,
                 y: 0,
@@ -543,11 +545,11 @@ impl Target {
             Ok(stream)
         })();
         let stream = recording.inspect_err(|_| {
-            if let Ok(mut device) = window.device().into_result() {
+            if let Ok(mut device) = host.device().into_result() {
                 let _ = device.abort_frame(frame.as_com_mut());
             }
         })?;
-        window.device().into_result()?.render_window(
+        host.device().into_result()?.render_window(
             self.surface.as_com_ref(),
             RenderInfo {
                 size,
@@ -577,14 +579,18 @@ fn present(
         if options.skybox { Background::Environment } else { Background::Hidden },
     );
 
-    let window = platform
-        .create_window(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)
+    let host = platform
+        .create_host(NcCopyFromBufferOffset::new(0, title.as_bytes()), SIZE)
         .map_err(|error| error.to_string())?;
-    let mut runner = SingleWindow::new(window, |window| {
-        let target = Target::new(window)?;
-        let graphics = Graphics::new(window.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.surface)?;
+    let mut runner = ApplicationRunner::new(host, |host| {
+        let target = Target::new(host)?;
+        let graphics = Graphics::new(host.encoder().into_result()?, &scene, materials, atlas_size, pixels, &target.surface)?;
         let (center, radius) = scene.bounds();
-        let camera = Camera::new(center, radius, window.device().into_result()?.synchronize_size(target.surface.as_com_ref()).into_result()?);
+        let camera = Camera::new(
+            center,
+            radius,
+            host.device().into_result()?.synchronize_size(target.surface.as_com_ref()).into_result()?,
+        );
         Ok(Presentation {
             target,
             graphics,
@@ -605,7 +611,7 @@ fn present(
         let elapsed = now.duration_since(previous).as_secs_f32();
         previous = now;
         match runner
-            .tick(|app, window| app.update(window, elapsed, &options))
+            .tick(|app, host| app.update(host, elapsed, &options))
             .map_err(|error| error.to_string())?
         {
             Step::Closed(count) => return Ok(count),
@@ -639,30 +645,31 @@ struct Presentation {
 impl WindowApp for Presentation {
     type Output = u64;
 
-    fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError> {
-        Ok(CloseDecision::Accept)
+    fn on_quit_requested(&mut self) -> Result<QuitDecision, RenderError> {
+        Ok(QuitDecision::Accept)
     }
 
-    fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<u64, RenderError> {
+    fn shutdown(&mut self, _: HostBorrow<'_>) -> Result<u64, RenderError> {
         Ok(self.rendered)
     }
 }
 
 impl Presentation {
     /// Consume ordered input before painting. Resize can arrive during a poll.
-    fn update(&mut self, window: &mut IPlatformWindowWrapper, elapsed: f32, options: &ViewerOptions) -> Result<Update, RenderError> {
+    fn update(&mut self, host: &mut IApplicationHostWrapper, elapsed: f32, options: &ViewerOptions) -> Result<Update, RenderError> {
         if !self.paused {
             self.seconds += elapsed;
         }
-        self.camera.resize(window.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?);
+        self.camera
+            .resize(host.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?);
         loop {
-            let (status, event) = self.input.poll(window)?;
+            let (status, event) = self.input.poll(&self.target.window)?;
             if let Some(event) = event {
                 if let UiInput::Key(key) = &event
                     && matches!(key.action, KeyAction::Pressed { repeat: false })
                 {
                     match key.key {
-                        KeyCode::Escape => return Ok(Update::RequestClose),
+                        KeyCode::Escape => return Ok(Update::RequestQuit),
                         KeyCode::Space => self.paused = !self.paused,
                         KeyCode::Character(scalar) if scalar == u32::from('b') || scalar == u32::from('B') => {
                             self.lighting.background = match self.lighting.background {
@@ -671,7 +678,8 @@ impl Presentation {
                             }
                         }
                         KeyCode::Character(scalar) if scalar == u32::from('r') || scalar == u32::from('R') => {
-                            self.camera.resize(window.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?);
+                            self.camera
+                                .resize(host.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?);
                             self.camera.reset();
                         }
                         _ => {}
@@ -680,13 +688,13 @@ impl Presentation {
                 self.camera.input(event);
             }
             if status == PollStatus::Close {
-                return Ok(Update::RequestClose);
+                return Ok(Update::RequestQuit);
             }
             if status == PollStatus::Idle {
                 break;
             }
         }
-        let size = window.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?;
+        let size = host.device().into_result()?.synchronize_size(self.target.surface.as_com_ref()).into_result()?;
         self.camera.resize(size);
         if size.width > 0 && size.height > 0 {
             let time = match options.playback {
@@ -695,7 +703,7 @@ impl Presentation {
             };
             match self
                 .target
-                .render(window, &mut self.graphics, &self.camera, time, &self.lighting, self.rendered + 1)
+                .render(host, &mut self.graphics, &self.camera, time, &self.lighting, self.rendered + 1)
             {
                 Ok(()) => {
                     self.rendered += 1;

@@ -5,7 +5,7 @@ use neocogi_com_sdk::ComBox;
 use super::input_backlog::{Backlog, Delivery};
 use sdl2::event::{Event, WindowEvent};
 
-/// Position of the first outstanding quit/close, whose delivery survives any input overflow.
+/// Position of the first outstanding close, whose delivery survives any input overflow.
 enum ClosePosition {
     /// Number of accepted events ahead of close in the FIFO.
     AfterEvents(usize),
@@ -18,7 +18,7 @@ enum ClosePosition {
 pub(super) struct WindowQueue {
     /// Bound by event count and the owned size of retained SDL text.
     backlog: Backlog<Event>,
-    /// Repeated native quit/close notifications need only one outstanding delivery.
+    /// Repeated native close notifications need only one outstanding delivery.
     close: Option<ClosePosition>,
 }
 
@@ -30,7 +30,7 @@ pub(super) enum RoutedInput {
 }
 
 impl WindowQueue {
-    /// Mark the position at which the first native quit or close was observed.
+    /// Mark the position at which the first native close was observed.
     fn close(&mut self) {
         if self.close.is_none() {
             self.close = Some(if self.backlog.saturated() {
@@ -108,7 +108,7 @@ impl Routes {
         self.0.insert(index, (id, WindowQueue::default()));
         Ok(())
     }
-    /// The shared pump is needed only while this table has a live route.
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -116,12 +116,6 @@ impl Routes {
     fn remove(&mut self, id: &u32) {
         if let Ok(index) = self.find(*id) {
             self.0.remove(index);
-        }
-    }
-    /// SDL quit reaches every active route exactly once per pending close.
-    fn close_all(&mut self) {
-        for (_, queue) in &mut self.0 {
-            queue.close();
         }
     }
     /// Resolve a native event to its live recipient.
@@ -135,14 +129,21 @@ impl Routes {
     }
 }
 
+/// SDL normally turns a close on the last window into an additional
+/// application quit. The application alone chooses that policy.
+const LAST_WINDOW_HINT: &str = "SDL_QUIT_ON_LAST_WINDOW_CLOSE";
+
 /// Native host lifetime and per-window event queues, owned entirely within this binary.
 pub(super) struct NativeHost {
     /// Pending events are routed by SDL window identity rather than consumed by another window.
     pub(super) queues: RefCell<Routes>,
-    /// Present from the first registered route through the last removal.
-    /// SDL may call filters while acquiring or polling. The exclusive slot
-    /// borrow rejects reentrant pumping or registration during those calls.
-    pump: RefCell<Option<sdl2::EventPump>>,
+    /// SDL event filters can call back during polling. Reject recursive
+    /// pumping and never hold a route borrow across the native call.
+    pump: RefCell<sdl2::EventPump>,
+    /// Any window can pump input. Only the host consumes application quit.
+    quit: Cell<bool>,
+    /// Restore the embedding process's effective setting on release.
+    previous_close_hint: Option<String>,
     /// Windows clipboard projections share one lazy private owner while any projection is live.
     #[cfg(windows)]
     clipboard_window: RefCell<Weak<sdl2::video::Window>>,
@@ -152,7 +153,21 @@ pub(super) struct NativeHost {
     /// Video subsystem remains alive until all windows have been destroyed.
     pub(super) video: sdl2::VideoSubsystem,
     /// Root SDL guard is dropped after the pump and video subsystem.
-    sdl: sdl2::Sdl,
+    _sdl: sdl2::Sdl,
+}
+
+impl Drop for NativeHost {
+    fn drop(&mut self) {
+        // The pump is still ours. Reset the override before restoring the
+        // old value so an ordinary environment setting works again.
+        // SAFETY: SDL supplies a static NUL-terminated hint name.
+        unsafe { sdl2::sys::SDL_ResetHint(sdl2::sys::SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE.as_ptr().cast()) };
+        if let Some(value) = &self.previous_close_hint
+            && sdl2::hint::get(LAST_WINDOW_HINT).as_ref() != Some(value)
+        {
+            sdl2::hint::set_with_priority(LAST_WINDOW_HINT, value, &sdl2::hint::Hint::Override);
+        }
+    }
 }
 
 impl NativeHost {
@@ -160,15 +175,22 @@ impl NativeHost {
     fn new() -> Result<Rc<Self>, String> {
         let sdl = sdl2::init()?;
         let video = sdl.video()?;
+        let pump = sdl.event_pump()?;
+        let previous_close_hint = sdl2::hint::get(LAST_WINDOW_HINT);
+        if !sdl2::hint::set_with_priority(LAST_WINDOW_HINT, "0", &sdl2::hint::Hint::Override) {
+            return Err("could not disable automatic quit on last window close".into());
+        }
         Ok(Rc::new(Self {
+            previous_close_hint,
             queues: RefCell::default(),
-            pump: RefCell::default(),
+            pump: RefCell::new(pump),
+            quit: Cell::new(false),
             #[cfg(windows)]
             clipboard_window: RefCell::default(),
             #[cfg(target_os = "linux")]
             x11_clipboard: RefCell::default(),
             video,
-            sdl,
+            _sdl: sdl,
         }))
     }
 
@@ -195,39 +217,35 @@ impl NativeHost {
         self.clipboard_window.replace(Rc::downgrade(&owner));
         Ok(owner)
     }
-    /// Routes native events to their own windows; global quit is broadcast to every live window.
-    pub(super) fn poll(&self, id: u32) -> Result<Option<RoutedInput>, NcStatus> {
-        let mut slot = self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
-        let Some(pump) = slot.as_mut() else { return Ok(None) };
+    /// Route window input without duplicating global quit on every window.
+    fn route_events(&self) -> Result<(), NcStatus> {
+        let mut pump = self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         for event in pump.poll_iter() {
             // SDL may run event filters while pumping. Never hold a route
             // borrow while a filter could release a different window.
             let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
             if matches!(event, Event::Quit { .. }) {
-                queues.close_all();
+                self.quit.set(true);
             } else if let Some(queue) = event.get_window_id().and_then(|window| queues.get_mut(&window)) {
                 queue.push(event);
             }
         }
-        drop(slot);
+        Ok(())
+    }
+
+    /// Window close is returned in FIFO order on this route alone.
+    pub(super) fn poll(&self, id: u32) -> Result<Option<RoutedInput>, NcStatus> {
+        self.route_events()?;
         let mut queues = self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
         Ok(queues.get_mut(&id).and_then(WindowQueue::pop))
     }
-    /// Acquire only on the transition from zero routes to one. An error
-    /// acquiring SDL's pump cannot be classified further by its message.
+
+    /// Add the new route atomically. Registration from an event filter
+    /// cannot change the set of destinations during pumping.
     pub(super) fn register(self: &Rc<Self>, id: u32) -> Result<ComBox<IWindowRegistrationAbi>, NcStatus> {
-        // Declare the candidate first so a rejected insertion releases
-        // both borrows before dropping an unpublished SDL pump.
-        let mut candidate = None;
         {
-            let mut slot = self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
-            if slot.is_none() {
-                candidate = Some(self.sdl.event_pump().map_err(|_| PLATFORM_E_BACKEND)?);
-            }
+            let _pump = self.pump.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
             self.queues.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?.register(id)?;
-            if let Some(pump) = candidate.take() {
-                *slot = Some(pump);
-            }
         }
         // From here, dropping the registration rolls back the route even
         // if allocating the COM object or the creation report fails.
@@ -237,19 +255,9 @@ impl NativeHost {
         ComBox::try_new(registration)
     }
 
-    /// Filters may close other windows during SDL polling. The window
-    /// lending its route to poll stays borrowed for that whole call, so
-    /// last-route removal cannot coincide with a borrowed pump.
+    /// Releasing a peer during an event filter never borrows the pump.
     fn unregister(&self, id: u32) {
-        let last = {
-            let mut routes = self.queues.borrow_mut();
-            routes.remove(&id);
-            routes.is_empty()
-        };
-        if last {
-            let pump = self.pump.borrow_mut().take();
-            drop(pump);
-        }
+        self.queues.borrow_mut().remove(&id);
     }
 }
 
@@ -305,44 +313,119 @@ impl Drop for CreatedWindow {
     }
 }
 
-impl PlatformObject {
-    /// Constructs the concrete native owner used by COM activation and native lifetime acceptance tests.
-    pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
-        let services = self.selection.services()?;
-        let mut owner = self.host.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
-        if owner.is_none() {
-            *owner = Some(NativeHost::new().map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))?);
-        }
-        let host = owner.as_ref().expect("host initialized").clone();
-        drop(owner);
-        let profile = binding::profile();
-        let failure = |error: String| RenderError::new(PLATFORM_E_BACKEND, error);
-        #[cfg(test)]
-        WindowAllocation::NativeWindow.check()?;
-        let window = window::sdl::create(&host.video, title, size, profile.drawable).map_err(failure)?;
-        let created = CreatedWindow(window.clone());
-        let source = window::sdl::source(&window, profile.drawable)?;
-        #[cfg(test)]
-        let observed = Observed {
+/// The application keeps SDL and the one graphics context alive even
+/// between closing its last window and creating another.
+pub(super) struct Desktop {
+    /// Only physical drawables own the context after setup. Its final
+    /// release must run before SDL destroys the last OpenGL window.
+    #[cfg(feature = "glow")]
+    context: Weak<sdl2::video::GLContext>,
+    /// One event pump, quit request and set of independent input queues.
+    host: Rc<NativeHost>,
+}
+
+impl Desktop {
+    /// Coalesce notifications until the runner asks for a decision.
+    pub(super) fn poll_quit(&self) -> Result<bool, NcStatus> {
+        self.host.route_events()?;
+        Ok(self.host.quit.replace(false))
+    }
+
+    /// Prepare a peer without opening a device or changing the current selection.
+    pub(super) fn peer(&self, device: &mut endpoint::NativeDevice, title: &str, size: Size) -> Result<WindowObject, RenderError> {
+        let created = self.host.create(title, size)?;
+        let owner = self.owner(&created)?;
+        let source = owner.drawable_source().into_result()?;
+        let mut report = source.acquire_result(binding::profile().drawable).into_result()?;
+        check_outcome(&report, "acquire peer drawable")?;
+        let drawable = report.take_drawable().into_result()?;
+        // SAFETY: this private source reserved the exact SDL window and
+        // uses the same video host and, for GLES, the same live context.
+        let binding = unsafe { device.open_window(drawable) }?;
+        let mut parts = window::register(owner, binding.state.extent.clone())?;
+        self.adopt(&mut parts, created);
+        Ok(WindowObject { parts, binding })
+    }
+
+    /// Input and presentation receive clones of exactly the same physical window.
+    fn owner(&self, created: &CreatedWindow) -> Result<ComArc<crate::render::platform::assembly::IHostWindowAbi>, NcStatus> {
+        let window = &created.0;
+        let request = binding::profile().drawable;
+        #[cfg(feature = "glow")]
+        let source = window::sdl::shared_source(window, request, self.context.upgrade().ok_or(RENDER_E_STATE)?)?;
+        #[cfg(not(feature = "glow"))]
+        let source = window::sdl::source(window, request)?;
+        ComArc::try_new(input::SdlHost {
+            host: self.host.clone(),
             window: window.clone(),
-            host: host.clone(),
-        };
-        let owner = ComArc::try_new(input::SdlHost {
-            host,
-            window,
             source,
             input: Cell::default(),
-        })?;
+        })
+    }
+
+    /// Transfer the hide-on-close guard after setup and registration.
+    fn adopt(&self, parts: &mut WindowParts, created: CreatedWindow) {
+        #[cfg(test)]
+        {
+            parts.observed = Some(Observed {
+                window: created.0.clone(),
+                host: self.host.clone(),
+            });
+        }
+        parts._created = Some(created);
+    }
+}
+
+impl NativeHost {
+    /// Install rollback immediately after the physical window is created.
+    fn create(&self, title: &str, size: Size) -> Result<CreatedWindow, RenderError> {
+        #[cfg(test)]
+        WindowAllocation::NativeWindow.check()?;
+        window::sdl::create(&self.video, title, size, binding::profile().drawable)
+            .map(CreatedWindow)
+            .map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))
+    }
+}
+
+impl PlatformObject {
+    /// Build the first drawable before selecting the device. Failed
+    /// construction drops the provisional window and releases the pump.
+    pub(super) fn window(&self, title: &str, size: Size) -> Result<Opened, RenderError> {
+        let services = self.selection.services()?;
+        let create = || NativeHost::new().map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error));
+        #[cfg(not(test))]
+        let host = create()?;
+        #[cfg(test)]
+        let host = {
+            let mut owner = self.host.try_borrow_mut().map_err(|_| PLATFORM_E_BUSY)?;
+            let host = match owner.upgrade() {
+                Some(host) => host,
+                None => {
+                    let host = create()?;
+                    *owner = Rc::downgrade(&host);
+                    host
+                }
+            };
+            host
+        };
+        let created = host.create(title, size)?;
         #[cfg(test)]
         WindowAllocation::Device.check()?;
+        // Declared after the physical window so rollback deletes the
+        // context first, even before the first drawable has been created.
+        #[cfg(feature = "glow")]
+        let context = Rc::new(created.0.gl_create_context().map_err(|error| RenderError::new(PLATFORM_E_BACKEND, error))?);
+        let desktop = Desktop {
+            #[cfg(feature = "glow")]
+            context: Rc::downgrade(&context),
+            host,
+        };
+        let owner = desktop.owner(&created)?;
         // SAFETY: the private SDL adapter owns this exact window and route.
-        let public = unsafe { window::assemble(&services, owner) }?;
-        Ok(WindowObject {
-            _created: Some(created),
-            #[cfg(test)]
-            observed: Some(observed),
-            ..public
-        })
+        let mut opened = unsafe { window::assemble(&services, owner) }?;
+        desktop.adopt(&mut opened.parts, created);
+        opened.native = Some(desktop);
+        Ok(opened)
     }
 }
 
@@ -372,10 +455,10 @@ pub(super) struct Observed {
     pub(super) host: Rc<NativeHost>,
 }
 #[cfg(test)]
-impl WindowObject {
+impl Opened {
     /// Only SDL fixtures constructed by PlatformObject::window have a probe.
     pub(super) fn sdl(&self) -> &Observed {
-        self.observed.as_ref().expect("SDL test fixture")
+        self.parts.observed.as_ref().expect("SDL test fixture")
     }
 }
 
@@ -396,8 +479,10 @@ mod tests {
             });
         }
         assert_eq!(routes.register(20), Err(PLATFORM_E_BUSY));
-        routes.close_all();
-        routes.close_all();
+        for (_, queue) in &mut routes.0 {
+            queue.close();
+            queue.close();
+        }
         routes.remove(&30);
         routes.remove(&30);
         assert!(routes.get_mut(&30).is_none());
@@ -414,32 +499,16 @@ mod tests {
         assert!(routes.contains_key(&30));
     }
 
-    /// Route ownership is independent of the video host and any private
-    /// clipboard. Exercise real SDL contention without touching clipboard data.
+    /// Failed publication must allow retry. One successful run consumes
+    /// the platform root and retains SDL through zero windows.
     #[test]
     #[ignore = "requires native SDL and a renderer"]
     fn event_pump_handoff_after_failure_abandonment_and_last_window() {
         let _session = crate::platform::tests::native_session();
-        let a = PlatformObject::new();
-        let b = PlatformObject::new();
+        let root = PlatformObject::new();
         let size = Size { width: 32, height: 24 };
-        let create = |root: &PlatformObject| {
-            root.create_window_result(NcCopyFromBufferOffset::new(0, b"session"), size)
-                .into_result()
-        };
-        let open = |root: &PlatformObject| create(root).unwrap().take_window().into_result();
-        let busy = |root: &PlatformObject| {
-            let mut report = create(root).unwrap();
-            assert_eq!(report.take_window().into_result().err(), Some(PLATFORM_E_BACKEND));
-            assert_eq!(check_outcome(&report, "competing root").unwrap_err().status, PLATFORM_E_BACKEND);
-        };
-        let invalid = a
-            .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), size)
-            .into_result()
-            .unwrap();
-        assert_eq!(check_outcome(&invalid, "invalid title").unwrap_err().status, NC_E_INVALID_ARG);
-        assert!(a.host.borrow().is_none());
-        drop(open(&b).unwrap());
+        let title = NcCopyFromBufferOffset::new(0, b"session");
+        let open = |root: &PlatformObject| root.create_host_result(title, size).into_result()?.take_host().into_result();
         for stage in [
             WindowAllocation::NativeWindow,
             WindowAllocation::Device,
@@ -448,41 +517,54 @@ mod tests {
             WindowAllocation::Report,
         ] {
             FAIL_ALLOCATION.set(Some(stage));
-            let status = match create(&a) {
-                Ok(mut report) => report.take_window().into_result().err(),
-                Err(status) => Some(status),
-            };
-            assert_eq!(status, Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY));
+            assert_eq!(open(&root).err(), Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY));
             assert!(FAIL_ALLOCATION.get().is_none());
-            let host = a.host.borrow().as_ref().unwrap().clone();
-            assert!(host.queues.borrow().is_empty());
-            assert!(host.pump.borrow().is_none());
-            assert!(host.poll(1).unwrap().is_none());
-            drop(open(&b).unwrap());
+            assert!(root.host.borrow().upgrade().is_none());
+            drop(open(&PlatformObject::new()).unwrap());
         }
-        let untaken = create(&a).unwrap();
-        check_outcome(&untaken, "pending window").unwrap();
-        busy(&b);
+        let untaken = root.create_host_result(title, size).into_result().unwrap();
+        check_outcome(&untaken, "pending host").unwrap();
+        assert_eq!(open(&root).err(), Some(RENDER_E_STATE));
+        assert_eq!(open(&PlatformObject::new()).err(), Some(PLATFORM_E_BACKEND));
         drop(untaken);
-        drop(open(&b).unwrap());
+        assert_eq!(open(&root).err(), Some(RENDER_E_STATE));
 
-        let first = open(&a).unwrap();
+        let mut host = open(&PlatformObject::new()).unwrap();
+        let first = host.take_initial_window().into_result().unwrap();
+        assert_eq!(host.take_initial_window().into_result().err(), Some(RENDER_E_STATE));
         let clipboard = first.clipboard().into_result().unwrap();
         FAIL_ALLOCATION.set(Some(WindowAllocation::Registration));
-        assert_eq!(open(&a).err(), Some(neocogi_com_sdk::NC_E_OUT_OF_MEMORY));
-        busy(&b);
-        let second = open(&a).unwrap();
+        assert_eq!(host.create_window(title, size).err().unwrap().status, neocogi_com_sdk::NC_E_OUT_OF_MEMORY);
+        let second = host.create_window(title, size).unwrap();
         drop(first);
-        busy(&b);
         assert!(second.size().into_result().is_ok());
         drop(second);
-        for _ in 0..3 {
-            let window = open(&b).unwrap();
-            busy(&a);
-            drop(window);
-            drop(open(&a).unwrap());
-        }
+        assert_eq!(open(&PlatformObject::new()).err(), Some(PLATFORM_E_BACKEND));
+        let events = sdl2::init().unwrap().event().unwrap();
+        events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+        events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+        assert!(host.poll_quit().into_result().unwrap());
+        assert!(!host.poll_quit().into_result().unwrap());
+        drop(host.create_window(title, size).unwrap());
+        drop(host);
+        drop(open(&PlatformObject::new()).unwrap());
         drop(clipboard);
+    }
+
+    /// Pushing a synthetic SDL event bypasses SDL_SendWindowEvent's
+    /// automatic final-window behavior. Check the effective policy itself,
+    /// including a competing host and a preexisting explicit override.
+    #[test]
+    #[ignore = "requires SDL video, offscreen is sufficient"]
+    fn last_window_close_is_local_even_with_an_override() {
+        let _session = crate::platform::tests::native_session();
+        let _sdl = sdl2::init().unwrap();
+        assert!(sdl2::hint::set_with_priority(LAST_WINDOW_HINT, "1", &sdl2::hint::Hint::Override));
+        let host = NativeHost::new().unwrap();
+        assert!(NativeHost::new().is_err());
+        assert_eq!(sdl2::hint::get(LAST_WINDOW_HINT).as_deref(), Some("0"));
+        drop(host);
+        assert_eq!(sdl2::hint::get(LAST_WINDOW_HINT).as_deref(), Some("1"));
     }
 
     /// Hold the same slot borrow as poll while SDL synchronously dispatches
@@ -492,16 +574,14 @@ mod tests {
     fn event_pump_reentry_and_peer_release_preserve_live_routes() {
         let _session = crate::platform::tests::native_session();
         let host = NativeHost::new().unwrap();
-        let other = NativeHost::new().unwrap();
-        // Fail insertion after acquiring the provisional pump.
+        assert!(NativeHost::new().is_err());
         let queues = host.queues.borrow();
         assert_eq!(host.register(1).err(), Some(PLATFORM_E_BUSY));
         drop(queues);
-        drop(other.register(2).unwrap());
         let active = host.register(1).unwrap();
         let peer = host.register(2).unwrap();
         assert_eq!(host.register(1).err(), Some(PLATFORM_E_BUSY));
-        let events = host.sdl.event().unwrap();
+        let events = host._sdl.event().unwrap();
         let mut peer = Some(peer);
         let mut rejected = None;
         {
@@ -517,11 +597,12 @@ mod tests {
         assert!(peer.is_none());
         assert_eq!(rejected, Some((Some(PLATFORM_E_BUSY), Some(PLATFORM_E_BUSY))));
         assert!(!host.queues.borrow().contains_key(&2));
-        assert_eq!(other.register(4).err(), Some(PLATFORM_E_BACKEND));
-        assert!(matches!(host.poll(1).unwrap(), Some(RoutedInput::Close)));
+        assert!(host.poll(1).unwrap().is_none());
+        assert!(host.quit.get());
         drop(active);
-        assert!(host.pump.borrow().is_none());
-        drop(other.register(4).unwrap());
+        assert!(host.queues.borrow().is_empty());
+        drop(host);
+        drop(NativeHost::new().unwrap());
     }
 
     /// Invalid envelope values reject before SDL/window/device construction.
@@ -532,7 +613,7 @@ mod tests {
             assert_eq!(
                 check_outcome(
                     &platform
-                        .create_window_result(NcCopyFromBufferOffset::new(0, b"invalid"), size)
+                        .create_host_result(NcCopyFromBufferOffset::new(0, b"invalid"), size)
                         .into_result()
                         .unwrap(),
                     "create window"
@@ -545,7 +626,7 @@ mod tests {
         assert_eq!(
             check_outcome(
                 &platform
-                    .create_window_result(NcCopyFromBufferOffset::new(0, &[0xff]), Size { width: 8, height: 8 })
+                    .create_host_result(NcCopyFromBufferOffset::new(0, &[0xff]), Size { width: 8, height: 8 })
                     .into_result()
                     .unwrap(),
                 "create window"
@@ -554,12 +635,12 @@ mod tests {
             .unwrap_err(),
             NC_E_INVALID_ARG
         );
-        assert!(platform.host.borrow().is_none());
+        assert!(platform.host.borrow().upgrade().is_none());
         let mut failed = platform
-            .create_window_result(NcCopyFromBufferOffset::new(0, b"first\0window"), Size { width: 8, height: 8 })
+            .create_host_result(NcCopyFromBufferOffset::new(0, b"first\0window"), Size { width: 8, height: 8 })
             .into_result()
             .unwrap();
-        assert_eq!(failed.take_window().into_result().err(), Some(NC_E_INVALID_ARG));
-        assert!(platform.host.borrow().is_none());
+        assert_eq!(failed.take_host().into_result().err(), Some(NC_E_INVALID_ARG));
+        assert!(platform.host.borrow().upgrade().is_none());
     }
 }

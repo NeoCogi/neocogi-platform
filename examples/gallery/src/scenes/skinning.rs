@@ -168,7 +168,7 @@ pub(crate) struct Skinning {
 }
 impl Skinning {
     /// Compile one shader for all surfaces and both display modes.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let palette = Palette::new(GpuShaderStage::Vertex);
         let mut desc = PipelineDesc {
             vertex_buffers: vec![GpuVertexBufferLayout {
@@ -199,7 +199,7 @@ impl Skinning {
 
     /// Keep the simulation separate from the orbit so dragging while paused
     /// rotates the current pose without changing the wave along the spine.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect) -> Result<()> {
         let aspect = stage.width as f32 / stage.height as f32;
         let mut data = [0.; JOINTS * 16 + 8];
         data[..JOINTS * 16].copy_from_slice(pose(c.time, 1.35 * c.value).as_flattened());

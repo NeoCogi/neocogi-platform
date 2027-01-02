@@ -27,17 +27,17 @@ fn native_window_construction_error_is_owned_by_its_call() {
     }
     let platform: ComArc<PlatformAbi> = ComArc::new(neocogi_platform::platform::PlatformObject::new());
     let error = platform
-        .create_window(NcCopyFromBufferOffset::new(0, b"failure"), Size { width: 8, height: 8 })
+        .create_host(NcCopyFromBufferOffset::new(0, b"failure"), Size { width: 8, height: 8 })
         .err()
         .unwrap();
     assert_eq!(error.status, PLATFORM_E_BACKEND);
     assert!(error.message.contains("neocogi-unavailable-video-driver"), "{}", error.message);
     let invalid = platform
-        .create_window(NcCopyFromBufferOffset::new(0, b"invalid"), Size { width: 0, height: 8 })
+        .create_host(NcCopyFromBufferOffset::new(0, b"invalid"), Size { width: 0, height: 8 })
         .err()
         .unwrap();
     assert_eq!(invalid.status, NC_E_INVALID_ARG);
     drop(platform);
     assert!(error.message.contains("neocogi-unavailable-video-driver"));
-    assert!(invalid.message.contains("create window"));
+    assert!(invalid.message.contains("create application host"));
 }

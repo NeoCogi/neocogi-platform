@@ -55,7 +55,7 @@ impl<const N: usize> Uniform<N> {
         }
     }
     /// Update without invalidating a previously submitted frame.
-    fn set(&mut self, device: &mut Window, data: [f32; N]) -> Result<()> {
+    fn set(&mut self, device: &mut Host, data: [f32; N]) -> Result<()> {
         self.current = Some(gpu::upload(&mut device.encoder().into_result()?, GpuBufferUsage::UNIFORM, &gpu::floats(data))?);
         Ok(())
     }
@@ -82,7 +82,7 @@ struct Screen {
 }
 impl Screen {
     /// Fragment source defines its sampled inputs and entry point.
-    fn new(device: &mut Window, surface: &Surface, fragment: &str, textures: &[GpuSampledType], state: GpuPipelineInfo) -> Result<Self> {
+    fn new(device: &mut Host, surface: &Surface, fragment: &str, textures: &[GpuSampledType], state: GpuPipelineInfo) -> Result<Self> {
         let params = Params::new(GpuShaderStage::Fragment);
         let mut bindings = vec![params.binding()];
         for (i, &ty) in textures.iter().enumerate() {
@@ -174,7 +174,7 @@ pub(super) enum Exhibit {
 }
 impl Exhibit {
     /// Select a live technique using the particular device's reported support.
-    pub(super) fn new(d: &mut Window, surface: &Surface, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface, caps: &ComArc<IGpuCapabilitiesAbi>, scene: Scene) -> Result<Self> {
         let supports = |feature| caps.feature(feature).into_result().map(|v| v != GpuSupport::Unsupported);
         Ok(match scene {
             Scene::Orbit if supports(GpuFeature::PrimitiveRestart)? => Self::Orbit(orbit::Orbit::new(d, surface)?),
@@ -216,7 +216,7 @@ impl Exhibit {
         }
     }
     /// Wait without advancing the animation while a pick still needs its source.
-    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls, attempt: &mut Attempt) -> Result<bool> {
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Host, c: &mut Controls, attempt: &mut Attempt) -> Result<bool> {
         match self {
             Self::Picking(scene) => scene.ready_to_prepare(d, c, attempt),
             _ => Ok(true),
@@ -224,7 +224,7 @@ impl Exhibit {
     }
 
     /// A stored offscreen image becomes selectable only when presentation succeeds.
-    pub(super) fn window_accepted(&mut self, d: &mut Window) -> Result<()> {
+    pub(super) fn window_accepted(&mut self, d: &mut Host) -> Result<()> {
         if let Self::Picking(scene) = self {
             scene.window_accepted(d)?;
         }
@@ -232,7 +232,7 @@ impl Exhibit {
     }
 
     /// Frame updates happen before the window view is opened.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &mut Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &mut Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         match self {
             Self::Orbit(s) => s.prepare(d, c, stage),
             Self::Trails(s) => s.prepare(d, c, stage),
@@ -266,7 +266,7 @@ impl Exhibit {
         }
     }
     /// Results belong to the scene generation that submitted them.
-    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Host, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
         if let Self::Trails(s) = self {
             s.completed(d, work, pass, delivery)?;
         }
@@ -326,14 +326,14 @@ impl Target {
     }
 
     /// Attach full level-zero images in the supplied order.
-    fn new(d: &mut Window, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32) -> Result<Self> {
+    fn new(d: &mut Host, size: Size, planes: &[(GpuAttachmentPoint, GpuTextureFormat)], samples: u32) -> Result<Self> {
         Self::with_copy_source(d, size, planes, samples, None)
     }
 
     /// Expose readback only for the requested single-sample color plane.
     /// Other attachments retain their ordinary sampling or render-only usage.
     fn with_copy_source(
-        d: &mut Window,
+        d: &mut Host,
         size: Size,
         planes: &[(GpuAttachmentPoint, GpuTextureFormat)],
         samples: u32,
@@ -361,7 +361,7 @@ impl Target {
         Ok(Self { surface, attachments, size })
     }
     /// Record the pass without issuing any native commands.
-    fn add(&self, d: &mut Window, batch: &mut Batch, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<u32> {
+    fn add(&self, d: &mut Host, batch: &mut Batch, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<u32> {
         let stream = gpu::record(&mut d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
         Ok(d.device()
             .into_result()?
@@ -374,7 +374,7 @@ impl Target {
         PassTexture { producer, point: *point, attachment }
     }
     /// Export this version only. A subsequent store cannot change an earlier draw.
-    fn import(&self, d: &mut Window, index: usize) -> Result<Texture> {
+    fn import(&self, d: &mut Host, index: usize) -> Result<Texture> {
         let image = d
             .targets()
             .into_result()?

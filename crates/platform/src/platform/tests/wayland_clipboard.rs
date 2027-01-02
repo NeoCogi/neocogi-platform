@@ -130,11 +130,11 @@ fn poll(window: &ComBox<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
 }
 
 /// Maps the native toplevel by presenting its first buffer so it can receive keyboard focus.
-fn map_window(window: &mut ComBox<IPlatformWindowAbi>) {
+fn map_window(application: &mut ComBox<IApplicationHostAbi>, window: &ComBox<IPlatformWindowAbi>) {
     let size = window.size().into_result().unwrap();
-    let mut renderer = window.device().into_result().unwrap();
+    let mut renderer = application.device().into_result().unwrap();
     let empty = ComArc::<IRenderStreamAbi>::new(Empty);
-    let drawable = renderer.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let drawable = window.surface().into_result().unwrap();
     renderer
         .render_window(drawable.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, empty.as_com_ref())
         .unwrap();
@@ -251,10 +251,11 @@ fn exercise_empty_route() {
         cut: Rc::new(RefCell::new(None)),
         received: received.clone(),
     });
-    let mut window = ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let clipboard = window.clipboard().into_result().unwrap();
     let sink = ComArc::<IInputSinkAbi>::new(InputProbe { pressed: Rc::new(Cell::new(false)) });
-    map_window(&mut window);
+    map_window(&mut application, &window);
     wait_for("focus with no existing selection", || {
         poll(&window, &sink);
         keyboard.focused_window_id() == Some(id)
@@ -274,9 +275,10 @@ fn exercise_platform(directory: &Path) {
     let id = native.sdl().window.id();
     let keyboard = native.sdl().host.video.sdl().keyboard();
     assert_eq!(native.sdl().host.video.current_video_driver(), "wayland");
-    let mut window = ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let clipboard = window.clipboard().into_result().unwrap();
-    map_window(&mut window);
+    map_window(&mut application, &window);
     let key = Rc::new(Cell::new(false));
     let sink = ComArc::<IInputSinkAbi>::new(InputProbe { pressed: key.clone() });
     let cut = Rc::new(RefCell::new(None));
@@ -346,13 +348,13 @@ fn exercise_platform(directory: &Path) {
 
     // Keep the root and clipboard. Closing their last window must revoke
     // execution, keyboard focus and the route before the next request.
-    drop(window);
+    drop((window, application));
     assert!(!probe.is_alive());
     assert!(!probe.native_alive());
     assert_ne!(keyboard.focused_window_id(), Some(id));
     // SAFETY: the retained root keeps SDL video live during this lookup.
     assert!(unsafe { sdl2::sys::SDL_GetWindowFromID(id) }.is_null());
-    assert!(!host.upgrade().unwrap().queues.borrow().contains_key(&id), "the public input route ended");
+    assert!(host.upgrade().is_none(), "the public input route ended");
     clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(
         received.borrow().as_slice(),
@@ -363,13 +365,14 @@ fn exercise_platform(directory: &Path) {
     // can authorize a read through the old clipboard.
     let next = PlatformObject::new().window("Wayland handoff", SIZE).unwrap();
     let next_id = next.sdl().window.id();
-    let mut next = ComBox::<IPlatformWindowAbi>::new(next);
-    map_window(&mut next);
+    let mut application = next.publish().unwrap();
+    let next = application.take_initial_window().into_result().unwrap();
+    map_window(&mut application, &next);
     wait_for("new root focus", || {
         poll(&next, &sink);
         keyboard.focused_window_id() == Some(next_id)
     });
-    assert!(!host.upgrade().unwrap().queues.borrow().contains_key(&next_id));
+    assert!(host.upgrade().is_none());
     clipboard.read(neocogi_com_sdk::SharedBorrow::from_arc(&receipt)).into_result().unwrap();
     assert_eq!(received.borrow().len(), 3);
     assert_eq!(received.borrow().last(), Some(&(PLATFORM_E_BACKEND.code(), String::new())));

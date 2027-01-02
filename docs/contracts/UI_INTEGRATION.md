@@ -11,7 +11,7 @@ the pair that the compositor binds for the widget.
 
 ## Passing a frame through the compositor
 
-The application owns the window and borrows its private device. The UI runtime
+The application owns its windows and borrows one device from the host. The UI runtime
 and compositor retain their selected surfaces, resource handles, immutable
 images and geometry buffers. They borrow the device for each phase. Rebuild
 the compositor and runtime schemas together with their implementations.
@@ -54,8 +54,9 @@ operation index for result lookups. Retain the report before inspecting
 even if a layer disappears or an immediate operation reports an error.
 
 For a [standalone application](../architecture/COMPONENTS.md#standalone-application-lifetime),
-return `Update::RequestClose` after ending or aborting recording. An editor
-can veto in `on_close_requested` and continue with the same compositor and
+handle `PollStatus::Close` on its own window. To exit the application,
+return `Update::RequestQuit` after ending or aborting recording. An editor
+can veto in `on_quit_requested` and continue with the same compositor and
 pending receipts. Once accepted, stop recording and poll only for completion.
 Drop UI resources during shutdown and invalidate outstanding application
 callbacks. A host embedding the compositor retains its own close policy.
@@ -115,9 +116,9 @@ as a unit. Its position in the input queue returns
 `PLATFORM_E_INPUT_LIMIT` (`-1008`) from `window.poll()` without invoking the
 input sink. Continue polling to receive subsequent transitions.
 
-Use one Platform root for concurrent SDL windows. Its first registration
-acquires the event pump. Dropping the last window or abandoning the last
-untaken success releases the pump even if the root or a clipboard survives.
+Use one application host for concurrent SDL windows. The host keeps the
+event pump even when no windows are open. Dropping the host releases the
+pump once all windows are gone. A clipboard alone cannot retain the pump.
 A competing root in that provider gets `PLATFORM_E_BACKEND` and may retry
 after release. Coordinate independently loaded SDL providers in the host.
 See [SDL input ownership](../architecture/COMPONENTS.md#sdl-input-ownership).
@@ -131,7 +132,7 @@ before calling a listener. Closing the window removes its route before device te
 Each Platform window route can retain 4,096 ordinary transitions and 8 MiB of owned
 queued text. The first overflow reserves one `UiInput::Cancel` after the admitted
 prefix. Input arriving before that cancellation is dequeued is discarded on that
-route. Native close and quit keep their insertion position in reserved storage.
+route. Window close keeps its FIFO position. SDL quit is a separate host request.
 On overflow cancellation, clear held input and resume admitting new transitions.
 Pointer gestures need a fresh down. A repeat needs a fresh admitted press of the
 same physical key, identified by SDL's scancode or the browser's bounded DOM code.

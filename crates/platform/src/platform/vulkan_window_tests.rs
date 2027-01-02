@@ -279,7 +279,8 @@ fn vulkan_com_window_prepares_the_selected_generation_and_retries_only_before_is
         }
     }
     probe.local(device.as_com_mut()).unwrap().inject_surface_loss();
-    let window = ComBox::<IPlatformWindowAbi>::new(object);
+    let mut host = object.publish().unwrap();
+    let window = host.take_initial_window().into_result().unwrap();
     check_surface_loss_input(&events, native.id(), &window);
 }
 

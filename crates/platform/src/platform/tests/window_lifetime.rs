@@ -1,4 +1,4 @@
-//! A full window releases input and graphics together. Clipboard capabilities may survive.
+//! A peer releases its own input and presentation. Clipboard capabilities may survive.
 use neocogi_com_sdk::ComResult;
 use super::*;
 
@@ -45,7 +45,8 @@ fn retained_clipboard_survives_application_window_destruction() {
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
     let host = Rc::downgrade(&native.sdl().host);
-    let window = ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let clipboard = window.clipboard().into_result().unwrap();
     assert!(clipboard.query::<IPlatformWindowAbi>().is_err());
     assert!(clipboard.query::<IRenderDeviceAbi>().is_err());
@@ -59,7 +60,7 @@ fn retained_clipboard_survives_application_window_destruction() {
             (owner.id(), host.video.clone(), window.clipboard().into_result().unwrap())
         })
     };
-    drop(window);
+    drop((window, application));
     drop(platform);
     assert!(!probe.is_alive());
     assert!(host.upgrade().is_none());
@@ -118,10 +119,11 @@ fn retained_x11_clipboard_serves_an_external_client_without_application_pumping(
     let host = Rc::downgrade(&native.sdl().host);
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
-    let window = ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let writer = window.clipboard().into_result().unwrap();
     let retained = window.clipboard().into_result().unwrap();
-    drop(window);
+    drop((window, application));
     drop(platform);
     assert!(host.upgrade().is_none() && !probe.is_alive());
 
@@ -197,7 +199,8 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
     let platform = PlatformObject::new();
     let native = platform.window("clipboard reader", SIZE).unwrap();
     assert_eq!(native.sdl().host.video.current_video_driver(), "x11");
-    let window = ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let clipboard = window.clipboard().into_result().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let ready = directory.path().join("clipboard-owner-ready");
@@ -222,45 +225,77 @@ fn external_clipboard_timeout_returns_one_failed_receipt() {
     assert_eq!(results.borrow().as_slice(), [(PLATFORM_E_BACKEND.code(), String::new())]);
 }
 
-/// Closing one full window removes its route and device while the other keeps polling.
+/// Closing the selected peer revokes its input and presentation while the host and device survive.
 #[test]
 #[ignore = "requires native SDL; run with SDL_VIDEODRIVER=offscreen for GL"]
-fn window_release_stops_input_and_execution_together() {
+fn window_release_keeps_peer_and_device_alive() {
+    use sdl2::event::{Event, WindowEvent};
     let _session = native_session();
-    let platform = PlatformObject::new();
-    let mut native = platform.window("first input route", SIZE).unwrap();
-    let id = native.sdl().window.id();
-    // SAFETY: this fixture called the built-in constructor in this binary.
+    let mut native = PlatformObject::new().window("first input route", SIZE).unwrap();
+    let physical = native.sdl().window.clone();
+    let id = physical.id();
+    let routes = native.sdl().host.clone();
+    // SAFETY: the private direct constructor opened this exact device.
     let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
-    let host = native.sdl().host.clone();
-    let window = ComBox::<IPlatformWindowAbi>::new(native);
-    let native_b = platform.window("live input lifetime", SIZE).unwrap();
-    let id_b = native_b.sdl().window.id();
-    let platform_b = ComBox::<IPlatformWindowAbi>::new(native_b);
-    drop(window);
-    assert!(!probe.is_alive());
-    assert!(!host.queues.borrow().contains_key(&id), "input routing belongs to the released public window");
-
+    let mut host = native.publish().unwrap();
+    let first = host.take_initial_window().into_result().unwrap();
+    let title = NcCopyFromBufferOffset::new(0, b"peer");
+    let peer = host.create_window(title, Size { width: 80, height: 48 }).unwrap();
+    let address = host.device().into_result().unwrap().as_raw().object;
+    let a = first.surface().into_result().unwrap();
+    let b = peer.surface().into_result().unwrap();
+    let stream = ComArc::<IRenderStreamAbi>::new(Empty);
+    let present = |host: &mut ComBox<IApplicationHostAbi>, surface: &ComArc<IRenderSurfaceAbi>| {
+        let mut device = host.device().into_result().unwrap();
+        assert_eq!(device.as_raw().object, address);
+        let size = device.synchronize_size(surface.as_com_ref()).into_result().unwrap();
+        device
+            .render_window(surface.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, stream.as_com_ref())
+            .unwrap();
+        size
+    };
+    let size = present(&mut host, &a);
+    assert_eq!(size, first.size().into_result().unwrap());
+    assert_ne!(size, present(&mut host, &b));
+    assert_eq!(present(&mut host, &a), size);
     let text = Rc::new(RefCell::new(Vec::new()));
-    let sink: ComArc<IInputSinkAbi> = ComArc::new(TextSink { text: text.clone() });
-    while platform_b.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
-    text.borrow_mut().clear();
-    push_sdl_text(id, "abandoned A");
-    push_sdl_text(id_b, "live B");
-    while platform_b.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
-    assert_eq!(&*text.borrow(), &["live B"]);
-    assert!(!host.queues.borrow().contains_key(&id));
-    // A different Platform root can start only when the last route is
-    // released. The old root, its video host and an undelivered event survive.
-    push_sdl_text(id_b, "late B");
-    drop(platform_b);
-    let next = PlatformObject::new().window("next input owner", SIZE).unwrap();
-    push_sdl_text(next.sdl().window.id(), "new root");
-    let next = ComBox::<IPlatformWindowAbi>::new(next);
-    while next.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
-    assert_eq!(&*text.borrow(), &["live B", "new root"]);
-    drop((next, platform, host));
-    assert!(!probe.is_alive(), "graphics release must still retire the native device");
+    let sink = ComArc::<IInputSinkAbi>::new(TextSink { text: text.clone() });
+    let events = sdl2::init().unwrap().event().unwrap();
+    push_sdl_text(id, "before");
+    events
+        .push_event(Event::Window {
+            timestamp: 0,
+            window_id: id,
+            win_event: WindowEvent::Close,
+        })
+        .unwrap();
+    push_sdl_text(id, "after");
+    assert!(!host.poll_quit().into_result().unwrap());
+    while peer.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    assert!(text.borrow().is_empty());
+    let mut status = PollStatus::Event;
+    while status == PollStatus::Event {
+        status = first.poll(sink.as_com_ref()).into_result().unwrap();
+    }
+    assert_eq!(status, PollStatus::Close);
+    assert_eq!(&*text.borrow(), &["before"]);
+    // Veto by retaining the peer. The following text remains ordered.
+    while first.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    assert_eq!(&*text.borrow(), &["before", "after"]);
+    drop(first);
+    assert!(probe.is_alive());
+    assert!(!routes.queues.borrow().contains_key(&id));
+    assert_ne!(physical.window_flags() & sdl2::sys::SDL_WindowFlags::SDL_WINDOW_HIDDEN as u32, 0);
+    assert_eq!(
+        host.device().into_result().unwrap().synchronize_size(a.as_com_ref()).into_result(),
+        Err(neocogi_com_sdk::NC_E_DROPPED)
+    );
+    assert_eq!(present(&mut host, &b), peer.size().into_result().unwrap());
+    drop(peer);
+    let next = host.create_window(title, SIZE).unwrap();
+    assert_eq!(present(&mut host, &next.surface().into_result().unwrap()), size);
+    drop((next, host));
+    assert!(!probe.is_alive());
 }
 
 /// Exercise the runner and a real SDL queue together. The pending quit
@@ -270,12 +305,13 @@ fn window_release_stops_input_and_execution_together() {
 fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     use neocogi_platform::render::{
         abi::RenderError,
-        app::{Application, CloseDecision, SingleWindow, Step, Update, WindowBorrow},
+        app::{Application, QuitDecision, ApplicationRunner, Step, Update, HostBorrow},
     };
     use sdl2::event::Event;
 
     /// Ordinary fields own the image across veto and presentation.
     struct Session {
+        window: ComBox<IPlatformWindowAbi>,
         image: ComArc<ITextureAbi>,
         probe: testing::NativeProbe,
         decisions: usize,
@@ -284,18 +320,18 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     impl Drop for Session {
         fn drop(&mut self) {
             // The whole application, including this image, releases before
-            // the window. The weak probe never extends either lifetime.
+            // the device. The weak probe never extends either lifetime.
             assert!(self.probe.is_alive() && self.probe.native_alive());
             assert_eq!(self.image.size().into_result().unwrap(), SIZE);
         }
     }
     impl Application for Session {
         type Output = (usize, usize);
-        fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError> {
+        fn on_quit_requested(&mut self) -> Result<QuitDecision, RenderError> {
             self.decisions += 1;
-            Ok(if self.decisions == 1 { CloseDecision::Cancel } else { CloseDecision::Accept })
+            Ok(if self.decisions == 1 { QuitDecision::Cancel } else { QuitDecision::Accept })
         }
-        fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<Self::Output, RenderError> {
+        fn shutdown(&mut self, _: HostBorrow<'_>) -> Result<Self::Output, RenderError> {
             Ok((self.decisions, self.presentations))
         }
     }
@@ -307,14 +343,18 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     let host = native.sdl().host.clone();
     // SAFETY: the built-in constructor created this device in the same binary.
     let probe = unsafe { testing::NativeProbe::observe(&mut native.device) };
-    let window = ComBox::<IPlatformWindowAbi>::new(native);
+    let application = native.publish().unwrap();
+
     let text = Rc::new(RefCell::new(Vec::new()));
     let sink = ComArc::<IInputSinkAbi>::new(TextSink { text: text.clone() });
-    while window.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+
     text.borrow_mut().clear();
-    let mut app = SingleWindow::new(window, |window| {
+    let mut app = ApplicationRunner::new(application, |window| {
+        let peer = window.take_initial_window().into_result()?;
+        while peer.poll(sink.as_com_ref()).into_result()? == PollStatus::Event {}
         let image = window.device().into_result()?.create_image(SIZE, InitialGpuData::None)?;
         Ok(Session {
+            window: peer,
             image,
             probe: probe.clone(),
             decisions: 0,
@@ -323,17 +363,17 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     })
     .unwrap();
     let empty = ComArc::<IRenderStreamAbi>::new(Empty);
-    let update = |app: &mut Session, window: &mut WindowBorrow<'_>| -> Result<_, RenderError> {
+    let update = |app: &mut Session, window: &mut HostBorrow<'_>| -> Result<_, RenderError> {
         for _ in 0..64 {
-            match window.poll(sink.as_com_ref()).into_result()? {
-                PollStatus::Close => return Ok(Update::RequestClose),
+            match app.window.poll(sink.as_com_ref()).into_result()? {
+                PollStatus::Close => return Ok(Update::RequestQuit),
                 PollStatus::Event => continue,
                 PollStatus::Idle => break,
                 _ => panic!("unexpected input status"),
             }
         }
         assert!(probe.is_alive());
-        let drawable = window.device().into_result()?.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+        let drawable = app.window.surface().into_result()?;
         window
             .device()
             .into_result()?
@@ -347,11 +387,17 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     events.push_event(Event::Quit { timestamp: 0 }).unwrap();
     push_sdl_text(id, "B");
     assert_eq!(app.tick(update).unwrap(), Step::Cancelled);
-    assert_eq!(&*text.borrow(), &["A"]);
+    assert!(text.borrow().is_empty());
     assert!(host.queues.borrow().contains_key(&id));
     assert_eq!(app.tick(update).unwrap(), Step::Running);
     assert_eq!(&*text.borrow(), &["A", "B"]);
-    events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+    events
+        .push_event(Event::Window {
+            timestamp: 0,
+            window_id: id,
+            win_event: sdl2::event::WindowEvent::Close,
+        })
+        .unwrap();
     assert_eq!(app.tick(update).unwrap(), Step::Closed((2, 1)));
     assert!(!host.queues.borrow().contains_key(&id));
     assert!(!probe.is_alive() && !probe.native_alive());

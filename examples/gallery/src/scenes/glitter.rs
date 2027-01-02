@@ -127,7 +127,7 @@ pub(crate) struct Glitter {
 }
 impl Glitter {
     /// Allocate all orbit data once. The per-frame CPU update is one vec4 per draw.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let target = Target::new(d, SIZE, &[(GpuAttachmentPoint::Color(0), GpuTextureFormat::Rgba8Unorm)], 1)?;
         let planet = Screen::new(d, &target.surface, PLANET, &[], Default::default())?;
         let display = Screen::new(d, surface, DISPLAY, &[GpuSampledType::FLOAT_2D], Default::default())?;
@@ -200,7 +200,7 @@ impl Glitter {
         })
     }
     /// Prepare the color and occlusion image before the billboard vertices execute.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let data = settings(c, stage);
         self.planet.params.set(d, data)?;
         self.clock.set(d, data)?;

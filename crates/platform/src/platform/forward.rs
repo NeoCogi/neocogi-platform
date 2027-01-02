@@ -25,6 +25,7 @@ pub(super) fn check_observer<T: ComInterface>(owner: &ComArc<T>, extra: &[&NcInt
         &IShaderWriterV3Abi::INTERFACE_ID,
         &PlatformAbi::INTERFACE_ID,
         &IPlatformWindowAbi::INTERFACE_ID,
+        &IApplicationHostAbi::INTERFACE_ID,
         &IRenderDeviceAbi::INTERFACE_ID,
         &IRenderHostAbi::INTERFACE_ID,
         &IRenderEncoderAbi::INTERFACE_ID,

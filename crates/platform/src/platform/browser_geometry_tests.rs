@@ -62,9 +62,10 @@ pub(super) fn canvas_content_coordinates_through_com() {
     let object = PlatformObject::new()
         .window("canvas content geometry", Size { width: 100, height: 80 })
         .unwrap();
-    let canvas = object.window.clone();
-    let text = object.input.text.clone();
-    let mut window = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(object);
+    let canvas = object.parts.window.clone();
+    let text = object.parts.input.text.clone();
+    let mut host = object.publish().unwrap();
+    let window = host.take_initial_window().into_result().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
     let poll = |window: &IPlatformWindowWrapper| {
@@ -75,9 +76,14 @@ pub(super) fn canvas_content_coordinates_through_com() {
     canvas
         .style()
         .set_css_text("position:fixed;left:100px;top:100px;box-sizing:content-box;width:100px;height:80px;padding:20px;border:10px solid black");
-    let drawable = window.device().into_result().unwrap().create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let drawable = window.surface().into_result().unwrap();
     assert_eq!(
-        window.device().into_result().unwrap().synchronize_size(drawable.as_com_ref()).into_result().unwrap(),
+        host.device()
+            .into_result()
+            .unwrap()
+            .synchronize_size(drawable.as_com_ref())
+            .into_result()
+            .unwrap(),
         Size { width: 200, height: 160 }
     );
     assert_eq!((canvas.width(), canvas.height()), (200, 160));
@@ -203,7 +209,12 @@ pub(super) fn canvas_content_coordinates_through_com() {
     // Insets yield 75.5 × 59.5 layout pixels, displayed at 151 × 29.75. The viewport
     // content starts at (179.5, 184.75) after offset, scroll, translation, and scaled insets.
     assert_eq!(
-        window.device().into_result().unwrap().synchronize_size(drawable.as_com_ref()).into_result().unwrap(),
+        host.device()
+            .into_result()
+            .unwrap()
+            .synchronize_size(drawable.as_com_ref())
+            .into_result()
+            .unwrap(),
         Size { width: 302, height: 60 }
     );
     assert_eq!((canvas.width(), canvas.height()), (302, 60));
@@ -211,10 +222,24 @@ pub(super) fn canvas_content_coordinates_through_com() {
     // A layout and backing change between delivery and poll must leave
     // coordinates captured by the actual DOM listener untouched.
     canvas.style().set_property("width", "175.5px").unwrap();
-    assert!(window.device().into_result().unwrap().synchronize_size(drawable.as_com_ref()).into_result().unwrap().width > 302);
+    assert!(
+        host.device()
+            .into_result()
+            .unwrap()
+            .synchronize_size(drawable.as_com_ref())
+            .into_result()
+            .unwrap()
+            .width
+            > 302
+    );
     assert_eq!(poll(&window), [(UiInput::Pointer(Point { x: 20, y: 21 }), String::new())]);
     canvas.style().set_property("width", "100.5px").unwrap();
-    window.device().into_result().unwrap().synchronize_size(drawable.as_com_ref()).into_result().unwrap();
+    host.device()
+        .into_result()
+        .unwrap()
+        .synchronize_size(drawable.as_com_ref())
+        .into_result()
+        .unwrap();
     window.text_input(area(20, 20)).into_result().unwrap();
     assert_anchor(&text, [189.5, 184.75 + 20.0 * 29.75 / 60.0, 8.0 * 29.75 / 60.0]);
     scroller.remove();

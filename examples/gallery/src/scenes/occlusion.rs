@@ -80,7 +80,7 @@ const STUDIO: &str = r#"
 
 /// Build either the depth-only instanced pipeline or the final window
 /// pipeline. Only the window draw fetches normals and the comparison map.
-fn pipeline(d: &mut Window, surface: &Surface, frame: &Uniform<8>, camera: bool) -> Result<Pipeline> {
+fn pipeline(d: &mut Host, surface: &Surface, frame: &Uniform<8>, camera: bool) -> Result<Pipeline> {
     let mut desc = PipelineDesc {
         bindings: vec![frame.binding()],
         attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3), gpu::rgba(1, 0, 12)],
@@ -155,7 +155,7 @@ impl Occlusion {
     }
     /// Upload the model and light table once. Their immutable handles
     /// outlive the temporary buffer owners.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let atlas = Target::new(d, SIZE, &[(GpuAttachmentPoint::Depth, DEPTH)], 1)?;
         let frame = Uniform::new(GpuShaderStage::Vertex);
         let (geometry, sky, compare) = {
@@ -193,7 +193,7 @@ impl Occlusion {
 
     /// Orbit independently from the simulation. Record all shadow maps
     /// with the same sphere position that the camera will see.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let aspect = stage.width as f32 / stage.height as f32;
         // Fit even the near corner of the base when it faces the camera.
         let scale = 3.04_f32.min(2.32 * aspect);

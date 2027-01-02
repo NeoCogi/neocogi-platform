@@ -5,15 +5,15 @@ use neocogi_platform_examples::{Application, Assembly};
 use neocogi_render_gallery::{Gallery, Scene};
 use neocogi_platform_examples::sdk::render::{
     abi::{RenderError, Size, RENDER_E_STATE},
-    app::{CloseDecision, SingleWindow, Step, Update, WindowBorrow},
+    app::{QuitDecision, ApplicationRunner, Step, Update, HostBorrow},
 };
 use neocogi_com_sdk::NcCopyFromBufferOffset;
 
 /// Test-only commands use the same live closure as the capture tour.
-struct Fixture(SingleWindow<Gallery>);
+struct Fixture(ApplicationRunner<Gallery>);
 
 impl Fixture {
-    fn inspect<T>(&mut self, read: impl FnOnce(&mut Gallery, &mut WindowBorrow<'_>) -> T) -> T {
+    fn inspect<T>(&mut self, read: impl FnOnce(&mut Gallery, &mut HostBorrow<'_>) -> T) -> T {
         let mut value = None;
         let Step::Running = self
             .0
@@ -49,15 +49,15 @@ impl Fixture {
 #[ignore = "requires a native display and graphics adapter"]
 fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     use std::time::{Instant, Duration};
-    let mut assembly = Assembly::installed().unwrap();
-    let (platform, backend) = assembly.platform_with_backend(None, Application::Standalone).unwrap();
-    let open_with = |close: fn() -> CloseDecision| {
+    let open_with = |close: fn() -> QuitDecision| {
+        let mut assembly = Assembly::installed().unwrap();
+        let (platform, backend) = assembly.platform_with_backend(None, Application::Standalone).unwrap();
         let window = platform
-            .create_window(NcCopyFromBufferOffset::new(0, b"Gallery smoke test"), Gallery::SIZE)
+            .create_host(NcCopyFromBufferOffset::new(0, b"Gallery smoke test"), Gallery::SIZE)
             .unwrap();
-        Fixture(SingleWindow::new(window, |window| Gallery::new(window, backend.name(), Scene::Glitter, close)).unwrap())
+        Fixture(ApplicationRunner::new(window, |window| Gallery::new(window, backend.name(), Scene::Glitter, close)).unwrap())
     };
-    let open = || open_with(|| CloseDecision::Accept);
+    let open = || open_with(|| QuitDecision::Accept);
     let advance = |app: &mut Fixture, seconds, capture| {
         let start = Instant::now();
         while !app.tick(seconds, capture).unwrap() {
@@ -198,10 +198,10 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     // A veto permits the next ordinary completion to build replay geometry.
     // A terminal completion validates the same capture and delivers pixels
     // without registering any new vertex input.
-    let mut veto = open_with(|| CloseDecision::Cancel);
+    let mut veto = open_with(|| QuitDecision::Cancel);
     veto.inspect(|g, _| g.select(Scene::Trails));
     present(&mut veto, true);
-    assert!(matches!(veto.0.tick(|_, _| Ok(Update::RequestClose)).unwrap(), Step::Cancelled));
+    assert!(matches!(veto.0.tick(|_, _| Ok(Update::RequestQuit)).unwrap(), Step::Cancelled));
     assert!(veto.finish().unwrap().is_some());
     assert!(veto.detail().contains("LIVE REPLAY") || veto.detail().contains("FEEDBACK UNAVAILABLE"));
     present(&mut veto, false);
@@ -210,7 +210,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     let mut terminal = open();
     terminal.inspect(|g, _| g.select(Scene::Trails));
     present(&mut terminal, true);
-    let close = || terminal.0.tick(|_, _| Ok(Update::RequestClose)).unwrap();
+    let close = || terminal.0.tick(|_, _| Ok(Update::RequestQuit)).unwrap();
     #[cfg(feature = "test-support")]
     let step = {
         let (step, events) = neocogi_platform_examples::sdk::gpu::testing::trace_vertices(close);

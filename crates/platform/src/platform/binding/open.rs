@@ -204,9 +204,9 @@ mod tests {
         let _session = crate::platform::tests::native_session();
         let size = Size { width: 48, height: 48 };
         let root = activate().unwrap();
-        let first = root.create_window(NcCopyFromBufferOffset::new(0, b"registered"), size).unwrap();
+        let mut first = root.create_host(NcCopyFromBufferOffset::new(0, b"registered"), size).unwrap();
         drop(root);
-        assert!(first.size().into_result().unwrap().width > 0);
+        assert!(first.take_initial_window().into_result().unwrap().size().into_result().unwrap().width > 0);
         drop(first);
         let sdl = sdl2::init().unwrap();
         let video = sdl.video().unwrap();

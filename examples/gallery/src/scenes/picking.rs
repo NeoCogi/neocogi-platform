@@ -100,7 +100,7 @@ impl Picking {
                 .all(|v| v != GpuSupport::Unsupported))
     }
     /// A new selection begins with one outlined object.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let planes = [
             (GpuAttachmentPoint::Color(0), GpuTextureFormat::Rgba8Unorm),
             (ID, GpuTextureFormat::R32Uint),
@@ -151,7 +151,7 @@ impl Picking {
     }
     /// Read exactly one texel from an immutable import. Both input paths
     /// supply finite coordinates in [0, 1) with a top-left origin.
-    fn read_id(d: &mut Window, source: &Texture, [u, v]: [f32; 2]) -> Result<Work> {
+    fn read_id(d: &mut Host, source: &Texture, [u, v]: [f32; 2]) -> Result<Work> {
         let region = GpuTextureRegion {
             mip: 0,
             x: (u * SIZE.width as f32) as u32,
@@ -177,7 +177,7 @@ impl Picking {
     }
 
     /// Only the owning generation receives a successful one-pixel read.
-    pub(crate) fn picked(&mut self, d: &mut Window, read: &Work, delivery: Delivery) -> Result<()> {
+    pub(crate) fn picked(&mut self, d: &mut Host, read: &Work, delivery: Delivery) -> Result<()> {
         let selected = u32::from_le_bytes(gpu::readback(d, read, 4)?.try_into().map_err(|_| NC_E_INVALID_ARG)?);
         if delivery == Delivery::Running {
             self.selected = selected;
@@ -185,7 +185,7 @@ impl Picking {
         Ok(())
     }
     /// Application admission waits for the previous window and any click.
-    pub(super) fn ready_to_prepare(&mut self, d: &mut Window, c: &mut Controls, attempt: &mut Attempt) -> Result<bool> {
+    pub(super) fn ready_to_prepare(&mut self, d: &mut Host, c: &mut Controls, attempt: &mut Attempt) -> Result<bool> {
         if let (Some(ids), Some(uv)) = (&self.accepted_ids, c.pick) {
             attempt.submit(Purpose::PickRead, || Self::read_id(d, ids, uv))?;
             c.pick = None;
@@ -196,12 +196,12 @@ impl Picking {
 
     /// Export only after the presentation was accepted and registered.
     /// A rejected frame leaves the prior selection unchanged.
-    pub(super) fn window_accepted(&mut self, d: &mut Window) -> Result<()> {
+    pub(super) fn window_accepted(&mut self, d: &mut Host) -> Result<()> {
         self.accepted_ids = Some(self.target.import(d, 1)?);
         Ok(())
     }
     /// Store color and ID planes together and discard stencil.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         self.label = format!("CLICK A FLOWER / R32UINT + STENCIL / ID {:02}", self.selected);
         let mut data = settings(c, stage);
         self.petals.params.set(d, data)?;

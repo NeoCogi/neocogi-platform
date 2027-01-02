@@ -25,11 +25,12 @@ limits and the device report for the available slots.
 
 ## Device ownership
 
-Window creation returns a single `ComBox<IPlatformWindowAbi>`. A raw result
-transfers it once through `take_window()`. Poll between exclusive rendering
-phases. Borrow `window.device()` to synchronize and submit, `window.host()`
-for setup and `window.encoder()` to draw. Dropping the window ends execution.
-A saved extent then returns `NC_E_DROPPED`.
+`Platform::create_host` returns an exclusive `ComBox<IApplicationHostAbi>`.
+Take the first peer with `host.take_initial_window()` and store the
+`ComBox<IPlatformWindowAbi>` in application state. Native SDL hosts can
+create additional peers. Each window supplies input and its own surface.
+Borrow `host.device()` to synchronize and submit, `host.host()` for setup
+and `host.encoder()` to draw. A closed peer's extent returns `NC_E_DROPPED`.
 Graphics-only attachment returns just the device. Rebuild callers and plugins
 together for this breaking contract.
 
@@ -65,14 +66,13 @@ With all seven namespaces selected, generated cross-namespace references use tho
 local paths and Contracts is only a build dependency. Reachable namespaces left
 out of the selection use their canonical Rust definitions and require Contracts
 as a regular dependency. Platform imports its audio service types from the audio
-namespace in either case. The application namespace imports the platform window.
-Adding callbacks leaves existing window and clipboard identities unchanged.
+namespace in either case. The application namespace imports the application host.
 
-`render::app::ApplicationSession` owns an exclusive `IApplication` and its window.
-Each callback borrows the window, which in turn lends the device. Keep every
-device-bound object inside the application. The host drops it before its window,
-even on failed initialization or forced release. Linked Rust applications use
-`SingleWindow` with the same shutdown order and may return detached CPU results.
+`render::app::ApplicationSession` owns an exclusive `IApplication` and host.
+Keep all windows and device resources inside the application. The runner
+drops the application before its host even on failed initialization or
+forced release. Linked Rust applications use `ApplicationRunner` with the
+same shutdown order and may return detached CPU results.
 
 `build` publishes `IDL_NEOCOGI_RENDERER`, `IDL_NEOCOGI_AUDIO`, `IDL_NEOCOGI_SHADER`,
 `IDL_NEOCOGI_BACKEND`, `IDL_NEOCOGI_ASSEMBLY`, `IDL_NEOCOGI_APPLICATION` and `IDL_NEOCOGI_PLATFORM` for the corresponding canonical modules when generated.

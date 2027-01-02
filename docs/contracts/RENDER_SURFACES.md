@@ -7,37 +7,46 @@ commands against them. Rebuild schemas, plugins and callers together.
 
 ## Window and device identity
 
-`Platform::create_window` returns one `ComBox<IPlatformWindowAbi>`.
-The raw report transfers that box once with `take_window`. Another take
-returns `RENDER_E_STATE`. Dropping an untaken success closes its window.
-A failed report keeps the original status and message.
+`Platform::create_host` creates one application host for one run. The
+raw `create_host_result` report transfers the exclusive owner once via
+`take_host`. An untaken success owns the initial peer and the device.
+The root accepts another attempt only after failure. Reports preserve
+their own diagnostics. Repeated successful transfers fail with `RENDER_E_STATE`.
+
+In the initializer, take the first peer and store it in the application.
+On SDL, create additional peers with the borrowed `IApplicationHost`.
+The raw `create_window_result` report transfers a peer via `take_window`.
+Dropping an untaken peer report closes that peer. The title must be
+zero-offset UTF-8 without NUL and the requested dimensions must be positive.
+WebGL and supplied single-window hosts reject peers with `RENDER_E_UNSUPPORTED`.
 
 ```rust
-let mut window = platform.create_window(title, size)?;
-let surface = window.device().into_result()?.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
-let extent = window.device().into_result()?.extent(surface.as_com_ref()).into_result()?;
-let size = window.device().into_result()?.synchronize_size(surface.as_com_ref()).into_result()?;
-let frame = window.host().into_result()?.begin_frame().into_result()?;
-// Lend window.encoder() to painters, then borrow window.device() to submit.
-drop(window);
+let mut host = platform.create_host(title, size)?;
+let first = host.take_initial_window().into_result()?;
+let second = host.create_window(other_title, other_size)?;
+let surface = first.surface().into_result()?;
+let mut device = host.device().into_result()?;
+let extent = device.extent(surface.as_com_ref()).into_result()?;
+let size = device.synchronize_size(surface.as_com_ref()).into_result()?;
+drop(first);
 assert_eq!(extent.size().into_result().err(), Some(NC_E_DROPPED));
+let peer = second.surface().into_result()?;
+let other_size = device.synchronize_size(peer.as_com_ref()).into_result()?;
 ```
 
-Poll, read size, position text and obtain a clipboard through shared
-window references. Release all such references before borrowing a rendering
-interface. Before registering input the [binding](../../crates/platform/src/platform/forward.rs)
-checks that host, encoder, targets, transfer and completion refer to the exact
-[device](../../crates/platform/src/gpu/endpoint/mod.rs) and driver token.
-The extent reports this token through a distinct read-only identity.
-Neither an owning query on the window nor the token can recover execution.
+Only the host lends the renderer. Windows control input, size, IME,
+clipboard and presentation. Use the same surface for recorded views
+and the corresponding window pass, including when two peers have equal
+dimensions. `RenderSurfaceDesc::Framebuffer` is reserved for graphics-only
+attachments. The shared device rejects it with `RENDER_E_STATE`.
 
-Close revokes input and listeners, expires extent reads and ends execution.
-The driver retires native work under its backend rules. Follow the
-[application lifetime contract](GPU_RENDERING.md#application-lifetime-and-automatic-release).
-A texture can retain size and identity, a receipt can retain its outcome
-and a clipboard can outlive the window. An escaped resource may keep the
-physical target reserved until final release. Recreate the whole window
-on terminal loss.
+Closing a peer invalidates its surface, previously recorded window work
+and size observations. Input unregisters immediately. The driver may hold
+its last selected physical drawable until another is selected or execution
+ends. A parked Vulkan swapchain may wait for idle at release. Already
+issued GPU work retains its dependencies. A saved clipboard or image can
+outlive a window. Follow the [application lifetime contract](GPU_RENDERING.md#application-lifetime-and-automatic-release).
+Permanent device loss ends the application.
 
 ## Linked host attachment
 
@@ -89,7 +98,7 @@ After a failed selection or swap, retire the generation. Never retry an
 ambiguous presentation. A new physical generation needs its own source.
 
 For a full window, implement `IHostWindow` and call the unsafe
-`window::attach_window(&root, &host)`. Check the report and call `take_window` once.
+`window::attach_window(&root, &host)`. Check the report, call `take_host` once and take its initial window.
 The host supplies the same kind of source, registers input only after
 successful graphics setup and returns a unique registration owner. Failed
 registration must leave no live route. The window drops the registration
@@ -117,10 +126,10 @@ for the new device.
 
 Full window creation reserves the new canvas before any DOM changes. On
 failure the owner removes any mounted element and releases the reservation.
-If the report can be allocated, `create_window_result` preserves the
+If the report can be allocated, `create_host_result` preserves the
 reservation status, including `NC_E_OUT_OF_MEMORY`, with context in the
 message. DOM and initial resize errors use `PLATFORM_E_BACKEND`. Repeated
-`take_window` calls on a failed report return its original status.
+`take_host` calls on a failed report return its original status.
 Allocation failure for the final window owner or the report itself is an
 outer error and yields no report.
 
@@ -291,7 +300,7 @@ nested releases. Keep the provider and context usable through final release.
 
 Rebuild providers and generated consumers together. Remove the final
 budget argument from window creation and attachment calls. Use
-`create_window(title, size)` and remove the former host budget query.
+`create_host(title, size)` and remove the former host budget query.
 The platform and renderer contract signatures have changed.
 
 ## Record explicit operations

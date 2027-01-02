@@ -26,7 +26,8 @@ fn keypad_shortcuts_preserve_actions_modifiers_and_text_through_com() {
     let native = PlatformObject::new().window("keypad shortcut contract", Size { width: 8, height: 8 }).unwrap();
     let id = native.sdl().window.id();
     let events = sdl2::init().unwrap().event().unwrap();
-    let window: ComBox<IPlatformWindowAbi> = ComBox::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(InputProbe {
         window: None,
@@ -102,8 +103,10 @@ fn dormant_route_bounds_input_and_preserves_close_through_com() {
     let b = platform.window("input pump", Size { width: 8, height: 8 }).unwrap();
     let a_id = a.sdl().window.id();
     let b_id = b.sdl().window.id();
-    let a = Rc::new(ComBox::<IPlatformWindowAbi>::new(a));
-    let b = ComBox::<IPlatformWindowAbi>::new(b);
+    let mut host_a = a.publish().unwrap();
+    let a = Rc::new(host_a.take_initial_window().into_result().unwrap());
+    let mut host_b = b.publish().unwrap();
+    let b = host_b.take_initial_window().into_result().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink = ComArc::<IInputSinkAbi>::new(InputProbe {
         window: None,
@@ -134,7 +137,15 @@ fn dormant_route_bounds_input_and_preserves_close_through_com() {
         assert_eq!(received.borrow().len(), 1, "the sibling must continue receiving input");
         received.borrow_mut().clear();
     }
-    events.push_event(Event::Quit { timestamp: 0 }).unwrap();
+    for window_id in [a_id, b_id] {
+        events
+            .push_event(Event::Window {
+                timestamp: 0,
+                window_id,
+                win_event: sdl2::event::WindowEvent::Close,
+            })
+            .unwrap();
+    }
     assert_eq!(b.poll(sink.as_com_ref()), neocogi_com_sdk::ComResult::Ok(PollStatus::Close));
     for _ in 0..MAX_ENTRIES {
         assert_eq!(a.poll(sink.as_com_ref()), neocogi_com_sdk::ComResult::Ok(PollStatus::Event));

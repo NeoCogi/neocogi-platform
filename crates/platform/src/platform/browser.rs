@@ -13,7 +13,7 @@ fn backend_error(message: impl Into<String>) -> RenderError {
 impl PlatformObject {
     /// Allocates an independent canvas for each COM window; no two devices accidentally share
     /// one WebGL context. Applications style canvas elements using ordinary page CSS.
-    pub(super) fn window(&self, title: &str, size: Size) -> Result<WindowObject, RenderError> {
+    pub(super) fn window(&self, title: &str, size: Size) -> Result<Opened, RenderError> {
         let services = self.selection.services()?;
         let window = Self::mount(title, size)?;
         let target = &window.target;
@@ -23,17 +23,17 @@ impl PlatformObject {
         let input = input::BrowserInputHost::new(&window, drawable).map_err(backend_error)?;
         #[cfg(any(test, feature = "test-support"))]
         let weak = target.downgrade();
-        let window = WindowObject {
-            device: opened.device,
+        let parts = WindowParts {
             window,
+            #[cfg(any(test, feature = "test-support"))]
             extent: opened.extent,
             #[cfg(any(test, feature = "test-support"))]
             target: weak,
             input,
             polling: Cell::new(false),
         };
-        let _ = window.window.focus();
-        Ok(window)
+        let _ = parts.window.focus();
+        Ok(Opened { parts, device: opened.device })
     }
 
     /// Own partial DOM construction so failure leaves no orphan canvas.
@@ -87,7 +87,10 @@ impl Drop for MountedCanvas {
 }
 
 impl IPlatformWindow for WindowObject {
-    window_render_interfaces!();
+    /// Surface handles do not prolong the window lifetime.
+    fn surface(&self) -> ComResult<ComArc<IRenderSurfaceAbi>, NcStatus> {
+        ComResult::Ok(self.binding.surface.clone())
+    }
     /// Returns only the separate delegable clipboard identity.
     fn clipboard(&self) -> ComResult<ComArc<ITextClipboardAbi>, NcStatus> {
         clipboard::Clipboard::browser().into()
@@ -95,16 +98,20 @@ impl IPlatformWindow for WindowObject {
 
     /// Observe the current backing size without changing it.
     fn size(&self) -> ComResult<Size, NcStatus> {
-        self.extent.size()
+        self.binding.state.extent.size()
     }
     /// Borrows one destination during delivery and rejects callback-driven recursive polling.
     fn poll(&self, destination: ComRef<'_, IInputSinkAbi>) -> ComResult<PollStatus, NcStatus> {
         ComResult::from_fn(|| {
-            if self.polling.replace(true) {
+            if self.parts.polling.replace(true) {
                 return Err(PLATFORM_E_BUSY);
             }
-            let _polling = Polling { active: &self.polling };
-            Ok(if self.input.poll(destination)? { PollStatus::Event } else { PollStatus::Idle })
+            let _polling = Polling { active: &self.parts.polling };
+            Ok(if self.parts.input.poll(destination)? {
+                PollStatus::Event
+            } else {
+                PollStatus::Idle
+            })
         })
     }
     /// Keeps DOM composition active at committed editable focus without stealing external page focus.
@@ -115,7 +122,7 @@ impl IPlatformWindow for WindowObject {
                 TextInputArea::Area(area) if area.width >= 0 && area.height >= 0 => Some(area),
                 _ => return Err(NC_E_INVALID_ARG),
             };
-            self.input.synchronize(&self.window, area)
+            self.parts.input.synchronize(&self.parts.window, area)
         })
     }
 }

@@ -2,7 +2,7 @@
 use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_examples::sdk::render::abi::*;
 use neocogi_platform_examples::sdk::render::platform::*;
-use neocogi_platform_examples::sdk::render::app::{Application, CloseDecision, SingleWindow, Step, Update, WindowBorrow, WindowInput};
+use neocogi_platform_examples::sdk::render::app::{Application, QuitDecision, ApplicationRunner, Step, Update, HostBorrow, WindowInput};
 
 /// Initial OS window request; actual drawable pixels may differ through scaling or later resize.
 pub const INITIAL_SIZE: Size = Size { width: 320, height: 240 };
@@ -28,21 +28,21 @@ impl IRenderStream for Stream {
 const POLL_BUDGET: usize = 256;
 
 /// Print the accepted count for both normal completion and early user closure.
-pub fn run(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<(), RenderError> {
-    let actual = render_frames(window, frames)?;
+pub fn run(host: ComBox<IApplicationHostAbi>, frames: u32) -> Result<(), RenderError> {
+    let actual = render_frames(host, frames)?;
     println!("Rendered {actual} platform frames.");
     Ok(())
 }
 
-/// Draws into an existing window using the same public COM path for linked and shared-library assembly.
+/// Draws into the initial window using the same public COM path for linked and shared-library assembly.
 /// The caller retains application bootstrap ownership; this function owns the surface and sealed work.
 /// Query physical pixels before each recording, using that one value for both view bounds and submission.
 /// Zero dimensions suspend the loop without counting a frame. Negative dimensions are invalid.
 /// Close ends the run successfully with the number of accepted submissions.
-pub fn render_frames(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<u32, RenderError> {
-    let mut runner = SingleWindow::new(window, Triangle::new)?;
+pub fn render_frames(host: ComBox<IApplicationHostAbi>, frames: u32) -> Result<u32, RenderError> {
+    let mut runner = ApplicationRunner::new(host, Triangle::new)?;
     loop {
-        match runner.tick(|app, window| app.update(window, frames))? {
+        match runner.tick(|app, host| app.update(host, frames))? {
             Step::Closed(count) => return Ok(count),
             Step::Running | Step::Cancelled => {}
             Step::Idle | Step::Draining => std::thread::yield_now(),
@@ -50,8 +50,10 @@ pub fn render_frames(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<
     }
 }
 
-/// Application resources are released before the runner's window.
+/// Application resources are released before the runner's host.
 struct Triangle {
+    /// Input and presentation stay live until the application exits.
+    window: ComBox<IPlatformWindowAbi>,
     /// Validated events have no effect on this example.
     input: WindowInput,
     /// Destination and pipeline belong to this run.
@@ -65,21 +67,22 @@ struct Triangle {
 impl Application for Triangle {
     type Output = u32;
 
-    fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError> {
-        Ok(CloseDecision::Accept)
+    fn on_quit_requested(&mut self) -> Result<QuitDecision, RenderError> {
+        Ok(QuitDecision::Accept)
     }
 
-    fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<u32, RenderError> {
+    fn shutdown(&mut self, _: HostBorrow<'_>) -> Result<u32, RenderError> {
         Ok(self.rendered)
     }
 }
 
 impl Triangle {
     /// Create all fixed resources using the same device as subsequent updates.
-    fn new(window: &mut IPlatformWindowWrapper) -> Result<Self, RenderError> {
+    fn new(host: &mut IApplicationHostWrapper) -> Result<Self, RenderError> {
         use neocogi_platform_examples::sdk::render::source::{Bytes, PipelineDesc};
-        let mut device = window.device().into_result()?;
-        let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
+        let window = host.take_initial_window().into_result()?;
+        let surface = window.surface().into_result()?;
+        let mut device = host.device().into_result()?;
         let source = Bytes::source(neocogi_platform_examples::shaders::TRIANGLE.as_bytes().to_vec());
         let vertex = device.create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))?;
         let fragment = device.create_shader(GpuShaderStage::Fragment, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"fs"))?;
@@ -89,6 +92,7 @@ impl Triangle {
             .into_result()?;
 
         Ok(Self {
+            window,
             input: WindowInput::new()?,
             surface,
             pipeline,
@@ -97,20 +101,20 @@ impl Triangle {
     }
 
     /// Stop polling as soon as a close is delivered, before querying size.
-    fn update(&mut self, window: &mut IPlatformWindowWrapper, frames: u32) -> Result<Update, RenderError> {
+    fn update(&mut self, host: &mut IApplicationHostWrapper, frames: u32) -> Result<Update, RenderError> {
         if self.rendered == frames {
             return Ok(Update::Complete);
         }
         for _ in 0..POLL_BUDGET {
-            let (status, _) = self.input.poll(window)?;
+            let (status, _) = self.input.poll(&self.window)?;
             if status == PollStatus::Close {
-                return Ok(Update::RequestClose);
+                return Ok(Update::RequestQuit);
             }
             if status == PollStatus::Idle {
                 break;
             }
         }
-        let mut device = window.device().into_result()?;
+        let mut device = host.device().into_result()?;
         let size = device.synchronize_size(self.surface.as_com_ref()).into_result()?;
         if size.width < 0 || size.height < 0 {
             return Err(neocogi_com_sdk::NC_E_INVALID_ARG.into());

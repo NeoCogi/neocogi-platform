@@ -60,7 +60,7 @@ pub(crate) struct Trails {
 }
 impl Trails {
     /// Declare the exact capture order consumed by the replay geometry.
-    pub(super) fn new(d: &mut Window, surface: &Surface, feedback: bool) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface, feedback: bool) -> Result<Self> {
         let params = Params::new(GpuShaderStage::Vertex);
         let state = GpuPipelineInfo { blend: additive(), ..Default::default() };
         let mut desc = PipelineDesc {
@@ -106,7 +106,7 @@ impl Trails {
     }
     /// Always validate the captured shape. Only an active run can register
     /// the buffer and prepare replay geometry for a subsequent draw.
-    pub(super) fn completed(&mut self, d: &mut Window, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
+    pub(super) fn completed(&mut self, d: &mut Host, work: &Work, pass: u32, delivery: Delivery) -> Result<()> {
         let Some(capture) = &mut self.capture else {
             return Ok(());
         };
@@ -138,7 +138,7 @@ impl Trails {
         Ok(())
     }
     /// Adjust the primary draw independently of completion timing.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect) -> Result<()> {
         self.params.set(d, settings(c, stage))
     }
     /// The only capture in the block is operation zero. The nested query is one.

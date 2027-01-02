@@ -97,13 +97,13 @@ neocogi-platform = { path = "../neocogi-platform/crates/platform", version = "=0
 
 Use `ShaderTarget::SpirV` for Vulkan. For WGPU, replace `"vulkan"` with
 `"wgpu"` and use `ShaderTarget::Wgsl`.
-For drawing, `Platform::create_window` returns one exclusive window. Poll
-for input and borrow `host()`, `encoder()` and `device()` in turn for setup,
-recording and submission. The device closes with the window. The repository examples below provide
-complete input/render loops. Native handles remain inside the provider.
-Use one Platform root for concurrent SDL windows. Closing its last window
-or dropping its last untaken success releases the SDL input pump. An idle
-root and retained clipboard can coexist with the next input owner.
+For drawing, create one application host with `Platform::create_host`.
+Take its initial window in the initializer. On SDL, `host.create_window`
+can add peers. Store the windows in the application. Poll input per window
+and pass `window.surface()` to the shared device. Borrow `host()`, `encoder()`
+and `device()` on the application host in turn. The host keeps the device
+and input pump alive when the last window closes. Handle window close
+locally and return `Update::RequestQuit` to request application shutdown.
 
 ## Releasing GPU resources
 
@@ -128,8 +128,8 @@ If rendering pauses, use `maintain()` on the host to poll for completed
 work. A single call can leave work pending. Drop does not wait for that
 work or guarantee that the driver has returned memory to the system.
 
-`render::app::SingleWindow` and `ApplicationSession` destroy application
-state before the window and its device. Store resources as application
+`render::app::ApplicationRunner` and `ApplicationSession` destroy application
+state before the host and its device. Store resources as application
 fields for automatic release. Embedded hosts must provide the same order.
 Never retain handles in globals, caches, callbacks or results beyond the
 application. Return detached data such as copied pixels instead.

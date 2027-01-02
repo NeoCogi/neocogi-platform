@@ -83,8 +83,9 @@ impl IClipboardCompletion for Completion {
 /// Check synchronous errors, settlement payloads and final callback destruction
 /// after releasing the caller reference before the first asynchronous turn.
 pub async fn run_platform_clipboard_tests() {
-    let owner = window("clipboard", Size { width: 8, height: 8 }).unwrap();
-    let clipboard = owner.window.clipboard().into_result().unwrap();
+    let mut owner = window("clipboard", Size { width: 8, height: 8 }).unwrap();
+    let peer = owner.host.take_initial_window().into_result().unwrap();
+    let clipboard = peer.clipboard().into_result().unwrap();
     for write in [false, true] {
         for mode in [
             "navigator",
@@ -168,10 +169,11 @@ pub async fn run_platform_clipboard_tests() {
     };
     request(&clipboard, &retired, "success");
     let probe = owner.probe.clone();
-    drop((clipboard, owner));
+    drop((clipboard, peer, owner));
     assert!(!probe.is_alive());
-    let next = window("clipboard next", Size { width: 8, height: 8 }).unwrap();
-    let clipboard = next.window.clipboard().into_result().unwrap();
+    let mut next = window("clipboard next", Size { width: 8, height: 8 }).unwrap();
+    let peer = next.host.take_initial_window().into_result().unwrap();
+    let clipboard = peer.clipboard().into_result().unwrap();
     let current = Rc::<Trace>::default();
     request(&clipboard, &current, "empty");
     assert_eq!(retired.drops.get(), 0);

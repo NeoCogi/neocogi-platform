@@ -105,7 +105,7 @@ impl Print {
             .all(|s| s != GpuSupport::Unsupported))
     }
     /// Build the entire mip chain locally and upload it once.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let paper = Target::new(d, SIZE, &[(COLOR, RGBA)], 4)?;
         let texture = GpuTextureDesc {
             mip_count: 5,
@@ -156,7 +156,7 @@ impl Print {
         })
     }
     /// Resolve at identical dimensions before selecting a rectangular crop.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let mut params = settings(c, stage);
         self.show.params.set(d, params)?;
         params[3] = c.angle.sin();

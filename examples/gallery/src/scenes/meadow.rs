@@ -186,7 +186,7 @@ struct Landscape {
 }
 impl Landscape {
     /// The 1x pipelines also serve the double-resolution pass.
-    fn new(d: &mut Window, target: &Target, wind: &Params) -> Result<Self> {
+    fn new(d: &mut Host, target: &Target, wind: &Params) -> Result<Self> {
         let mut desc = PipelineDesc {
             bindings: vec![wind.binding()],
             ..Default::default()
@@ -217,7 +217,7 @@ enum Treatment {
 
 /// Keep the vertex and texture calculations identical. Only the cutout
 /// discards fragments. The other pipelines need continuous alpha.
-fn foliage(d: &mut Window, target: &Target, wind: &Params, treatment: Treatment) -> Result<Pipeline> {
+fn foliage(d: &mut Host, target: &Target, wind: &Params, treatment: Treatment) -> Result<Pipeline> {
     let mut state = GpuPipelineInfo::default();
     state.depth.compare = GpuCompare::Less;
     state.depth.write = !matches!(treatment, Treatment::Blend);
@@ -319,7 +319,7 @@ impl Meadow {
 
     /// Allocate bounded targets once per visit. Changes of mode, zoom and
     /// window size reuse these surfaces, the pipelines and the alpha mask.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let planes = &[(COLOR, RGBA), (GpuAttachmentPoint::Depth, DEPTH)];
         let base = Target::new(d, SIZE, planes, 1)?;
         let ms = Target::new(d, SIZE, planes, 4)?;
@@ -357,7 +357,7 @@ impl Meadow {
 
     /// Draw an opaque sky followed by the same back-to-front instances on both
     /// sides. Only the coverage comparison needs a separate resolve operation.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let zoom = 1. + 5. * c.value.powi(3);
         let aspect = stage.width as f32 / stage.height as f32 * SIZE.height as f32 / SIZE.width as f32;
         self.compare.params.set(d, [aspect.min(1.) / zoom, (1. / aspect).min(1.) / zoom, c.split, 0.])?;

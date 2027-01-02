@@ -65,7 +65,7 @@ async fn browser_pixel_readback() {
     let size = Size { width: 8, height: 8 };
     let mut object = PlatformObject::new().window("WebGL pixel readback", size).unwrap();
     let device = &mut object.device;
-    let gl = object.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
+    let gl = object.parts.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     device
@@ -155,11 +155,11 @@ async fn browser_surface_targets() {
     let platform = PlatformObject::new();
     let mut object = platform.window("browser target contract", size).unwrap();
     let device = &mut object.device;
-    object.window.style().set_css_text("width:8px;height:8px");
+    object.parts.window.style().set_css_text("width:8px;height:8px");
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let gl = probe.local(device.as_com_mut()).unwrap().physical().dispatch().clone();
-    let window = object.extent.clone();
+    let window = object.parts.extent.clone();
     let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let drawable = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     assert!(window.query::<IRenderDeviceAbi>().is_err());
@@ -252,8 +252,8 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     use glow::HasContext;
     let mut object = PlatformObject::new().window("clamped drawing buffer", Size { width: 64, height: 64 }).unwrap();
     let device = &mut object.device;
-    let canvas = object.window.clone();
-    let text = object.input.text.clone();
+    let canvas = object.parts.window.clone();
+    let text = object.parts.input.text.clone();
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
@@ -313,22 +313,23 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
 
     let observations = Rc::new(RefCell::new(Vec::new()));
     let sink = ComArc::<IInputSinkAbi>::new(ShortcutSink { received: observations.clone() });
-    while object.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    let mut host = object.publish().unwrap();
+    let peer = host.take_initial_window().into_result().unwrap();
+    while peer.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     observations.borrow_mut().clear();
     let bounds = canvas.get_bounding_client_rect();
     let pointer_y = (bounds.top() + bounds.height() * 0.75).round();
     let content_top = bounds.top() + 12.0;
     let scale = f64::from(size.height) / f64::from(content_height);
     exercise(canvas.unchecked_ref(), "scaled-drawable");
-    while object.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
+    while peer.poll(sink.as_com_ref()).into_result().unwrap() == PollStatus::Event {}
     assert!(matches!(observations.borrow().as_slice(), [
         (UiInput::Pointer(Point { y, .. }), _), (UiInput::Scroll(Point { x: 0, y: scroll }), _),
     ] if *y == ((pointer_y - content_top) * scale).round() as i32 && *scroll == size.height));
 
     canvas.focus().unwrap();
     let height = size.height / 2;
-    object
-        .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height }))
+    peer.text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height }))
         .into_result()
         .unwrap();
     let applied = text.style().get_property_value("height").unwrap();
@@ -361,15 +362,16 @@ impl IRenderStream for LosingStream {
 fn drawable_loss_keeps_render_diagnostics() {
     let mut object = PlatformObject::new().window("lost drawing buffer", Size { width: 8, height: 8 }).unwrap();
     let device = &mut object.device;
-    object.window.style().set_css_text("width:8px;height:8px");
+    object.parts.window.style().set_css_text("width:8px;height:8px");
     let context = object
+        .parts
         .window
         .get_context("webgl2")
         .unwrap()
         .unwrap()
         .dyn_into::<web_sys::WebGl2RenderingContext>()
         .unwrap();
-    let window = object.extent.clone();
+    let window = object.parts.extent.clone();
     let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let size = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
@@ -396,9 +398,9 @@ fn drawable_loss_keeps_render_diagnostics() {
 async fn restoration_requires_a_fresh_driver() {
     let mut object = PlatformObject::new().window("WebGL generation", Size { width: 8, height: 8 }).unwrap();
     let device = &mut object.device;
-    let canvas = object.window.clone();
+    let canvas = object.parts.window.clone();
     canvas.style().set_css_text("width:8px;height:8px");
-    let window = object.extent.clone();
+    let window = object.parts.extent.clone();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let original = device.driver_identity().into_result().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
@@ -551,6 +553,7 @@ fn buffer_publication_requires_live_storage() {
         .unwrap();
     let device = &mut object.device;
     let context = object
+        .parts
         .window
         .get_context("webgl2")
         .unwrap()
@@ -1243,14 +1246,15 @@ impl IInputSink for ShortcutSink {
 fn browser_shortcuts_through_com() {
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
     let mut invalid = root
-        .create_window_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), Size { width: 8, height: 8 })
+        .create_host_result(NcCopyFromBufferOffset::new(0, b"bad\0title"), Size { width: 8, height: 8 })
         .into_result()
         .unwrap();
-    assert_eq!(invalid.take_window().into_result().err(), Some(NC_E_INVALID_ARG));
+    assert_eq!(invalid.take_host().into_result().err(), Some(NC_E_INVALID_ARG));
     let create = || {
-        root.create_window_result(NcCopyFromBufferOffset::new(0, b"browser shortcut contract"), Size { width: 8, height: 8 })
-        .into_result()
-        .unwrap()
+        let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
+        root.create_host_result(NcCopyFromBufferOffset::new(0, b"browser shortcut contract"), Size { width: 8, height: 8 })
+            .into_result()
+            .unwrap()
     };
     let document = web_sys::window().unwrap().document().unwrap();
     let mounted = || document.query_selector("canvas[aria-label='browser shortcut contract']").unwrap();
@@ -1260,30 +1264,38 @@ fn browser_shortcuts_through_com() {
     drop(unused);
     assert!(mounted().is_none());
     let mut report = create();
-    let mut window = report.take_window().into_result().unwrap();
-    assert_eq!(report.take_window().into_result().err(), Some(RENDER_E_STATE));
+    let mut host = report.take_host().into_result().unwrap();
+    let window = host.take_initial_window().into_result().unwrap();
+    assert_eq!(
+        host.create_window(NcCopyFromBufferOffset::new(0, b"peer"), Size { width: 8, height: 8 })
+            .err()
+            .unwrap()
+            .status,
+        RENDER_E_UNSUPPORTED
+    );
+    assert_eq!(report.take_host().into_result().err(), Some(RENDER_E_STATE));
     drop(report);
     let canvas = mounted().unwrap().dyn_into::<HtmlCanvasElement>().unwrap();
     canvas.style().set_css_text("width:8px;height:8px");
     let clipboard = window.clipboard().into_result().unwrap();
-    let mut device = window.device().into_result().unwrap();
-    let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let mut device = host.device().into_result().unwrap();
+    let presentation_surface = window.surface().into_result().unwrap();
     let extent = device.extent(presentation_surface.as_com_ref()).into_result().unwrap();
     let size = device.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     assert_eq!(extent.size().into_result().unwrap(), size);
     let image = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
-    let target = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
+    let target = window.surface().into_result().unwrap();
 
     let stream = surface_clear(&mut device, &target);
     // Keep a real submission alive across destruction even when this
     // browser's default framebuffer does not support capture.
-    let info = window.targets().into_result().unwrap().target_info(target.as_com_ref()).into_result().unwrap();
+    let info = host.targets().into_result().unwrap().target_info(target.as_com_ref()).into_result().unwrap();
     let capture = if info.window_capture == GpuSupport::Unsupported {
         neocogi_com_sdk::ComOption::None
     } else {
         neocogi_com_sdk::ComOption::Some(Rect { x: 1, y: 1, width: 1, height: 1 })
     };
-    let receipt = window
+    let receipt = host
         .device()
         .into_result()
         .unwrap()
@@ -1301,7 +1313,7 @@ fn browser_shortcuts_through_com() {
     assert_eq!(gl.get_error(), Gl::NO_ERROR);
     assert_eq!(pixel, [255, 0, 0, 255]);
     drop(gl);
-    let frame = window.host().into_result().unwrap().begin_frame().into_result().unwrap();
+    let frame = host.host().into_result().unwrap().begin_frame().into_result().unwrap();
     let received = Rc::new(RefCell::new(Vec::new()));
     let sink: ComArc<IInputSinkAbi> = ComArc::new(ShortcutSink { received: received.clone() });
     for modifiers in 0u8..16 {
@@ -1330,7 +1342,7 @@ fn browser_shortcuts_through_com() {
     }
     drop(sink);
     assert_eq!(Rc::strong_count(&received), 1, "polling does not retain the borrowed sink");
-    drop(window);
+    drop((window, host));
     assert!(!canvas.is_connected());
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     assert_eq!(image.size().into_result().unwrap(), Size { width: 1, height: 1 });
@@ -1341,8 +1353,9 @@ fn browser_shortcuts_through_com() {
 /// Full UTF-8 payloads reach the COM sink once. Either size refusal keeps its FIFO slot.
 fn browser_text_commit_limit_through_com() {
     let object = PlatformObject::new().window("text commit admission", Size { width: 8, height: 8 }).unwrap();
-    let text = object.input.text.clone();
-    let window = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(object);
+    let text = object.parts.input.text.clone();
+    let mut host = object.publish().unwrap();
+    let window = host.take_initial_window().into_result().unwrap();
     window
         .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 }))
         .into_result()
@@ -1401,11 +1414,13 @@ fn browser_text_backlog_recovers_through_com() {
     let platform = PlatformObject::new();
     let object = platform.window("bounded browser input", Size { width: 8, height: 8 }).unwrap();
     let sibling = platform.window("unaffected browser input", Size { width: 8, height: 8 }).unwrap();
-    let sibling_canvas = sibling.window.clone();
-    let sibling = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(sibling);
-    let text = object.input.text.clone();
-    let canvas = object.window.clone();
-    let window = Rc::new(neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(object));
+    let sibling_canvas = sibling.parts.window.clone();
+    let mut sibling_host = sibling.publish().unwrap();
+    let sibling = sibling_host.take_initial_window().into_result().unwrap();
+    let text = object.parts.input.text.clone();
+    let canvas = object.parts.window.clone();
+    let mut host = object.publish().unwrap();
+    let window = Rc::new(host.take_initial_window().into_result().unwrap());
     window
         .text_input(TextInputArea::Area(Rect { x: 0, y: 0, width: 1, height: 1 }))
         .into_result()
@@ -1568,8 +1583,8 @@ fn canvas_creation_failures() {
 
     let root: ComArc<PlatformAbi> = ComArc::new(PlatformObject::new());
     let create = move || {
-        root.create_window_result(NcCopyFromBufferOffset::new(0, b"canvas allocation"), Size { width: 8, height: 8 })
-        .into_result()
+        root.create_host_result(NcCopyFromBufferOffset::new(0, b"canvas allocation"), Size { width: 8, height: 8 })
+            .into_result()
     };
     for fault in [Some(CanvasTarget), None, Some(Owner), Some(Report)] {
         let attempt = create.clone();
@@ -1589,9 +1604,9 @@ fn canvas_creation_failures() {
             let mut report = outcome.unwrap();
             assert_eq!(report.status().into_result().unwrap(), status.code());
             let message = report.message().into_result().unwrap().to_string().unwrap();
-            assert!(message.contains("create window") && message.contains(detail), "{message}");
+            assert!(message.contains("create application host") && message.contains(detail), "{message}");
             for _ in 0..2 {
-                assert_eq!(report.take_window().into_result().err(), Some(status));
+                assert_eq!(report.take_host().into_result().err(), Some(status));
             }
             assert_eq!(report.status().into_result().unwrap(), status.code());
             assert_eq!(report.message().into_result().unwrap().to_string().unwrap(), message);
@@ -1612,7 +1627,7 @@ fn canvas_creation_failures() {
         }
     }
     let mut retry = create().unwrap();
-    drop(retry.take_window().into_result().unwrap());
+    drop(retry.take_host().into_result().unwrap());
 }
 
 /// Closing inside a drawing-buffer getter revokes the observer, including
@@ -1620,9 +1635,12 @@ fn canvas_creation_failures() {
 fn extent_close_reentry() {
     for lose in [false, true] {
         let mut window = PlatformObject::new().window("close inside size", Size { width: 8, height: 8 }).unwrap();
-        let canvas = window.window.clone();
+        let canvas = window.parts.window.clone();
         let presentation_surface = window.device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
         let extent = window.device.extent(presentation_surface.as_com_ref()).into_result().unwrap();
+        // Only the observer escapes. A surface would pin the physical
+        // generation across the immediate reacquisition assertion below.
+        drop(presentation_surface);
         let mut owner = Some(window);
         let close = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || drop(owner.take().expect("one close")));
         let read = Closure::<dyn FnMut()>::own_assert_unwind_safe(move || {
@@ -1665,8 +1683,8 @@ pub async fn run_platform_input_tests() {
     assert_eq!(calls.get(), 2);
     // A retained extent must release the physical generation and DOM mount.
     let mut window = PlatformObject::new().window("drawable lifetime", Size { width: 8, height: 8 }).unwrap();
-    let canvas = window.window.clone();
-    let target = window.target.clone();
+    let canvas = window.parts.window.clone();
+    let target = window.parts.target.clone();
     let presentation_surface = window.device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let extent = window.device.extent(presentation_surface.as_com_ref()).into_result().unwrap();
     drop((presentation_surface, window));
@@ -1886,7 +1904,7 @@ async fn browser_direct_copies() {
     use web_sys::WebGl2RenderingContext as Gl;
     let size = Size { width: 2, height: 2 };
     let mut object = PlatformObject::new().window("WebGL transfers", size).unwrap();
-    let gl = object.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
+    let gl = object.parts.window.get_context("webgl2").unwrap().unwrap().dyn_into::<Gl>().unwrap();
     let device = &mut object.device;
     let data: [u8; 16] = std::array::from_fn(|i| (i * 13 + 7) as u8);
     let input = device.append_buffer(GpuBufferUsage::NONE, NcCopyFromBufferOffset::new(0, &data)).into_result().unwrap();

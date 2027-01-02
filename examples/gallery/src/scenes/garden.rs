@@ -121,7 +121,7 @@ fn grove_geometry(encoder: &mut Encoder<'_>) -> Result<Geometry> {
 
 /// The light pass reads position only. The camera pass also reads normals,
 /// packed color and the stored shadow map using the same vertex stride.
-fn grove_pipeline(d: &mut Window, surface: &Surface, params: &Params, lit: bool) -> Result<Pipeline> {
+fn grove_pipeline(d: &mut Host, surface: &Surface, params: &Params, lit: bool) -> Result<Pipeline> {
     let mut desc = PipelineDesc {
         bindings: vec![params.binding()],
         attributes: vec![GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3)],
@@ -208,7 +208,7 @@ impl Garden {
         Ok([row.comparison, row.sampled, row.attachment].into_iter().all(|v| v != GpuSupport::Unsupported))
     }
     /// Compile programs once per visit.
-    pub(super) fn new(d: &mut Window, surface: &Surface) -> Result<Self> {
+    pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let target = Target::new(d, SIZE, &[(GpuAttachmentPoint::Depth, GpuTextureFormat::Depth16Unorm)], 1)?;
         let geometry = grove_geometry(&mut d.encoder().into_result()?)?;
         let light = Params::new(GpuShaderStage::Vertex);
@@ -246,7 +246,7 @@ impl Garden {
         })
     }
     /// Store the nearest surface to the sun before recording the window draw.
-    pub(super) fn prepare(&mut self, d: &mut Window, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
+    pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect, invocation: u64, batch: &mut Batch) -> Result<()> {
         let params = settings(c, stage);
         let (s, k) = (c.angle + c.time * 0.32 + c.value * TAU).sin_cos();
         let light = [k * 0.93, s * 0.93, 1.06 / params[3], 0.];

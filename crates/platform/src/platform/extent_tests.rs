@@ -140,7 +140,7 @@ pub(super) fn run() {
             .window("drawable callback admission", Size { width: from.0, height: from.1 })
             .unwrap();
         #[cfg(target_arch = "wasm32")]
-        let native = object.window.clone();
+        let native = object.parts.window.clone();
         #[cfg(not(target_arch = "wasm32"))]
         let native = object.sdl().window.clone();
         let device = &mut object.device;
@@ -365,7 +365,7 @@ pub(super) async fn run_window_depth() {
         .unwrap();
     let device = &mut object.device;
     #[cfg(target_arch = "wasm32")]
-    object.window.style().set_css_text("width:8px;height:8px");
+    object.parts.window.style().set_css_text("width:8px;height:8px");
     // SAFETY: this fixture called the built-in constructor in this binary.
     let probe = unsafe { testing::NativeProbe::observe(device) };
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();

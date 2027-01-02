@@ -12,7 +12,10 @@ use crate::render::platform::{
     PlatformAbi,
     assembly::{IPlatformBindingResult, IPlatformBindingResultAbi, IPlatformBindingResultVtblFor},
 };
-use crate::render::platform::{IPlatformWindowAbi, IWindowCreationResult, IWindowCreationResultAbi, IWindowCreationResultVtblFor};
+use crate::render::platform::{
+    IApplicationHostAbi, IApplicationHostResult, IApplicationHostResultAbi, IApplicationHostResultVtblFor, IPlatformWindowAbi, IWindowCreationResult,
+    IWindowCreationResultAbi, IWindowCreationResultVtblFor,
+};
 use neocogi_com_sdk::{ComResult, com_object, ComBox, ComArc, INcStringAbi, ComStringExt, NcStatus, NcString, NC_E_INVALID_ARG, NC_OK};
 
 /// Maximum UTF-8 length and retained String capacity after failure normalization.
@@ -304,6 +307,35 @@ pub fn try_window_creation_result(result: Result<ComBox<IPlatformWindowAbi>, Ren
     ComBox::try_new(WindowCreation { outcome: Outcome::new(result) })
 }
 
+#[com_object(persist = false, interfaces(IApplicationHostResult), ownership = exclusive)]
+/// Successful construction has only one transferable owner.
+struct HostCreation {
+    /// Untaken success closes the host. Failure retains its diagnostic.
+    outcome: Outcome<ComBox<IApplicationHostAbi>>,
+}
+impl IRenderOutcome for HostCreation {
+    fn status(&self) -> ComResult<i32, NcStatus> {
+        self.outcome.status().into()
+    }
+    fn message(&self) -> ComResult<ComArc<INcStringAbi>, NcStatus> {
+        self.outcome.message().into()
+    }
+}
+impl IApplicationHostResult for HostCreation {
+    /// Move the whole host once. Repeated failed takes preserve the rejection.
+    fn take_host(&mut self) -> ComResult<ComBox<IApplicationHostAbi>, NcStatus> {
+        self.outcome.take().into()
+    }
+}
+/// Retain an exclusive host or the original construction error.
+pub fn host_creation_result(result: Result<ComBox<IApplicationHostAbi>, RenderError>) -> ComBox<IApplicationHostResultAbi> {
+    ComBox::new(HostCreation { outcome: Outcome::new(result) })
+}
+/// Allocation failure drops the complete host in normal teardown order.
+pub fn try_host_creation_result(result: Result<ComBox<IApplicationHostAbi>, RenderError>) -> Result<ComBox<IApplicationHostResultAbi>, NcStatus> {
+    ComBox::try_new(HostCreation { outcome: Outcome::new(result) })
+}
+
 #[com_object(persist = false, interfaces(IPlatformBindingResult), ownership = exclusive)]
 /// A ready activation owns its configured root until the first successful transfer.
 struct Binding {
@@ -389,23 +421,23 @@ pub fn drawable_result(result: Result<ComArc<IDrawableAbi>, RenderError>) -> Res
 }
 
 impl crate::render::platform::PlatformWrapper {
-    /// Constructs one window or returns the failure and text belonging to that construction.
+    /// Constructs one host or returns the failure and text belonging to that construction.
     ///
-    /// Full windows and graphics-only attachments return distinct owners.
+    /// Full hosts and graphics-only attachments return distinct owners.
     /// ```
     /// # use neocogi_com_sdk::ComBox;
-    /// # use neocogi_platform_contracts::render::{platform::IWindowCreationResultAbi, backend::abi::IRenderDeviceResultAbi};
-    /// # fn example(mut full: ComBox<IWindowCreationResultAbi>, mut graphics: ComBox<IRenderDeviceResultAbi>) {
-    /// let window = full.take_window().into_result().unwrap();
+    /// # use neocogi_platform_contracts::render::{platform::IApplicationHostResultAbi, backend::abi::IRenderDeviceResultAbi};
+    /// # fn example(mut full: ComBox<IApplicationHostResultAbi>, mut graphics: ComBox<IRenderDeviceResultAbi>) {
+    /// let host = full.take_host().into_result().unwrap();
     /// let device = graphics.take_device().into_result().unwrap();
     /// # }
     /// ```
     ///
-    /// A window report cannot transfer its device separately.
+    /// A host report cannot transfer its device separately.
     /// ```compile_fail,E0599
     /// # use neocogi_com_sdk::ComBox;
-    /// # use neocogi_platform_contracts::render::platform::IWindowCreationResultAbi;
-    /// # fn example(mut report: ComBox<IWindowCreationResultAbi>) {
+    /// # use neocogi_platform_contracts::render::platform::IApplicationHostResultAbi;
+    /// # fn example(mut report: ComBox<IApplicationHostResultAbi>) {
     /// let _ = report.take_device();
     /// # }
     /// ```
@@ -413,21 +445,21 @@ impl crate::render::platform::PlatformWrapper {
     /// Two rendering projections cannot overlap.
     /// ```compile_fail,E0499
     /// # use neocogi_com_sdk::ComBox;
-    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
-    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
-    /// let mut device = window.device().into_result().unwrap();
-    /// let _other = window.encoder();
+    /// # use neocogi_platform_contracts::render::platform::IApplicationHostAbi;
+    /// # fn example(mut host: ComBox<IApplicationHostAbi>) {
+    /// let mut device = host.device().into_result().unwrap();
+    /// let _other = host.encoder();
     /// let _ = device.create_batch();
     /// # }
     /// ```
     ///
-    /// Input and size calls wait until the mutable projection ends.
-    /// ```compile_fail,E0502
+    /// Window creation waits until the mutable projection ends.
+    /// ```compile_fail,E0499
     /// # use neocogi_com_sdk::ComBox;
-    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
-    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
-    /// let mut device = window.device().into_result().unwrap();
-    /// let _size = window.size();
+    /// # use neocogi_platform_contracts::render::platform::IApplicationHostAbi;
+    /// # fn example(mut host: ComBox<IApplicationHostAbi>) {
+    /// let mut device = host.device().into_result().unwrap();
+    /// let _peer = host.take_initial_window();
     /// let _ = device.create_batch();
     /// # }
     /// ```
@@ -435,10 +467,10 @@ impl crate::render::platform::PlatformWrapper {
     /// Closing the owner invalidates a live borrow.
     /// ```compile_fail,E0505
     /// # use neocogi_com_sdk::ComBox;
-    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
-    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
-    /// let mut device = window.device().into_result().unwrap();
-    /// drop(window);
+    /// # use neocogi_platform_contracts::render::platform::IApplicationHostAbi;
+    /// # fn example(mut host: ComBox<IApplicationHostAbi>) {
+    /// let mut device = host.device().into_result().unwrap();
+    /// drop(host);
     /// let _ = device.create_batch();
     /// # }
     /// ```
@@ -446,9 +478,9 @@ impl crate::render::platform::PlatformWrapper {
     /// The projection cannot escape its owner.
     /// ```compile_fail,E0597
     /// # use neocogi_com_sdk::ComBox;
-    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
-    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
-    /// let mut device = window.device().into_result().unwrap();
+    /// # use neocogi_platform_contracts::render::platform::IApplicationHostAbi;
+    /// # fn example(mut host: ComBox<IApplicationHostAbi>) {
+    /// let mut device = host.device().into_result().unwrap();
     /// let _escaped: &'static mut _ = &mut *device;
     /// let _ = device.create_batch();
     /// # }
@@ -457,13 +489,27 @@ impl crate::render::platform::PlatformWrapper {
     /// An encoder cannot widen its authority to submit frames.
     /// ```compile_fail,E0599
     /// # use neocogi_com_sdk::ComBox;
-    /// # use neocogi_platform_contracts::render::platform::IPlatformWindowAbi;
-    /// # fn example(mut window: ComBox<IPlatformWindowAbi>) {
-    /// let mut encoder = window.encoder().into_result().unwrap();
+    /// # use neocogi_platform_contracts::render::platform::IApplicationHostAbi;
+    /// # fn example(mut host: ComBox<IApplicationHostAbi>) {
+    /// let mut encoder = host.encoder().into_result().unwrap();
     /// let _ = encoder.create_batch();
     /// # }
     /// ```
-    pub fn create_window(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
+    pub fn create_host(&self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComBox<IApplicationHostAbi>, RenderError> {
+        let mut report = self
+            .create_host_result(title, size)
+            .into_result()
+            .map_err(|status| RenderError::from(status).context("create host"))?;
+        check_outcome(&report, "create host")?;
+        report
+            .take_host()
+            .into_result()
+            .map_err(|status| RenderError::from(status).context("take host"))
+    }
+}
+impl crate::render::platform::IApplicationHostWrapper {
+    /// Open another peer using the current device. Failure preserves existing windows.
+    pub fn create_window(&mut self, title: neocogi_com_sdk::NcCopyFromBufferOffset<'_, u8>, size: Size) -> Result<ComBox<IPlatformWindowAbi>, RenderError> {
         let mut report = self
             .create_window_result(title, size)
             .into_result()

@@ -34,7 +34,7 @@ struct ObservedWindow {
 }
 impl observer::Observe for ObservedWindow {
     /// The pass initializes depth. Reject an extra clear even if the pixels would match.
-    fn before(&mut self, name: &'static str) -> Result<(), NcStatus> {
+    fn before(&self, name: &'static str) -> Result<(), NcStatus> {
         if name == "clear_depth" { Err(RENDER_E_STATE) } else { Ok(()) }
     }
     /// Drive close at known points around the real rendering loop.
@@ -70,7 +70,7 @@ impl observer::Observe for ObservedWindow {
             Scenario::Suspended | Scenario::Retry => ComResult::Ok(if i == 0 { PollStatus::Idle } else { PollStatus::Close }),
         }
     }
-    fn size(&mut self, actual: Size) -> Result<Size, NcStatus> {
+    fn size(&self, actual: Size) -> Result<Size, NcStatus> {
         let previous = self.size_calls.get();
         self.size_calls.set(previous + 1);
         if matches!(self.scenario, Scenario::Pressure) && self.polls.get() != 256 {
@@ -83,17 +83,17 @@ impl observer::Observe for ObservedWindow {
             Ok(actual)
         }
     }
-    fn view(&mut self, root: RenderViewRoot) {
+    fn view(&self, root: RenderViewRoot) {
         self.roots.borrow_mut().push(root);
     }
-    fn retry(&mut self) -> bool {
+    fn retry(&self) -> bool {
         if matches!(self.scenario, Scenario::Retry) {
             self.pause.set(Some(std::time::Instant::now()));
             return true;
         }
         false
     }
-    fn submitted(&mut self, _: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) {
+    fn submitted(&self, _: neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>) {
         self.submissions.set(self.submissions.get() + 1);
     }
 }
@@ -103,18 +103,17 @@ impl observer::Observe for ObservedWindow {
 #[test]
 #[ignore = "requires a native display/adapter; Glow also permits SDL_VIDEODRIVER=offscreen"]
 fn triangle_uses_current_drawable_pixels_and_suspended_iterations_do_not_consume_frames() {
-    let platform = assembly::staged()
-        .platform(assembly::backend().as_deref(), neocogi_platform_examples::Application::Standalone)
-        .unwrap();
     for suspended in [false, true] {
+        let platform = assembly::staged()
+            .platform(assembly::backend().as_deref(), neocogi_platform_examples::Application::Standalone)
+            .unwrap();
         let window = platform
-            .create_window(
+            .create_host(
                 NcCopyFromBufferOffset::new(0, b"triangle drawable regression"),
                 Size { width: 640, height: 480 },
             )
             .unwrap();
-        let actual = window.size().into_result().unwrap();
-        assert_ne!(actual, triangle::INITIAL_SIZE, "this regression must exercise a real extent mismatch");
+
         let size_calls = Rc::new(Cell::new(0));
         let submissions = Rc::new(Cell::new(0));
         let roots = Rc::new(RefCell::new(Vec::new()));
@@ -126,7 +125,8 @@ fn triangle_uses_current_drawable_pixels_and_suspended_iterations_do_not_consume
             pause: Rc::default(),
             roots: roots.clone(),
         };
-        let observed = observer::observe(window, observed);
+        let (observed, actual) = observer::observe_session(window, observed);
+        assert_ne!(actual, triangle::INITIAL_SIZE, "this regression must exercise a real extent mismatch");
         assert_eq!(triangle::render_frames(observed, 3).unwrap(), 3);
         assert_eq!(submissions.get(), 3);
         let bounds = Rect {
@@ -219,13 +219,11 @@ fn triangle_polls_before_drawing_and_reports_early_close() {
     // Keep SDL alive across the last forwarded window, even when the dynamic provider
     // maintains its own Rust-side SDL lifetime count.
     let events = sdl2::init().unwrap().event().unwrap();
-    let platform = assembly::staged()
-        .platform(assembly::backend().as_deref(), neocogi_platform_examples::Application::Standalone)
-        .unwrap();
     for (scenario, expected_polls, expected_sizes, expected_frames) in CASES {
-        let window = platform
-            .create_window(NcCopyFromBufferOffset::new(0, b"close"), triangle::INITIAL_SIZE)
+        let platform = assembly::staged()
+            .platform(assembly::backend().as_deref(), neocogi_platform_examples::Application::Standalone)
             .unwrap();
+        let window = platform.create_host(NcCopyFromBufferOffset::new(0, b"close"), triangle::INITIAL_SIZE).unwrap();
         if matches!(scenario, Scenario::Native) {
             events.push_event(sdl2::event::Event::Quit { timestamp: 0 }).unwrap();
         }
@@ -240,7 +238,7 @@ fn triangle_polls_before_drawing_and_reports_early_close() {
             submissions: submissions.clone(),
             roots: Rc::default(),
         };
-        let observed = observer::observe(window, observed);
+        let (observed, _) = observer::observe_session(window, observed);
         print!("{scenario:?} ");
         let outcome = triangle::run(observed, 3);
         if matches!(scenario, Scenario::Malformed) {
@@ -255,12 +253,7 @@ fn triangle_polls_before_drawing_and_reports_early_close() {
             assert_eq!(polls.get(), sizes.get() as usize + 1);
         } else {
             assert_eq!(sizes.get(), expected_sizes, "{scenario:?}");
-            if matches!(scenario, Scenario::Native) {
-                // SDL can deliver creation and focus changes before our Quit.
-                assert!(polls.get() > 0);
-            } else {
-                assert_eq!(polls.get(), expected_polls, "{scenario:?}");
-            }
+            assert_eq!(polls.get(), expected_polls, "{scenario:?}");
         }
     }
 }

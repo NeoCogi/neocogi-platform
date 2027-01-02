@@ -58,40 +58,38 @@ storage keys and the shared driver identity in `ResourceManager`. The following 
 
 ### Window and rendering lifetime
 
-Each full window owns exactly one execution device and context. On Vulkan
-and WGPU this means one logical session bound to the window's surface.
-There is no root window, separate detachable renderer or implicit resource
-sharing between windows. The Platform service can exist without any window.
-One exclusive window lets Rust enforce the lifetime across generated COM
-calls. A separate owning device would allow presentation after input and
-the visible window had closed.
+The application host owns the sole execution device. The application
+owns zero or more peer windows. Window size, input, IME, clipboard and
+presentation belong to each peer. All peers share resource creation,
+recording, transfers, completion and the same queue. No window can lend
+or recover the device.
 
-* A successful creation report owns the entire window until `take_window`
-  transfers it once. Dropping an untaken report closes that window.
-* Input uses a shared borrow. Borrow one of `device`, `host`, `encoder`,
-  `targets`, `transfer` or `completion` exclusively for a phase. All six
-  refer to the same private device. The window has a distinct COM identity.
-  Use a previously acquired extent to read dimensions during callbacks.
-* Validate every interface before registering input. On failure unwind
-  partial setup. On close unregister input, expire size observations,
-  release recording and driver-owned work. Physical dependencies
-  retain the drawable until final release. Respect backend retirement requirements. A retained
-  extent returns `NC_E_DROPPED` after close. Recreate a lost full window.
-* Platform hides its own SDL window when its owner closes, including
-  failed construction. A surviving native image may retain the physical
-  binding needed to release it safely. It cannot acquire, present, poll
-  input or reopen the renderer. An owned canvas unmounts on close. Its
-  reservation and loss listener survive through the final eligible
-  native deletion. A restored canvas needs a new device.
-* A host can supply its own physical window to `attach_window` and retain
-  that physical object after close. Only graphics-only `attach_graphics`
-  and `attach_canvas` transfer a device box. Their callers own input and
-  the physical target. Release a lost attachment before reattaching.
-  Coordinate canvas exclusivity across Wasm instances in the page.
-* [Browser window creation](../contracts/RENDER_SURFACES.md#canvas-creation-failures)
-  preserves the reservation status in a completed failure. Only browser
-  setup errors receive `PLATFORM_E_BACKEND` at the mount boundary. Final
-  window owner or report allocation failures leave no report.
+* `Platform::create_host` creates one host, its device and its first peer.
+  The initial drawable establishes backend compatibility. A successful
+  creation consumes the root's application slot, including an abandoned
+  success. Failed creation allows retry. Audio and compilation remain
+  available independently.
+* `host.take_initial_window()` transfers the first peer once. On native SDL
+  `host.create_window` adds a peer without opening a device. Store peers as
+  ordinary `ComBox<IPlatformWindowAbi>` fields or in a vector. No peer is
+  privileged after creation. A failed peer leaves the others available.
+* `window.surface()` identifies the exact framebuffer. Pass that surface
+  to the shared device for sizing, recording, blitting and submission.
+  Closing a window immediately revokes input and presentation. A surface
+  or saved extent cannot keep it open. SDL hides platform-owned windows.
+  The driver can retain the selected drawable until the next switch or
+  device teardown. Dependent resources can delay physical release further.
+* Glow selects each drawable on one ES context. Vulkan validates the
+  presentation queue for each new surface. wgpu configures each surface
+  on the original adapter. Only compatible windows are accepted. The
+  three append buffers and two in-flight graphics submissions are shared
+  across all windows. A parked Vulkan swapchain can require an idle wait
+  when destroyed.
+* The browser supplies a single WebGL canvas. A linked full-window
+  attachment supplies a single external peer. Both reject peer creation
+  with `RENDER_E_UNSUPPORTED`. Graphics-only `attach_graphics` and
+  `attach_canvas` return a device directly. The caller owns input and
+  keeps physical dependencies live through final release.
 
 Only trusted [window adapters](../../crates/platform/src/platform/window)
 transport native handle pairs or GLES entry points. See
@@ -104,30 +102,43 @@ apply to graphics-only attachments.
 
 ### Standalone application lifetime
 
-Triangle, Gallery and the viewer use [`render::app::SingleWindow`](../../crates/platform-contracts/src/render/app.rs).
-The host owns one application and its window or canvas, plus the service and
-loader. The window owns the device. For COM clients, `ApplicationSession` takes
-exclusive ownership of [`IApplication`](../../crates/platform-contracts/schemas/neocogi/application/session.ncidl)
-and the window before calling `init`. Its `tick` supplies elapsed seconds and
-uses the same runner. Keep the application and window providers loaded through
-final release. Embedders with independent windows control their own teardown.
+**One host, one application, one logical GPU device for the entire run.**
+The standalone process starts one host. The host initializes one application
+and never starts a second one, concurrently or after shutdown. A restart
+starts a fresh process. In the browser the equivalent boundary is a fresh
+Wasm instance. A session is just the lifetime of that application. Ticks,
+scene changes and submissions all belong to the same run.
 
-* Initialize with a short window borrow. Each tick lends the app and the
-  window to one update while the session is running. The window lends its
-  device. Return `Update::Continue` or `Update::Idle` to schedule the next tick.
-  Unknown actions and close decisions fail with `NC_E_INVALID_ARG`. Apply input in order.
-  [`WindowInput`](../../crates/platform-contracts/src/render/app.rs) validates
-  each event for apps that ignore text. Editors copy validated text in
-  their own sink. A gesture cancellation never requests shutdown.
-* Stop polling at a native close, quit command or bound Escape. End or abort
-  recording, release window projections and return `Update::RequestClose`.
-  The app's `on_close_requested` decides once. A veto keeps the same window,
-  later input and receipts. An editor can cancel, save asynchronously and
-  request close again. A controlled frame limit returns `Update::Complete`.
+The host creates the device before initialization. Resizing and rebuilding
+a swapchain preserve the same device. Permanent device loss ends the run.
+An escaped COM handle violates the [resource lifetime contract](../contracts/GPU_RENDERING.md#application-lifetime-and-automatic-release).
+It can delay cleanup. The SDK also serves independently embedded graphics
+attachments. A provider must preserve memory safety across these boundaries.
+
+#### Runner and callbacks
+
+Triangle, Gallery and the viewer use [`render::app::ApplicationRunner`](../../crates/platform-contracts/src/render/app.rs).
+For COM, `ApplicationSession` installs the exclusive [`IApplication`](../../crates/platform-contracts/schemas/neocogi/application/session.ncidl)
+and host before calling `init`. Both use the same scheduling and teardown
+rules. Keep the service and providers loaded through final release.
+
+* Take the initial peer in `init`. The runner lends the host during init,
+  tick, drain and shutdown. Borrow one device interface at a time. Each
+  tick returns `Update::Continue` or `Update::Idle` for another update.
+  Unknown actions or decisions fail with `NC_E_INVALID_ARG`.
+* Poll each window independently. `PollStatus::Close` identifies the
+  window being polled. Keep it to veto, remove it to close, or end
+  recording and return `Update::RequestQuit`. Closing the last peer does
+  not end the run. An app may create another peer later.
+* Before updating, the runner consumes a pending SDL quit once, even
+  with no windows. Repeated pending notifications coalesce. This skips
+  ordinary input for that tick. Native quit and `Update::RequestQuit`
+  both invoke `on_quit_requested`. Veto preserves all remaining input and
+  receipts. A controlled frame limit returns `Update::Complete`.
 * Acceptance, normal completion and fatal errors enter completion-only
   drain. While `Step::Draining`, keep scheduling ticks without issuing new
   work. The browser host must yield. Once ready or on drain failure, the
-  runner calls `shutdown` once, drops the app then the window, and returns
+  runner calls `shutdown` once, drops the app then the host, and returns
   detached output or the first error. Further ticks return `RENDER_E_STATE`.
   Device teardown protects work whose completion could not be proven.
 * Initialization failure, forced release and browser unload do not promise
@@ -254,11 +265,11 @@ application resources in the session as required by the
    release can select the original GLES context. No handle can resume
    execution on the closed device.
 
-The runner drops the application before the window. Tick results only carry
+The runner drops the application and its peer windows before the device. Tick results only carry
 scheduling decisions. Linked shutdown output must be detached CPU data, such
 as a copied screenshot. A global, external cache, pending callback or output
 that outlives the application with a device resource violates the application
-contract. A short window borrow cannot prevent an independently owned COM
+contract. A short host borrow cannot prevent an independently owned COM
 reference from escaping.
 
 ### SDL input ownership
@@ -271,10 +282,13 @@ process-wide dispatcher transfers events between roots.
 * Video initialization, audio, graphics-only attachment and retained
   clipboard services do not reserve an event pump. A title must be valid
   UTF-8 without embedded NUL on native and browser targets.
-* Register input after graphics setup. Acquire a pump for the first route,
-  share it among that root's windows and release it on last removal.
+* Acquire the pump with the SDL host and register routes after graphics
+  setup. Keep pumping through intervals with no open windows.
+  The pump owner disables SDL_QUIT_ON_LAST_WINDOW_CLOSE to keep a local
+  close from also producing application quit. It restores the previous
+  effective value on release. SDL does not expose the old hint priority.
   A successful untaken window report still owns a route. Failed creation,
-  abandoned reports and final window close release what they acquired.
+  abandoned reports and peer close release the corresponding routes.
 * A shared poll keeps the current window and registration alive. Native
   event filters may release other routes. Borrow the queue only after
   SDL returns each event. Release all pump and queue borrows before sink

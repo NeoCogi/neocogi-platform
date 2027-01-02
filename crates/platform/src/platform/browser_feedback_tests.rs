@@ -56,7 +56,7 @@ extern "C" {
 fn terminal_cleanup(size: Size) {
     for entry in ["beginQuery", "beginTransformFeedback"] {
         let mut window = PlatformObject::new().window("terminal cleanup", size).unwrap();
-        let canvas = window.window.clone();
+        let canvas = window.parts.window.clone();
         let target = {
             let mut targets = window.device.query_mut::<IRenderTargetsAbi>().unwrap();
             let color = targets.create_attachment(GpuAttachmentDesc::color(size)).into_result().unwrap();

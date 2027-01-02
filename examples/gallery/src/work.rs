@@ -178,7 +178,7 @@ impl GalleryWork {
     }
     /// Drain in issue order. A poll or classification transport failure
     /// leaves the front intact for the next drain or device teardown.
-    fn drain(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>, timeout: u64, mode: Delivery) -> Result<()> {
+    fn drain(&mut self, d: &mut Host, active: &mut Option<(u64, Exhibit)>, timeout: u64, mode: Delivery) -> Result<()> {
         while let Some(attempt) = self.attempts.front_mut() {
             let Some(entry) = attempt.pending.front_mut() else {
                 self.attempts.pop_front();
@@ -238,7 +238,7 @@ impl GalleryWork {
         Ok(())
     }
     /// An observed failure transfers control to terminal drain immediately.
-    pub(super) fn progress(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>) -> Result<()> {
+    pub(super) fn progress(&mut self, d: &mut Host, active: &mut Option<(u64, Exhibit)>) -> Result<()> {
         if let Err(e) = self.drain(d, active, 0, Delivery::Running) {
             return Err(self.fail(e));
         }
@@ -249,7 +249,7 @@ impl GalleryWork {
     }
     /// Wait at most five seconds per item. Keep all unproven owners on timeout.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn finish(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>) -> Result<Option<(Size, Vec<u8>)>> {
+    pub(super) fn finish(&mut self, d: &mut Host, active: &mut Option<(u64, Exhibit)>) -> Result<Option<(Size, Vec<u8>)>> {
         if let Err(e) = self.drain(d, active, 5_000_000_000, Delivery::Running) {
             return Err(self.fail(e));
         }
@@ -260,7 +260,7 @@ impl GalleryWork {
     }
     /// Native teardown has a bounded wait per receipt. A browser must get
     /// back to the event loop before its fence or query can make progress.
-    pub(super) fn retire(&mut self, d: &mut Window, active: &mut Option<(u64, Exhibit)>) -> Result<Poll<()>> {
+    pub(super) fn retire(&mut self, d: &mut Host, active: &mut Option<(u64, Exhibit)>) -> Result<Poll<()>> {
         let timeout = if cfg!(target_arch = "wasm32") { 0 } else { 5_000_000_000 };
         if let Err(error) = self.drain(d, active, timeout, Delivery::Terminal) {
             return Err(self.fail(error));

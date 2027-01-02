@@ -3,8 +3,8 @@
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
 use neocogi_platform::render::platform::PlatformAbi;
 use neocogi_render_gallery::{Gallery, Scene};
-use neocogi_platform::render::app::{CloseDecision, SingleWindow, Step, Update};
-use neocogi_platform::render::platform::IPlatformWindowWrapper;
+use neocogi_platform::render::app::{QuitDecision, ApplicationRunner, Step, Update};
+use neocogi_platform::render::platform::IApplicationHostWrapper;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
@@ -96,7 +96,7 @@ fn error(e: impl std::fmt::Display) -> JsValue {
 }
 
 /// Inspect or configure the current scene only while the runner is live.
-fn command<T>(run: &mut SingleWindow<Gallery>, f: impl FnOnce(&mut Gallery, &mut IPlatformWindowWrapper) -> T) -> Result<T, JsValue> {
+fn command<T>(run: &mut ApplicationRunner<Gallery>, f: impl FnOnce(&mut Gallery, &mut IApplicationHostWrapper) -> T) -> Result<T, JsValue> {
     let mut value = None;
     match run
         .tick(|app, window| {
@@ -112,7 +112,7 @@ fn command<T>(run: &mut SingleWindow<Gallery>, f: impl FnOnce(&mut Gallery, &mut
 
 /// A fence or query can become available only after control returns to
 /// the browser. Keep the simulation clock frozen between comparisons.
-async fn frame(run: &mut SingleWindow<Gallery>, expect: &str) -> Result<Vec<u8>, JsValue> {
+async fn frame(run: &mut ApplicationRunner<Gallery>, expect: &str) -> Result<Vec<u8>, JsValue> {
     for _ in 0..120 {
         JsFuture::from(next_task()).await?;
         match run.tick(|app, window| app.update(window, 0., false)).map_err(error)? {
@@ -141,7 +141,7 @@ async fn frame(run: &mut SingleWindow<Gallery>, expect: &str) -> Result<Vec<u8>,
 
 /// Move the divider outside the readback rectangle in both directions.
 /// This compares the same patch of grass without counting the handle.
-async fn check_meadow(app: &mut SingleWindow<Gallery>) -> Result<(), JsValue> {
+async fn check_meadow(app: &mut ApplicationRunner<Gallery>) -> Result<(), JsValue> {
     let changed = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(x, y)| x.abs_diff(**y) >= 5).count();
     for pair in ["blend and supersampling", "test and alpha to coverage"] {
         drag_meadow(0.25, 0.5);
@@ -163,15 +163,15 @@ async fn check_meadow(app: &mut SingleWindow<Gallery>) -> Result<(), JsValue> {
 pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
     assert!(!mounted());
     let window = platform
-        .create_window(NcCopyFromBufferOffset::new(0, b"NeoCogi gallery fixture"), Gallery::SIZE)
+        .create_host(NcCopyFromBufferOffset::new(0, b"NeoCogi gallery fixture"), Gallery::SIZE)
         .map_err(error)?;
     let mut first = true;
-    let mut app = SingleWindow::new(window, |window| {
+    let mut app = ApplicationRunner::new(window, |window| {
         Gallery::new(window, "WEBGL 2", Scene::Orbit, move || {
             if std::mem::take(&mut first) {
-                CloseDecision::Cancel
+                QuitDecision::Cancel
             } else {
-                CloseDecision::Accept
+                QuitDecision::Accept
             }
         })
     })

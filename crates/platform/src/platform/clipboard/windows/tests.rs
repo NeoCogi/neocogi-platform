@@ -295,7 +295,8 @@ fn windows_clipboard_native_receipts() {
     let host = Rc::downgrade(&native.sdl().host);
     let public_id = native.sdl().window.id();
     assert_eq!(native.sdl().host.video.current_video_driver(), "windows");
-    let window = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let clipboard = window.clipboard().into_result().unwrap();
     let second = window.clipboard().into_result().unwrap();
     let (private_id, private_hwnd, _video) = {
@@ -307,7 +308,7 @@ fn windows_clipboard_native_receipts() {
         (owner.id(), private.hwnd, host.video.clone())
     };
     // Only the private clipboard service window can remain after close.
-    drop(window);
+    drop((window, application));
     drop(platform);
     assert!(host.upgrade().is_none());
     // SAFETY: These lookups query the live video subsystem and the native window table.
@@ -468,9 +469,10 @@ fn windows_clipboard_native_write_failures() {
     let native = platform.window("Win32 clipboard write ownership", Size { width: 64, height: 64 }).unwrap();
     assert_eq!(native.sdl().host.video.current_video_driver(), "windows");
     let owner = native.sdl().host.clipboard_window().unwrap();
-    let window = neocogi_com_sdk::ComBox::<IPlatformWindowAbi>::new(native);
+    let mut application = native.publish().unwrap();
+    let window = application.take_initial_window().into_result().unwrap();
     let normal = window.clipboard().into_result().unwrap();
-    drop(window);
+    drop((window, application));
     drop(platform);
     let tracked = WriteCalls {
         allocate: alloc,
