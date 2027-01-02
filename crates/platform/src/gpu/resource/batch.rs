@@ -1,6 +1,7 @@
 //! Batch handles authenticate a single-use list. Snapshots outlive all
 //! stream callbacks and are independent of public block or target handles.
 use super::*;
+use crate::gpu::endpoint::{Pass, ValidatedBlocks};
 /// Reserve a list before the first callback or native operation that writes it.
 pub(crate) fn reserve<T>(count: usize) -> Result<Vec<T>, NcStatus> {
     let mut list = Vec::new();
@@ -22,7 +23,7 @@ pub(crate) enum Destination<B: NativeResources> {
 /// One operation in program order, including blits in the index space.
 pub(crate) enum Op<B: NativeResources> {
     /// All contributions were authenticated while the stream lent them.
-    Pass(Destination<B>, GpuPassInfo, Vec<Rc<Block<B>>>),
+    Pass(Destination<B>, Pass, ValidatedBlocks<B>),
     /// Source and destination are fixed selections, resolved in list order.
     Blit(Rc<SurfaceTarget<B>>, Rc<SurfaceTarget<B>>, GpuBlit),
 }

@@ -612,6 +612,12 @@ fn undefined_single_load_precedes_stream_but_an_earlier_store_can_authorize_a_ba
         );
     }
     assert_eq!(calls.get(), 2);
+    // The CPU fixture rejects native preparation. Neither submission nor
+    // dropping the consumed builder may ask for the accepted blocks again.
+    drop(src);
+    let outcome = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
+    assert_eq!(outcome.status().into_result(), Ok(RENDER_E_BACKEND.code()));
+    assert_eq!(calls.get(), 2);
 }
 
 /// A failed list reservation must precede stream delivery and leave every

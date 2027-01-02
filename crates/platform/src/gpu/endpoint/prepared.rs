@@ -58,7 +58,7 @@ impl<B: NativeResources> Submission<B> {
     }
     /// Validate authenticated snapshots after all stream callbacks return.
     pub(super) fn validate(self, core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<ValidatedBlocks<B>, RenderError> {
-        ValidatedBlocks::ordered(self.blocks, core, target, &[])
+        ValidatedBlocks::admit(self.blocks, core, target, &[])?.take()
     }
 }
 
@@ -89,40 +89,39 @@ impl<B: NativeResources> ValidatedBlocks<B> {
     pub(super) fn new(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<Self, RenderError> {
         let mut pending = crate::gpu::resource::batch::reserve(blocks.len())?;
         pending.extend_from_slice(blocks);
-        Self::ordered(pending, core, target, &[])
+        Self::admit(pending, core, target, &[])?.take()
     }
-    /// A pass binding must have an earlier producer. The builder already
-    /// authenticated the precise target and its stored aspect.
-    pub(super) fn ordered(
+    /// An accepted batch prefix is append-only. Check membership once
+    /// against that prefix, before committing this operation to the list.
+    pub(super) fn admit(
         blocks: Vec<Rc<Block<B>>>,
         core: &Rc<B::Core>,
         target: &Rc<SurfaceTarget<B>>,
-        outputs: &[PassImages<B::Image>],
+        prior: &[crate::gpu::resource::batch::Op<B>],
     ) -> Result<Self, RenderError> {
         for block in &blocks {
-            // Capturing a pass pins only its slices. Later passes can append
-            // disjoint data until validation consumes the shared prefix.
-            block.freeze_uploads();
             block.admit_on(core)?;
-            if block.inputs().any(|input| input.producer as usize >= outputs.len()) {
-                return Err(RENDER_E_STATE.into());
-            }
             target.check(block.target())?;
-        }
-        {
-            for block in &blocks {
-                block.prepare_links()?;
+            for input in block.inputs() {
+                batch::check_input(prior, input)?;
             }
         }
-        Ok(ValidatedBlocks {
-            blocks,
-            destination: if target.kind() != RenderSurfaceKind::Framebuffer {
-                Destination::Offscreen
-            } else {
-                Destination::Window
-            },
-        })
+        let destination = if target.kind() == RenderSurfaceKind::Framebuffer { Destination::Window } else { Destination::Offscreen };
+        Ok(Self { blocks, destination })
     }
+
+    /// Move the list into native preparation. Until this point later
+    /// recordings may still append disjoint slices to the same upload.
+    pub(super) fn take(&mut self) -> Result<Self, RenderError> {
+        for block in &self.blocks {
+            block.freeze_uploads();
+        }
+        for block in &self.blocks {
+            block.prepare_links()?;
+        }
+        Ok(Self { blocks: std::mem::take(&mut self.blocks), destination: self.destination })
+    }
+
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
     pub(super) fn present(target: &Rc<SurfaceTarget<B>>, blocks: &[Rc<Block<B>>], core: &Rc<B::Core>) -> Result<Self, RenderError> {

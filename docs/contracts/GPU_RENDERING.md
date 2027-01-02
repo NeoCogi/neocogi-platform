@@ -1299,17 +1299,19 @@ blocks during the receiver borrow. A failure preserves all earlier indices.
 Dropping the builder cancels unsubmitted work. Submission consumes the
 builder on success or rejection. Recreate it before retrying.
 
-A builder retains each authenticated block in stream order. Storage for
-the requested references is reserved fallibly before reading the stream.
-A failed add discards its candidate and preserves earlier ordinals and
-operations. Each occurrence replays independently, even when several
+Pass construction checks the exact target, declared bounds and dependencies
+of each block against the accepted operations. The list only grows, so these
+guarantees hold until submission. The builder retains the decoded attachment
+operations and ordered blocks. It reserves their list before reading the
+stream. Each occurrence replays independently, even when several
 entries share one immutable block. Dropping a builder releases its list
 immediately. The final release of a GL dependency may synchronously call
 the context provider, which can itself release another builder.
 
 Submission consumes the builder. The renderer prepares each operation
-against the staged outputs of preceding operations. It validates referenced
-planes, query storage and native representations before issue. A rejected
+against the staged outputs of preceding operations. It seals the captured
+upload versions, resolves actual images and prepares query storage and
+native representations before issue. A rejected
 request publishes no outputs. If a failure occurs after native work may
 have started, the executor retains every required owner until it observes
 completion or establishes that teardown is safe.

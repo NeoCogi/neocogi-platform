@@ -30,9 +30,11 @@ pub(crate) use transfer::{CopyStorage, DirectCopy};
 pub(crate) use transfer::ImageArea;
 #[cfg(test)]
 pub(crate) use transfer::DIRECT_COPIES;
-use prepared::{ValidatedBlocks, Submission};
+pub(crate) use prepared::ValidatedBlocks;
+pub(crate) use targets::Pass;
+use prepared::Submission;
 use crate::gpu::{
-    blit::{ColorInit, Colors, Images, PassInit, PassImages, DepthInit},
+    blit::{ColorInit, Colors, PassInit, PassImages, DepthInit},
     readback::WindowCapture,
     query,
 };

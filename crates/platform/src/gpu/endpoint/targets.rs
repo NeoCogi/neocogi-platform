@@ -7,17 +7,25 @@ use neocogi_com_sdk::ComOption;
 pub(super) mod depth;
 mod present;
 
-/// All input images are snapshots. No head is overwritten while recording
-/// and load validity is checked before invoking any stream provider.
-pub(super) struct ColorPass<I> {
-    /// Invocation and block count for the normal submission path.
+/// A checked pass has a fixed layout and operations. Only the images
+/// selected by loads depend on the preceding writes at submission.
+pub(crate) struct Pass {
+    /// Bounds and stream coordinates used during collection.
     pub(super) info: RenderInfo,
-    /// Window or single-color drivers consume the first clear directly.
+    /// Dimensions and primary clear values, including the window depth.
     pub(super) frame: FrameInfo,
-    /// Indexed by fragment location, even for a single nonzero slot.
-    pub(super) init: Colors<ColorInit<I>>,
+    /// Format and normalized clear for each occupied location.
+    colors: Colors<(GpuTextureFormat, GpuClearColor)>,
+    /// Color locations that need the preceding stored image.
+    loads: [bool; 4],
     /// Store or discard is independent for every active location.
     pub(super) stores: [GpuStore; 4],
+    /// Depth and stencil share a plane but have independent histories.
+    load: Aspects,
+    /// Only stored aspects may be loaded or sampled later.
+    pub(super) store: Aspects,
+    /// Low eight bits of the normalized stencil clear.
+    stencil: u8,
 }
 
 /// Validate all four clear lanes. Integer lanes consumed by the format
@@ -62,7 +70,7 @@ fn clear_color(format: GpuTextureFormat, ops: GpuColorOps) -> Result<GpuClearCol
 
 /// Validate presence, initialization and typed values for every attachment.
 /// DontCare is initialized to zero to protect untouched pixels.
-pub(super) fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous: Images<I>) -> Result<ColorPass<I>, NcStatus> {
+fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo) -> Result<Pass, NcStatus> {
     let render = RenderInfo {
         size: pass.size,
         invocation: pass.invocation,
@@ -73,7 +81,8 @@ pub(super) fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous
     if pass.size != info.size || !matches!(pass.depth, ComOption::None) || !matches!(pass.stencil, ComOption::None) {
         return Err(NC_E_INVALID_ARG);
     }
-    let mut init: Colors<ColorInit<I>> = Default::default();
+    let mut colors = [None; 4];
+    let mut loads = [false; 4];
     let mut stores = [GpuStore::Discard; 4];
     let mut frame = None;
     for (i, (format, ops)) in info.colors.into_iter().zip(pass.colors).enumerate() {
@@ -85,10 +94,10 @@ pub(super) fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous
         if !matches!(color.store, GpuStore::Store | GpuStore::Discard) {
             return Err(NC_E_INVALID_ARG);
         }
-        let previous = match color.load {
-            GpuLoad::Clear | GpuLoad::DontCare => None,
+        loads[i] = match color.load {
+            GpuLoad::Clear | GpuLoad::DontCare => false,
             GpuLoad::Load if info.samples != 1 => return Err(RENDER_E_UNSUPPORTED),
-            GpuLoad::Load => Some(previous[i].take().ok_or(RENDER_E_STATE)?),
+            GpuLoad::Load => true,
             _ => return Err(NC_E_INVALID_ARG),
         };
         let clear = clear_color(format, color)?;
@@ -98,90 +107,67 @@ pub(super) fn color_pass<I>(pass: GpuPassInfo, info: GpuTargetInfo, mut previous
         };
         let checked = FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), primary).map_err(|_| NC_E_INVALID_ARG)?;
         frame.get_or_insert(checked);
-        init[i] = Some(ColorInit { format, clear, previous });
+        colors[i] = Some((format, clear));
         stores[i] = color.store;
     }
     // The ordinary frame also supplies dimensions for depth-only work.
     if frame.is_none() && (matches!(info.depth, ComOption::Some(_)) || matches!(info.stencil, ComOption::Some(_))) {
         frame = Some(FrameInfo::try_new_float(Dimensioni::new(pass.size.width, pass.size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?);
     }
-    Ok(ColorPass {
+    Ok(Pass {
         info: render,
         frame: frame.ok_or(NC_E_INVALID_ARG)?,
-        init,
+        colors,
+        loads,
         stores,
+        load: Aspects::default(),
+        store: Aspects::default(),
+        stencil: 0,
     })
 }
 
-/// Initialization for the driver and the independent decision to retain
-/// the result on the device after the submission succeeds.
-type DepthPass<I> = (Option<DepthInit<I>>, Aspects);
-
-/// Track the validity of both aspects even though they share one image.
-/// A store of one must never make a discarded sibling readable.
-pub(super) fn depth_pass<B: NativeResources>(
-    images: &impl attachment::Heads<B>,
-    target: &attachment::Target<B>,
-    pass: &mut GpuPassInfo,
-) -> Result<DepthPass<B::Image>, NcStatus> {
-    let (load, store, clear, stencil) = depth_ops(target, pass)?;
-    let Some(selected) = &target.depth else { return Ok((None, store)) };
-    let contents = images.contents(&selected.storage)?;
-    let plane = &contents.planes[selected.plane];
-    if (load.depth && !plane.stored.depth) || (load.stencil && !plane.stored.stencil) {
-        return Err(RENDER_E_STATE);
+impl Pass {
+    /// Decode each attachment exactly once, before lending control to a stream.
+    pub(super) fn target<B: NativeResources>(target: &attachment::Target<B>, mut pass: GpuPassInfo) -> Result<Self, NcStatus> {
+        let (load, store, clear, stencil) = depth_ops(target, &mut pass)?;
+        let color = color_pass(pass, target.info)?;
+        Ok(Self { load, store, stencil, frame: color.frame.with_clear_depth(clear).map_err(|_| NC_E_INVALID_ARG)?, ..color })
     }
-    let previous = if load.any() { Some(plane.image.clone().ok_or(RENDER_E_STATE)?) } else { None };
-    let format = contents.desc.texture.format;
-    Ok((
-        Some(DepthInit {
-            format,
-            clear,
-            stencil,
-            load,
-            previous,
-            #[cfg(not(feature = "wgpu"))]
-            region: None,
-        }),
-        store,
-    ))
-}
 
-/// Color and depth initialization for the same selected target.
-type PassInputs<I> = (ColorPass<I>, DepthPass<I>);
-
-/// Match load and clear semantics on committed and transaction-local storage.
-/// Private snapshots used for the standalone precheck never span a callback.
-pub(super) fn pass_inputs<B: NativeResources>(
-    heads: &impl attachment::Heads<B>,
-    target: &attachment::Target<B>,
-    mut pass: GpuPassInfo,
-) -> Result<PassInputs<B::Image>, NcStatus> {
-    let mut previous: Images<B::Image> = Default::default();
-    for (i, color) in target.colors.iter().enumerate() {
-        if let Some(selected) = color {
-            previous[i] = heads.image(selected)?;
-        }
-    }
-    let depth = depth_pass(heads, target, &mut pass)?;
-    Ok((color_pass(pass, target.info, previous)?, depth))
-}
-
-/// Validate attachment operations before calling a stream. A Load needs a
-/// prior image only at submission, after the earlier writes are known.
-pub(super) fn validate_ops<B: NativeResources>(target: &attachment::Target<B>, mut pass: GpuPassInfo) -> Result<(), NcStatus> {
-    depth_ops(target, &mut pass)?;
-    for op in &mut pass.colors {
-        if let ComOption::Some(color) = op
-            && color.load == GpuLoad::Load
-        {
-            if target.info.samples != 1 {
-                return Err(RENDER_E_UNSUPPORTED);
+    /// Standalone calls preflight current loads before callbacks. Ordered
+    /// passes resolve them against the latest private writes at submission.
+    pub(super) fn resolve<B: NativeResources>(&self, heads: &impl attachment::Heads<B>, target: &attachment::Target<B>) -> Result<PassInit<B::Image>, NcStatus> {
+        let depth = if let Some(selected) = &target.depth {
+            let contents = heads.contents(&selected.storage)?;
+            let plane = &contents.planes[selected.plane];
+            if (self.load.depth && !plane.stored.depth) || (self.load.stencil && !plane.stored.stencil) {
+                return Err(RENDER_E_STATE);
             }
-            color.load = GpuLoad::DontCare;
+            Some(DepthInit {
+                format: contents.desc.texture.format,
+                clear: self.frame.clear_depth(),
+                stencil: self.stencil,
+                load: self.load,
+                previous: if self.load.any() { Some(plane.image.clone().ok_or(RENDER_E_STATE)?) } else { None },
+                #[cfg(not(feature = "wgpu"))]
+                region: None,
+            })
+        } else {
+            None
+        };
+        let mut colors: Colors<_> = Default::default();
+        for (i, slot) in self.colors.iter().enumerate() {
+            if let Some(&(format, clear)) = slot.as_ref() {
+                let previous = if self.loads[i] {
+                    Some(heads.image(target.colors[i].as_ref().ok_or(RENDER_E_STATE)?)?.ok_or(RENDER_E_STATE)?)
+                } else {
+                    None
+                };
+                colors[i] = Some(ColorInit { format, clear, previous });
+            }
         }
+        Ok(PassInit { samples: target.info.samples, colors, depth })
     }
-    color_pass::<()>(pass, target.info, Default::default()).map(|_| ())
 }
 
 /// Decode depth/stencil commands independently of the selected revision.
@@ -199,9 +185,6 @@ fn depth_ops<B: NativeResources>(target: &attachment::Target<B>, pass: &mut GpuP
         (ComOption::Some(_), ComOption::Some(ops)) => {
             (load.depth, store.depth) = flags(ops.load, ops.store)?;
             if ops.load == GpuLoad::Clear {
-                if !(0.0..=1.0).contains(&ops.clear) {
-                    return Err(NC_E_INVALID_ARG);
-                }
                 clear = ops.clear;
             }
         }
@@ -225,11 +208,14 @@ fn depth_ops<B: NativeResources>(target: &attachment::Target<B>, pass: &mut GpuP
 
 /// The window has no history. Both color and depth must be initialized
 /// before first use, and presentation consumes the stored color exactly once.
-pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<(RenderInfo, FrameInfo), NcStatus> {
+pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<Pass, NcStatus> {
     let ComOption::Some(depth) = pass.depth else { return Err(NC_E_INVALID_ARG) };
     pass.depth = ComOption::None;
-    let ColorPass { info, frame, stores, .. } = color_pass::<()>(pass, attachment::color_info(pass.size), Default::default())?;
-    if stores[0] != GpuStore::Store || depth.store != GpuStore::Discard {
+    let mut color = color_pass(pass, attachment::color_info(pass.size))?;
+    if color.loads[0] {
+        return Err(RENDER_E_STATE);
+    }
+    if color.stores[0] != GpuStore::Store || depth.store != GpuStore::Discard {
         return Err(NC_E_INVALID_ARG);
     }
     let clear = match depth.load {
@@ -238,7 +224,8 @@ pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<(RenderInfo, FrameInf
         GpuLoad::Load => return Err(RENDER_E_STATE),
         _ => return Err(NC_E_INVALID_ARG),
     };
-    Ok((info, frame.with_clear_depth(clear).map_err(|_| NC_E_INVALID_ARG)?))
+    color.frame = color.frame.with_clear_depth(clear).map_err(|_| NC_E_INVALID_ARG)?;
+    Ok(color)
 }
 
 /// Host transfers can use a stored image without sampled usage. A resize leaves the previous export intact but invalidates
