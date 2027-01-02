@@ -594,7 +594,7 @@ impl VulkanRenderer {
     /// Compile against this output’s exact subpass and declared inputs.
     pub(crate) fn prepare_pass_block(
         &mut self,
-        block: &crate::gpu::record::Block<Backend>,
+        block: &crate::gpu::record::PassCommands<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> std::result::Result<PreparedBlock, RenderError> {
@@ -613,7 +613,7 @@ impl VulkanRenderer {
     }
     #[cfg(test)]
     /// Compiles immutable resources before acquiring or clearing a presentation target.
-    fn lower_native(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock> {
+    fn lower_native(&mut self, block: &crate::gpu::record::PassCommands<Backend>, offscreen: bool) -> Result<PreparedBlock> {
         self.ensure_usable()?;
         if offscreen {
             if self.offscreen.is_none() {
@@ -943,7 +943,7 @@ pub struct VulkanFrame<'a> {
 impl VulkanFrame<'_> {
     /// Append a sealed logical snapshot without touching native objects.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> std::result::Result<(), FrameError> {
+    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> std::result::Result<(), FrameError> {
         self.replay.push(
             &self.backend.context.core,
             replay::size(self.info),

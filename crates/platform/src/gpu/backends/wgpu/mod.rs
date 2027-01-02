@@ -615,7 +615,7 @@ impl WgpuRenderer {
     /// Prepare without consulting any completed public attachment.
     pub(crate) fn prepare_pass_block(
         &mut self,
-        block: &crate::gpu::record::Block<Backend>,
+        block: &crate::gpu::record::PassCommands<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
@@ -1032,7 +1032,7 @@ pub struct WgpuFrame<'a> {
 impl WgpuFrame<'_> {
     /// Admit an exact logical destination without acquiring or uploading.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> Result<(), FrameError> {
+    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> Result<(), FrameError> {
         let size = Size {
             width: self.backend.width as i32,
             height: self.backend.height as i32,

@@ -2,7 +2,7 @@
 //! assigns new slots per execution, even for two occurrences of that block.
 //! Only user draws consume native slots. Clears, including those implemented
 //! by drawing a triangle, cannot affect an occlusion result.
-use super::{abi::*, command::Command, native::NativeResources, record::Block, resource::PipelineObject, feedback};
+use super::{abi::*, command::Command, native::NativeResources, record::PassCommands, resource::PipelineObject, feedback};
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_TAG, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 use std::{
     ops::Range,
@@ -258,7 +258,7 @@ impl Results {
     /// A host call without a submission receipt cannot export query results.
     pub(crate) fn prepare<B: NativeResources, Q: Reader + 'static>(
         destination: Option<&mut Self>,
-        blocks: &[Rc<Block<B>>],
+        blocks: &[Rc<PassCommands<B>>],
         size: Size,
 
         allocate: impl FnOnce(u32, feedback::Batch) -> Result<Rc<Q>, String>,
@@ -295,7 +295,7 @@ impl Results {
 
     /// Count segments first. Logical, command and native reservations must
     /// all succeed before creating storage for this execution.
-    fn append<B: NativeResources>(&mut self, block: &Block<B>, index: u32, size: Size, batch: &mut feedback::Batch) -> Result<Slots, NcStatus> {
+    fn append<B: NativeResources>(&mut self, block: &PassCommands<B>, index: u32, size: Size, batch: &mut feedback::Batch) -> Result<Slots, NcStatus> {
         let mut segments = 0;
         for op in block
             .operations

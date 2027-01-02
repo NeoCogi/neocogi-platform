@@ -176,7 +176,7 @@ fn sampled_format(format: GpuTextureFormat) -> Option<Encoding> {
     Some(Encoding::Texels(internal, channels, element))
 }
 
-type Block = crate::gpu::record::Block<Backend>;
+type PassCommands = crate::gpu::record::PassCommands<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
 
 /// GL std140 rounds block ends to sixteen bytes, independently of exact WGSL spans.
@@ -548,7 +548,7 @@ pub(crate) struct NativeRows {
 impl NativeRows {
     /// The logical block already bounds the individual counts. Sum them
     /// independently so empty categories do not allocate any backing array.
-    fn reserve(block: &Block, plan: &mut plan::Plan) -> Result<Self, String> {
+    fn reserve(block: &PassCommands, plan: &mut plan::Plan) -> Result<Self, String> {
         let mut totals = [0usize; 4];
         for (position, command) in block.commands().iter().enumerate() {
             if !matches!(command, Command::Draw(_)) {
@@ -850,7 +850,7 @@ impl Executor {
 
     /// Tests can isolate one preparation without beginning a render pass.
     #[cfg(all(test, feature = "glow"))]
-    pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
+    pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &PassCommands, offscreen: bool) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.begin_plan()?;
         let compiled = self.prepare_inputs(block, offscreen, &[]).map_err(|e| super::FrameError::new(e).into());
@@ -860,7 +860,7 @@ impl Executor {
     /// Resolve each dependency against this invocation before lowering the draw.
     pub(in crate::gpu::backends::glow) fn prepare_inputs(
         &mut self,
-        block: &Block,
+        block: &PassCommands,
         offscreen: bool,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
@@ -874,7 +874,7 @@ impl Executor {
     fn prepare_inner(
         &mut self,
         plan: &mut plan::Plan,
-        block: &Block,
+        block: &PassCommands,
         offscreen: bool,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {

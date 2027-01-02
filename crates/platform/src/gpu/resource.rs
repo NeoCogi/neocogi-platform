@@ -40,7 +40,7 @@ use std::{
 /// Bounded one-way output reads keep codec scratch separate from owned payload admission.
 pub const SOURCE_CHUNK: usize = 64 * 1024;
 
-use crate::gpu::{target::SurfaceTarget, record::Block};
+use crate::gpu::{target::SurfaceTarget, record::PassCommands};
 
 pub(crate) mod handle;
 

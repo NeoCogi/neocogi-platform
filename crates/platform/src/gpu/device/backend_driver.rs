@@ -314,7 +314,7 @@ pub(crate) struct Prepared {
     pub(crate) blocks: Vec<PreparedBlock>,
     /// Both standalone and ordered calls compile these snapshots after
     /// output reservations and all stream callbacks have finished.
-    pending: Vec<Rc<Block<Backend>>>,
+    pending: Vec<Rc<PassCommands<Backend>>>,
 
     /// Pre-allocated query slots, attached after lowering the native commands.
     bindings: Vec<query::Binding<QueryPool>>,
@@ -690,7 +690,7 @@ impl NativeDevice {
     #[cfg(all(any(test, feature = "test-support"), feature = "glow", not(target_arch = "wasm32")))]
     pub(crate) fn measure(
         &mut self,
-        blocks: &[std::rc::Rc<neocogi_platform::gpu::record::Block<Backend>>],
+        blocks: &[std::rc::Rc<neocogi_platform::gpu::record::PassCommands<Backend>>],
         sample: crate::platform::testing::Sample,
     ) -> Result<(), NcStatus> {
         use glow::HasContext;

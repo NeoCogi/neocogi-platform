@@ -2,7 +2,7 @@
 //! tables as native devices. Only the execution driver is replaced.
 use super::*;
 use crate::gpu::resource::{BufferVersion, SamplerVersion, PipelineVersion, ShaderVersion};
-use crate::gpu::record::Block;
+use crate::gpu::record::PassCommands;
 use neocogi_com_sdk::{ComExclusiveObject, ComMut};
 use std::marker::PhantomData;
 
@@ -363,7 +363,7 @@ impl<B: NativeResources> TestDevice<B> {
     }
 
     /// Inspect the exact block the driver would prepare.
-    pub(crate) fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
+    pub(crate) fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<PassCommands<B>>, NcStatus> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
         snapshot.freeze_uploads();
         Ok(snapshot)

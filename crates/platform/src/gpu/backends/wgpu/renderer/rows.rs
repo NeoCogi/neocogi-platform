@@ -22,7 +22,7 @@ pub(crate) struct NativeRows {
 
 impl NativeRows {
     /// Reserve every column before capturing native owners or creating bind groups.
-    pub(super) fn reserve(block: &Block) -> Result<Self, NcStatus> {
+    pub(super) fn reserve(block: &PassCommands) -> Result<Self, NcStatus> {
         let [vertices, textures, uniforms] = block.binding_counts();
         let counts = [block.commands().len(), vertices, textures, uniforms];
         let mut rows = Self::default();

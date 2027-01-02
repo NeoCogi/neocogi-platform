@@ -88,15 +88,15 @@ pub use neocogi_platform::render::source;
 /// ```
 /// ```compile_fail
 /// use std::rc::Rc;
-/// use neocogi_platform::gpu::record::Block;
-/// fn corrupt<B:neocogi_platform::gpu::native::NativeResources>(mut snapshot: Rc<Block<B>>) {
+/// use neocogi_platform::gpu::record::PassCommands;
+/// fn corrupt<B:neocogi_platform::gpu::native::NativeResources>(mut snapshot: Rc<PassCommands<B>>) {
 ///     Rc::get_mut(&mut snapshot).unwrap().commands.clear();
 /// }
 /// ```
 /// ```compile_fail
 /// use std::rc::Rc;
-/// use neocogi_platform::gpu::record::Block;
-/// fn corrupt<B:neocogi_platform::gpu::native::NativeResources>(mut snapshot: Rc<Block<B>>) {
+/// use neocogi_platform::gpu::record::PassCommands;
+/// fn corrupt<B:neocogi_platform::gpu::native::NativeResources>(mut snapshot: Rc<PassCommands<B>>) {
 ///     Rc::get_mut(&mut snapshot).unwrap().root.target.width = 4096;
 /// }
 /// ```
@@ -120,8 +120,8 @@ pub use neocogi_platform::render::source;
 /// }
 /// ```
 /// ```
-/// use neocogi_platform::gpu::{record::Block, resource::TextureVersion};
-/// fn inspect<B:neocogi_platform::gpu::native::NativeResources>(block: &Block<B>, image: &TextureVersion<B>) {
+/// use neocogi_platform::gpu::{record::PassCommands, resource::TextureVersion};
+/// fn inspect<B:neocogi_platform::gpu::native::NativeResources>(block: &PassCommands<B>, image: &TextureVersion<B>) {
 ///     let _ = (block.root(), block.commands(), image.desc());
 ///     for draw in block.draws() {
 ///         let _ = (draw.vertex_buffers, draw.textures, draw.uniforms, draw.clip);
@@ -129,8 +129,8 @@ pub use neocogi_platform::render::source;
 /// }
 /// ```
 /// ```compile_fail,E0594
-/// use neocogi_platform::gpu::{native::NativeResources, record::Block};
-/// fn corrupt<B: NativeResources>(block: &Block<B>) {
+/// use neocogi_platform::gpu::{native::NativeResources, record::PassCommands};
+/// fn corrupt<B: NativeResources>(block: &PassCommands<B>) {
 ///     block.draw_at(0).unwrap().vertex_buffers[0].offset = 1;
 /// }
 /// ```

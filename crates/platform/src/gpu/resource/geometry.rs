@@ -236,19 +236,22 @@ impl<B: NativeResources> Geometry<B> {
     }
 
     /// The stored record size and pipeline validation prove all attributes fit.
-    pub(crate) fn vertex(&self, slot: u32, expected: u32, empty: bool) -> Result<Option<VertexBinding<B>>, NcStatus> {
+    pub(crate) fn check_vertex(&self, slot: u32, expected: u32) -> Result<(), NcStatus> {
         let stream = self.streams[slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
         if stream.span.stride != expected {
             return Err(NC_E_INVALID_ARG);
         }
-        if empty {
-            return Ok(None);
-        }
-        Ok(Some(VertexBinding {
+        Ok(())
+    }
+
+    /// Capture a previously checked slot. Retargeting preserves its layout.
+    pub(crate) fn vertex(&self, slot: u32) -> VertexBinding<B> {
+        let stream = self.streams[slot as usize].as_ref().expect("validated vertex slot");
+        VertexBinding {
             slot,
             buffer: stream.buffer.clone(),
             offset: stream.base + stream.span.offset,
-        }))
+        }
     }
 }
 

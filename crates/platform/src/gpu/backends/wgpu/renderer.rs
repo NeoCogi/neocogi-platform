@@ -110,7 +110,7 @@ fn sampled_format(format: GpuTextureFormat) -> Option<wgpu::TextureFormat> {
     })
 }
 
-type Block = crate::gpu::record::Block<Backend>;
+type PassCommands = crate::gpu::record::PassCommands<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
 type Draw<'a> = crate::gpu::command::DrawRef<'a, Backend>;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
@@ -774,19 +774,19 @@ impl Executor {
     }
     /// Authenticate the core before any native operation, including a clear-only block.
     #[cfg(test)]
-    pub(in crate::gpu::backends::wgpu) fn prepare(&mut self, block: &Block, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedBlock, String> {
+    pub(in crate::gpu::backends::wgpu) fn prepare(&mut self, block: &PassCommands, format: wgpu::TextureFormat, depth: bool) -> Result<PreparedBlock, String> {
         self.prepare_for(block, Signature::single(format, depth))
     }
     /// Use the destination signature for all pipelines, including regional clears.
     #[cfg(test)]
-    pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
+    pub(super) fn prepare_for(&mut self, block: &PassCommands, signature: Signature) -> Result<PreparedBlock, String> {
         block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.prepare_inputs(block, signature, &[])
     }
     /// Resolve each dependency against this invocation before lowering the draw.
     pub(super) fn prepare_inputs(
         &mut self,
-        block: &Block,
+        block: &PassCommands,
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
@@ -1007,7 +1007,7 @@ impl Executor {
     }
 
     /// Converts only authenticated immutable CPU snapshots, without entering a native pass.
-    fn prepare_inner(&mut self, block: &Block, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
+    fn prepare_inner(&mut self, block: &PassCommands, signature: Signature, outputs: &[crate::gpu::blit::PassImages<Image>]) -> Result<PreparedBlock, String> {
         let mut rows = self.admission(NativeRows::reserve(block))?;
         for (position, command) in block.commands().iter().enumerate() {
             let (kind, color, value, reference, clip) = match command {

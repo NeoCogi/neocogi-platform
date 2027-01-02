@@ -37,7 +37,7 @@ impl<B: NativeResources> Bindings<B> {
 }
 
 /// Immutable captured commands, including a destination for empty work.
-pub struct Block<B: crate::gpu::native::NativeResources> {
+pub struct PassCommands<B: crate::gpu::native::NativeResources> {
     /// Captured final visible root, independent of later caller envelopes.
     pub(crate) root: RenderViewRoot,
     /// Ordered generic commands, never callbacks or mutable public resources.
@@ -51,7 +51,7 @@ pub struct Block<B: crate::gpu::native::NativeResources> {
     /// Exact destination survives even for empty or clear-only contributions.
     target: Rc<crate::gpu::target::SurfaceTarget<B>>,
 }
-impl<B: crate::gpu::native::NativeResources> Block<B> {
+impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
     /// Freeze only the versions read by this block. An ended view may
     /// share an open upload with later recordings until this point.
     pub(crate) fn freeze_uploads(&self) {
@@ -134,11 +134,11 @@ impl<B: NativeResources> ResourceManager<B> {
         Ok((self.issue::<IRenderViewAbi>((), token)?, key))
     }
     /// Prepare a separate registration before removing the frame's copy.
-    pub(crate) fn register_block(&mut self, block: Rc<Block<B>>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
+    pub(crate) fn register_block(&mut self, block: Rc<PassCommands<B>>) -> Result<ComBox<IRenderViewBlockAbi>, NcStatus> {
         self.issue::<IRenderViewBlockAbi>((), block)
     }
     /// The snapshot outlives its wrapper without keeping that wrapper registered.
-    pub(crate) fn block_snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
+    pub(crate) fn block_snapshot(&self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<PassCommands<B>>, NcStatus> {
         Ok(self.get(block)?.clone())
     }
 }
@@ -169,7 +169,7 @@ enum CurrentView<B: NativeResources> {
     /// Checked mutable commands.
     Recording(ViewKey, ViewData<B>),
     /// Sealed work remains accessible through the frame after view drop.
-    Committed(ViewKey, Rc<Block<B>>),
+    Committed(ViewKey, Rc<PassCommands<B>>),
     /// Idempotent cancellation of a healthy view.
     Cancelled(ViewKey),
     /// The first failure survives all calls until frame abort.
@@ -365,7 +365,7 @@ impl<B: NativeResources> RenderState<B> {
         let CurrentView::Recording(k, r) = std::mem::replace(current, CurrentView::Empty) else {
             unreachable!()
         };
-        let block = r.into_block(scratch.stack.root());
+        let block = r.finish();
         scratch.clear();
         *current = CurrentView::Committed(k, Rc::new(block));
         Ok(())
@@ -450,6 +450,47 @@ pub(crate) enum DrawRequest<M> {
         /// View bindings supply any per-instance inputs.
         instances: u32,
     },
+}
+
+impl<B: NativeResources> DrawRequest<&Geometry<B>> {
+    /// Validate the immutable part of a draw selection. Stream replacements
+    /// preserve the slot, stride and capacity. Index edits can still change
+    /// the compiled interval, so capture that separately on each use.
+    pub(crate) fn validate(self, pipeline: &PipelineVersion<B>) -> Result<(), NcStatus> {
+        let primitive = pipeline.info().primitive;
+        let instances = match self {
+            Self::Procedural { first, count, instances } => {
+                if !pipeline.vertex_buffers().is_empty() || primitive.restart {
+                    return Err(RENDER_E_STATE);
+                }
+                if first.checked_add(count).is_none_or(|end| end > i32::MAX as u32) {
+                    return Err(NC_E_OUT_OF_RANGE);
+                }
+                instances
+            }
+            Self::Geometry { geometry, range_index, instances } => {
+                if primitive.topology != geometry.primitive.topology || primitive.restart != geometry.primitive.restart {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                geometry.range(range_index)?;
+                // Pipeline slots are unique, so matching all vertex layouts
+                // and the stream count also rules out extra inputs.
+                let mut matched = 0;
+                for layout in pipeline.vertex_buffers().iter().filter(|v| v.step == GpuStepMode::Vertex) {
+                    geometry.check_vertex(layout.slot, layout.stride)?;
+                    matched += 1;
+                }
+                if matched != geometry.stream_count() {
+                    return Err(NC_E_INVALID_ARG);
+                }
+                instances
+            }
+        };
+        if instances > i32::MAX as u32 {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        Ok(())
+    }
 }
 
 /// Binding establishes readiness through the view because writes require
@@ -575,16 +616,13 @@ struct ViewData<B: NativeResources> {
 
     /// Open scopes and balanced ranges belong to this view alone.
     scopes: crate::gpu::query::Scopes<B>,
-    /// Commands already contain immutable resource versions and flattened bounds.
-    commands: Vec<Command<B>>,
-    /// Captured versions are appended directly to these contiguous arrays.
-    bindings: Bindings<B>,
-    /// Exact destination is transferred to the block when the view is sealed.
-    target: Rc<crate::gpu::target::SurfaceTarget<B>>,
+    /// Owned directly until the last scope closes. Native preparation borrows
+    /// these same arrays, including their original draw-to-binding ranges.
+    pass: PassCommands<B>,
     /// Detached layout is sufficient for checking pipeline bindings.
     layout: crate::gpu::target::PipelineTarget,
 }
-impl<B: NativeResources> ViewData<B> {
+impl<B: NativeResources> PassCommands<B> {
     /// Grow each column before appending a command. A failed reservation leaves
     /// all initialized lengths unchanged. A clipped draw stores no bindings.
     fn reserve_command(&mut self, [vertices, textures, uniforms]: [usize; 3], empty: bool) -> Result<(), NcStatus> {
@@ -602,6 +640,8 @@ impl<B: NativeResources> ViewData<B> {
         Ok(())
     }
 
+}
+impl<B: NativeResources> ViewData<B> {
     /// Reserve all binding and stack capacity before exposing the view.
     fn new(root: RenderViewRoot, target: Rc<crate::gpu::target::SurfaceTarget<B>>, scratch: &mut RecorderScratch<B>) -> Result<Self, NcStatus> {
         let limits = B::binding_limits(&target.core);
@@ -614,27 +654,23 @@ impl<B: NativeResources> ViewData<B> {
             pipeline: None,
             ramp: None,
             metadata: Default::default(),
-            commands: Vec::new(),
-            bindings: Bindings::new(),
             scopes: Default::default(),
-
+            pass: PassCommands {
+                root,
+                commands: Vec::new(),
+                bindings: Bindings::new(),
+                operations: Vec::new(),
+                sealed: Default::default(),
+                target,
+            },
             layout,
-            target,
         })
     }
 
-    /// Move the immutable payload, dropping all uncaptured state.
-    fn into_block(self, root: RenderViewRoot) -> Block<B> {
-        Block {
-            root,
-            commands: self.commands,
-            operations: self.scopes.operations,
-
-            sealed: Default::default(),
-            target: self.target,
-
-            bindings: self.bindings,
-        }
+    /// Move completed ranges after the caller has verified stack and scope balance.
+    fn finish(mut self) -> PassCommands<B> {
+        self.pass.operations = self.scopes.operations;
+        self.pass
     }
 }
 impl<B: NativeResources> Recorder<'_, B> {
@@ -662,6 +698,9 @@ impl<B: NativeResources> Recorder<'_, B> {
     /// Post-selection admission resolves all registrations again. Geometry
     /// already proved the index and vertex bounds for every range at creation.
     pub(crate) fn draw(&mut self, resources: &mut ResourceManager<B>, request: DrawRequest<&Geometry<B>>) -> Result<(), NcStatus> {
+        let bound = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?.upgrade().ok_or(NC_E_DROPPED)?;
+        let pipeline = &bound.current;
+        request.validate(pipeline)?;
         if let Some((operation, plan)) = self.data.scopes.active() {
             let (count, instances) = match request {
                 DrawRequest::Procedural { count, instances, .. } => (count, instances),
@@ -673,45 +712,36 @@ impl<B: NativeResources> Recorder<'_, B> {
                 }
             };
             if let Some(segment) = plan.append(operation, count, instances)? {
-                let original = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?.upgrade().ok_or(NC_E_DROPPED)?;
-                let discard = original.current.info.rasterization.discard;
+                let discard = pipeline.info.rasterization.discard;
                 let clip = self.scratch.stack.current().clip;
                 let raster = !discard && clip.width != 0 && clip.height != 0;
 
-                self.emit_draw(resources, request, Some(segment))?;
+                self.emit_draw(resources, pipeline.feedback.sibling()?, request, Some(segment))?;
                 if !raster {
                     return Ok(());
                 }
             }
         }
-        self.emit_draw(resources, request, None)
+        self.emit_draw(resources, pipeline, request, None)
     }
-    /// Validate the same immutable input set for both native invocations.
-    /// There are no application callbacks between them.
+    /// Capture live inputs using the explicitly selected, compatible pipeline.
+    /// A feedback sibling shares its logical vertex layout with the raster draw.
     fn emit_draw(
         &mut self,
         resources: &mut ResourceManager<B>,
+        pipeline: &Rc<PipelineVersion<B>>,
         request: DrawRequest<&Geometry<B>>,
         feedback: Option<crate::gpu::feedback::Segment>,
     ) -> Result<(), NcStatus> {
-        let pipeline = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?.upgrade().ok_or(NC_E_DROPPED)?;
-        let pipeline = pipeline.current.clone();
-        let pipeline = if feedback.is_some() { pipeline.feedback.sibling()?.clone() } else { pipeline };
         let primitive = pipeline.info().primitive;
         let (geometry, range, index) = match request {
             DrawRequest::Procedural { first, count, instances } => {
-                if !pipeline.vertex_buffers().is_empty() || primitive.restart {
-                    return Err(RENDER_E_STATE);
-                }
-                if first.checked_add(count).is_none_or(|end| end > i32::MAX as u32) {
-                    return Err(NC_E_OUT_OF_RANGE);
-                }
                 let direct = (None, DrawRange::Vertices { first, count, instances }, None);
                 if count > 0 && instances > 0 && pipeline.procedural_indices {
                     let (range, index) = Ramp::capture(
                         &mut self.data.ramp,
                         resources,
-                        &self.data.target.core,
+                        &self.data.pass.target.core,
                         primitive,
                         GpuDrawRange { first, count },
                         instances,
@@ -722,9 +752,6 @@ impl<B: NativeResources> Recorder<'_, B> {
                 }
             }
             DrawRequest::Geometry { geometry: mesh, range_index, instances } => {
-                if primitive.topology != mesh.primitive.topology || primitive.restart != mesh.primitive.restart {
-                    return Err(NC_E_INVALID_ARG);
-                }
                 let (range, index) = if feedback.is_some() {
                     let GpuDrawRange { first, count } = mesh.range(range_index)?;
                     (DrawRange::Vertices { first, count, instances }, None)
@@ -739,9 +766,6 @@ impl<B: NativeResources> Recorder<'_, B> {
         let (count, instances) = match range {
             DrawRange::Vertices { count, instances, .. } | DrawRange::Indices { count, instances, .. } => (count, instances),
         };
-        if instances > i32::MAX as u32 {
-            return Err(NC_E_OUT_OF_RANGE);
-        }
         // Each stage has its own sampled and uniform limits. Include private
         // metadata uniforms when reserving command storage.
         let (mut uniform_count, mut texture_count) = (0, 0);
@@ -764,28 +788,19 @@ impl<B: NativeResources> Recorder<'_, B> {
         let (viewport, clip) = bounds;
         let empty = count == 0 || instances == 0 || clip.width == 0 || clip.height == 0;
         let counts = [pipeline.vertex_buffers().len(), texture_count, uniform_count];
-        self.data.reserve_command(counts, empty)?;
-        let start = self.data.bindings.lengths();
+        self.data.pass.reserve_command(counts, empty)?;
+        let start = self.data.pass.bindings.lengths();
         // Any error below rejects this entire private recording. No partial
         // suffix can escape to a block or a later view.
         if let Some((mesh, source_count)) = geometry {
-            // Validated pipeline layouts use unique slots. Equal counts after
-            // finding all required slots rule out additional vertex inputs.
-            let mut matched = 0;
             for layout in pipeline.vertex_buffers() {
                 if let Some(stream) = match layout.step {
-                    GpuStepMode::Vertex => {
-                        matched += 1;
-                        mesh.vertex(layout.slot, layout.stride, empty)?
-                    }
+                    GpuStepMode::Vertex => (!empty).then(|| mesh.vertex(layout.slot)),
                     GpuStepMode::Instance => self.instance(layout, if source_count == 0 { 0 } else { instances }, empty)?,
                     _ => return Err(NC_E_INVALID_ARG),
                 } {
-                    self.data.bindings.vertices.push(stream);
+                    self.data.pass.bindings.vertices.push(stream);
                 }
-            }
-            if matched != mesh.stream_count() {
-                return Err(NC_E_INVALID_ARG);
             }
         }
         for binding in &pipeline.bindings {
@@ -804,7 +819,7 @@ impl<B: NativeResources> Recorder<'_, B> {
                     if empty {
                         continue;
                     }
-                    self.data.bindings.uniforms.push(UniformBinding {
+                    self.data.pass.bindings.uniforms.push(UniformBinding {
                         stage: bound.stage,
                         slot: bound.slot,
                         data: UniformData {
@@ -836,7 +851,7 @@ impl<B: NativeResources> Recorder<'_, B> {
                         Source::Pass(input) => SampleSource::Pass(input.clone()),
                         Source::Texture(binding) => SampleSource::Texture(resources.select_mips(binding, bound.selection)?),
                     };
-                    self.data.bindings.textures.push(SampledBinding {
+                    self.data.pass.bindings.textures.push(SampledBinding {
                         stage: bound.stage,
                         slot: bound.slot,
                         swizzle: bound.selection.swizzle,
@@ -849,13 +864,13 @@ impl<B: NativeResources> Recorder<'_, B> {
         if empty {
             return Ok(());
         }
-        let bindings = &mut self.data.bindings;
+        let bindings = &mut self.data.pass.bindings;
         for binding in pipeline.metadata_bindings() {
             let stage = binding.stage;
-            let data = metadata::StageMetadata::capture(stage, &bindings.textures[start[1]..], &pipeline);
+            let data = metadata::StageMetadata::capture(stage, &bindings.textures[start[1]..], pipeline);
             bindings
                 .uniforms
-                .push(data.bind(resources, &self.data.target.core, stage, &mut self.data.metadata[stage.0 as usize])?);
+                .push(data.bind(resources, &self.data.pass.target.core, stage, &mut self.data.metadata[stage.0 as usize])?);
         }
         #[cfg(any(test, feature = "test-support"))]
         for stream in &bindings.vertices[start[0]..] {
@@ -870,9 +885,9 @@ impl<B: NativeResources> Recorder<'_, B> {
         if bindings.lengths() != std::array::from_fn(|i| start[i] + counts[i]) {
             return Err(RENDER_E_STATE);
         }
-        self.data.commands.push(Command::Draw(Draw {
+        self.data.pass.commands.push(Command::Draw(Draw {
             feedback,
-            pipeline,
+            pipeline: pipeline.clone(),
             bindings: BindingRanges::new(start, counts)?,
             index,
             range,
@@ -899,7 +914,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         let binding = self.data.pipeline.as_ref().ok_or(RENDER_E_STATE)?;
         let pipeline = binding.upgrade().ok_or(NC_E_DROPPED)?;
         let plan = crate::gpu::feedback::Plan::new(&pipeline.current, primitive, capacities)?;
-        self.data.scopes.begin_capture(binding.clone(), plan, self.data.commands.len())
+        self.data.scopes.begin_capture(binding.clone(), plan, self.data.pass.commands.len())
     }
     /// Permit ordinary draws and program changes.
     pub(crate) fn pause_capture(&mut self) -> Result<(), NcStatus> {
@@ -911,15 +926,15 @@ impl<B: NativeResources> Recorder<'_, B> {
     }
     /// Close the matching capture.
     pub(crate) fn end_capture(&mut self, operation: u32) -> Result<(), NcStatus> {
-        self.data.scopes.end_capture(operation, self.data.commands.len())
+        self.data.scopes.end_capture(operation, self.data.pass.commands.len())
     }
     /// Append an operation without allocating any native query.
     pub(crate) fn begin_query(&mut self, kind: GpuQuery) -> Result<u32, NcStatus> {
-        self.data.scopes.begin(&self.data.target.core, kind, self.data.commands.len())
+        self.data.scopes.begin(&self.data.pass.target.core, kind, self.data.pass.commands.len())
     }
     /// Finish the matching operation without changing other open classes.
     pub(crate) fn end_query(&mut self, operation: u32) -> Result<(), NcStatus> {
-        self.data.scopes.end(operation, self.data.commands.len())
+        self.data.scopes.end(operation, self.data.pass.commands.len())
     }
     /// Retains bindings, commands and attachment depth.
     pub(crate) fn reset(&mut self) -> Result<(), NcStatus> {
@@ -965,7 +980,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         selection: GpuTextureView,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
-        stage_slot(stage, slot, B::binding_limits(&self.data.target.core).textures)?;
+        stage_slot(stage, slot, B::binding_limits(&self.data.pass.target.core).textures)?;
         let image = resources.get(texture)?;
         let texture = Rc::downgrade(image);
         let state = resources.get(sampler)?;
@@ -996,7 +1011,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         selection: GpuTextureView,
         sampler: ComRef<'_, IGpuSamplerAbi>,
     ) -> Result<(), NcStatus> {
-        stage_slot(stage, slot, B::binding_limits(&self.data.target.core).textures)?;
+        stage_slot(stage, slot, B::binding_limits(&self.data.pass.target.core).textures)?;
         let storage = resources.get(attachment)?.clone();
         let allocation = storage.borrow().desc;
         let desc = allocation.texture;
@@ -1057,7 +1072,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         offset: u64,
         byte_len: u64,
     ) -> Result<(), NcStatus> {
-        stage_slot(stage, slot, B::binding_limits(&self.data.target.core).uniforms)?;
+        stage_slot(stage, slot, B::binding_limits(&self.data.pass.target.core).uniforms)?;
         if byte_len == 0 || byte_len > MAX_UNIFORM_BYTES || !offset.is_multiple_of(u64::from(crate::gpu::UNIFORM_ALIGNMENT)) {
             return Err(NC_E_INVALID_ARG);
         }
@@ -1092,8 +1107,8 @@ impl<B: NativeResources> Recorder<'_, B> {
         if self.data.layout.color_format(0)?.info()?.class != GpuTextureClass::Float {
             return Err(RENDER_E_UNSUPPORTED);
         }
-        self.data.reserve_command([0; 3], false)?;
-        self.data.commands.push(Command::ClearColor {
+        self.data.pass.reserve_command([0; 3], false)?;
+        self.data.pass.commands.push(Command::ClearColor {
             rgba,
             clip: self.scratch.stack.target(self.scratch.stack.current().clip)?,
         });
@@ -1110,8 +1125,8 @@ impl<B: NativeResources> Recorder<'_, B> {
         if !depth.is_finite() || !(0.0..=1.0).contains(&depth) {
             return Err(NC_E_INVALID_ARG);
         }
-        self.data.reserve_command([0; 3], false)?;
-        self.data.commands.push(Command::ClearDepth {
+        self.data.pass.reserve_command([0; 3], false)?;
+        self.data.pass.commands.push(Command::ClearDepth {
             depth,
             clip: self.scratch.stack.target(self.scratch.stack.current().clip)?,
         });
@@ -1126,8 +1141,8 @@ impl<B: NativeResources> Recorder<'_, B> {
         if mask as u8 == 0 {
             return Ok(());
         }
-        self.data.reserve_command([0; 3], false)?;
-        self.data.commands.push(Command::ClearStencil {
+        self.data.pass.reserve_command([0; 3], false)?;
+        self.data.pass.commands.push(Command::ClearStencil {
             value: value as u8,
             mask: mask as u8,
             clip: self.scratch.stack.target(self.scratch.stack.current().clip)?,
@@ -1147,7 +1162,7 @@ fn stage_slot(stage: GpuShaderStage, slot: u32, limit: u32) -> Result<(), NcStat
 #[cfg(test)]
 mod tests;
 
-impl<B: crate::gpu::native::NativeResources> Block<B> {
+impl<B: crate::gpu::native::NativeResources> PassCommands<B> {
     /// Copies the admitted root; later caller envelopes cannot change its bounds.
     pub fn root(&self) -> RenderViewRoot {
         self.root

@@ -3,7 +3,7 @@
 use crate::gpu::{
     abi::*,
     native::NativeResources,
-    record::{Block},
+    record::{PassCommands},
     target::SurfaceTarget,
 };
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY};
@@ -24,7 +24,7 @@ pub(crate) fn size(info: FrameInfo) -> Size {
 /// The first error cancels the entire list, including earlier good draws.
 pub(crate) struct Replay<B: NativeResources> {
     /// Preserve sealed occurrences in painter order until lowering.
-    blocks: Vec<Rc<Block<B>>>,
+    blocks: Vec<Rc<PassCommands<B>>>,
     /// Reject the whole frame if an application ignores an earlier error.
     error: Option<FrameError>,
 }
@@ -49,7 +49,7 @@ impl<B: NativeResources> Replay<B> {
 
     /// Authenticate the actual window or exact independent output, even for
     /// empty blocks. No direct path exists for pass inputs or result slots.
-    pub(crate) fn push(&mut self, core: &Rc<B::Core>, size: Size, target: Option<&Rc<SurfaceTarget<B>>>, block: &Rc<Block<B>>) -> Result<(), FrameError> {
+    pub(crate) fn push(&mut self, core: &Rc<B::Core>, size: Size, target: Option<&Rc<SurfaceTarget<B>>>, block: &Rc<PassCommands<B>>) -> Result<(), FrameError> {
         self.check()?;
         if let Err(status) = self.admit(core, size, target, block) {
             let error = FrameError::from(RenderError::from(status));
@@ -64,7 +64,7 @@ impl<B: NativeResources> Replay<B> {
     }
 
     /// Reserve list capacity before retaining the block.
-    fn admit(&mut self, core: &Rc<B::Core>, size: Size, target: Option<&Rc<SurfaceTarget<B>>>, block: &Rc<Block<B>>) -> Result<(), NcStatus> {
+    fn admit(&mut self, core: &Rc<B::Core>, size: Size, target: Option<&Rc<SurfaceTarget<B>>>, block: &Rc<PassCommands<B>>) -> Result<(), NcStatus> {
         block.admit_on(core)?;
         // Direct backend fixtures own a single native drawable. Public
         // device submissions always carry the exact window target.
@@ -92,7 +92,7 @@ impl<B: NativeResources> Replay<B> {
     }
 
     /// Lower the accepted blocks in painter order.
-    pub(crate) fn lower<T>(&self, mut lower: impl FnMut(&Block<B>) -> Result<T, FrameError>) -> Result<Vec<T>, FrameError> {
+    pub(crate) fn lower<T>(&self, mut lower: impl FnMut(&PassCommands<B>) -> Result<T, FrameError>) -> Result<Vec<T>, FrameError> {
         self.check()?;
         let mut commands = crate::gpu::resource::batch::reserve(self.blocks.len()).map_err(RenderError::from)?;
         for block in &self.blocks {

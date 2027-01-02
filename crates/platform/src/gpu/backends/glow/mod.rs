@@ -395,7 +395,7 @@ impl GLRenderer {
     /// Prepare without consulting any completed public attachment.
     pub(crate) fn prepare_pass_block(
         &mut self,
-        block: &crate::gpu::record::Block<Backend>,
+        block: &crate::gpu::record::PassCommands<Backend>,
         output: Option<&Output>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
@@ -403,7 +403,7 @@ impl GLRenderer {
     }
     /// Realizes exact immutable objects, checking driver ownership even for empty/clear-only blocks.
     #[cfg(all(test, feature = "glow"))]
-    fn lower_fixture(&mut self, block: &crate::gpu::record::Block<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
+    fn lower_fixture(&mut self, block: &crate::gpu::record::PassCommands<Backend>, offscreen: bool) -> Result<PreparedBlock, String> {
         self.executor.prepare(block, offscreen)
     }
     /// Synchronize before the device drops its recording and pending work.
@@ -841,7 +841,7 @@ pub struct GlFrame<'a> {
 impl GlFrame<'_> {
     /// Queue one authenticated snapshot without native execution.
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
-    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::Block<Backend>>) -> Result<(), FrameError> {
+    pub(crate) fn draw_block(&mut self, block: &Rc<crate::gpu::record::PassCommands<Backend>>) -> Result<(), FrameError> {
         self.replay.push(
             &self.backend.core,
             replay::size(self.info),

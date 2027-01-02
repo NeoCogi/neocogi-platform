@@ -114,7 +114,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     }
 
     /// Retain the exact snapshots for each successful add.
-    fn snapshot_pass(&mut self, dest: &Destination<B>, info: RenderInfo, input: RenderBlocks<'_>) -> Result<Vec<Rc<Block<B>>>, RenderError> {
+    fn snapshot_pass(&mut self, dest: &Destination<B>, info: RenderInfo, input: RenderBlocks<'_>) -> Result<Vec<Rc<PassCommands<B>>>, RenderError> {
         let blocks = snapshot_blocks(&self.resources, info, input)?;
         if let Destination::Window(target, _) = dest {
             check_window_extent(info.size, self.synchronize(target)?, "window drawable size changed during frame preparation")?;

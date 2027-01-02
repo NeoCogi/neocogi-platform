@@ -183,7 +183,7 @@ classes! {
         |_h, _core| true;
     VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ViewToken>, ())
         |_h, _core| true;
-    BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<Block<B>>, ())
+    BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<PassCommands<B>>, ())
         |h, core| Rc::ptr_eq(&h.data.target().core, core);
 }
 

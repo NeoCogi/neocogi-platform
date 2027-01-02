@@ -5,7 +5,7 @@ use crate::{
     render::{abi::*, backend::abi::*},
     gpu::{
         native::{IssueState, NativeResources},
-        record::{Block, RenderState},
+        record::{PassCommands, RenderState},
         target::SurfaceTarget,
         resource::{ResourceManager, TextureVersion, TextureRecord, SurfaceRecord},
     },
@@ -759,7 +759,7 @@ impl NativeDevice {
 
     /// Inspect a sealed block for a test-only native measurement.
     #[cfg(any(feature = "glow", all(test, any(feature = "vulkan", feature = "wgpu"))))]
-    pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<backend_driver::Backend>>, NcStatus> {
+    pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<PassCommands<backend_driver::Backend>>, NcStatus> {
         let value = self.resources.block_snapshot(block)?;
         value.freeze_uploads();
         Ok(value)

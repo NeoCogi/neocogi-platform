@@ -24,7 +24,7 @@ pub(super) fn snapshot_blocks<B: NativeResources>(
     resources: &ResourceManager<B>,
     info: RenderInfo,
     input: RenderBlocks<'_>,
-) -> Result<Vec<Rc<Block<B>>>, RenderError> {
+) -> Result<Vec<Rc<PassCommands<B>>>, RenderError> {
     let mut blocks = crate::gpu::resource::batch::reserve(info.block_count as usize)?;
     let bounds = Rect {
         x: 0,
@@ -74,13 +74,13 @@ pub(super) enum Destination {
 /// the completion proof. No borrowed stream survives inspection.
 pub(crate) struct ValidatedBlocks<B: NativeResources> {
     /// Accepted blocks in stream order.
-    blocks: Vec<Rc<Block<B>>>,
+    blocks: Vec<Rc<PassCommands<B>>>,
     /// Derived from the same target used for every compatibility check.
     destination: Destination,
 }
 impl<B: NativeResources> ValidatedBlocks<B> {
     /// Copy borrowed snapshots for trusted internal passes.
-    pub(super) fn new(blocks: &[Rc<Block<B>>], target: &Rc<SurfaceTarget<B>>) -> Result<Self, RenderError> {
+    pub(super) fn new(blocks: &[Rc<PassCommands<B>>], target: &Rc<SurfaceTarget<B>>) -> Result<Self, RenderError> {
         let mut pending = crate::gpu::resource::batch::reserve(blocks.len())?;
         pending.extend_from_slice(blocks);
         Ok(Self::admit(pending, target, &[])?.take())
@@ -90,7 +90,7 @@ impl<B: NativeResources> ValidatedBlocks<B> {
     /// An accepted batch prefix is append-only. Check membership once
     /// against that prefix, before committing this operation to the list.
     pub(super) fn admit(
-        blocks: Vec<Rc<Block<B>>>,
+        blocks: Vec<Rc<PassCommands<B>>>,
         target: &Rc<SurfaceTarget<B>>,
         prior: &[crate::gpu::resource::batch::Op<B>],
     ) -> Result<Self, RenderError> {
@@ -115,14 +115,14 @@ impl<B: NativeResources> ValidatedBlocks<B> {
 
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-    pub(super) fn present(target: &Rc<SurfaceTarget<B>>, blocks: &[Rc<Block<B>>]) -> Result<Self, RenderError> {
+    pub(super) fn present(target: &Rc<SurfaceTarget<B>>, blocks: &[Rc<PassCommands<B>>]) -> Result<Self, RenderError> {
         let mut validated = Self::new(blocks, target)?;
         validated.destination = Destination::Present;
         Ok(validated)
     }
 
     /// Hand the accepted list and destination class to the selected renderer.
-    pub(super) fn into_parts(self) -> (Vec<Rc<Block<B>>>, Destination) {
+    pub(super) fn into_parts(self) -> (Vec<Rc<PassCommands<B>>>, Destination) {
         (self.blocks, self.destination)
     }
 }

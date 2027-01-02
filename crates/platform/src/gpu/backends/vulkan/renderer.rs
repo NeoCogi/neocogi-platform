@@ -75,7 +75,7 @@ pub(super) fn sampled_format(format: GpuTextureFormat) -> Option<vk::Format> {
     })
 }
 
-type Block = crate::gpu::record::Block<Backend>;
+type PassCommands = crate::gpu::record::PassCommands<Backend>;
 type Command = crate::gpu::command::Command<Backend>;
 type Draw<'a> = crate::gpu::command::DrawRef<'a, Backend>;
 type BufferVersion = crate::gpu::resource::BufferVersion<Backend>;
@@ -1551,14 +1551,14 @@ impl Executor {
 
     /// Realizes immutable native snapshots against a compatible host-selected render pass.
     #[cfg(test)]
-    pub(in crate::gpu::backends::vulkan) fn prepare(&mut self, block: &Block, pass: vk::RenderPass, signature: Signature) -> Result<PreparedBlock, String> {
+    pub(in crate::gpu::backends::vulkan) fn prepare(&mut self, block: &PassCommands, pass: vk::RenderPass, signature: Signature) -> Result<PreparedBlock, String> {
         self.prepare_inputs(block, pass, signature, &[])
     }
     /// Resolve each dependency against this invocation before lowering the draw.
     #[cfg(test)]
     pub(in crate::gpu::backends::vulkan) fn prepare_inputs(
         &mut self,
-        block: &Block,
+        block: &PassCommands,
         pass: vk::RenderPass,
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
@@ -1570,7 +1570,7 @@ impl Executor {
     /// Preserve allocation failures through the driver boundary.
     pub(super) fn prepare_checked(
         &mut self,
-        block: &Block,
+        block: &PassCommands,
         pass: vk::RenderPass,
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Texture>],

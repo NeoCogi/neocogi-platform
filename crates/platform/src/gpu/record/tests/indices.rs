@@ -57,7 +57,7 @@ fn record(
     (frame, view)
 }
 
-fn index(block: &Block<Backend>, base: u32) -> &Rc<BufferVersion<Backend>> {
+fn index(block: &PassCommands<Backend>, base: u32) -> &Rc<BufferVersion<Backend>> {
     let draw = block.draw_at(0).unwrap().draw;
     assert!(matches!(draw.range, DrawRange::Indices { first, count: 3, instances: 1 } if first == base));
     &draw.index.as_ref().unwrap().buffer

@@ -32,7 +32,7 @@ pub(crate) struct NativeRows {
 
 impl NativeRows {
     /// Derive each column independently. A clear uses no bindings or descriptors.
-    pub(super) fn counts(block: &Block) -> Result<([usize; 6], PoolCapacity), NcStatus> {
+    pub(super) fn counts(block: &PassCommands) -> Result<([usize; 6], PoolCapacity), NcStatus> {
         let [vertices, textures, uniforms] = block.binding_counts();
         let draws = block.commands().iter().filter(|cmd| matches!(cmd, Command::Draw(_))).count();
         let counts = [block.commands().len(), vertices, textures, uniforms, draws, draws];
