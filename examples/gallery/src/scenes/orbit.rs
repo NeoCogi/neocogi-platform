@@ -25,62 +25,59 @@ const SKY: &str = r#"
     (let base (+ (vec3 0.026 0.041 0.09) (* (vec3 0.07 0.17 0.21) (exp (* -4.0 r)))))
     (return (vec4 (+ base (* (vec3 0.14 0.34 0.38) (+ (* line 0.42) (* mark 0.56)))) 1.0)))"#;
 
-/// Pipeline topology and compiled index data change together.
-struct Shape {
-    /// One of triangle strip or line strip.
-    pipeline: Pipeline,
-    /// Shared static corners and independently compiled restart indices.
-    geometry: Geometry,
-}
-impl Shape {
-    /// Each face owns four corners so its lighting is discontinuous at edges.
-    fn new(d: &mut Host, surface: &Surface, vertices: &Buffer, wire: bool) -> Result<Self> {
-        let mut desc = PipelineDesc {
-            vertex_buffers: vec![
-                GpuVertexBufferLayout {
-                    slot: 0,
-                    stride: 16,
-                    step: GpuStepMode::Vertex,
-                },
-                GpuVertexBufferLayout {
-                    slot: 1,
-                    stride: STRIDE,
-                    step: GpuStepMode::Instance,
-                },
-            ],
-            attributes: vec![
-                GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3),
-                gpu::rgba(1, 0, 12),
-                GpuVertexAttribute::stream(2, 1, 0, GpuVertexFormat::Float32x4),
-                GpuVertexAttribute::stream(3, 1, 16, GpuVertexFormat::Float32x4),
-                GpuVertexAttribute::stream(4, 1, 32, GpuVertexFormat::Float32x4),
-                gpu::rgba(5, 1, 48),
-            ],
-            ..Default::default()
-        };
-        let topology = if wire {
-            GpuPrimitiveTopology::LineStrip
-        } else {
-            GpuPrimitiveTopology::TriangleStrip
-        };
-        let primitive = GpuPrimitiveState { topology, restart: true };
-        desc.state.primitive = primitive;
-        desc.state.depth.write = true;
-        desc.state.depth.compare = GpuCompare::Less;
-        let mut indices = Vec::new();
-        for f in 0..6 {
-            if f != 0 {
-                indices.push(u16::MAX);
-            }
-            let face: &[u16] = if wire { &[0, 1, 3, 2, 0] } else { &[0, 1, 2, 3] };
-            indices.extend(face.iter().map(|i| i + 4 * f));
+/// Compile the sky and 144 instanced vanes together. Each variant keeps
+/// its own restart indices and shares the static vertex storage.
+fn shape(d: &mut Host, surface: &Surface, sky: &Pipeline, vertices: &Buffer, wire: bool) -> Result<ComBox<IGpuCommandListAbi>> {
+    let mut desc = PipelineDesc {
+        vertex_buffers: vec![
+            GpuVertexBufferLayout {
+                slot: 0,
+                stride: 16,
+                step: GpuStepMode::Vertex,
+            },
+            GpuVertexBufferLayout {
+                slot: 1,
+                stride: STRIDE,
+                step: GpuStepMode::Instance,
+            },
+        ],
+        attributes: vec![
+            GpuVertexAttribute::stream(0, 0, 0, GpuVertexFormat::Float32x3),
+            gpu::rgba(1, 0, 12),
+            GpuVertexAttribute::stream(2, 1, 0, GpuVertexFormat::Float32x4),
+            GpuVertexAttribute::stream(3, 1, 16, GpuVertexFormat::Float32x4),
+            GpuVertexAttribute::stream(4, 1, 32, GpuVertexFormat::Float32x4),
+            gpu::rgba(5, 1, 48),
+        ],
+        ..Default::default()
+    };
+    let topology = if wire {
+        GpuPrimitiveTopology::LineStrip
+    } else {
+        GpuPrimitiveTopology::TriangleStrip
+    };
+    let primitive = GpuPrimitiveState { topology, restart: true };
+    desc.state.primitive = primitive;
+    desc.state.depth.write = true;
+    desc.state.depth.compare = GpuCompare::Less;
+    let mut indices = Vec::new();
+    for f in 0..6 {
+        if f != 0 {
+            indices.push(u16::MAX);
         }
-        let range = GpuDrawRange { first: 0, count: indices.len() as u32 };
-        Ok(Self {
-            geometry: gpu::geometry(&mut d.encoder().into_result()?, vertices, 16, Some(&indices), primitive, range)?,
-            pipeline: gpu::pipeline(&mut d.encoder().into_result()?, surface.as_com_ref(), SHADER, desc)?,
-        })
+        let face: &[u16] = if wire { &[0, 1, 3, 2, 0] } else { &[0, 1, 2, 3] };
+        indices.extend(face.iter().map(|i| i + 4 * f));
     }
+    let range = GpuDrawRange { first: 0, count: indices.len() as u32 };
+    let mut encoder = d.encoder().into_result()?;
+    let geometry = gpu::geometry(&mut encoder, vertices, 16, Some(&indices), primitive, range)?;
+    let pipeline = gpu::pipeline(&mut encoder, surface.as_com_ref(), SHADER, desc)?;
+    let mut builder = encoder.create_command_list_builder().into_result()?;
+    encoder.list_draw(builder.as_com_mut(), sky.as_com_ref(), 3, 1, 0).into_result()?;
+    encoder
+        .list_draw_geometry(builder.as_com_mut(), pipeline.as_com_ref(), geometry.as_com_ref(), 0, COUNT)
+        .into_result()?;
+    Ok(encoder.finish_command_list(builder.as_com_mut()).into_result()?)
 }
 
 /// One static box with a gradient per face. Bit i of a corner selects
@@ -107,9 +104,9 @@ fn corners() -> Vec<u8> {
 /// Indexed box ring and a procedural background.
 pub(crate) struct Orbit {
     /// Gradient behind the sculpture.
-    sky: Screen,
+    sky: Params,
     /// Two topologies share one set of vertex attributes.
-    shapes: [Shape; 2],
+    shapes: [ComBox<IGpuCommandListAbi>; 2],
     /// Latest instance records.
     current: Option<Transient>,
 }
@@ -117,20 +114,21 @@ impl Orbit {
     /// Compile both variants only on scene selection.
     pub(super) fn new(d: &mut Host, surface: &Surface) -> Result<Self> {
         let data = corners();
-        let vertices = gpu::buffer(
-            &mut d.encoder().into_result()?,
-            GpuBufferUsage::VERTEX,
-            data)?;
+        let vertices = gpu::buffer(&mut d.encoder().into_result()?, GpuBufferUsage::VERTEX, data)?;
+        let sky = Screen::new(d, surface, SKY, &[], Default::default())?;
         Ok(Self {
-            sky: Screen::new(d, surface, SKY, &[], Default::default())?,
-            shapes: [Shape::new(d, surface, &vertices, false)?, Shape::new(d, surface, &vertices, true)?],
+            sky: sky.params,
+            shapes: [
+                shape(d, surface, &sky.pipeline, &vertices, false)?,
+                shape(d, surface, &sky.pipeline, &vertices, true)?,
+            ],
             current: None,
         })
     }
     /// Rotate each vane around its tangent, then tilt the complete ring.
     pub(super) fn prepare(&mut self, d: &mut Host, c: &Controls, stage: Rect) -> Result<()> {
         let params = settings(c, stage);
-        self.sky.params.set(d, params)?;
+        self.sky.set(d, params)?;
         let mut data = Vec::with_capacity((COUNT * STRIDE) as usize);
         let (tilt, cos) = (0.55 + c.angle + 0.3 * (c.time * 0.7).sin()).sin_cos();
         for i in 0..COUNT {
@@ -153,9 +151,8 @@ impl Orbit {
     }
     /// Switching between wire and solid requires no per-frame index reads.
     pub(super) fn draw(&self, d: &mut Device, v: &mut View, wire: bool) -> Result<()> {
-        self.sky.draw(d, v, &[])?;
+        self.sky.bind(d, v)?;
         let shape = &self.shapes[usize::from(wire)];
-        d.bind_pipeline(v.as_com_mut(), shape.pipeline.as_com_ref()).into_result()?;
         d.bind_instance_buffer(
             v.as_com_mut(),
             1,
@@ -167,7 +164,7 @@ impl Orbit {
             },
         )
         .into_result()?;
-        d.draw_geometry(v.as_com_mut(), shape.geometry.as_com_ref(), 0, COUNT).into_result()?;
+        d.execute_list(v.as_com_mut(), shape.as_com_ref()).into_result()?;
         Ok(())
     }
 }

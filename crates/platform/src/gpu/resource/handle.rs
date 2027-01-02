@@ -2,7 +2,7 @@
 //! with that owner needs a weak reference. Final release drops the typed
 //! state, while recorded versions retain their own physical dependencies.
 use super::*;
-use crate::gpu::record::PassToken;
+use crate::gpu::record::{CommandList, ListDraw, PassToken};
 use neocogi_com_sdk::{ComExclusiveObject, ComMut, ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner, __ComSharedInner};
 use std::{ffi::c_void, ptr::NonNull};
 
@@ -151,9 +151,9 @@ macro_rules! classes {
 }
 
 // Check native ownership through the data we are about to use. Geometry,
-// batches and attachment storage may start empty. Only those classes need
+// builders, batches and attachment storage may start empty. Only those classes need
 // a weak core reference to prevent cross-device mutation and address reuse.
-// The recorder checks frame and view tokens against the exact live scope.
+// The recorder checks pass tokens against the exact live scope.
 classes! {
     IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferObject<B>>, ()) => IMMUTABLE_INPUT
         |h, core| Rc::ptr_eq(&h.data.current.core, core);
@@ -161,7 +161,7 @@ classes! {
         |h, core| Rc::ptr_eq(&h.data.current.core, core);
     TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferObject<B>>, ()) => TRANSIENT_INPUT
         |h, core| Rc::ptr_eq(&h.data.current.core, core);
-    MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<Geometry<B>>, Weak<B::Core>)
+    MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<RefCell<Geometry<B>>>, Weak<B::Core>)
         |h, core| h.meta.as_ptr() == Rc::as_ptr(core);
     TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<RefCell<TextureObject<B>>>, GpuTextureDesc)
         |h, core| Rc::ptr_eq(&h.data.try_borrow().map_err(|_| RENDER_E_BUSY)?.texture()?.core, core);
@@ -171,6 +171,10 @@ classes! {
         |h, core| Rc::ptr_eq(&h.data.core, core);
     PIPELINE IGpuPipelineAbi IGpuPipelineVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<PipelineObject<B>>, ())
         |h, core| Rc::ptr_eq(&h.data.current.core, core);
+    BUILDER IGpuCommandListBuilderAbi IGpuCommandListBuilderVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<Option<Vec<ListDraw<B>>>>, Weak<B::Core>)
+        |h, core| h.meta.as_ptr() == Rc::as_ptr(core);
+    LIST IGpuCommandListAbi IGpuCommandListVtblFor __ComBoxedInner try_into_exclusive ComBox (CommandList<B>, ())
+        |h, core| Rc::ptr_eq(&h.data.pipeline().core, core);
     BATCH IRenderBatchAbi IRenderBatchVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<batch::Builder<B>>, Weak<B::Core>)
         |h, core| h.meta.as_ptr() == Rc::as_ptr(core);
     ATTACHMENT IRenderAttachmentAbi IRenderAttachmentVtblFor __ComSharedInner try_into_shared ComArc (attachment::Attachment<B>, Weak<B::Core>)
@@ -248,6 +252,8 @@ impl<B: NativeResources> IGpuShader for Handle<B, IGpuShaderAbi> {}
 impl<B: NativeResources> IGpuPipeline for Handle<B, IGpuPipelineAbi> {}
 impl<B: NativeResources> IRenderBatch for Handle<B, IRenderBatchAbi> {}
 impl<B: NativeResources> IRenderAttachment for Handle<B, IRenderAttachmentAbi> {}
+impl<B: NativeResources> IGpuCommandListBuilder for Handle<B, IGpuCommandListBuilderAbi> {}
+impl<B: NativeResources> IGpuCommandList for Handle<B, IGpuCommandListAbi> {}
 impl<B: NativeResources> IRenderPass for Handle<B, IRenderPassAbi> {}
 impl<B: NativeResources> ITexture for Handle<B, ITextureAbi> {
     fn size(&self) -> ComResult<Size, NcStatus> {

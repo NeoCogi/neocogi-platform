@@ -270,7 +270,7 @@ fn sparse_multisample_draws_resolve_each_location_independently() {
     let b = attachment(host, F::Rgba8Unorm);
     let src = select(host, &[(GpuAttachmentPoint::Color(2), &b), (GpuAttachmentPoint::Color(0), &a)]).unwrap();
 
-    let block = draw(host, &src, true, NC_OK).unwrap();
+    let block = draw(host, &src, true, false, NC_OK).unwrap();
     submit(host, &src, pass(5, 0), Some(block), NC_OK);
     let dst = color_target(host, F::Rgba8Unorm);
     for (slot, expected) in [(0, WHITE), (2, GREEN)] {

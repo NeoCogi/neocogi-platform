@@ -63,8 +63,9 @@ No strong binding survives a provider callback. Final release immediately
 invalidates weak bindings. A previously
 recorded operation keeps its own references.
 
-Dropping an exclusive [mesh](#geometry-ranges-and-instances) releases its
-private index version, mesh metadata and stream references.
+The [mesh](#geometry-ranges-and-instances) handle and each list or builder
+that selects it share the mesh. Final release frees the private index version,
+mesh metadata and stream references.
 A recorded indexed draw still owns the exact vertex and index versions.
 All built-in backends [release idle native storage](../architecture/RENDERER_RESOURCE_LIFETIME.md#final-native-release)
 on final native drop, even if the application never makes another renderer
@@ -125,6 +126,34 @@ recorded work retains its backing through GPU completion. Pipelines retain shade
 artifacts independently of public shader owners. Weak expiry is not a callback
 or proof of GPU completion. Retirement releases only storage whose actual owners
 and completion requirements are satisfied.
+
+### Reusable command lists
+
+Direct draws need no list. For a repeated sequence, call
+`create_command_list_builder`, add procedural draws with `list_draw` or mesh
+ranges with `list_draw_geometry`, then call `finish_command_list`. Each draw
+specifies a pipeline. The first fixes the target layout. A failed add leaves
+earlier entries intact. Finishing on the owning device consumes the builder
+even on failure. An empty list or conflicting requirements for a shared
+slot return `NC_E_INVALID_ARG`. Per shader stage, uniform lengths must agree
+within each uniform slot and sampled types within each texture slot.
+Instance strides must agree within each instance slot.
+
+The immutable list owns its pipelines and geometry objects, so the application
+can release their handles. Retain the geometry handle to edit its streams or
+indices. A list holds no window, destination, pass bindings or recorded
+coordinates. Bind the current uniforms, instance buffers, textures and
+samplers before `execute_list`. Keep their owners alive through the call.
+Each execution captures the current versions and clip in order, including
+inside a query. It preserves the directly bound pipeline. A later edit or
+dropping the list leaves earlier draws intact. Execution requires a matching
+layout on the same device. Pause transform feedback first. An execution
+failure rejects the entire pass, including any preceding draws.
+
+The [Orbit example](../../examples/gallery/src/scenes/orbit.rs) builds two
+lists at scene creation and updates the sky and instance bindings each frame.
+
+### Resource initialization
 
 Read-only Device buffers require an exact `&IGpuDataSource`.
 All other linear allocations reject initial data. Ordinary
@@ -2036,7 +2065,7 @@ Native context selection may abandon a frame or expire a binding. After
 the callback the renderer rechecks both before capture. Each command holds
 only the selected versions and range. Replay never follows a public geometry
 handle or rereads indices for validation. A geometry can release its range
-table when the mesh owner drops, while earlier captures keep the buffers
+table when the last handle, builder or list releases it, while earlier captures keep the buffers
 they use through completion.
 
 ### Updating indices

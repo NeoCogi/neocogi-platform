@@ -193,7 +193,13 @@ const SOURCE: &[u8] = br#"(module
 
 /// Record one shader that writes both colors or only location two. An
 /// inconsistent mask and a pipeline with missing outputs must fail at creation.
-fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, both: bool, expected: NcStatus) -> Option<ComBox<IRenderPassAbi>> {
+fn draw(
+    host: &mut IRenderDeviceWrapper,
+    resources: &ComArc<IRenderSurfaceAbi>,
+    both: bool,
+    listed: bool,
+    expected: NcStatus,
+) -> Option<ComBox<IRenderPassAbi>> {
     let source = Bytes::source(SOURCE.to_vec());
     let mut shader = |stage, entry: &[u8]| host.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, entry)).unwrap();
     let vs = shader(GpuShaderStage::Vertex, b"vs");
@@ -219,10 +225,17 @@ fn draw(host: &mut IRenderDeviceWrapper, resources: &ComArc<IRenderSurfaceAbi>, 
     assert_eq!(pipeline(1).err(), Some(NC_E_INVALID_ARG));
     let pipeline = pipeline(mask).unwrap();
     let mut view = host.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
-    host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-    let block = view;
-    Some(block)
+    if listed {
+        let mut builder = host.create_command_list_builder().into_result().unwrap();
+        host.list_draw(builder.as_com_mut(), pipeline.as_com_ref(), 3, 1, 0).into_result().unwrap();
+        let list = host.finish_command_list(builder.as_com_mut()).into_result().unwrap();
+        drop(pipeline);
+        host.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
+    } else {
+        host.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        host.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    }
+    Some(view)
 }
 
 #[test]
@@ -237,15 +250,17 @@ fn sparse_shader_draws_and_regional_clears_preserve_other_locations() {
     let colors = attachments(device);
     let surface = select(device, &colors, 5);
     let resources = surface.clone();
-    let both = draw(device, &resources, true, NC_OK).unwrap();
-    submit(device, &surface, pass(5, 0), Some(both), NC_OK);
-    assert_eq!(read(device, &surface, 0, NC_OK), [WHITE; 8]);
-    assert_eq!(read(device, &surface, 2, NC_OK), [GREEN; 8]);
-    let mut second = draw(device, &resources, false, NC_OK).unwrap();
-    clear_region(device, &mut second, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
-    submit(device, &surface, pass(5, 5), Some(second), NC_OK);
-    assert_eq!(read(device, &surface, 0, NC_OK), [BLUE, BLUE, WHITE, WHITE, BLUE, BLUE, WHITE, WHITE]);
-    assert_eq!(read(device, &surface, 2, NC_OK), [RED; 8]);
+    for listed in [false, true] {
+        let both = draw(device, &resources, true, listed, NC_OK).unwrap();
+        submit(device, &surface, pass(5, 0), Some(both), NC_OK);
+        assert_eq!(read(device, &surface, 0, NC_OK), [WHITE; 8]);
+        assert_eq!(read(device, &surface, 2, NC_OK), [GREEN; 8]);
+        let mut second = draw(device, &resources, false, listed, NC_OK).unwrap();
+        clear_region(device, &mut second, Rect { width: 2, ..FULL }, u32::from_le_bytes(BLUE));
+        submit(device, &surface, pass(5, 5), Some(second), NC_OK);
+        assert_eq!(read(device, &surface, 0, NC_OK), [BLUE, BLUE, WHITE, WHITE, BLUE, BLUE, WHITE, WHITE]);
+        assert_eq!(read(device, &surface, 2, NC_OK), [RED; 8]);
+    }
 
     // The source and destination select different locations on the same target.
     let blit = GpuBlit {
@@ -522,7 +537,7 @@ fn mixed_colors_blend_only_the_normalized_result_and_reuse_an_integer_snapshot()
     let surface = select(device, &colors, 13);
     let resources = surface.clone();
     // A floating shader may not write an integer target.
-    draw(device, &resources, true, RENDER_E_UNSUPPORTED);
+    draw(device, &resources, true, false, RENDER_E_UNSUPPORTED);
     let mut first = pass(13, 0);
     submit(device, &surface, first, None, NC_E_INVALID_ARG);
     let ComOption::Some(id) = &mut first.colors[2] else { unreachable!() };

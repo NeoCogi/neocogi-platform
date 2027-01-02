@@ -467,7 +467,10 @@ fn invalid_feedback_rejects_before_sealing() {
         },
     )
     .unwrap();
-    for case in 0..13 {
+    let mut builder = device.create_command_list_builder().into_result().unwrap();
+    device.list_draw(builder.as_com_mut(), q.as_com_ref(), 3, 1, 0).into_result().unwrap();
+    let list = device.finish_command_list(builder.as_com_mut()).into_result().unwrap();
+    for case in 0..14 {
         let mut view = device.begin_pass(resources.as_com_ref(), EXTENT).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), p.as_com_ref()).into_result().unwrap();
         let mut begin = |caps: &[u64]| {
@@ -494,8 +497,12 @@ fn invalid_feedback_rejects_before_sealing() {
                 7 => device.resume_transform_feedback(view.as_com_mut()),
                 8 => device.bind_pipeline(view.as_com_mut(), q.as_com_ref()),
                 9 => device.clear_color(view.as_com_mut(), 0),
+                13 => device.execute_list(view.as_com_mut(), list.as_com_ref()),
                 10 => device.draw_geometry(view.as_com_mut(), indexed.as_com_ref(), 0, 1),
                 _ => {
+                    device.pause_transform_feedback(view.as_com_mut()).into_result().unwrap();
+                    device.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
+                    device.resume_transform_feedback(view.as_com_mut()).into_result().unwrap();
                     device.pause_transform_feedback(view.as_com_mut()).into_result().unwrap();
                     if case == 11 {
                         device.pause_transform_feedback(view.as_com_mut())

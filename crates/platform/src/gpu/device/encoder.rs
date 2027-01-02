@@ -2,8 +2,7 @@
 //! Never hold a payload borrow across a provider callback.
 use super::*;
 use crate::gpu::{
-    record::DrawRequest,
-    record::{PassKey, Recorder},
+    record::{CommandList, DrawRequest, ListDraw, PassKey, Recorder},
     resource::*,
 };
 use crate::gpu::native::NativeSlot;
@@ -122,7 +121,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.reserve_slots(geometry.index_slots())?;
             let registered = self
                 .resources
-                .issue::<IGpuGeometryAbi>(Rc::downgrade(self.driver.core_ref()), RefCell::new(geometry))?;
+                .issue::<IGpuGeometryAbi>(Rc::downgrade(self.driver.core_ref()), Rc::new(RefCell::new(geometry)))?;
             #[cfg(any(test, feature = "test-support"))]
             crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Geometry);
             Ok(registered)
@@ -140,18 +139,45 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         apply(&mut owner.borrow_mut())
     }
 
-    /// Select storage and revalidate
-    /// the frame and resolve all weak bindings before appending a command.
+    /// Mutate the builder through its authenticated COM projection. There
+    /// is no provider callback while its accepted prefix is borrowed.
+    fn append_draw(
+        &mut self,
+        builder: ComMut<'_, IGpuCommandListBuilderAbi>,
+        pipeline: ComRef<'_, IGpuPipelineAbi>,
+        request: DrawRequest<ComRef<'_, IGpuGeometryAbi>>,
+    ) -> Result<(), NcStatus> {
+        self.finish_local(Ok(()))?;
+        let mut active = self.resources.get(builder.as_com_ref())?.borrow_mut();
+        let draws = active.as_mut().ok_or(RENDER_E_STATE)?;
+        let pipeline = self.resources.get(pipeline)?.current.clone();
+        let request = match request {
+            DrawRequest::Procedural { first, count, instances } => DrawRequest::Procedural { first, count, instances },
+            DrawRequest::Geometry { geometry, range_index, instances } => DrawRequest::Geometry {
+                geometry: self.resources.get(geometry)?.clone(),
+                range_index,
+                instances,
+            },
+        };
+        ListDraw { pipeline, request }.append(draws)
+    }
+
+    /// Select once per direct draw or entire list, without a live mesh borrow.
+    fn select_draw_storage(&mut self, pass: &PassKey) -> Result<(), NcStatus> {
+        let selection = self.check_storage().map_err(|error| error.status);
+        self.finish_local(selection).inspect_err(|&error| self.render.reject_command(pass, error))
+    }
+
+    /// Resolve the selected range and all weak bindings before capturing it.
     fn record_draw(&mut self, pass: &PassKey, request: DrawRequest<ComRef<'_, IGpuGeometryAbi>>) -> Result<(), NcStatus> {
-        // Validate the live frame and range before selecting a provider.
+        // Validate the live pass and range before selecting a provider.
         self.render.command(pass, |_| {
             if let DrawRequest::Geometry { geometry, range_index, .. } = &request {
                 self.resources.get(*geometry)?.borrow().count(*range_index)?;
             }
             Ok(())
         })?;
-        let selection = self.check_storage().map_err(|error| error.status);
-        self.finish_local(selection).inspect_err(|&error| self.render.reject_command(pass, error))?;
+        self.select_draw_storage(pass)?;
         // Direct input leaves no native conversion or cache eviction
         // between feedback capture and raster emission.
         self.render.command(pass, |r| match request {
@@ -344,6 +370,62 @@ macro_rules! indexed_geometry {
 }
 
 impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
+    fn create_command_list_builder(&mut self) -> ComResult<ComBox<IGpuCommandListBuilderAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.finish_local(Ok(()))?;
+            self.resources
+                .issue::<IGpuCommandListBuilderAbi>(Rc::downgrade(self.driver.core_ref()), RefCell::new(Some(Vec::new())))
+        })
+    }
+    fn list_draw(
+        &mut self,
+        builder: ComMut<'_, IGpuCommandListBuilderAbi>,
+        pipeline: ComRef<'_, IGpuPipelineAbi>,
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+    ) -> ComResult<(), NcStatus> {
+        self.append_draw(
+            builder,
+            pipeline,
+            DrawRequest::Procedural {
+                first: first_vertex,
+                count: vertices,
+                instances,
+            },
+        )
+        .into()
+    }
+    fn list_draw_geometry(
+        &mut self,
+        builder: ComMut<'_, IGpuCommandListBuilderAbi>,
+        pipeline: ComRef<'_, IGpuPipelineAbi>,
+        geometry: ComRef<'_, IGpuGeometryAbi>,
+        range_index: u32,
+        instances: u32,
+    ) -> ComResult<(), NcStatus> {
+        self.append_draw(builder, pipeline, DrawRequest::Geometry { geometry, range_index, instances })
+            .into()
+    }
+    fn finish_command_list(&mut self, builder: ComMut<'_, IGpuCommandListBuilderAbi>) -> ComResult<ComBox<IGpuCommandListAbi>, NcStatus> {
+        ComResult::from_fn(|| {
+            self.render.discard_dropped_pass();
+            let draws = self.resources.get(builder.as_com_ref())?.take().ok_or(RENDER_E_STATE)?;
+            // Dropping a rejected prefix can release the last native pipeline
+            // or mesh and enter the context provider. Settle any abandoned pass.
+            let result = CommandList::finish(draws).and_then(|list| self.resources.issue::<IGpuCommandListAbi>((), list));
+            self.finish_local(result)
+        })
+    }
+    fn execute_list(&mut self, pass: ComMut<'_, IRenderPassAbi>, list: ComRef<'_, IGpuCommandListAbi>) -> ComResult<(), NcStatus> {
+        ComResult::from_fn(|| {
+            self.render.discard_dropped_pass();
+            let key = self.resources.observe(pass.as_com_ref())?;
+            let list = self.render.command(&key, |_| self.resources.get(list))?;
+            self.select_draw_storage(&key)?;
+            self.render.command(&key, |r| r.execute_list(&mut self.resources, list))
+        })
+    }
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
         capabilities::export(self.limits, self.sampled_formats.clone()).into()
     }

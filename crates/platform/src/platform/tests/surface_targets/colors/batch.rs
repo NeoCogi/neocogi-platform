@@ -253,7 +253,6 @@ fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure()
             .into_result()
             .unwrap();
 
-
         let root = FULL;
         let red: u8 = 20;
         let prefix: Vec<_> = [0., 0., 0., 0., f32::from(red) / 255., -1., -1., 3., -1., -1., 3.]
@@ -375,5 +374,174 @@ fn leading_private_blit_and_public_draws_can_be_repeated() {
         wait(device, &work, NC_OK);
         drop(work);
         device.maintain().unwrap();
+    }
+}
+
+/// Draw a procedural background and an instanced quad, as in Orbit. Hold both
+/// submissions through the final resource drops, then compare every pixel with
+/// direct rendering. Each half exposes a different stale input if capture fails.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn list_captures_both_pending_revisions() {
+    use crate::render::{
+        abi::*,
+        geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream},
+    };
+    use crate::gpu::testing::{bind_uniform, upload};
+    use neocogi_com_sdk::NcCopyFromBufferOffset;
+    let _session = native_session();
+    let mut host = window();
+    let gpu = &mut host.window.device;
+    let targets = [color_target(gpu, F::Rgba8Unorm), color_target(gpu, F::Rgba8Unorm)];
+    let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    for listed in [false, true] {
+        let source = Bytes::source(
+            br#"(module
+          (struct Tint (rgba vec4))
+          (uniform tint Tint fragment 0)
+          (vertex sky ((i u32 (builtin vertex_index))) (returns vec4 (builtin position))
+            (let p ((array vec2 3) (vec2 -1.0 -1.0) (vec2 3.0 -1.0) (vec2 -1.0 3.0)))
+            (return (vec4 (index p i) 0.5 1.0)))
+          (fragment color () (returns vec4 (location 0)) (return (. tint rgba)))
+          (vertex quad ((p vec2 (location 0)) (d vec2 (location 1))) (returns vec4 (builtin position))
+            (return (vec4 (+ p d) 0.5 1.0)))
+          (fragment white () (returns vec4 (location 0)) (return (vec4 1.0))))"#
+                .to_vec(),
+        );
+        let mut pipeline = |vs: &[u8], fs: &[u8], desc: PipelineDesc| {
+            let mut shader = |stage, name: &[u8]| gpu.create_shader(stage, source.as_com_ref(), NcCopyFromBufferOffset::new(0, name)).unwrap();
+            let vs = shader(GpuShaderStage::Vertex, vs);
+            let fs = shader(GpuShaderStage::Fragment, fs);
+            gpu.create_pipeline(targets[0].as_com_ref(), desc.source().unwrap().as_com_ref(), vs.as_com_ref(), fs.as_com_ref())
+                .into_result()
+                .unwrap()
+        };
+        let sky = pipeline(
+            b"sky",
+            b"color",
+            PipelineDesc {
+                bindings: vec![GpuShaderBinding {
+                    stage: GpuShaderStage::Fragment,
+                    slot: 0,
+                    kind: GpuBindingKind::Uniform(16),
+                }],
+                ..Default::default()
+            },
+        );
+        let quad = pipeline(
+            b"quad",
+            b"white",
+            PipelineDesc {
+                vertex_buffers: vec![
+                    GpuVertexBufferLayout {
+                        slot: 0,
+                        stride: 8,
+                        step: GpuStepMode::Vertex,
+                    },
+                    GpuVertexBufferLayout {
+                        slot: 1,
+                        stride: 8,
+                        step: GpuStepMode::Instance,
+                    },
+                ],
+                attributes: (0..2)
+                    .map(|slot| GpuVertexAttribute::stream(slot, slot, 0, GpuVertexFormat::Float32x2))
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let positions = |gpu: &mut IRenderDeviceWrapper, x| {
+            upload(
+                gpu,
+                GpuBufferUsage::VERTEX,
+                &bytes(&[x, -1., x + 1., -1., x, 1., x, 1., x + 1., -1., x + 1., 1.]),
+            )
+            .unwrap()
+        };
+        let left = positions(gpu, -1.);
+        let mut mesh = create_geometry(
+            &mut gpu.query_mut::<IRenderEncoderAbi>().unwrap(),
+            GpuGeometryDesc {
+                primitive: Default::default(),
+                streams: &[Some(GpuVertexStream {
+                    buffer: left.as_com_ref(),
+                    offset: 0,
+                    stride: 8,
+                    element_count: 6,
+                })],
+                indices: None,
+                ranges: &[GpuDrawRange { first: 0, count: 6 }],
+            },
+        )
+        .unwrap();
+        drop(left);
+        let mut builder = gpu.create_command_list_builder().into_result().unwrap();
+        gpu.list_draw(builder.as_com_mut(), sky.as_com_ref(), 3, 1, 0).into_result().unwrap();
+        gpu.list_draw_geometry(builder.as_com_mut(), quad.as_com_ref(), mesh.as_com_ref(), 0, 1)
+            .into_result()
+            .unwrap();
+        let list = gpu.finish_command_list(builder.as_com_mut()).into_result().unwrap();
+        #[cfg(feature = "glow")]
+        let hold = crate::gpu::backends::glow::WaitOverride::pending();
+        #[cfg(feature = "vulkan")]
+        let hold = {
+            use crate::gpu::backends::vulkan::surface_tests::{WindowScope, WINDOW_PROBE};
+            let scope = WindowScope::start();
+            WINDOW_PROBE.with_borrow_mut(|p| p.as_mut().unwrap().defer_retirement = true);
+            scope
+        };
+        #[cfg(feature = "wgpu")]
+        host.probe.local(gpu.as_com_mut()).unwrap().hold_graphics(true);
+        let work = [0, 1].map(|i| {
+            if i == 1 {
+                let right = positions(gpu, 0.);
+                gpu.set_geometry_stream(
+                    mesh.as_com_mut(),
+                    0,
+                    right.as_com_ref(),
+                    GpuVertexStreamInfo { offset: 0, stride: 8, element_count: 6 },
+                )
+                .into_result()
+                .unwrap();
+            }
+            let instances = upload(gpu, GpuBufferUsage::VERTEX, &[0; 8]).unwrap();
+            let mut view = gpu.begin_pass(targets[i].as_com_ref(), EXTENT).into_result().unwrap();
+            let tint = bytes(&[[1., 0., 0., 1.], [0., 1., 0., 1.]][i]);
+            let _camera = bind_uniform(gpu, &mut view, GpuShaderStage::Fragment, 0, &tint).unwrap();
+            gpu.bind_instance_buffer(
+                view.as_com_mut(),
+                1,
+                instances.as_com_ref(),
+                GpuVertexStreamInfo { offset: 0, stride: 8, element_count: 1 },
+            )
+            .into_result()
+            .unwrap();
+            if listed {
+                gpu.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
+            } else {
+                gpu.bind_pipeline(view.as_com_mut(), sky.as_com_ref()).into_result().unwrap();
+                gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+                gpu.bind_pipeline(view.as_com_mut(), quad.as_com_ref()).into_result().unwrap();
+                gpu.draw_geometry(view.as_com_mut(), mesh.as_com_ref(), 0, 1).into_result().unwrap();
+            }
+            let work = gpu
+                .query_mut::<IRenderTargetsAbi>()
+                .unwrap()
+                .submit_result(view.as_com_mut(), pass(1, 0))
+                .into_result()
+                .unwrap();
+            assert_eq!(work.accepted().into_result(), Ok(true));
+            work
+        });
+        drop((list, mesh, sky, quad));
+        #[cfg(any(feature = "glow", feature = "vulkan"))]
+        drop(hold);
+        #[cfg(feature = "wgpu")]
+        host.probe.local(gpu.as_com_mut()).unwrap().hold_graphics(false);
+        for receipt in &work {
+            wait(gpu, receipt, NC_OK);
+        }
+        assert_eq!(read(gpu, &targets[0], 0, NC_OK), [WHITE, WHITE, RED, RED].repeat(2));
+        assert_eq!(read(gpu, &targets[1], 0, NC_OK), [GREEN, GREEN, WHITE, WHITE].repeat(2));
     }
 }

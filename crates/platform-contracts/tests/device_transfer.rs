@@ -108,6 +108,28 @@ impl IRenderHost for Device {
     }
 }
 impl IRenderEncoder for Device {
+    fn create_command_list_builder(&mut self) -> ComResult<ComBox<IGpuCommandListBuilderAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn list_draw(&mut self, _: ComMut<'_, IGpuCommandListBuilderAbi>, _: ComRef<'_, IGpuPipelineAbi>, _: u32, _: u32, _: u32) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn list_draw_geometry(
+        &mut self,
+        _: ComMut<'_, IGpuCommandListBuilderAbi>,
+        _: ComRef<'_, IGpuPipelineAbi>,
+        _: ComRef<'_, IGpuGeometryAbi>,
+        _: u32,
+        _: u32,
+    ) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn finish_command_list(&mut self, _: ComMut<'_, IGpuCommandListBuilderAbi>) -> ComResult<ComBox<IGpuCommandListAbi>, NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
+    fn execute_list(&mut self, _: ComMut<'_, IRenderPassAbi>, _: ComRef<'_, IGpuCommandListAbi>) -> ComResult<(), NcStatus> {
+        ComResult::Err(NC_E_INVALID_ARG)
+    }
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilitiesAbi>, NcStatus> {
         ComResult::Err(RENDER_E_UNSUPPORTED)
     }

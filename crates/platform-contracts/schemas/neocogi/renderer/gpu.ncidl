@@ -930,8 +930,32 @@ interface ITextureImportResult: IRenderOutcome {
 /// failure rejects this pass and preserves the first status until consumption.
 interface IRenderPass {}
 
+/// Exclusive list under construction. Failed adds preserve its accepted prefix.
+/// An authenticated finish consumes it even on error.
+interface IGpuCommandListBuilder {}
+
+/// Immutable ordered selections. Owns pipeline versions and geometry objects.
+/// No destination, pass state or dynamic bindings are captured here.
+interface IGpuCommandList {}
+
 /// Borrowed device interface for creation, transfers and recording into a supplied pass.
 interface IRenderEncoder {
+    /// Start an empty builder on this device. No active pass is required.
+    fn create_command_list_builder(&mut self)
+        -> ComResult<ComBox<IGpuCommandListBuilder>, Status>;
+    /// Append a procedural draw. The first draw fixes the target layout.
+    fn list_draw(&mut self, builder: &mut IGpuCommandListBuilder, pipeline: &IGpuPipeline, vertices: u32, instances: u32, first_vertex: u32)
+        -> ComResult<(), Status>;
+    /// Append a logical geometry range. Subsequent edits are visible at execution.
+    fn list_draw_geometry(&mut self, builder: &mut IGpuCommandListBuilder, pipeline: &IGpuPipeline, geometry: &IGpuGeometry, range_index: u32, instances: u32)
+        -> ComResult<(), Status>;
+    /// Consume once. Empty lists and conflicting shared input requirements fail.
+    fn finish_command_list(&mut self, builder: &mut IGpuCommandListBuilder)
+        -> ComResult<ComBox<IGpuCommandList>, Status>;
+    /// Capture current bindings and geometry for each draw in order. Keeps the bound
+    /// pipeline unchanged. Rejects active unpaused feedback. Errors reject the pass.
+    fn execute_list(&mut self, pass: &mut IRenderPass, list: &IGpuCommandList)
+        -> ComResult<(), Status>;
     /// Immutable rendering support on this device. Does not retain or grant access to the driver.
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilities>, Status>;
     /// Initialize exactly desc.byte_len bytes once.

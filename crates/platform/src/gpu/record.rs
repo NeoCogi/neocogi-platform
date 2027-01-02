@@ -10,6 +10,9 @@ use std::{
     rc::{Rc, Weak},
 };
 
+mod list;
+pub(crate) use list::{CommandList, ListDraw};
+
 /// Bindings in recorded command order. Each version is owned once per captured use.
 struct Bindings<B: NativeResources> {
     /// Direct vertex and instance streams captured in pipeline declaration order.

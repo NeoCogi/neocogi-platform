@@ -16,9 +16,10 @@ unsuitable as an isolation boundary for untrusted clients.
 Each [handle](../../crates/platform/src/gpu/resource/handle.rs) contains
 its typed state and immutable metadata. Each independently opened device
 has its own native core. Peer windows share that core. A resource version,
-target or image already identifies its core. Geometry, batch builders and
-attachments can be empty, so those three handles keep a weak reference to
-their core. This prevents address reuse without extending the core's
+target or image already identifies its core. A finished command list
+identifies the core through its first pipeline. Geometry, batch builders,
+command list builders and attachments can be empty and keep a weak
+reference to their core. This prevents address reuse without extending the core's
 lifetime. The recorder checks the pass token against the active
 scope. Recorded passes retain their exact target.
 
@@ -53,7 +54,8 @@ successful issue. Its completion state still governs readiness.
 
 For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs)
 by cloning its version's `Rc` locally. It sends no message to the backend.
-Dropping the geometry releases its streams and index storage. An existing
+The geometry handle, builders and finished lists share the editable mesh.
+Dropping the last owner releases its streams and index storage. An existing
 pass still owns its selected versions. After submission, the backend
 keeps the allocation alive through the last native use. Final release of
 an idle allocation runs its destructor immediately on every backend.

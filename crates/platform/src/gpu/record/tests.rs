@@ -1,6 +1,7 @@
 //! Actual generated recorder ABI tests cover admission, lifetime, ordering and immutable draws.
 use super::*;
 mod indices;
+mod lists;
 mod release;
 use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 use neocogi_com_sdk::{ComArc, ComBox};
@@ -30,7 +31,8 @@ fn bytes(data: Vec<u8>) -> ComArc<IGpuDataSourceAbi> {
 
 /// Inspect only the captured binding of the CPU reference backend.
 fn check_uniform(data: &crate::gpu::command::UniformData<crate::gpu::testing::Backend>, expected: &[u8]) {
-    data.buffer.with_prefix(|bytes| assert_eq!(&bytes[data.offset..data.offset + data.len], expected));
+    data.buffer
+        .with_prefix(|bytes| assert_eq!(&bytes[data.offset..data.offset + data.len], expected));
 }
 
 /// Exact initialized output copied through generated thunks, not a native slice alias.
@@ -170,10 +172,7 @@ fn positions(device: &mut Fixture, data: Vec<u8>) -> ComBox<IGpuBufferAbi> {
         byte_len: data.len() as u64,
         usage: GpuBufferUsage::VERTEX,
     };
-    let owner = device
-        .create_immutable_buffer(desc, bytes(data).as_com_ref())
-        .into_result()
-        .unwrap();
+    let owner = device.create_immutable_buffer(desc, bytes(data).as_com_ref()).into_result().unwrap();
     owner.upcast::<IGpuBufferAbi>()
 }
 
@@ -421,17 +420,22 @@ fn writable_uniform_can_change_after_sealing_and_frame_abandonment() {
     let mut gpu = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let surface = gpu.framebuffer().unwrap();
     let pipeline = transform_pipeline(&mut gpu, &surface);
-    let desc = GpuBufferDesc { usage: GpuBufferUsage::UNIFORM, byte_len: 64 };
+    let desc = GpuBufferDesc {
+        usage: GpuBufferUsage::UNIFORM,
+        byte_len: 64,
+    };
+    let mut builder = gpu.create_command_list_builder().into_result().unwrap();
+    gpu.list_draw(builder.as_com_mut(), pipeline.as_com_ref(), 3, 1, 0).into_result().unwrap();
+    let list = gpu.finish_command_list(builder.as_com_mut()).into_result().unwrap();
     for abandon in [false, true] {
         let mut dst = gpu.create_writable_buffer(desc).into_result().unwrap();
         let original = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
         let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), root()).into_result().unwrap();
-        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
         let input = dst.query_ref::<IGpuBufferAbi>().unwrap();
         gpu.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, input, GpuBufferRange { offset: 0, byte_len: 64 })
             .into_result()
             .unwrap();
-        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        gpu.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
         let block = if abandon {
             drop(view);
             None
@@ -501,7 +505,10 @@ fn two_vertex_inputs_share_a_backing_with_independent_bounds() {
     let offsets: Vec<_> = block.draws().map(|d| d.vertex_buffers[0].offset).collect();
     assert_eq!(offsets, [0, 36]);
     let next = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[3; 4]).unwrap();
-    assert!(!Rc::ptr_eq(&gpu.input_snapshot(next.as_com_ref()).unwrap(), &gpu.input_snapshot(second.as_com_ref()).unwrap()));
+    assert!(!Rc::ptr_eq(
+        &gpu.input_snapshot(next.as_com_ref()).unwrap(),
+        &gpu.input_snapshot(second.as_com_ref()).unwrap()
+    ));
 }
 
 #[test]
@@ -900,6 +907,12 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         )
         .into_result()
         .unwrap();
+    let mut builder = device.create_command_list_builder().into_result().unwrap();
+    device
+        .list_draw_geometry(builder.as_com_mut(), pipeline.as_com_ref(), geometry.as_com_ref(), 0, 1)
+        .into_result()
+        .unwrap();
+    let list = device.finish_command_list(builder.as_com_mut()).into_result().unwrap();
     let a = floats(&[1.0; 4]);
 
     let page = crate::gpu::testing::upload(&mut device, GpuBufferUsage::UNIFORM, &[&[0; 256][..], &a].concat()).unwrap();
@@ -914,7 +927,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         .into_result()
         .unwrap();
     device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
-    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    device.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
     crate::gpu::testing::write_pixels(&mut device, texture.as_com_mut(), Rect { x: 0, y: 0, width: 1, height: 1 }, &[0; 4]).unwrap();
     device
         .bind_texture(
@@ -942,7 +955,7 @@ fn sampled_and_uniform_versions_are_captured_per_draw() {
         )
         .into_result()
         .unwrap();
-    device.draw_geometry(view.as_com_mut(), geometry.as_com_ref(), 0, 1).into_result().unwrap();
+    device.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
     assert_eq!(VALIDATED.get(), 3);
     let mut owner = view;
     let block = device.finish_commands(owner.as_com_mut()).unwrap();
@@ -1512,6 +1525,12 @@ fn procedural_fans_preserve_first_and_reject_mismatched_assembly() {
         restart: false,
     };
     let pipeline = primitive_pipeline(&mut device, &surface, PROCEDURAL, vec![], vec![], vec![], primitive);
+    let mut builder = device.create_command_list_builder().into_result().unwrap();
+    let mut add = |n, instances, first| device.list_draw(builder.as_com_mut(), pipeline.as_com_ref(), n, instances, first).into_result();
+    assert_eq!(add(3, 1, MAX_ELEMENT_INDEX - 1), Err(NC_E_OUT_OF_RANGE));
+    assert_eq!(add(3, 1, MAX_ELEMENT_INDEX - 2), Ok(()));
+    assert_eq!(add(3, 0, MAX_ELEMENT_INDEX), Ok(()));
+    assert_eq!(add(2, 1, MAX_ELEMENT_INDEX), Ok(()));
     let mut view = crate::gpu::testing::region(&mut *device, surface.as_com_ref(), root()).into_result().unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
     let (_, counts) = crate::gpu::testing::derived::measure(|| {
@@ -2176,20 +2195,30 @@ fn pipeline_reuses_layout_without_retaining_the_original_target() {
     let original = image(&mut device, 32);
     let target = Rc::downgrade(&device.resources().get(original.as_com_ref()).unwrap().borrow().target);
     let pipeline = make_pipeline(&mut device, &original, PROCEDURAL, vec![], vec![], vec![]);
+    let mut builder = device.create_command_list_builder().into_result().unwrap();
+    device.list_draw(builder.as_com_mut(), pipeline.as_com_ref(), 3, 1, 0).into_result().unwrap();
     drop(original);
     device.maintain().unwrap();
     assert!(target.upgrade().is_none());
     let compatible = image(&mut device, 64);
     let window = device.framebuffer().unwrap();
+    let other = make_pipeline(&mut device, &window, PROCEDURAL, vec![], vec![], vec![]);
+    assert_eq!(
+        device.list_draw(builder.as_com_mut(), other.as_com_ref(), 3, 1, 0),
+        ComResult::Err(NC_E_INVALID_ARG)
+    );
+    let list = device.finish_command_list(builder.as_com_mut()).into_result().unwrap();
     let mut view = crate::gpu::testing::region(&mut *device, compatible.as_com_ref(), root())
         .into_result()
         .unwrap();
     device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-    device.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+    device.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
     let block = device.finish_commands(view.as_com_mut()).unwrap();
     let mut view = crate::gpu::testing::region(&mut *device, window.as_com_ref(), root()).into_result().unwrap();
     assert_eq!(device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()), ComResult::Err(NC_E_INVALID_ARG));
     drop(view);
+    let mut view = crate::gpu::testing::region(&mut *device, window.as_com_ref(), root()).into_result().unwrap();
+    assert_eq!(device.execute_list(view.as_com_mut(), list.as_com_ref()), ComResult::Err(NC_E_INVALID_ARG));
     assert_eq!(block.commands.len(), 1);
 }
 

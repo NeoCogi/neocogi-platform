@@ -6,7 +6,7 @@ const SIZE: Size = Size { width: 128, height: 128 };
 const SETS: [u8; 16] = [0, 0, 1, 0, 2, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0];
 
 /// Keep vertex data fixed while replacing private index sets.
-fn indexed(gpu: &mut Fixture) -> ComBox<IGpuGeometryAbi> {
+pub(super) fn indexed(gpu: &mut Fixture) -> ComBox<IGpuGeometryAbi> {
     let vertices = positions(gpu, vec![0; 36]);
     create_geometry(
         &mut gpu.encoder(),

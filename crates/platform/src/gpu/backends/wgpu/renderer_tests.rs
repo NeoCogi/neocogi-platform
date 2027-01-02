@@ -102,39 +102,50 @@ fn consecutive_uniform_ranges_keep_the_selected_pixels() {
         chunk[..4].copy_from_slice(&(index as f32 / 255.).to_le_bytes());
         chunk[12..16].copy_from_slice(&1f32.to_le_bytes());
     }
-    for distinct in [1, 2, 100] {
-        let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &bytes).unwrap();
-        let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), RenderViewRoot { local: root, target: root })
-            .into_result()
-            .unwrap();
-        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
-        for i in 0..100 {
-            for stage in [GpuShaderStage::Vertex, GpuShaderStage::Fragment] {
-                let offset = if stage == GpuShaderStage::Vertex { 0 } else { (i % distinct) * stride };
-                gpu.bind_uniform_buffer(
-                    view.as_com_mut(),
-                    stage,
-                    0,
-                    input.as_com_ref(),
-                    GpuBufferRange { offset: offset as u64, byte_len: 32 },
-                )
+    let mut builder = gpu.create_command_list_builder().into_result().unwrap();
+    gpu.list_draw(builder.as_com_mut(), pipeline.as_com_ref(), 3, 1, 0).into_result().unwrap();
+    let list = gpu.finish_command_list(builder.as_com_mut()).into_result().unwrap();
+    for listed in [false, true] {
+        for distinct in [1, 2, 100] {
+            let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &bytes).unwrap();
+            let mut view = crate::gpu::testing::region(&mut *gpu, surface.as_com_ref(), RenderViewRoot { local: root, target: root })
                 .into_result()
                 .unwrap();
+            gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+            for i in 0..100 {
+                for stage in [GpuShaderStage::Vertex, GpuShaderStage::Fragment] {
+                    let offset = if stage == GpuShaderStage::Vertex { 0 } else { (i % distinct) * stride };
+                    gpu.bind_uniform_buffer(
+                        view.as_com_mut(),
+                        stage,
+                        0,
+                        input.as_com_ref(),
+                        GpuBufferRange { offset: offset as u64, byte_len: 32 },
+                    )
+                    .into_result()
+                    .unwrap();
+                }
+                // Each of the last eight draws remains visible in a different column.
+                gpu.push_clip(view.as_com_mut(), Rect { x: (i % 8) as i32, width: 1, ..root })
+                    .into_result()
+                    .unwrap();
+                if listed {
+                    gpu.execute_list(view.as_com_mut(), list.as_com_ref()).into_result().unwrap();
+                } else {
+                    gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+                }
+                gpu.pop(view.as_com_mut()).into_result().unwrap();
             }
-            // Each of the last eight draws remains visible in a different column.
-            gpu.push_clip(view.as_com_mut(), Rect { x: (i % 8) as i32, width: 1, ..root }).into_result().unwrap();
-            gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
-            gpu.pop(view.as_com_mut()).into_result().unwrap();
-        }
-        drop(input);
-        let mut owner = view;
-        let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
-        let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
-        let pixels = render_pixels(&mut executor, &native, &queue, prepared, wgpu::Color::GREEN);
-        assert_eq!(pixels.len(), 8 * 8 * 4);
-        for (index, rgba) in pixels.chunks_exact(4).enumerate() {
-            let last = 99 - (99 - index % 8) % 8;
-            assert_eq!(rgba, [(last % distinct) as u8, 0, 0, 255]);
+            drop(input);
+            let mut owner = view;
+            let snapshot = gpu.finish_commands(owner.as_com_mut()).unwrap();
+            let prepared = executor.prepare(&snapshot, wgpu::TextureFormat::Rgba8Unorm, true).unwrap();
+            let pixels = render_pixels(&mut executor, &native, &queue, prepared, wgpu::Color::GREEN);
+            assert_eq!(pixels.len(), 8 * 8 * 4);
+            for (index, rgba) in pixels.chunks_exact(4).enumerate() {
+                let last = 99 - (99 - index % 8) % 8;
+                assert_eq!(rgba, [(last % distinct) as u8, 0, 0, 255]);
+            }
         }
     }
     assert!(pollster::block_on(outer.pop()).is_none());

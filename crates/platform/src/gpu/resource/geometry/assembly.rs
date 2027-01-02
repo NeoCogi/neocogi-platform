@@ -146,6 +146,16 @@ pub(super) struct Expansion {
     pub(super) ranges: Vec<GpuDrawRange>,
 }
 
+/// A lowered direct range must fit the portable element limit. An incomplete
+/// primitive emits no indices, even when it begins beyond the last element.
+fn direct_count(topology: T, range: GpuDrawRange) -> Result<u64, NcStatus> {
+    let count = maximum(topology, range.count);
+    if count != 0 && range.first.checked_add(range.count).is_none_or(|end| end > MAX_ELEMENT_INDEX + 1) {
+        return Err(NC_E_OUT_OF_RANGE);
+    }
+    Ok(count)
+}
+
 /// Allocate all range slots and any retained editable source before publishing
 /// the first version. Subsequent writes cannot make an interval overflow.
 pub(super) fn build<B: NativeResources>(
@@ -163,18 +173,16 @@ pub(super) fn build<B: NativeResources>(
         let format = values.physical(cfg!(target_arch = "wasm32") && !primitive.restart, vertices);
         (Input::Initial(values), Some(values.format()), values.capacity()?, format, editable, marker)
     } else {
-        // A lowered direct range must still meet the physical index limit.
-        // Empty/incomplete input produces no index, even at the last vertex.
-        for range in ranges {
-            if maximum(topology, range.count) != 0 && range.first + range.count > MAX_ELEMENT_INDEX + 1 {
-                return Err(NC_E_OUT_OF_RANGE);
-            }
-        }
         (Input::Direct, None, 0, IndexFormat::U32, false, None)
     };
-    let total = ranges
-        .iter()
-        .try_fold(0u64, |sum, r| sum.checked_add(maximum(topology, r.count)).ok_or(NC_E_OUT_OF_RANGE))?;
+    let total = ranges.iter().try_fold(0u64, |sum, &range| {
+        let n = if source.is_none() {
+            direct_count(topology, range)?
+        } else {
+            maximum(topology, range.count)
+        };
+        sum.checked_add(n).ok_or(NC_E_OUT_OF_RANGE)
+    })?;
     // Never realize an empty buffer. A zero-count prefix skips the native draw.
     let len = total
         .max(1)
@@ -239,6 +247,16 @@ pub(crate) struct Ramp<B: NativeResources> {
 }
 
 impl<B: NativeResources> Ramp<B> {
+    /// Reject an impossible procedural list entry before allocating its ramp.
+    /// One 24-bit input range expands to at most three u32 indices per vertex.
+    pub(crate) fn validate(core: &B::Core, topology: T, range: GpuDrawRange) -> Result<(), NcStatus> {
+        let bytes = direct_count(topology, range)?.max(1) * 4;
+        if bytes > B::max_buffer_bytes(core).min(MAX_BUFFER_BYTES as u64) {
+            return Err(NC_E_OUT_OF_RANGE);
+        }
+        Ok(())
+    }
+
     /// No command can reach the cache after admission. Each draw retains
     /// only its own index binding, so replacing the entry is always legal.
     pub(crate) fn capture(

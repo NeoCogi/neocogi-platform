@@ -254,6 +254,11 @@ impl<T: Observe> IRenderEncoder for Observed<T> {
         ComResult::from_fn(|| ComArc::try_new(ObservedCapabilities { inner: self.caps.clone() }))
     }
     forward! {
+            create_command_list_builder()->ComBox<IGpuCommandListBuilderAbi>;
+            list_draw(builder: ComMut<'_, IGpuCommandListBuilderAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>, vertices: u32, instances: u32, first_vertex: u32)->();
+            list_draw_geometry(builder: ComMut<'_, IGpuCommandListBuilderAbi>, pipeline: ComRef<'_, IGpuPipelineAbi>, geometry: ComRef<'_, IGpuGeometryAbi>, range_index: u32, instances: u32)->();
+            finish_command_list(builder: ComMut<'_, IGpuCommandListBuilderAbi>)->ComBox<IGpuCommandListAbi>;
+            execute_list(pass: ComMut<'_, IRenderPassAbi>, list: ComRef<'_, IGpuCommandListAbi>)->();
             append_buffer(usage:GpuBufferUsage,data:NcCopyFromBufferOffset<'_,u8>)->ComBox<ITransientGpuBufferAbi>;
             set_geometry_stream(geometry:ComMut<'_,IGpuGeometryAbi>,slot:u32,buffer:ComRef<'_,IGpuBufferAbi>,stream:GpuVertexStreamInfo)->();
             create_immutable_buffer(desc: GpuBufferDesc, initial_data:ComRef<'_,IGpuDataSourceAbi>)->ComBox<IImmutableGpuBufferAbi>;
