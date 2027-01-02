@@ -5,7 +5,7 @@ use crate::gpu::blit::check_rect;
 
 /// Select precisely the aspects exposed by the surface. A packed transfer
 /// must copy both components and requires both of them to be valid.
-pub(in crate::gpu::endpoint) fn plane<B: NativeResources>(
+pub(in crate::gpu::device) fn plane<B: NativeResources>(
     target: &attachment::Target<B>,
     point: GpuAttachmentPoint,
 ) -> Result<(&attachment::Selection<B>, Aspects), NcStatus> {
@@ -27,7 +27,7 @@ pub(in crate::gpu::endpoint) fn plane<B: NativeResources>(
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Derive prior aspect loads from committed or transaction-local heads.
-    pub(in crate::gpu::endpoint) fn depth_init(
+    pub(in crate::gpu::device) fn depth_init(
         &self,
         heads: &impl attachment::Heads<B>,
         from: &attachment::Target<B>,

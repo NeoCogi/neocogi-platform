@@ -1,7 +1,7 @@
 //! Target construction and pass validation through the exclusive COM projections.
 use super::*;
 use crate::{
-    gpu::{endpoint::fixture::TestDevice, testing},
+    gpu::{device::fixture::TestDevice, testing},
     render::source::TargetDesc,
 };
 use neocogi_com_sdk::{NC_E_OUT_OF_RANGE, NC_E_NOT_FOUND};

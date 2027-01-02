@@ -270,7 +270,7 @@ model on both revisions.
 | B9 · packed depth | A stored depth input worked directly but the packed copy failed to bind. | Resolve the stored depth aspect on both routes. Preserve stencil, check the producer and reject discarded or invalid aspects. |
 
 The [recording tests](../../crates/platform/src/gpu/record/tests.rs),
-[submission tests](../../crates/platform/src/gpu/endpoint/prepared/tests.rs)
+[submission tests](../../crates/platform/src/gpu/device/blocks_tests.rs)
 and [native suites](../../crates/platform/src/gpu/backends) cover the
 additional challenges from review.
 

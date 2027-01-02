@@ -3,7 +3,7 @@
 use neocogi_platform::render::platform::*;
 use neocogi_platform_contracts::audio::{AudioConfig, AudioDirection, IAudioCapabilitiesAbi, IAudioOpenRequestAbi};
 use neocogi_platform::render::abi::*;
-use crate::gpu::endpoint::{self, identity};
+use crate::gpu::device::{self, identity};
 use forward::Attached;
 use neocogi_com_sdk::{ComBox, ComResult, ComArc, ComRef, NcCopyFromBufferOffset, NcStatus, RuntimeHandle, NC_E_INVALID_ARG, com_object};
 use std::cell::Cell;
@@ -152,13 +152,13 @@ impl Opened {
 ///
 /// # Safety
 /// The exclusive owner must originate from the local Builtin gate.
-unsafe fn local_device(device: &mut ComBox<IRenderDeviceAbi>) -> Result<&mut endpoint::NativeDevice, NcStatus> {
+unsafe fn local_device(device: &mut ComBox<IRenderDeviceAbi>) -> Result<&mut device::NativeDevice, NcStatus> {
     use neocogi_com_sdk::ComExclusiveObject;
     let object = std::ptr::NonNull::new(device.as_com_mut().as_raw().object).ok_or(RENDER_E_OWNER)?;
     // SAFETY: Services only opens the compiled Builtin through its private
     // gate. The device never leaves Opened or HostObject by value and the
     // returned borrow cannot outlive this exclusive projection.
-    unsafe { endpoint::NativeDevice::borrow_abi_mut(object) }
+    unsafe { device::NativeDevice::borrow_abi_mut(object) }
 }
 
 /// Allocation failure drops the whole provisional host before returning.
@@ -285,7 +285,7 @@ struct WindowObject {
     /// Physical owner, event route and observations.
     parts: WindowParts,
     /// Owns this peer's liveness and exact surface.
-    binding: endpoint::WindowBinding,
+    binding: device::WindowBinding,
 }
 
 /// Platform input and physical lifetime independent of device ownership.

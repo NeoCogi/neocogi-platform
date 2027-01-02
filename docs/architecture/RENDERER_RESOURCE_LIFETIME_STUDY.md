@@ -219,12 +219,12 @@ must never force unrelated GPU work to finish.
    a buffer, retiring just one, then retiring both. Include failed issue,
    copies and abandoned readbacks. No backend resource lookup is needed.
 3. Move recording owners and targets. Preserve frame abandonment, immutable
-   blocks and aliased attachment histories. At [device destruction](../../crates/platform/src/gpu/endpoint/mod.rs#L220),
+   blocks and aliased attachment histories. At [device destruction](../../crates/platform/src/gpu/device/mod.rs#L189),
    stop issue, settle native work, revoke every payload and release device
    resources before the driver goes away. A surviving COM shell is inert.
    Detach state before dropping it because GL deletion can reenter the provider.
 4. Remove [release polling and drains](../../crates/platform/src/gpu/resource.rs#L251)
-   when the last registration family is gone. Keep [selection and health checks](../../crates/platform/src/gpu/endpoint/encoder.rs#L228),
+   when the last registration family is gone. Keep [selection and health checks](../../crates/platform/src/gpu/device/mod.rs#L230),
    and completion processing. Rerun the
    [recording benchmark](../benchmarks/renderer-handle-mpsc-2026-12-30.md#cost-of-checking-empty-channels).
 

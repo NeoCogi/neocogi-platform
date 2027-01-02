@@ -1,6 +1,6 @@
 //! Explicit opt-in CPU probe family for common ownership/code-generation tests, never a renderer fallback.
 pub mod derived;
-pub use crate::gpu::endpoint::fixture::TestDevice;
+pub use crate::gpu::device::fixture::TestDevice;
 use crate::gpu::{
     native::NativeResources,
     resource::{BufferVersion, TextureVersion, SamplerVersion, PipelineVersion},

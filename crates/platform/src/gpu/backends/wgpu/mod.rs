@@ -833,12 +833,12 @@ impl WgpuRenderer {
     /// and every render pass then share one ordered queue submission.
     pub(crate) fn render_batch(
         &mut self,
-        mut passes: Vec<crate::gpu::endpoint::execute::Prepared>,
+        mut passes: Vec<crate::gpu::device::backend_driver::Prepared>,
         outputs: &[crate::gpu::blit::PassImages<Image>],
         capture: Option<&mut crate::gpu::readback::WindowCapture<CompletionFence>>,
         delivery: crate::gpu::backends::Delivery,
-    ) -> crate::gpu::endpoint::batch::Issue<CompletionFence> {
-        use crate::gpu::endpoint::batch::Issue;
+    ) -> crate::gpu::device::batch::Issue<CompletionFence> {
+        use crate::gpu::device::batch::Issue;
         let mut attachments = Vec::new();
         let mut blocks = Vec::new();
         let start = (|| -> Result<_, crate::gpu::abi::RenderError> {

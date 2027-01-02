@@ -185,7 +185,7 @@ fn direct_transfers(window: &mut ComBox<IApplicationHostAbi>) {
         let mut packed = device.create_writable_buffer(buffer).into_result().unwrap();
         let mut out = device.create_writable_buffer(buffer).into_result().unwrap();
         let mut queue = window.transfer().into_result().unwrap();
-        let before = crate::gpu::endpoint::DIRECT_COPIES.get();
+        let before = crate::gpu::device::DIRECT_COPIES.get();
         let unpack = queue.copy_buffer_to_texture_result(input.query_ref::<IGpuBufferAbi>().unwrap(), layout, a.as_com_mut(), region).into_result().unwrap();
         let copy = queue.copy_texture_result(a.as_com_ref(), b.as_com_mut(), GpuTextureCopy { src: region, dst: region }).into_result().unwrap();
         let pack = queue.copy_texture_to_buffer_result(b.as_com_ref(), region, packed.as_com_mut(), layout).into_result().unwrap();
@@ -199,7 +199,7 @@ fn direct_transfers(window: &mut ComBox<IApplicationHostAbi>) {
         ).into_result().unwrap();
         drop(packed);
         wait_transfer(window, &linear, "direct buffer transfer");
-        let count = crate::gpu::endpoint::DIRECT_COPIES.get() - before;
+        let count = crate::gpu::device::DIRECT_COPIES.get() - before;
         assert_eq!(count, 4, "all four commands must stay on the device");
         let read = window.transfer().into_result().unwrap().read_writable_buffer_result(
             out.as_com_ref(), GpuBufferRange { offset: 0, byte_len: len as u64 },

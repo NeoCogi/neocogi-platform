@@ -52,7 +52,7 @@ The V3 reader independently enforces the same rule for imported tables.
 The compiler optimizes the typed arena, selects the entry point and computes
 reflection. The [backends](../../crates/platform/src/gpu/backends)
 own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and
-WGPU owns WGSL. The [device](../../crates/platform/src/gpu/endpoint) owns one
+WGPU owns WGSL. The [device](../../crates/platform/src/gpu/device) owns one
 native driver. It keeps CPU recording in `RenderState` and storage keys and
 private blit resources in `ResourceManager`. The following ownership rules
 apply to every backend.
@@ -254,7 +254,7 @@ and select the owning GL context synchronously, including during recording.
 application resources in the session as required by the
 [application contract](../contracts/GPU_RENDERING.md#application-lifetime-and-automatic-release).
 
-1. [Device teardown](../../crates/platform/src/gpu/endpoint/mod.rs) revokes
+1. [Device teardown](../../crates/platform/src/gpu/device/mod.rs) revokes
    the extent and shuts down submission while resources are still alive.
    Native backends settle outstanding work according to their
    [completion rules](../contracts/GPU_RENDERING.md#one-device-owns-execution-and-resources).

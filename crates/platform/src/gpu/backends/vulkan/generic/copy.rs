@@ -2,7 +2,7 @@
 //! between uses and retain both resources for the full lifetime of the command.
 use super::*;
 use super::super::{CompletionFence, VulkanRenderer, completion::ReservedFence};
-use crate::gpu::endpoint::{CopyStorage, DirectCopy};
+use crate::gpu::device::{CopyStorage, DirectCopy};
 use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
 /// Only public buffers and complete single-sample color images enter these commands.

@@ -487,7 +487,7 @@ impl VulkanRenderer {
         self.ensure_usable().map_err(FrameError::new)?;
         self.context.presentation.ensure_ready().map_err(FrameError::new)?;
         let (caps, extent) = self.context.window.surface.select().map_err(FrameError::new)?;
-        crate::gpu::endpoint::check_window_extent(
+        crate::gpu::device::check_window_extent(
             size,
             SurfaceObserver::extent_size(extent).map_err(FrameError::new)?,
             "window drawable size changed during Vulkan frame preparation",
@@ -651,7 +651,7 @@ impl VulkanRenderer {
 
 use crate::gpu::abi::{MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT as SLOTS, RENDER_E_BACKEND, RENDER_E_BUSY};
 use crate::gpu::backends::Delivery;
-use crate::gpu::endpoint::{batch::Issue, execute::Prepared};
+use crate::gpu::device::{backend_driver::Prepared, batch::Issue};
 
 /// A direct Rust frame does not have to allocate a second pass vector.
 enum Passes {

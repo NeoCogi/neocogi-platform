@@ -2,7 +2,7 @@
 //! Save actual application state, including WebGL objects unknown to glow.
 use super::*;
 use super::super::{CompletionFence, FramebufferAllocation, GLRenderer, bindings};
-use crate::gpu::endpoint::{CopyStorage, DirectCopy, ImageArea};
+use crate::gpu::device::{CopyStorage, DirectCopy, ImageArea};
 use bindings::TransferBuffer;
 
 /// Prepare both resources before saving GL state. Texture allocation can

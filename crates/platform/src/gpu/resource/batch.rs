@@ -1,7 +1,7 @@
 //! Batch handles authenticate a single-use list. Snapshots outlive all
 //! stream callbacks and are independent of public block or target handles.
 use super::*;
-use crate::gpu::endpoint::{Pass, ValidatedBlocks};
+use crate::gpu::device::{Pass, ValidatedBlocks};
 /// Reserve a list before the first callback or native operation that writes it.
 pub(crate) fn reserve<T>(count: usize) -> Result<Vec<T>, NcStatus> {
     let mut list = Vec::new();

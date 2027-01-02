@@ -124,9 +124,9 @@ impl Gate {
         #[cfg(not(target_arch = "wasm32"))]
         // SAFETY: the one-shot permit checked both retained arguments,
         // whose live owners span the entire private call.
-        let device = unsafe { endpoint::NativeDevice::open(drawable, actual, profile(), compiler) };
+        let device = unsafe { device::NativeDevice::open(drawable, actual, profile(), compiler) };
         #[cfg(target_arch = "wasm32")]
-        let device = endpoint::NativeDevice::open_canvas(permit.canvas, drawable, profile(), compiler);
+        let device = device::NativeDevice::open_canvas(permit.canvas, drawable, profile(), compiler);
         render_device_result(match device {
             Ok(device) => Ok(device),
             Err(e) => Err(e.report()?),

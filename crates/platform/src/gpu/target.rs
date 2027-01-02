@@ -97,7 +97,7 @@ pub(crate) struct SurfaceTarget<B: NativeResources> {
     kind: RenderSurfaceKind,
     /// Sealed blocks and public views may survive a window. Neither keeps
     /// its input registration, drawable authorization or swapchain alive.
-    pub(crate) window: std::rc::Weak<crate::gpu::endpoint::WindowState>,
+    pub(crate) window: std::rc::Weak<crate::gpu::device::WindowState>,
     /// Single-color format when no storage selection is attached.
     /// Presentation and convenience images expose a normalized RGBA target.
     single_color: GpuTextureFormat,
@@ -128,7 +128,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
     }
 
     /// Each window supplies exactly one canonical framebuffer destination.
-    pub(crate) fn framebuffer(core: Rc<B::Core>, owner: &Rc<crate::gpu::endpoint::WindowState>) -> Rc<Self> {
+    pub(crate) fn framebuffer(core: Rc<B::Core>, owner: &Rc<crate::gpu::device::WindowState>) -> Rc<Self> {
         Rc::new(Self {
             core,
             kind: RenderSurfaceKind::Framebuffer,
@@ -139,7 +139,7 @@ impl<B: NativeResources> SurfaceTarget<B> {
     }
 
     /// Reject an offscreen surface or a retained view of a closed window.
-    pub(crate) fn drawable(&self) -> Result<Rc<crate::gpu::endpoint::WindowState>, NcStatus> {
+    pub(crate) fn drawable(&self) -> Result<Rc<crate::gpu::device::WindowState>, NcStatus> {
         if self.kind != RenderSurfaceKind::Framebuffer {
             return Err(NC_E_INVALID_ARG);
         }

@@ -161,7 +161,7 @@ The following constraints come from the operation shape, storage lifetime or bac
 See [buffer versions](../../crates/platform/src/gpu/resource/buffer.rs),
 [texture storage](../../crates/platform/src/gpu/resource/texture.rs),
 [attachments](../../crates/platform/src/gpu/resource/attachment.rs),
-[completion](../../crates/platform/src/gpu/endpoint/completion.rs) and the
+[completion](../../crates/platform/src/gpu/device/completion.rs) and the
 [common constants](../../crates/platform-contracts/src/render/abi/helpers.rs).
 
 ## 3. Application resource policy

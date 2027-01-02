@@ -120,7 +120,7 @@ resource_object!(PipelineObject, PipelineVersion);
 
 impl<B: NativeResources> ResourceManager<B> {
     /// Reserve all three slots before export, preserving native setup diagnostics.
-    pub(crate) fn new(core: &Rc<B::Core>, window: &Rc<crate::gpu::endpoint::WindowState>) -> Result<Self, OpenError> {
+    pub(crate) fn new(core: &Rc<B::Core>, window: &Rc<crate::gpu::device::WindowState>) -> Result<Self, OpenError> {
         let mut last_storage = 0;
         let initial = buffer::initial_capacity::<B>(core);
         let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, initial);

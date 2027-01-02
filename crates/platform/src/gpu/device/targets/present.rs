@@ -50,7 +50,7 @@ fn program(sample: GpuSampleType) -> Vec<u8> {
 
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Compile once per device and output format. Failed initialization releases temporary handles.
-    pub(in crate::gpu::endpoint) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
+    pub(in crate::gpu::device) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
         if let Some(resources) = self.resources.blits.iter().find(|r| r.output == output) {
             return Ok(resources.clone());
         }
@@ -113,7 +113,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Authenticate the version before obtaining the drawable extent.
     /// Later ordinary window validation rechecks the size before acquisition.
-    pub(in crate::gpu::endpoint) fn prepare_window_blit(
+    pub(in crate::gpu::device) fn prepare_window_blit(
         &mut self,
         target: &Rc<SurfaceTarget<B>>,
         src: ComRef<'_, IRenderSurfaceAbi>,
@@ -150,7 +150,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Record against the actual destination. The cached pipeline is
     /// shared by compatible windows and never selects the drawable.
-    pub(in crate::gpu::endpoint) fn blit_block(
+    pub(in crate::gpu::device) fn blit_block(
         &mut self,
         blit: Blit<B::Image>,
         cache: &BlitResources<B>,
@@ -224,7 +224,7 @@ impl NativeDevice {
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Compile the final swapchain draw without acquiring or issuing it.
-    pub(in crate::gpu::endpoint) fn prepare_presentation(&mut self, target: &Rc<SurfaceTarget<B>>, size: Size, image: &Rc<B::Image>) -> Result<D::Prepared, RenderError> {
+    pub(in crate::gpu::device) fn prepare_presentation(&mut self, target: &Rc<SurfaceTarget<B>>, size: Size, image: &Rc<B::Image>) -> Result<D::Prepared, RenderError> {
         let rect = Rect {
             x: 0,
             y: 0,

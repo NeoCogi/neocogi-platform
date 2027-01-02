@@ -33,7 +33,7 @@ pub struct Sample {
     pub pipelines: usize,
 }
 
-use crate::gpu::endpoint::NativeDevice;
+use crate::gpu::device::NativeDevice;
 use neocogi_com_sdk::{ComBox, ComExclusiveObject};
 
 /// One exclusive production host and an observer with no execution authority.

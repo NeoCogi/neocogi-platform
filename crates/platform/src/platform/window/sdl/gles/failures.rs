@@ -205,7 +205,7 @@ fn import_binds_default_and_failed_swap_is_terminal() {
         hooks.selections.set(0);
         // SAFETY: same selected SDL dispatch as the acquisition probes.
         let mut device = unsafe {
-            crate::gpu::endpoint::NativeDevice::open(
+            crate::gpu::device::NativeDevice::open(
                 probe.clone(),
                 probe.pixel_size().into_result().unwrap(),
                 binding::profile(),

@@ -83,7 +83,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Standalone loads must already be possible at the first callback.
     /// A builder may load a plane stored by an earlier operation in the same list.
     fn pass_info(&mut self, dest: &Destination<B>, pass: GpuPassInfo, input: &RenderBlocks<'_>, standalone: bool) -> Result<Pass, RenderError> {
-        prepared::validate_count(input, pass.block_count)?;
+        blocks::validate_count(input, pass.block_count)?;
         let checked = match dest {
             Destination::Window(target, _) => {
                 let checked = targets::window_pass(pass)?;

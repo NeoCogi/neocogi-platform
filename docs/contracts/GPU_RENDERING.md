@@ -29,8 +29,8 @@ object or extent observer can recover the device. A backend-specific compiler
 can still use the [typed shader program](SHADER_COMPILATION.md#typed-program-and-writer-bindings)
 and CPU writer without opening a display.
 
-The [device](../../crates/platform/src/gpu/endpoint/mod.rs) owns the selected
-native driver and the [submission queue](../../crates/platform/src/gpu/endpoint/completion.rs).
+The [device](../../crates/platform/src/gpu/device/mod.rs) owns the selected
+native driver and the [submission queue](../../crates/platform/src/gpu/device/completion.rs).
 Each window has its own extent observer. [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
 [ResourceManager](../../crates/platform/src/gpu/resource.rs) owns the initial

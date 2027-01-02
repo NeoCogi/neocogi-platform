@@ -3,7 +3,7 @@ use super::*;
 use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuIndexData, GpuIndexDesc};
 use neocogi_com_sdk::{ComOption, NcOutputWriter, NC_E_OUT_OF_MEMORY, NC_E_OUT_OF_RANGE};
 
-fn local(fixture: &mut Fixture) -> &mut crate::gpu::endpoint::NativeDevice {
+fn local(fixture: &mut Fixture) -> &mut crate::gpu::device::NativeDevice {
     fixture.probe.local(fixture.window.device.as_com_mut()).unwrap()
 }
 

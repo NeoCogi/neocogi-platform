@@ -14,14 +14,14 @@ pub mod backends;
 /// Every driver checks this offset contract before advertising uniform pages.
 pub(crate) const UNIFORM_ALIGNMENT: u32 = 256;
 
-// Only one legal native family may instantiate the endpoint.
+// Only one legal native family may instantiate the device.
 #[cfg(any(
     all(not(target_arch = "wasm32"), feature = "glow", not(any(feature = "vulkan", feature = "wgpu", feature = "webgl"))),
     all(not(target_arch = "wasm32"), feature = "vulkan", not(any(feature = "glow", feature = "wgpu", feature = "webgl"))),
     all(not(target_arch = "wasm32"), feature = "wgpu", not(any(feature = "glow", feature = "vulkan", feature = "webgl"))),
     all(target_arch = "wasm32", feature = "webgl", not(any(feature = "glow", feature = "vulkan", feature = "wgpu"))),
 ))]
-pub(crate) mod endpoint;
+pub(crate) mod device;
 
 pub(crate) mod attachment;
 mod blit;

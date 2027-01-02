@@ -87,7 +87,7 @@ impl<B: NativeResources> Driver<B> for Cpu<B> {
             fail_wait: std::mem::take(&mut self.fail_transfer_wait),
         })
     }
-    fn replace_window(&mut self, _: execute::WindowTarget) -> Result<execute::WindowTarget, String> {
+    fn replace_window(&mut self, _: backend_driver::WindowTarget) -> Result<backend_driver::WindowTarget, String> {
         Err("test devices have no native windows".into())
     }
     fn core_ref(&self) -> &Rc<B::Core> {
@@ -196,7 +196,7 @@ impl<B: NativeResources> TestDevice<B> {
 
     /// Fault injection is confined to test builds and this non-executing driver.
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
-        let source = Rc::new(execute::ExtentSource::Fixed(Size { width: 64, height: 64 }));
+        let source = Rc::new(backend_driver::ExtentSource::Fixed(Size { width: 64, height: 64 }));
         let window_state = WindowState::new(source, None).unwrap();
         let [max_render_width, max_render_height] = B::render_extent(&core).map(|n| n.min(16384));
         let [min_line_width, max_line_width] = B::line_widths(&core);

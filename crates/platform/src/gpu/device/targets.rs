@@ -77,7 +77,7 @@ fn color_pass(pass: GpuPassInfo, info: GpuTargetInfo) -> Result<Pass, NcStatus> 
         block_count: pass.block_count,
         clear: 0,
     };
-    prepared::validate_info(render)?;
+    blocks::validate_info(render)?;
     if pass.size != info.size || !matches!(pass.depth, ComOption::None) || !matches!(pass.stencil, ComOption::None) {
         return Err(NC_E_INVALID_ARG);
     }

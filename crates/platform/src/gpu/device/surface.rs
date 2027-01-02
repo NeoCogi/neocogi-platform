@@ -1,4 +1,4 @@
-//! A shareable surface identifies a device-owned target and has no submission path.
+//! Register drawing surfaces and export completed images with independent pixel ownership.
 use super::*;
 
 /// Zero suspends rendering. The other dimension must still be representable.
@@ -31,5 +31,33 @@ impl<B: NativeResources> ResourceManager<B> {
     pub(super) fn register_surface(&mut self, target: Rc<SurfaceTarget<B>>, image_size: Option<Size>) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
         let kind = target.kind();
         self.issue::<IRenderSurfaceAbi>(kind, std::cell::RefCell::new(SurfaceRecord { target, image_size, completed: None }))
+    }
+
+    /// Retaining the allocation cannot authenticate a later COM object.
+    pub(super) fn texture_record(&self, image: ComRef<'_, ITextureAbi>) -> Result<Rc<TextureRecord<B>>, NcStatus> {
+        Ok(self.get(image)?.clone())
+    }
+}
+
+impl<B: NativeResources> TextureRecord<B> {
+    /// A single-level native output permits sampling and copying.
+    pub(super) fn output(image: Rc<B::Image>) -> Self {
+        Self {
+            image,
+            usage: GpuTextureUsage::SAMPLED | GpuTextureUsage::COPY_SRC,
+        }
+    }
+}
+
+impl<B: NativeResources, D: Driver<B>> Device<B, D> {
+    /// Finish provider work before publishing an immutable image.
+    pub(super) fn finish_export(&mut self, result: Result<TextureRecord<B>, RenderError>) -> Result<ComArc<ITextureAbi>, RenderError> {
+        let record = self.finish_resource(result)?;
+        self.resources.issue::<ITextureAbi>(record.desc().size(), Rc::new(record)).map_err(|error| {
+            // A rejected image can own the last GL reference. Settle any
+            // recording abandoned during deletion and keep the first error.
+            self.render.discard_dropped_frame();
+            error.into()
+        })
     }
 }

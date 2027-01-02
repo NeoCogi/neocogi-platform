@@ -1,4 +1,4 @@
-//! Native GPU execution remains local to this plugin; only construction differs between selected backends.
+//! Adapt the selected renderer to the device driver interface and manage its window targets.
 use super::*;
 use neocogi_platform::render::{FrameError, RendererBackend};
 #[cfg(not(any(feature = "wgpu", feature = "vulkan")))]
@@ -515,7 +515,7 @@ impl Driver<Backend> for Renderer {
         };
         let (pending, destination) = batch.into_parts();
         let bindings = query::Results::prepare(queries, &pending, size, |count, batch| QueryPool::new(self.core_ref().clone(), count, batch))?;
-        let offscreen = destination == prepared::Destination::Offscreen;
+        let offscreen = destination == blocks::Destination::Offscreen;
         self.select().map_err(FrameError::new)?;
         #[cfg(feature = "vulkan")]
         if !offscreen {
@@ -524,7 +524,7 @@ impl Driver<Backend> for Renderer {
         // The surface generation has been selected, but no image has
         // been acquired. Choose the same attachment as target_info.
         #[cfg(any(feature = "wgpu", feature = "vulkan"))]
-        let intermediate = if destination == prepared::Destination::Window {
+        let intermediate = if destination == blocks::Destination::Window {
             let info = self.presentation_info(size)?;
             if info.window_capture == GpuSupport::Emulated {
                 let neocogi_com_sdk::ComOption::Some(GpuTargetFormat::Texture(format)) = info.colors[0] else {

@@ -128,4 +128,5 @@ impl<B: NativeResources> ValidatedBlocks<B> {
 }
 
 #[cfg(test)]
+#[path = "blocks_tests.rs"]
 mod tests;

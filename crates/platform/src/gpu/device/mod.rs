@@ -1,4 +1,4 @@
-//! The exclusive COM owner is also the only execution path.
+//! The logical GPU device owns recording, submission and completion for all its surfaces.
 //! The native driver is selected at compile time. Test fixtures can substitute
 //! a CPU driver while exercising the same generated interfaces and validator.
 use crate::{
@@ -16,32 +16,31 @@ use neocogi_com_sdk::{
 use std::rc::{Rc, Weak};
 use crate::render::{FrameInfo, Color, prelude::Dimensioni};
 
+pub(crate) mod backend_driver;
 pub(crate) mod batch;
+mod blocks;
 mod capabilities;
 mod completion;
 mod encoder;
-pub(crate) mod execute;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod fixture;
-mod prepared;
 mod transfer;
 pub(crate) use transfer::{CopyStorage, DirectCopy};
 #[cfg(not(feature = "vulkan"))]
 pub(crate) use transfer::ImageArea;
 #[cfg(test)]
 pub(crate) use transfer::DIRECT_COPIES;
-pub(crate) use prepared::ValidatedBlocks;
+pub(crate) use blocks::ValidatedBlocks;
 pub(crate) use targets::Pass;
-use prepared::snapshot_blocks;
+use blocks::snapshot_blocks;
 use crate::gpu::{
     blit::{ColorInit, Colors, PassInit, PassImages, DepthInit},
     readback::WindowCapture,
     query,
 };
-mod resources;
 mod surface;
 mod targets;
-pub(crate) use execute::{NativeDevice, WindowState};
+pub(crate) use backend_driver::{NativeDevice, WindowState};
 
 /// The window owns presentation authorization independently of public
 /// surface references. Drop invalidates all views and prepared batches.
@@ -91,7 +90,7 @@ pub(crate) trait Driver<B: NativeResources>: Sized + 'static {
     /// Borrow the real physical owner without caching a second core.
     fn core_ref(&self) -> &Rc<B::Core>;
     /// Exchange only the native presentation state, retaining shared execution.
-    fn replace_window(&mut self, next: execute::WindowTarget) -> Result<execute::WindowTarget, String>;
+    fn replace_window(&mut self, next: backend_driver::WindowTarget) -> Result<backend_driver::WindowTarget, String>;
     /// Select the owning context before destruction, including early failure.
     fn select(&self) -> Result<(), String>;
     /// Stop queue work before releasing the device's resources and proofs.
@@ -341,8 +340,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         input: RenderBlocks<'_>,
     ) -> Result<Option<ComArc<ITextureAbi>>, RenderError> {
         self.render.require_idle()?;
-        prepared::validate_info(info)?;
-        prepared::validate_count(&input, info.block_count)?;
+        blocks::validate_info(info)?;
+        blocks::validate_count(&input, info.block_count)?;
         let window = target.kind() == RenderSurfaceKind::Framebuffer;
         let result = (|| {
             // Even entry rejection must retire prior work before promising a retry.
@@ -730,7 +729,7 @@ impl NativeDevice {
 #[cfg(all(test, feature = "glow", target_os = "linux"))]
 impl NativeDevice {
     /// Pin the revision a draw would capture without allocating a pipeline.
-    pub(crate) fn pin_texture(&self, image: ComRef<'_, IGpuTextureAbi>) -> Rc<TextureVersion<execute::Backend>> {
+    pub(crate) fn pin_texture(&self, image: ComRef<'_, IGpuTextureAbi>) -> Rc<TextureVersion<backend_driver::Backend>> {
         self.resources.get(image).unwrap().borrow().texture().unwrap().clone()
     }
     /// Reject the first handle reservation after physical storage was created.
@@ -754,13 +753,13 @@ impl NativeDevice {
 #[cfg(any(test, feature = "test-support"))]
 impl NativeDevice {
     /// Weak observations cannot submit, select a context, or delay teardown.
-    pub(crate) fn observe(&self) -> (Weak<()>, Weak<<execute::Backend as NativeResources>::Core>) {
+    pub(crate) fn observe(&self) -> (Weak<()>, Weak<<backend_driver::Backend as NativeResources>::Core>) {
         (Rc::downgrade(&self.alive), Rc::downgrade(self.driver.core_ref()))
     }
 
     /// Inspect a sealed block for a test-only native measurement.
     #[cfg(any(feature = "glow", all(test, any(feature = "vulkan", feature = "wgpu"))))]
-    pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<execute::Backend>>, NcStatus> {
+    pub(crate) fn snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<backend_driver::Backend>>, NcStatus> {
         let value = self.resources.block_snapshot(block)?;
         value.freeze_uploads();
         Ok(value)
@@ -790,7 +789,7 @@ impl NativeDevice {
 
     /// Inspect the completed physical image for a native pixel comparison.
     #[cfg(all(test, feature = "glow"))]
-    pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<execute::Backend as NativeResources>::Image>, NcStatus> {
+    pub(crate) fn image(&self, handle: ComRef<'_, ITextureAbi>) -> Result<Rc<<backend_driver::Backend as NativeResources>::Image>, NcStatus> {
         Ok(self.resources.texture_record(handle)?.image.clone())
     }
 
@@ -801,7 +800,7 @@ impl NativeDevice {
     }
     /// The physical owner is accessible only through an exclusive, authenticated test borrow.
     #[cfg(any(feature = "glow", feature = "webgl"))]
-    pub(crate) fn physical(&self) -> &Rc<<execute::Backend as NativeResources>::Core> {
+    pub(crate) fn physical(&self) -> &Rc<<backend_driver::Backend as NativeResources>::Core> {
         self.driver.core_ref()
     }
     /// Read a copy of the captured framebuffer before swap.

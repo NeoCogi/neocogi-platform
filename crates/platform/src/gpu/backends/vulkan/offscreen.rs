@@ -26,7 +26,7 @@ impl Offscreen {
         default_pass: vk::RenderPass,
         command: vk::CommandBuffer,
         executor: &generic::Executor,
-        passes: &[crate::gpu::endpoint::execute::Prepared],
+        passes: &[crate::gpu::device::backend_driver::Prepared],
     ) -> Result<()> {
         for pass in passes {
             let output = pass.target.as_ref().ok_or("misplaced window pass")?;

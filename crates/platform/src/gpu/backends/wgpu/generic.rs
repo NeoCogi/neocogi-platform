@@ -1810,8 +1810,8 @@ impl PreparedBlock {
 
 impl super::WgpuRenderer {
     /// Encode all preservation and patch commands after lazy uploads.
-    pub(crate) fn direct_copy(&mut self, copy: crate::gpu::endpoint::DirectCopy<'_, Backend>) -> Result<super::CompletionFence, String> {
-        use crate::gpu::endpoint::CopyStorage::{Buffer, Image};
+    pub(crate) fn direct_copy(&mut self, copy: crate::gpu::device::DirectCopy<'_, Backend>) -> Result<super::CompletionFence, String> {
+        use crate::gpu::device::CopyStorage::{Buffer, Image};
         let offset = copy.offset as u64;
         self.generic.preflight(|executor| {
             let core = executor.core.clone();
@@ -1874,7 +1874,7 @@ impl super::WgpuRenderer {
 /// stride requirement. Never include a gap in the copied byte interval.
 fn image_rows(
     encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, texture: &wgpu::Texture,
-    area: crate::gpu::endpoint::ImageArea, offset: u64, unpack: bool,
+    area: crate::gpu::device::ImageArea, offset: u64, unpack: bool,
 ) {
     let [x, y] = if unpack { area.dst } else { area.src };
     let stride = area.pitch.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT).then_some(area.pitch);

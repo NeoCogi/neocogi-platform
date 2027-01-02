@@ -153,7 +153,7 @@ fn mismatched_device_domain_rejected_before_publication() {
     let mut foreign = profile();
     foreign.writer.target = other();
     assert_eq!(
-        crate::gpu::endpoint::execute::validate_target(profile().writer.target, foreign),
+        crate::gpu::device::backend_driver::validate_target(profile().writer.target, foreign),
         Err(NC_E_INVALID_ARG)
     );
 }

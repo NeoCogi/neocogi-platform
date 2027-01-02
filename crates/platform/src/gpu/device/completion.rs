@@ -437,7 +437,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::{endpoint::fixture::TestDevice, testing};
+    use crate::gpu::{device::fixture::TestDevice, testing};
     use neocogi_com_sdk::NC_OK;
 
     /// Exercise the optional projection and all ownership checks across generated COM dispatch.

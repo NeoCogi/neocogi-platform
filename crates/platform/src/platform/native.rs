@@ -332,7 +332,7 @@ impl Desktop {
     }
 
     /// Prepare a peer without opening a device or changing the current selection.
-    pub(super) fn peer(&self, device: &mut endpoint::NativeDevice, title: &str, size: Size) -> Result<WindowObject, RenderError> {
+    pub(super) fn peer(&self, device: &mut device::NativeDevice, title: &str, size: Size) -> Result<WindowObject, RenderError> {
         let created = self.host.create(title, size)?;
         let owner = self.owner(&created)?;
         let source = owner.drawable_source().into_result()?;

@@ -136,7 +136,7 @@ check_outcome(&completion.completion_result(work.as_com_ref()).into_result()?, "
 ```
 
 Time the loop over `prepare_links` inside
-[`ValidatedBlocks::new`](../../crates/platform/src/gpu/endpoint/prepared.rs)
+[`ValidatedBlocks::new`](../../crates/platform/src/gpu/device/blocks.rs)
 separately within the provider. The link interval is included in submission.
 It covers checking already linked pipelines after warmup. Completion wait
 measures host blocking after submission, which can itself block. Neither
