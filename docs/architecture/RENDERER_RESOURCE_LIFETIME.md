@@ -48,8 +48,8 @@ an idle allocation runs its destructor immediately on every backend.
 ## Common renderer responsibilities
 
 - Allocate the complete SDK object before irreversible issue. An append
-  reserves the handle and its one-time buffer binding before advancing
-  the cursor. Cancellation drops the unpublished owner. Keep data borrows
+  selects its backing and offset, then allocates a complete handle before
+  advancing the cursor. Cancellation drops the unpublished owner. Keep data borrows
   local to the exclusive operation and never lend them to a provider. End a borrow before any callback
   that can access the same state. An exclusive device call can hold an
   edit during native issue if the caller lends the destination throughout

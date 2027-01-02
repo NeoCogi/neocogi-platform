@@ -325,15 +325,20 @@ fn append_commit_and_displacement_release_only_consumed_prefixes() {
     }
 }
 
-/// A failed native reservation cannot consume a prefix or evict its owner.
+/// Failure at either reservation must preserve the cursor. An owner
+/// allocation error must not reach the native reservation.
 #[test]
 fn failed_growth_preserves_the_cursor_and_all_three_reservations() {
     let mut gpu = setup();
     let a = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[1; 4]).unwrap();
     let before = gpu.resources().appends.each_ref().map(Rc::as_ptr);
+    gpu.resources().fail_next_reservation::<ITransientGpuBufferAbi>();
     gpu.fail_buffer_reservation_after(0);
-    assert_eq!(testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[2; 4096]).err(), Some(RENDER_E_BACKEND));
-    assert_eq!(gpu.resources().appends.each_ref().map(Rc::as_ptr), before);
+    for error in [NC_E_OUT_OF_MEMORY, RENDER_E_BACKEND] {
+        assert_eq!(testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[2; 4096]).err(), Some(error));
+        assert_eq!(gpu.resources().occupied::<ITransientGpuBufferAbi>(), 1);
+        assert_eq!(gpu.resources().appends.each_ref().map(Rc::as_ptr), before);
+    }
     let b = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[3; 4]).unwrap();
     let source = gpu.input_snapshot(a.as_com_ref()).unwrap();
     assert!(Rc::ptr_eq(&source, &gpu.input_snapshot(b.as_com_ref()).unwrap()));

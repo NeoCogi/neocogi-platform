@@ -237,8 +237,10 @@ An open prefix can grow several times during one recording. When the next
 append cannot fit, the device replaces that slot with a pair large enough
 for the new input, normally doubling capacity up to the device limit. Earlier
 slices stay on their original allocations until their last consumers finish.
-The device reserves both replacements before changing the cursor. Failed
-reservation leaves the prior prefix usable.
+The device selects the backing and offset before allocating the slice
+handle. Only after the handle and any new native storage are ready can
+it advance the cursor or displace a slot. A failed reservation leaves
+the previous prefix usable and the slot order unchanged.
 
 Capturing a pass pins its slices. Later passes can append disjoint ranges
 until submission validation freezes the prefix. An explicit copy can

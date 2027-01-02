@@ -40,33 +40,31 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
     }
 }
 
-/// All input bindings must observe the same type, including transient
-/// inputs whose public allocation must succeed before advancing a cursor.
-/// Once published the binding is permanent. Only writable destinations
-/// replace their current version through a shared input projection.
-pub(crate) struct BufferBinding<B: NativeResources>(std::cell::OnceCell<RefCell<BufferObject<B>>>);
+/// Every public owner starts with a complete slice. Only writable
+/// destinations replace the current version during a transfer.
+pub(crate) struct BufferBinding<B: NativeResources>(RefCell<BufferObject<B>>);
 
 impl<B: NativeResources> BufferBinding<B> {
     /// Both the public base and its typed projections use the current physical
     /// buffer. A replacement always stays on the same core.
     pub(super) fn belongs_to(&self, core: &Rc<B::Core>) -> Result<bool, NcStatus> {
-        let value = self.0.get().ok_or(RENDER_E_STATE)?.try_borrow().map_err(|_| RENDER_E_BUSY)?;
+        let value = self.0.try_borrow().map_err(|_| RENDER_E_BUSY)?;
         Ok(Rc::ptr_eq(&value.current.core, core))
     }
 
-    /// Ordinary buffers are complete before the COM object is issued.
+    /// Build the weak binding from an initialized buffer.
     pub(crate) fn ready(value: BufferObject<B>) -> Rc<Self> {
-        Rc::new(Self(RefCell::new(value).into()))
+        Rc::new(Self(RefCell::new(value)))
     }
 
     /// Only published owners can reach an input or recording.
     pub(crate) fn read(&self) -> std::cell::Ref<'_, BufferObject<B>> {
-        self.0.get().expect("published buffer").borrow()
+        self.0.borrow()
     }
 
     /// The device holds the exclusive writable projection during transfer.
     pub(crate) fn edit(&self) -> std::cell::RefMut<'_, BufferObject<B>> {
-        self.0.get().expect("published buffer").borrow_mut()
+        self.0.borrow_mut()
     }
 }
 
@@ -204,16 +202,17 @@ impl<B: NativeResources> BufferVersion<B> {
         }
     }
 
-    /// Proven idle storage starts a fresh generation. An abandoned prefix
-    /// may still have data if it never reached the driver.
-    fn restart(&mut self, key: ContentKey, input: &[u8]) {
+    /// The private owner and native reservation already exist. A zero
+    /// base restarts idle or new storage, dropping any abandoned prefix.
+    fn append_at(&self, base: usize, input: &[u8]) {
         let VersionBytes::Transient { data, len, .. } = &self.bytes else { unreachable!("append storage") };
         let mut bytes = data.cursor();
-        bytes.clear();
+        bytes.resize(base, 0);
         bytes.extend_from_slice(input);
-        len.set(input.len());
-        *self.upload.get_mut() = UploadState::Open;
-        self.key = key;
+        len.set(bytes.len());
+        if base == 0 {
+            self.upload.replace(UploadState::Open);
+        }
     }
 }
 
@@ -243,56 +242,34 @@ impl<B: NativeResources> BufferVersion<B> {
 }
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Reserve the COM owner and its weak binding before moving the cursor.
-    /// Failure cannot publish a partial slice. Only this path initializes
-    /// a binding after allocating its handle.
+    /// Allocate the complete owner before advancing the cursor. Only a
+    /// successful reservation can displace a slot or change its prefix.
     pub(crate) fn append(
         &mut self,
         desc: GpuBufferDesc,
         data: &[u8],
         reserve: impl FnOnce(&BufferVersion<B>) -> Result<(), NcStatus>,
     ) -> Result<ComBox<ITransientGpuBufferAbi>, NcStatus> {
-        let binding = Rc::new(BufferBinding(std::cell::OnceCell::new()));
-        let public = self.issue::<ITransientGpuBufferAbi>(desc, binding.clone())?;
-        let input = self.append_slice(desc, data, reserve)?;
-        assert!(binding.0.set(RefCell::new(input)).is_ok());
-        Ok(public)
-    }
-
-    /// Extend the current open prefix or start another one at offset zero.
-    /// Only the latter path inspects the other two slots. No reservation
-    /// failure can change the current cursor or invalidate an older slice.
-    fn append_slice(
-        &mut self,
-        desc: GpuBufferDesc,
-        data: &[u8],
-        reserve: impl FnOnce(&BufferVersion<B>) -> Result<(), NcStatus>,
-    ) -> Result<BufferObject<B>, NcStatus> {
         let current = &mut self.appends[0];
         let limit = append_limit::<B>(&current.core);
         let minimum = data.len().checked_next_multiple_of(4).filter(|n| *n <= limit).ok_or(NC_E_OUT_OF_RANGE)?;
         let capacity = current.capacity();
-        let mut grow = false;
-        if Rc::get_mut(current).is_none() && matches!(*current.upload.borrow(), UploadState::Open) {
-            let VersionBytes::Transient { data: scratch, len, .. } = &current.bytes else { unreachable!("append storage") };
-            let mut bytes = scratch.cursor();
+        let open = Rc::get_mut(current).is_none() && matches!(*current.upload.borrow(), UploadState::Open);
+        if open {
             let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
-            let base = bytes.len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
-            let end = base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)?;
-            if end <= capacity {
-                bytes.resize(base, 0);
-                bytes.extend_from_slice(data);
-                len.set(bytes.len());
-                return Ok(BufferObject { desc, base: base as u64, current: current.clone() });
+            let base = current.byte_len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
+            if base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)? <= capacity {
+                let input = BufferObject { desc, base: base as u64, current: current.clone() };
+                let public = self.issue::<ITransientGpuBufferAbi>(desc, BufferBinding::ready(input))?;
+                self.appends[0].append_at(base, data);
+                return Ok(public);
             }
-            // Grow this slot as many times as needed within one recording.
-            // Each prior prefix remains on the allocation its users captured.
-            grow = true;
         }
 
         // A sealed buffer may be pinned by a replayable block even when the
         // queue is empty. In that case replace the least recent slot if all
         // three are busy. No pending operation ever sees overwritten storage.
+        let grow = open; // A live open prefix reached this point only if it ran out of room.
         let idle = if grow {
             None
         } else {
@@ -308,18 +285,25 @@ impl<B: NativeResources> ResourceManager<B> {
             capacity
         };
         let key = self.content_key()?;
-        if idle.is_none() || size < target {
-            let replacement = BufferVersion::scratch(&self.appends[index].core, key, target)?;
+        let replacement = if idle.is_none() || size < target {
+            Some(BufferVersion::scratch(&self.appends[index].core, key, target)?)
+        } else {
+            // No logical or native reader can observe this unused identity
+            // if owner allocation fails. The bytes and cursor stay intact.
+            Rc::get_mut(&mut self.appends[index]).expect("idle append slot").key = key;
+            None
+        };
+        let current = replacement.as_ref().unwrap_or(&self.appends[index]).clone();
+        let public = self.issue::<ITransientGpuBufferAbi>(desc, BufferBinding::ready(BufferObject { desc, base: 0, current }))?;
+        if let Some(replacement) = replacement {
             reserve(&replacement)?;
-            // Only a fully reserved replacement can displace scratch.
             let VersionBytes::Transient { data, .. } = &self.appends[index].bytes else { unreachable!("append storage") };
             data.displace();
             self.appends[index] = replacement;
         }
         self.appends[..=index].rotate_right(1);
-        let current = &mut self.appends[0];
-        Rc::get_mut(current).expect("exclusive append slot").restart(key, data);
-        Ok(BufferObject { desc, base: 0, current: current.clone() })
+        self.appends[0].append_at(0, data);
+        Ok(public)
     }
 }
 
