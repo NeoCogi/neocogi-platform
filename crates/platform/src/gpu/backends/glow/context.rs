@@ -81,6 +81,11 @@ struct Physical {
     loss: CanvasLoss,
 }
 
+/// An inactive drawable of the same SDL GL context. Keep dispatch and
+/// every shared allocation on the core across native window selections.
+#[cfg(feature = "glow")]
+pub(crate) struct WindowTarget(Rc<Physical>);
+
 /// Removable registration on the context's actual canvas. The callback owns only its latch.
 #[cfg(target_arch = "wasm32")]
 struct CanvasLoss {
@@ -441,6 +446,34 @@ impl Core {
     fn physical(&self) -> Result<Rc<Physical>, String> {
         match &*self.state.borrow() {
             State::Live(physical) => Ok(physical.clone()),
+            State::Failed(reason) => Err(reason.clone()),
+        }
+    }
+
+    /// Check the peer binding before publishing it and restore the
+    /// original drawable, including after a failed compatibility test.
+    ///
+    /// # Safety
+    /// The trusted SDL host must supply a binding for this exact GL context.
+    #[cfg(feature = "glow")]
+    pub(crate) unsafe fn open_window(&self, drawable: &ComArc<IDrawableAbi>) -> Result<WindowTarget, OpenError> {
+        self.ensure_live()?;
+        let context = drawable.query::<IGlesContextAbi>()?;
+        let selection = select(&context);
+        self.current()?;
+        selection?;
+        Ok(WindowTarget(Rc::new(Physical { context })))
+    }
+
+    /// Switch the binding used for future selection, drawing and swap.
+    /// Selection itself runs outside the state borrow in current().
+    ///
+    /// # Safety
+    /// Both targets must have been opened by this same core.
+    #[cfg(feature = "glow")]
+    pub(crate) unsafe fn replace_window(&self, next: WindowTarget) -> Result<WindowTarget, String> {
+        match &mut *self.state.borrow_mut() {
+            State::Live(physical) => Ok(WindowTarget(std::mem::replace(physical, next.0))),
             State::Failed(reason) => Err(reason.clone()),
         }
     }

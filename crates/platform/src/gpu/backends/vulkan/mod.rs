@@ -351,9 +351,65 @@ impl VulkanRenderer {
         }
     }
 
+    /// Provision a peer swapchain on the original instance, physical device
+    /// and present family. A failed attempt restores the selected generation.
+    pub(crate) fn open_window(&mut self, window: NativeWindow, size: Size) -> Result<(WindowTarget, Rc<SurfaceObserver>)> {
+        self.ensure_usable()?;
+        let ctx = &mut self.context;
+        ctx.presentation.ensure_ready()?;
+        if size.width <= 0 || size.height <= 0 {
+            return Err("initial Vulkan extent must be positive".into());
+        }
+        let selected = &ctx.window.surface;
+        let (display, handle) = window.handles();
+        if std::mem::discriminant(&display) != std::mem::discriminant(&selected.window.handles().0) {
+            return Err("window requires another Vulkan instance extension".into());
+        }
+        // SAFETY: SDL supplies a matching pair for the same display API.
+        // The new observer owns that pair through destruction of its surface.
+        let raw = unsafe { ash_window_handle::create_surface(&Entry::linked(), &ctx.core.instance, display, handle, None) }
+            .map_err(|err| format!("create_surface failed: {err:?}"))?;
+        let surface = Rc::new(SurfaceObserver {
+            core: ctx.core.clone(),
+            loader: selected.loader.clone(),
+            raw,
+            physical: selected.physical,
+            window,
+            lost: false.into(),
+        });
+        // SAFETY: both query handles and the existing queue family belong
+        // to this instance and the live surface has not escaped.
+        let supported = unsafe {
+            surface.loader.get_physical_device_surface_support(surface.physical, ctx.queue_indices.present_family, raw)
+        }.map_err(|err| surface.failure("check present queue", err))?;
+        if !supported {
+            return Err("window is incompatible with the device present queue".into());
+        }
+        let (caps, extent) = surface.select()?;
+        let mut peer = WindowTarget::new(surface.clone(), ctx.window.swapchain_loader.clone(), size.width as u32, size.height as u32);
+        // Reuse construction and rollback of individual swapchain resources.
+        // No acquire or queue submission occurs during this transaction.
+        std::mem::swap(&mut ctx.window, &mut peer);
+        let ready = ctx.presentation;
+        let result = ctx.recreate_selected(caps, extent);
+        ctx.presentation = ready;
+        std::mem::swap(&mut ctx.window, &mut peer);
+        result?;
+        if peer.reconfigure {
+            return Err("initial Vulkan drawable must be positive".into());
+        }
+        Ok((peer, surface))
+    }
+
+    /// Change only presentation. Both in-flight graphics slots stay on the device.
+    pub(crate) fn replace_window(&mut self, next: WindowTarget) -> WindowTarget {
+        assert!(Rc::ptr_eq(&self.context.core, &next.surface.core));
+        std::mem::replace(&mut self.context.window, next)
+    }
+
     /// Retains the window/surface lifetime without retaining mutable presentation state.
     pub(crate) fn surface_observer(&self) -> Rc<SurfaceObserver> {
-        self.context.surface.clone()
+        self.context.window.surface.clone()
     }
 
     /// Describe the selected swapchain generation. Rebuilds can select
@@ -361,14 +417,14 @@ impl VulkanRenderer {
     pub(crate) fn presentation_info(&self, size: Size) -> std::result::Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
         use crate::gpu::abi::{GpuTargetFormat as T, GpuTextureFormat as F, RENDER_E_BACKEND, RENDER_E_UNSUPPORTED};
         self.ensure_usable().map_err(|_| RENDER_E_BACKEND)?;
-        let color = presentation_color(self.context.swapchain_format).ok_or(RENDER_E_UNSUPPORTED)?;
+        let color = presentation_color(self.context.window.swapchain_format).ok_or(RENDER_E_UNSUPPORTED)?;
         let depth = match self.context.depth_format {
             vk::Format::D32_SFLOAT => T::Texture(F::Depth32Float),
             vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => T::Depth24Plus,
             _ => return Err(RENDER_E_UNSUPPORTED),
         };
         let mut info = crate::gpu::resource::attachment::window_info(size, color, depth, 1);
-        if self.context.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+        if self.context.window.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
             info.window_capture = crate::gpu::abi::GpuSupport::Native;
         } else if let Some(depth) = self.window_depth() {
             #[cfg(test)]
@@ -421,7 +477,7 @@ impl VulkanRenderer {
 
     /// Returns the current physical WSI extent for Rust callers recording a frame.
     pub fn drawable_size(&self) -> Result<Size> {
-        self.context.surface.size()
+        self.context.window.surface.size()
     }
 
     /// Selects the authoritative WSI extent and completes any required generation
@@ -430,13 +486,13 @@ impl VulkanRenderer {
     pub(crate) fn prepare_window(&mut self, size: Size) -> std::result::Result<(), RenderError> {
         self.ensure_usable().map_err(FrameError::new)?;
         self.context.presentation.ensure_ready().map_err(FrameError::new)?;
-        let (caps, extent) = self.context.surface.select().map_err(FrameError::new)?;
+        let (caps, extent) = self.context.window.surface.select().map_err(FrameError::new)?;
         crate::gpu::endpoint::check_window_extent(
             size,
             SurfaceObserver::extent_size(extent).map_err(FrameError::new)?,
             "window drawable size changed during Vulkan frame preparation",
         )?;
-        if self.context.reconfigure || self.context.extent != extent {
+        if self.context.window.reconfigure || self.context.window.extent != extent {
             self.context.recreate_selected(caps, extent).map_err(FrameError::new)?;
         }
         Ok(())
@@ -551,7 +607,7 @@ impl VulkanRenderer {
                 };
                 (pass, output.state.signature())
             }
-            None => (self.context.render_pass, self.context.signature()),
+            None => (self.context.window.render_pass, self.context.signature()),
         };
         self.generic.prepare_checked(block, pass, signature, outputs)
     }
@@ -569,7 +625,7 @@ impl VulkanRenderer {
                 generic::Signature::single(vk::Format::R8G8B8A8_UNORM, None),
             );
         }
-        self.generic.prepare(block, self.context.render_pass, self.context.signature())
+        self.generic.prepare(block, self.context.window.render_pass, self.context.signature())
     }
 
     /// Reserve capacity before publishing a new buffer or geometry.
@@ -719,8 +775,8 @@ impl VulkanRenderer {
             let window = last.target.is_none();
             let size = direct::size(last.frame_info);
             if window {
-                let extent = self.context.extent;
-                if self.context.reconfigure
+                let extent = self.context.window.extent;
+                if self.context.window.reconfigure
                     || extent.width != size.width as u32
                     || extent.height != size.height as u32
                     || (replay.is_some() && self.drawable_size().map_err(FrameError::new)? != size)
@@ -731,8 +787,8 @@ impl VulkanRenderer {
             let pixels = capture
                 .map(|out| -> Result<_> {
                     debug_assert!(out.fence.is_none());
-                    let bgra = self.context.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
-                        && presentation_bgra(self.context.swapchain_format).ok_or("unsupported presentation capture")?;
+                    let bgra = self.context.window.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+                        && presentation_bgra(self.context.window.swapchain_format).ok_or("unsupported presentation capture")?;
                     let read = if bgra { out.read.blue_first() } else { out.read };
                     Ok(Rc::new(generic::readback::Readback::new(&self.context.core, read)?))
                 })
@@ -1209,6 +1265,106 @@ struct GraphicsSlot {
     available: vk::Semaphore,
 }
 
+/// The swapchain and its dependencies travel together when selecting a
+/// window. Command storage, submission fences and acquisition semaphores
+/// stay on the device, so opening windows never multiplies graphics slots.
+pub(crate) struct WindowTarget {
+    /// Dispatch for this device and its surface extension.
+    swapchain_loader: Swapchain,
+    /// Null until a complete native chain is acquired.
+    swapchain: vk::SwapchainKHR,
+    /// Borrowed from the chain for rendering and capture.
+    swapchain_images: Vec<vk::Image>,
+    /// One color view per native image.
+    swapchain_image_views: Vec<vk::ImageView>,
+    /// Determines pipeline compatibility and capture channel order.
+    swapchain_format: vk::Format,
+    /// Negotiated with the surface and physical format on each rebuild.
+    swapchain_usage: vk::ImageUsageFlags,
+    /// Configured pixel dimensions.
+    extent: vk::Extent2D,
+    /// Compatible with this generation of color and depth images.
+    render_pass: vk::RenderPass,
+    /// One complete attachment set per image.
+    framebuffers: Vec<vk::Framebuffer>,
+    /// One per swapchain image: a graphics fence cannot prove consumption by presentation.
+    render_finished_semaphores: Vec<vk::Semaphore>,
+    /// An out-of-date generation is replaced as soon as a nonempty drawable is available.
+    reconfigure: bool,
+    /// Device-local depth storage for each swapchain image.
+    depth_images: Vec<ImageResource>,
+    /// Owns the surface and native window past destruction of every swapchain resource.
+    surface: Rc<SurfaceObserver>,
+}
+
+impl WindowTarget {
+    /// Empty generation. All partial construction paths are safe to unwind.
+    fn new(surface: Rc<SurfaceObserver>, swapchain_loader: Swapchain, width: u32, height: u32) -> Self {
+        Self {
+            swapchain_loader,
+            swapchain: vk::SwapchainKHR::null(),
+            swapchain_images: Vec::new(),
+            swapchain_image_views: Vec::new(),
+            swapchain_format: vk::Format::UNDEFINED,
+            swapchain_usage: vk::ImageUsageFlags::empty(),
+            extent: vk::Extent2D { width, height },
+            render_pass: vk::RenderPass::null(),
+            framebuffers: Vec::new(),
+            render_finished_semaphores: Vec::new(),
+            reconfigure: true,
+            depth_images: Vec::new(),
+            surface,
+        }
+    }
+
+    /// Destroys resources that depend on the current swapchain and framebuffer set.
+    fn cleanup_swapchain(&mut self) {
+        let device = &self.surface.core.device;
+        // SAFETY: initial setup has issued nothing. Rebuild and final teardown
+        // wait for all queues using this window before destroying its children.
+        unsafe {
+            for semaphore in self.render_finished_semaphores.drain(..) {
+                device.destroy_semaphore(semaphore, None);
+            }
+            // Only swapchain-dependent resources are destroyed here. The permanent command pool,
+            // device, queues, and synchronization objects live until `Drop`.
+            for &framebuffer in &self.framebuffers {
+                device.destroy_framebuffer(framebuffer, None);
+            }
+            self.framebuffers.clear();
+
+            for &view in &self.swapchain_image_views {
+                device.destroy_image_view(view, None);
+            }
+            self.swapchain_image_views.clear();
+            for mut depth in self.depth_images.drain(..) {
+                depth.destroy(device);
+            }
+
+            if self.render_pass != vk::RenderPass::null() {
+                device.destroy_render_pass(self.render_pass, None);
+                self.render_pass = vk::RenderPass::null();
+            }
+
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+                self.swapchain = vk::SwapchainKHR::null();
+            }
+        }
+    }
+}
+
+impl Drop for WindowTarget {
+    fn drop(&mut self) {
+        // A parked window can be released while another window is in use.
+        // Graphics fences alone never prove presentation has finished.
+        if self.swapchain != vk::SwapchainKHR::null() {
+            self.surface.core.wait_idle();
+            self.cleanup_swapchain();
+        }
+    }
+}
+
 /// Owns the graphics slots and the current presentation generation.
 pub(in crate::gpu::backends::vulkan) struct VulkanContext {
     /// Native image and output owners can outlive presentation.
@@ -1216,42 +1372,28 @@ pub(in crate::gpu::backends::vulkan) struct VulkanContext {
     device: ash::Device,
     queue_indices: QueueFamilyIndices,
     present_queue: vk::Queue,
-    swapchain_loader: Swapchain,
-    swapchain: vk::SwapchainKHR,
-    swapchain_images: Vec<vk::Image>,
-    swapchain_image_views: Vec<vk::ImageView>,
-    swapchain_format: vk::Format,
-    /// Negotiated with the surface and physical format on each rebuild.
-    swapchain_usage: vk::ImageUsageFlags,
+    /// Only swapchain-dependent state changes when the user draws to another window.
+    window: WindowTarget,
     depth_format: vk::Format,
-    extent: vk::Extent2D,
-    render_pass: vk::RenderPass,
-    framebuffers: Vec<vk::Framebuffer>,
     command_pool: vk::CommandPool,
     /// Provisioned once, independent of swapchain generation.
     graphics: [GraphicsSlot; SLOTS],
-    /// One per swapchain image: a graphics fence cannot prove consumption by presentation.
-    render_finished_semaphores: Vec<vk::Semaphore>,
     current_frame: usize,
     /// Presentation readiness covers complete generations and acquired synchronization.
     presentation: PresentationState,
-    /// An out-of-date generation is replaced as soon as a nonempty drawable is available.
-    reconfigure: bool,
     /// Bounded test seam rejects actual reconstruction stages without forcing driver OOM.
     #[cfg(test)]
     rebuild_failure: Option<RebuildPoint>,
     /// A real acquire can be treated as suboptimal to exercise post-present reconstruction.
     #[cfg(test)]
     force_suboptimal: bool,
-    depth_images: Vec<ImageResource>,
-    /// Owns the surface and native window past destruction of every swapchain resource.
-    surface: Rc<SurfaceObserver>,
+
 }
 
 impl VulkanContext {
     /// Pipeline compatibility is independent of swapchain extent and descriptor generations.
     fn signature(&self) -> generic::Signature {
-        generic::Signature::single(self.swapchain_format, Some(self.depth_format))
+        generic::Signature::single(self.window.swapchain_format, Some(self.depth_format))
     }
 
     /// Creates the Vulkan instance/device state and the first set of swapchain-dependent resources.
@@ -1328,34 +1470,22 @@ impl VulkanContext {
             device,
             queue_indices,
             present_queue,
-            swapchain_loader,
-            swapchain: vk::SwapchainKHR::null(),
-            swapchain_images: Vec::new(),
-            swapchain_image_views: Vec::new(),
-            swapchain_format: vk::Format::UNDEFINED,
-            swapchain_usage: vk::ImageUsageFlags::empty(),
             depth_format,
-            extent: vk::Extent2D { width, height },
-            render_pass: vk::RenderPass::null(),
-            framebuffers: Vec::new(),
+            window: WindowTarget::new(surface, swapchain_loader, width, height),
             command_pool: vk::CommandPool::null(),
             graphics: Default::default(),
-            render_finished_semaphores: Vec::new(),
             current_frame: 0,
             presentation: PresentationState::Ready,
-            reconfigure: true,
             #[cfg(test)]
             rebuild_failure: None,
             #[cfg(test)]
             force_suboptimal: false,
-            depth_images: Vec::new(),
-            surface,
         };
 
         ctx.command_pool = ctx.create_command_pool()?;
-        let (caps, extent) = ctx.surface.observe()?;
+        let (caps, extent) = ctx.window.surface.observe()?;
         ctx.recreate_selected(caps, extent)?;
-        if ctx.reconfigure {
+        if ctx.window.reconfigure {
             return Err("initial Vulkan drawable must be positive".into());
         }
         ctx.create_graphics_slots()?;
@@ -1458,8 +1588,8 @@ impl VulkanContext {
 
     /// Refreshes capabilities for recovery. A minimized drawable defers replacement.
     fn recreate_swapchain(&mut self) -> Result<()> {
-        self.reconfigure = true;
-        let (caps, extent) = self.surface.select()?;
+        self.window.reconfigure = true;
+        let (caps, extent) = self.window.surface.select()?;
         self.recreate_selected(caps, extent)
     }
 
@@ -1472,7 +1602,7 @@ impl VulkanContext {
             return Err("cannot recreate an unavailable Vulkan presentation context".into());
         }
         if extent.width == 0 || extent.height == 0 {
-            self.reconfigure = true;
+            self.window.reconfigure = true;
             return Ok(());
         }
         let previous = self.presentation;
@@ -1484,7 +1614,7 @@ impl VulkanContext {
             unsafe {
                 self.device.device_wait_idle().map_err(|err| self.handle_vk_error("device_wait_idle", err))?;
             }
-            self.cleanup_swapchain();
+            self.window.cleanup_swapchain();
             #[cfg(test)]
             self.rebuild_checkpoint(RebuildPoint::Teardown)?;
             self.create_swapchain(caps, extent)?;
@@ -1493,17 +1623,17 @@ impl VulkanContext {
             self.create_present_semaphores()?;
             self.create_image_views()?;
             self.create_depth_images()?;
-            self.render_pass = self.create_render_pass()?;
+            self.window.render_pass = self.create_render_pass()?;
             #[cfg(test)]
             self.rebuild_checkpoint(RebuildPoint::RenderPass)?;
-            self.framebuffers = self.create_framebuffers()?;
+            self.window.framebuffers = self.create_framebuffers()?;
 
             #[cfg(test)]
             self.rebuild_checkpoint(RebuildPoint::Commands)?;
             Ok(())
         })();
         if result.is_ok() {
-            self.reconfigure = false;
+            self.window.reconfigure = false;
             self.presentation = previous;
         }
         result
@@ -1524,17 +1654,17 @@ impl VulkanContext {
         let composition = Self::opaque_window_composition(surface_caps.supported_composite_alpha)?;
 
         let formats = unsafe {
-            self.surface
+            self.window.surface
                 .loader
-                .get_physical_device_surface_formats(self.surface.physical, self.surface.raw)
-                .map_err(|err| self.surface.failure("get_surface_formats", err))?
+                .get_physical_device_surface_formats(self.window.surface.physical, self.window.surface.raw)
+                .map_err(|err| self.window.surface.failure("get_surface_formats", err))?
         };
 
         let present_modes = unsafe {
-            self.surface
+            self.window.surface
                 .loader
-                .get_physical_device_surface_present_modes(self.surface.physical, self.surface.raw)
-                .map_err(|err| self.surface.failure("get_surface_present_modes", err))?
+                .get_physical_device_surface_present_modes(self.window.surface.physical, self.window.surface.raw)
+                .map_err(|err| self.window.surface.failure("get_surface_present_modes", err))?
         };
 
         #[cfg(test)]
@@ -1574,7 +1704,7 @@ impl VulkanContext {
         let queue_family_indices = [self.queue_indices.graphics_family, self.queue_indices.present_family];
 
         let mut create_info = vk::SwapchainCreateInfoKHR::default()
-            .surface(self.surface.raw)
+            .surface(self.window.surface.raw)
             .min_image_count(image_count)
             .image_format(surface_format.format)
             .image_color_space(surface_format.color_space)
@@ -1599,21 +1729,21 @@ impl VulkanContext {
         #[cfg(test)]
         surface_tests::record_swapchain_create(surface_format.format);
         let swapchain = ResourceGuard::new(
-            unsafe { self.swapchain_loader.create_swapchain(&create_info, None) }.map_err(|err| self.surface.failure("create_swapchain failed", err))?,
-            |swapchain| unsafe { self.swapchain_loader.destroy_swapchain(swapchain, None) },
+            unsafe { self.window.swapchain_loader.create_swapchain(&create_info, None) }.map_err(|err| self.window.surface.failure("create_swapchain failed", err))?,
+            |swapchain| unsafe { self.window.swapchain_loader.destroy_swapchain(swapchain, None) },
         );
         let images =
-            unsafe { self.swapchain_loader.get_swapchain_images(*swapchain.get()) }.map_err(|err| self.surface.failure("get_swapchain_images", err))?;
-        let previous = std::mem::replace(&mut self.swapchain, swapchain.into_inner());
+            unsafe { self.window.swapchain_loader.get_swapchain_images(*swapchain.get()) }.map_err(|err| self.window.surface.failure("get_swapchain_images", err))?;
+        let previous = std::mem::replace(&mut self.window.swapchain, swapchain.into_inner());
         if previous != vk::SwapchainKHR::null() {
-            unsafe { self.swapchain_loader.destroy_swapchain(previous, None) };
+            unsafe { self.window.swapchain_loader.destroy_swapchain(previous, None) };
         }
-        self.swapchain_images = images;
-        self.swapchain_format = surface_format.format;
+        self.window.swapchain_images = images;
+        self.window.swapchain_format = surface_format.format;
         {
-            self.swapchain_usage = usage;
+            self.window.swapchain_usage = usage;
         }
-        self.extent = extent;
+        self.window.extent = extent;
 
         Ok(())
     }
@@ -1622,8 +1752,8 @@ impl VulkanContext {
     fn create_image_views(&mut self) -> Result<()> {
         // Keep every newly created view guarded until the full image set succeeds; `collect` over
         // raw Vulkan handles would leak the successful prefix on the first error.
-        let mut pending = Vec::with_capacity(self.swapchain_images.len());
-        for &image in &self.swapchain_images {
+        let mut pending = Vec::with_capacity(self.window.swapchain_images.len());
+        for &image in &self.window.swapchain_images {
             let components = vk::ComponentMapping {
                 r: vk::ComponentSwizzle::IDENTITY,
                 g: vk::ComponentSwizzle::IDENTITY,
@@ -1640,7 +1770,7 @@ impl VulkanContext {
             let view_info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
-                .format(self.swapchain_format)
+                .format(self.window.swapchain_format)
                 .components(components)
                 .subresource_range(subresource_range);
             let view = unsafe { self.device.create_image_view(&view_info, None) }.map_err(|err| format!("create_image_view failed: {err:?}"))?;
@@ -1649,7 +1779,7 @@ impl VulkanContext {
             self.rebuild_checkpoint(RebuildPoint::View(pending.len() - 1))?;
         }
         let views = pending.into_iter().map(|view| view.into_inner()).collect();
-        for previous in std::mem::replace(&mut self.swapchain_image_views, views) {
+        for previous in std::mem::replace(&mut self.window.swapchain_image_views, views) {
             unsafe { self.device.destroy_image_view(previous, None) };
         }
         Ok(())
@@ -1667,15 +1797,15 @@ impl VulkanContext {
 
     /// Creates one framebuffer per swapchain image view.
     fn create_framebuffers(&self) -> Result<Vec<vk::Framebuffer>> {
-        let mut pending = Vec::with_capacity(self.swapchain_image_views.len());
-        for (index, &view) in self.swapchain_image_views.iter().enumerate() {
-            let depth_view = self.depth_images.get(index).map(|image| image.view()).unwrap_or(vk::ImageView::null());
+        let mut pending = Vec::with_capacity(self.window.swapchain_image_views.len());
+        for (index, &view) in self.window.swapchain_image_views.iter().enumerate() {
+            let depth_view = self.window.depth_images.get(index).map(|image| image.view()).unwrap_or(vk::ImageView::null());
             let attachments = [view, depth_view];
             let framebuffer_info = vk::FramebufferCreateInfo::default()
-                .render_pass(self.render_pass)
+                .render_pass(self.window.render_pass)
                 .attachments(&attachments)
-                .width(self.extent.width)
-                .height(self.extent.height)
+                .width(self.window.extent.width)
+                .height(self.window.extent.height)
                 .layers(1);
             let framebuffer =
                 unsafe { self.device.create_framebuffer(&framebuffer_info, None) }.map_err(|err| format!("create_framebuffer failed: {err:?}"))?;
@@ -1727,49 +1857,16 @@ impl VulkanContext {
     /// Swapchain image ownership, rather than frame-slot graphics completion, protects present waits.
     fn create_present_semaphores(&mut self) -> Result<()> {
         let mut candidates = Vec::new();
-        candidates.try_reserve_exact(self.swapchain_images.len()).map_err(|error| error.to_string())?;
-        for _ in &self.swapchain_images {
+        candidates.try_reserve_exact(self.window.swapchain_images.len()).map_err(|error| error.to_string())?;
+        for _ in &self.window.swapchain_images {
             let raw = unsafe { self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None) }
                 .map_err(|error| format!("create presentation semaphore: {error:?}"))?;
             candidates.push(ResourceGuard::new(raw, |raw| unsafe { self.device.destroy_semaphore(raw, None) }));
             #[cfg(test)]
             self.rebuild_checkpoint(RebuildPoint::PresentSemaphore(candidates.len() - 1))?;
         }
-        self.render_finished_semaphores = candidates.into_iter().map(ResourceGuard::into_inner).collect();
+        self.window.render_finished_semaphores = candidates.into_iter().map(ResourceGuard::into_inner).collect();
         Ok(())
-    }
-
-    /// Destroys resources that depend on the current swapchain and framebuffer set.
-    fn cleanup_swapchain(&mut self) {
-        unsafe {
-            for semaphore in self.render_finished_semaphores.drain(..) {
-                self.device.destroy_semaphore(semaphore, None);
-            }
-            // Only swapchain-dependent resources are destroyed here. The permanent command pool,
-            // device, queues, and synchronization objects live until `Drop`.
-            for &framebuffer in &self.framebuffers {
-                self.device.destroy_framebuffer(framebuffer, None);
-            }
-            self.framebuffers.clear();
-
-            for &view in &self.swapchain_image_views {
-                self.device.destroy_image_view(view, None);
-            }
-            self.swapchain_image_views.clear();
-            for mut depth in self.depth_images.drain(..) {
-                depth.destroy(&self.device);
-            }
-
-            if self.render_pass != vk::RenderPass::null() {
-                self.device.destroy_render_pass(self.render_pass, None);
-                self.render_pass = vk::RenderPass::null();
-            }
-
-            if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
-                self.swapchain = vk::SwapchainKHR::null();
-            }
-        }
     }
 
     /// Waits for the current slot so its submitted owners can retire before acquiring a new image.
@@ -1804,8 +1901,8 @@ impl VulkanContext {
         surface_tests::record_acquire();
         // SAFETY: The ready slot belongs to this generation and owns an unused acquire semaphore.
         match unsafe {
-            self.swapchain_loader
-                .acquire_next_image(self.swapchain, u64::MAX, self.graphics[frame].available, vk::Fence::null())
+            self.window.swapchain_loader
+                .acquire_next_image(self.window.swapchain, u64::MAX, self.graphics[frame].available, vk::Fence::null())
         } {
             Ok((image_index, suboptimal)) => {
                 // Publish the ownership transition only after Vulkan has returned a real image and
@@ -1857,7 +1954,7 @@ impl VulkanContext {
             vk::SubmitInfo::default()
                 .wait_semaphores(std::slice::from_ref(&self.graphics[a.frame].available))
                 .wait_dst_stage_mask(&[vk::PipelineStageFlags::ALL_COMMANDS])
-                .signal_semaphores(std::slice::from_ref(&self.render_finished_semaphores[a.image_index as usize]))
+                .signal_semaphores(std::slice::from_ref(&self.window.render_finished_semaphores[a.image_index as usize]))
         } else {
             vk::SubmitInfo::default()
         }
@@ -1875,15 +1972,15 @@ impl VulkanContext {
     /// Physical initialization is already committed. Never retry a submitted frame.
     fn present(&mut self, acquired: AcquiredVulkanFrame) -> Result<PresentOutcome> {
         let AcquiredVulkanFrame { image_index, suboptimal, .. } = acquired;
-        let signal_semaphores = [self.render_finished_semaphores[image_index as usize]];
-        let swapchains = [self.swapchain];
+        let signal_semaphores = [self.window.render_finished_semaphores[image_index as usize]];
+        let swapchains = [self.window.swapchain];
         let image_indices = [image_index];
         let present_info = vk::PresentInfoKHR::default()
             .wait_semaphores(&signal_semaphores)
             .swapchains(&swapchains)
             .image_indices(&image_indices);
 
-        let present_result = unsafe { self.swapchain_loader.queue_present(self.present_queue, &present_info) };
+        let present_result = unsafe { self.window.swapchain_loader.queue_present(self.present_queue, &present_info) };
         #[cfg(test)]
         let present_result = surface_tests::present_result(present_result);
         let (outcome, reconfigure) = match present_result {
@@ -1942,11 +2039,11 @@ impl VulkanContext {
                 },
             ];
             let render_pass_info = vk::RenderPassBeginInfo::default()
-                .render_pass(self.render_pass)
-                .framebuffer(self.framebuffers[image_index as usize])
+                .render_pass(self.window.render_pass)
+                .framebuffer(self.window.framebuffers[image_index as usize])
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: self.extent,
+                    extent: self.window.extent,
                 })
                 .clear_values(&clear_values);
 
@@ -1959,8 +2056,8 @@ impl VulkanContext {
             }
 
             let extent = crate::gpu::abi::Size {
-                width: self.extent.width as i32,
-                height: self.extent.height as i32,
+                width: self.window.extent.width as i32,
+                height: self.window.extent.height as i32,
             };
             for block in commands {
                 generic.record(command_buffer, block, extent, extent, self.signature())?;
@@ -1972,8 +2069,8 @@ impl VulkanContext {
                     pool.feedback.finish(command_buffer);
                 }
                 if let Some(pixels) = &work.capture {
-                    if self.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
-                        pixels.encode(command_buffer, self.swapchain_images[image_index as usize], true);
+                    if self.window.swapchain_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                        pixels.encode(command_buffer, self.window.swapchain_images[image_index as usize], true);
                     } else {
                         let source = images.last().and_then(|p| p.target.as_ref()).ok_or("missing intermediate capture source")?;
                         pixels.encode(command_buffer, source.state.image.native.raw, false);
@@ -2064,26 +2161,26 @@ impl VulkanContext {
 
     /// Converts a Vulkan error into a user-facing string and latches device-lost state.
     fn handle_vk_error(&mut self, op: &str, err: vk::Result) -> String {
-        self.surface.failure(op, err)
+        self.window.surface.failure(op, err)
     }
 
     /// Returns whether native rendering must remain disabled for the rest of this context's life.
     fn is_unusable(&self) -> bool {
         // Actual device loss and an abandoned acquired-frame transaction are both permanent here;
         // this example deliberately chooses a simple fatal policy instead of partial sync repair.
-        self.core.check().is_err() || self.surface.lost.get() || self.presentation.is_unavailable()
+        self.core.check().is_err() || self.window.surface.lost.get() || self.presentation.is_unavailable()
     }
     /// Recreates the per-swapchain-image depth attachments for the current extent.
     fn create_depth_images(&mut self) -> Result<()> {
         // A failed nth attachment must clean the first n-1 and leave the installed set alone.
-        let mut attachments = Vec::with_capacity(self.swapchain_images.len());
-        for _ in &self.swapchain_images {
-            attachments.push(self.create_depth_attachment(self.extent)?.guarded(&self.device));
+        let mut attachments = Vec::with_capacity(self.window.swapchain_images.len());
+        for _ in &self.window.swapchain_images {
+            attachments.push(self.create_depth_attachment(self.window.extent)?.guarded(&self.device));
             #[cfg(test)]
             self.rebuild_checkpoint(RebuildPoint::Depth(attachments.len() - 1))?;
         }
         let attachments = attachments.into_iter().map(ResourceGuard::into_inner).collect();
-        for mut previous in std::mem::replace(&mut self.depth_images, attachments) {
+        for mut previous in std::mem::replace(&mut self.window.depth_images, attachments) {
             previous.destroy(&self.device);
         }
         Ok(())
@@ -2120,7 +2217,7 @@ impl Drop for VulkanContext {
                 self.device.destroy_fence(slot.fence, None);
                 self.device.destroy_semaphore(slot.available, None);
             }
-            self.cleanup_swapchain();
+            self.window.cleanup_swapchain();
 
             if self.command_pool != vk::CommandPool::null() {
                 self.device.destroy_command_pool(self.command_pool, None);

@@ -187,15 +187,15 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     let mut renderer = WgpuRenderer::new(&window, 64, 64).unwrap();
     let too_large = FrameInfo::try_new(Dimensioni::new(32768, 1), color(0, 0, 0, 255)).unwrap();
     assert!(renderer.frame(too_large).is_err());
-    assert_eq!((renderer.presentation.config().width, renderer.presentation.config().height), (64, 64));
+    assert_eq!((renderer.window.presentation.config().width, renderer.window.presentation.config().height), (64, 64));
     // A destructive native configure error must require actual reconfiguration, even for old extents.
     renderer.configuration_failure = true;
     let changed = FrameInfo::try_new(Dimensioni::new(80, 80), color(0, 0, 0, 255)).unwrap();
     assert!(renderer.frame(changed).is_err());
-    assert!(matches!(renderer.presentation, Presentation::NeedsConfiguration { .. }));
+    assert!(matches!(renderer.window.presentation, Presentation::NeedsConfiguration { .. }));
     let old = FrameInfo::try_new(Dimensioni::new(64, 64), color(0, 0, 0, 255)).unwrap();
     renderer.frame(old).unwrap().finish().unwrap();
-    assert!(matches!(renderer.presentation, Presentation::Ready { .. }));
+    assert!(matches!(renderer.window.presentation, Presentation::Ready { .. }));
     // Neither abandonment nor a resize while borrowed can acquire a window.
     drop(renderer.frame(old).unwrap());
     let stale = renderer.frame(old).unwrap();
@@ -207,12 +207,12 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     renderer.present_failure = true;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| renderer.frame(old).unwrap().finish()));
     assert!(matches!(result, Ok(Err(_))), "present must return its native error without panicking");
-    assert!(matches!(renderer.presentation, Presentation::NeedsConfiguration { .. }));
+    assert!(matches!(renderer.window.presentation, Presentation::NeedsConfiguration { .. }));
     renderer.frame(old).unwrap().finish().unwrap();
     // Lost/outdated recovery uses the same forced path even when dimensions are unchanged.
     renderer.configuration_failure = true;
     assert!(renderer.reconfigure_surface(64, 64).is_err());
-    assert!(matches!(renderer.presentation, Presentation::NeedsConfiguration { .. }));
+    assert!(matches!(renderer.window.presentation, Presentation::NeedsConfiguration { .. }));
     renderer.frame(old).unwrap().finish().unwrap();
     let size = Size { width: 1, height: 1 };
     for length in [0, 1, 3, 5] {
@@ -225,7 +225,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
     let source = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(renderer.core()).unwrap();
     compressed_limits(&mut gpu, renderer.core_ref().device.features());
-    depth_limits(&mut gpu, renderer._adapter.get_downlevel_capabilities().flags);
+    depth_limits(&mut gpu, renderer.adapter.get_downlevel_capabilities().flags);
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 2, height: 2 };
     let output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
     let resources = output.recording(&mut gpu);
@@ -279,7 +279,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         assert_eq!(pixels(&renderer, &edited), expected);
     }
     assert_eq!(pixels(&renderer, &first), source);
-    assert_eq!((renderer.presentation.config().width, renderer.presentation.config().height), (64, 64));
+    assert_eq!((renderer.window.presentation.config().width, renderer.window.presentation.config().height), (64, 64));
     let output = renderer.create_render_texture(Size { width: 3, height: 1 }).unwrap();
     let next = renderer
         .texture_frame(FrameInfo::try_new(Dimensioni::new(3, 1), color(17, 31, 63, 255)).unwrap(), output)
@@ -394,7 +394,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
             .finish()
             .unwrap();
         assert_eq!(pixels(&renderer, &first), source, "presentation/resize mutated a retained output");
-        assert_eq!((renderer.presentation.config().width, renderer.presentation.config().height), (width, height));
+        assert_eq!((renderer.window.presentation.config().width, renderer.window.presentation.config().height), (width, height));
     }
 }
 

@@ -4,7 +4,8 @@ use super::*;
 use crate::render::{abi::*, backend::abi::*};
 use neocogi_com_sdk::{ComArc, ComResult, NcCopyFromBufferOffset, NcStatus, com_object};
 #[cfg(test)]
-use {std::rc::Rc, crate::gpu::backends::glow::Core};
+use crate::gpu::backends::glow::Core;
+use std::rc::Rc;
 
 #[cfg(test)]
 thread_local! {
@@ -15,11 +16,11 @@ thread_local! {
 /// One independently retained presentation and deletion authority.
 #[com_object(persist = false, interfaces(IDrawable, IGlesContext))]
 struct Target {
-    /// Release the context before its native window.
-    context: sdl2::video::GLContext,
+    /// Compatible SDL windows select the same GL object namespace.
+    context: Rc<sdl2::video::GLContext>,
     /// Release presentation after context deletion and before window drop.
     _presentation: Presentation,
-    /// The only window on which this context may draw or present.
+    /// The window selected by this particular binding.
     window: Window,
     /// Selection and presentation are frequent and share an immutable success.
     success: ComArc<IRenderOutcomeAbi>,
@@ -60,13 +61,19 @@ impl IGlesContext for Target {
 }
 
 /// Construct the physical owner without capturing the SDL event pump.
-fn target(window: Window, context: sdl2::video::GLContext, presentation: Presentation) -> Target {
+fn target(window: Window, context: Rc<sdl2::video::GLContext>, presentation: Presentation) -> Target {
     Target {
         context,
         _presentation: presentation,
         window,
         success: operation_result(Ok(())),
     }
+}
+
+/// Bind a distinct drawable to the application context. Each window has
+/// an independent reservation, and dropping one cannot delete a peer's context.
+pub(in crate::platform) fn shared(window: &Window, context: &Rc<sdl2::video::GLContext>) -> Result<ComArc<IDrawableAbi>, NcStatus> {
+    ComArc::try_new(target(window.clone(), context.clone(), Presentation::reserve(window)?))
 }
 
 /// Build a new dedicated context on the host's preconfigured window.
@@ -76,7 +83,7 @@ pub(crate) fn drawable(window: &Window) -> Result<ComArc<IDrawableAbi>, String> 
 }
 /// Drop the reservation if the native context or its projection fails.
 pub(super) fn reserved(window: &Window, presentation: Presentation) -> Result<ComArc<IDrawableAbi>, crate::gpu::attachment::OpenError> {
-    Ok(ComArc::try_new(target(window.clone(), window.gl_create_context()?, presentation))?)
+    Ok(ComArc::try_new(target(window.clone(), Rc::new(window.gl_create_context()?), presentation))?)
 }
 #[cfg(test)]
 impl Core {
@@ -88,7 +95,7 @@ impl Core {
     /// handles. Keep resource namespaces exclusive and stay on the owner thread.
     pub(crate) unsafe fn from_sdl(gl: Rc<glow::Context>, window: Window, context: sdl2::video::GLContext) -> Result<Rc<Self>, String> {
         let presentation = Presentation::reserve(&window).map_err(|s| s.to_string())?;
-        let context = ComArc::try_new(target(window, context, presentation)).map_err(|s| s.to_string())?;
+        let context = ComArc::try_new(target(window, Rc::new(context), presentation)).map_err(|s| s.to_string())?;
         // SAFETY: the caller guarantees dispatch and context correspondence.
         unsafe { Self::from_context(gl, context) }
     }

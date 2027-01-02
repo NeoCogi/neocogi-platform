@@ -30,6 +30,8 @@
 //! Current-thread execution of typed resource-owned GL/WebGL graphics objects.
 mod context;
 pub use context::Core;
+#[cfg(feature = "glow")]
+pub(crate) use context::WindowTarget;
 mod bindings;
 mod completion;
 mod multisample;

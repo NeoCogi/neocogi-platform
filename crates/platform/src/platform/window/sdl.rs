@@ -161,6 +161,65 @@ impl IDrawableSource for Source {
     }
 }
 
+/// Switch repeatedly without rebuilding the device, close the original
+/// window with recent work and draw again into the surviving generation.
+#[cfg(test)]
+#[test]
+#[ignore = "requires native video"]
+fn one_device_presents_to_two_different_windows() {
+    use crate::{
+        platform::{binding, tests::native_session},
+        render::{Color, FrameInfo, RendererBackend, RendererFrame, prelude::Dimensioni},
+    };
+    let _session = native_session();
+    let sdl = sdl2::init().unwrap();
+    let video = sdl.video().unwrap();
+    let request = binding::profile().drawable;
+    let a = Size { width: 64, height: 64 };
+    let b = Size { width: 96, height: 48 };
+    let first = create(&video, "First", a, request).unwrap();
+    let second = create(&video, "Second", b, request).unwrap();
+    #[cfg(feature = "glow")]
+    let (mut renderer, peer) = {
+        use crate::gpu::backends::glow::{Core, GLRenderer, WindowTarget};
+        use std::rc::Rc;
+        let context = Rc::new(first.gl_create_context().unwrap());
+        let one = gles::shared(&first, &context).unwrap();
+        let two = gles::shared(&second, &context).unwrap();
+        let DrawableRequest::Gles3 { depth_bits } = request else { unreachable!() };
+        // SAFETY: both SDL bindings own the same context, on this thread.
+        let (core, _) = unsafe { Core::acquire(&one, depth_bits) }.unwrap();
+        let peer: WindowTarget = unsafe { core.open_window(&two) }.unwrap();
+        (GLRenderer::from_current(core, 64, 64), peer)
+    };
+    #[cfg(feature = "wgpu")]
+    let mut renderer = crate::gpu::backends::wgpu::WgpuRenderer::new(&first, 64, 64).unwrap();
+    #[cfg(feature = "vulkan")]
+    let mut renderer = crate::gpu::backends::vulkan::VulkanRenderer::new(&first, 64, 64).unwrap();
+    #[cfg(feature = "vulkan")]
+    let (peer, _) = renderer.open_window(native::capture(&second).unwrap(), b).unwrap();
+    #[cfg(feature = "wgpu")]
+    let peer = renderer.open_window(native::capture(&second).unwrap(), b).unwrap();
+    let core = renderer.core_ref().clone();
+    let mut select = |window, size: Size, red| {
+        #[cfg(feature = "glow")]
+        // SAFETY: the two targets above were created on this exact core.
+        let old = unsafe { renderer.core_ref().replace_window(window) }.unwrap();
+        #[cfg(not(feature = "glow"))]
+        let old = renderer.replace_window(window);
+        assert!(std::rc::Rc::ptr_eq(renderer.core_ref(), &core));
+        let info = FrameInfo::try_new(Dimensioni::new(size.width, size.height), Color { r: red, g: 24, b: 63, a: 255 }).unwrap();
+        assert!(renderer.frame(info).unwrap().finish().unwrap().is_none());
+        old
+    };
+    let original = select(peer, b, 41);
+    let peer = select(original, a, 79);
+    let original = select(peer, b, 104);
+    drop((first, original));
+    let info = FrameInfo::try_new(Dimensioni::new(b.width, b.height), Color { r: 120, g: 24, b: 63, a: 255 }).unwrap();
+    assert!(renderer.frame(info).unwrap().finish().unwrap().is_none());
+}
+
 /// Independent source identities must still serialize one physical window.
 /// Exercise both untaken rollback and retained projections through the ABI.
 #[cfg(test)]

@@ -281,16 +281,14 @@ impl Presentation {
 pub struct WgpuRenderer {
     /// Sole native graphics execution/cache/completion owner.
     generic: generic::Executor,
-    /// Native dispatch and surface assembly outlive the executor and pending submissions.
-    _instance: wgpu::Instance,
-    /// Native presentation target is independent of offscreen UI outputs.
-    surface: wgpu::Surface<'static>,
-    /// Selected physical-device owner.
-    _adapter: wgpu::Adapter,
-    /// Narrow actual device identity/lifetime, independent from facade and surface ownership.
+    /// Presentation, independent of shared execution and staging.
+    window: WindowTarget,
+    /// Adapter selection remains fixed when adding a surface.
+    adapter: wgpu::Adapter,
+    /// Creates additional surfaces on the same backend.
+    instance: wgpu::Instance,
+    /// Native resource lifetime, independent from any drawable.
     core: Rc<Core>,
-    /// One authoritative configuration/readiness owner, including recovery after native configure errors.
-    presentation: Presentation,
     /// Fail after actual native configure to exercise destructive-error recovery, without driver OOM.
     #[cfg(test)]
     configuration_failure: bool,
@@ -305,8 +303,23 @@ pub struct WgpuRenderer {
     clear_color: [f32; 4],
     /// Normalized window depth initialization.
     clear_depth: f32,
-    /// Keep last: native handles outlive surfaces and every native resource on success and failure.
-    _window: NativeWindow,
+}
+
+/// The surface, configuration and depth buffer travel together.
+pub(crate) struct WindowTarget {
+    /// Configuration and any pending recovery.
+    presentation: Presentation,
+    /// Keep the native owner through configuration and final surface drop.
+    drawable: NativeSurface,
+}
+
+/// The order guarantees surface destruction before native handle release,
+/// including adapter request and configuration failures.
+struct NativeSurface {
+    /// WSI surface for this exact physical generation.
+    surface: wgpu::Surface<'static>,
+    /// Sole reservation, including while another drawable is selected.
+    native: NativeWindow,
 }
 /// The same format table controls admission and public presentation metadata.
 fn presentation_color(format: wgpu::TextureFormat) -> Option<crate::gpu::abi::GpuTargetFormat> {
@@ -352,9 +365,9 @@ impl WgpuRenderer {
     pub(crate) fn presentation_info(&self, size: Size) -> Result<crate::gpu::abi::GpuTargetInfo, neocogi_com_sdk::NcStatus> {
         use crate::gpu::abi::{GpuTargetFormat as T, RENDER_E_UNSUPPORTED, RENDER_E_BACKEND};
         self.core.check().map_err(|_| RENDER_E_BACKEND)?;
-        let color = presentation_color(self.presentation.config().format).ok_or(RENDER_E_UNSUPPORTED)?;
+        let color = presentation_color(self.window.presentation.config().format).ok_or(RENDER_E_UNSUPPORTED)?;
         let mut info = crate::gpu::resource::attachment::window_info(size, color, T::Depth24Plus, 1);
-        let config = self.presentation.config();
+        let config = self.window.presentation.config();
         if direct_capture(config.format, config.usage) {
             info.window_capture = crate::gpu::abi::GpuSupport::Native;
         } else {
@@ -369,7 +382,7 @@ impl WgpuRenderer {
         match status {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                let config = self.presentation.config();
+                let config = self.window.presentation.config();
                 let (width, height) = (config.width, config.height);
                 self.reconfigure_surface(width, height)?;
                 match self.acquire()? {
@@ -382,10 +395,10 @@ impl WgpuRenderer {
     }
     /// Scope unexpected native acquisition failures and invalidate the known-unusable assembly.
     fn acquire(&mut self) -> Result<wgpu::CurrentSurfaceTexture, FrameError> {
-        match self.core.scoped(|| Ok(self.surface.get_current_texture())) {
+        match self.core.scoped(|| Ok(self.window.drawable.surface.get_current_texture())) {
             Ok(status) => Ok(status),
             Err(error) => {
-                self.presentation.invalidate();
+                self.window.presentation.invalidate();
                 Err(FrameError::new(error))
             }
         }
@@ -393,7 +406,7 @@ impl WgpuRenderer {
     /// Checked size errors preserve Ready because no destructive native work has begun.
     fn configure_surface(&mut self, width: u32, height: u32) -> Result<(), FrameError> {
         self.core.extent(width, height).map_err(FrameError::new)?;
-        if matches!(&self.presentation,Presentation::Ready{config,..} if (config.width,config.height)==(width,height)) {
+        if matches!(&self.window.presentation,Presentation::Ready{config,..} if (config.width,config.height)==(width,height)) {
             return Ok(());
         }
         self.reconfigure_surface(width, height)
@@ -401,16 +414,16 @@ impl WgpuRenderer {
     /// Resize and lost-surface recovery use the same explicit Ready -> NeedsConfiguration -> Ready rule.
     fn reconfigure_surface(&mut self, width: u32, height: u32) -> Result<(), FrameError> {
         self.core.extent(width, height).map_err(FrameError::new)?;
-        let mut config = self.presentation.config().clone();
+        let mut config = self.window.presentation.config().clone();
         config.width = width;
         config.height = height;
-        self.presentation.invalidate();
-        let depth = Self::configure_target(&self.core, &self.surface, &config).map_err(FrameError::new)?;
+        self.window.presentation.invalidate();
+        let depth = Self::configure_target(&self.core, &self.window.drawable.surface, &config).map_err(FrameError::new)?;
         #[cfg(test)]
         if std::mem::take(&mut self.configuration_failure) {
             return Err(FrameError::new("injected failure after native configure"));
         }
-        self.presentation = Presentation::Ready { config, depth };
+        self.window.presentation = Presentation::Ready { config, depth };
         Ok(())
     }
 
@@ -448,23 +461,12 @@ impl WgpuRenderer {
     /// The retained display and window outlive every presentation resource.
     pub(crate) fn from_window(window: NativeWindow, width: u32, height: u32) -> Result<Self, String> {
         let instance = wgpu::Instance::default();
-        let (raw_display_handle, raw_window_handle) = window.handles();
-
-        // SAFETY: the retained generation keeps both raw handles alive on all construction paths. On
-        // success it moves into the renderer's last field, outliving the stored 'static surface.
-        let surface = unsafe {
-            instance
-                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-                    raw_display_handle: Some(raw_display_handle),
-                    raw_window_handle,
-                })
-                .map_err(|err| format!("failed to create wgpu surface: {err}"))?
-        };
+        let drawable = Self::native_surface(&instance, window)?;
 
         // Pick one adapter/device pair up front; the examples do not hot-switch adapters.
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
+            compatible_surface: Some(&drawable.surface),
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
@@ -492,25 +494,13 @@ impl WgpuRenderer {
             return Err("insufficient wgpu vertex input limits".into());
         }
         let core = Core::with_flags(device, adapter.get_downlevel_capabilities().flags);
-        core.extent(width, height)?;
-        // Surface configuration defines the swapchain textures wgpu will present into.
-        let mut config = surface
-            .get_default_config(&adapter, width.max(1), height.max(1))
-            .ok_or_else(|| "surface is not supported by adapter".to_string())?;
-        // Retain the output transfer policy using a format the surface actually offers.
-        let capabilities = surface.get_capabilities(&adapter);
-        config.format = surface_format(&capabilities.formats)?;
-        if direct_capture(config.format, capabilities.usages) {
-            config.usage |= wgpu::TextureUsages::COPY_SRC;
-        }
-        let depth_target = Self::configure_target(&core, &surface, &config)?;
+        let window = Self::window_target(&core, &adapter, drawable, width, height)?;
         let generic = generic::Executor::new(core.clone(), queue);
         let renderer = Self {
-            _instance: instance,
-            surface,
-            _adapter: adapter,
+            window,
+            instance,
+            adapter,
             core,
-            presentation: Presentation::Ready { config, depth: depth_target },
             #[cfg(test)]
             configuration_failure: false,
             #[cfg(test)]
@@ -520,10 +510,62 @@ impl WgpuRenderer {
             clear_color: [0., 0., 0., 1.],
             clear_depth: 1.,
             generic,
-            _window: window,
         };
         Ok(renderer)
     }
+
+    /// Acquire the surface before selecting or checking an adapter.
+    fn native_surface(instance: &wgpu::Instance, window: NativeWindow) -> Result<NativeSurface, String> {
+        let (raw_display_handle, raw_window_handle) = window.handles();
+
+        // SAFETY: the retained generation keeps both raw handles alive on all construction paths. On
+        // success it moves into NativeSurface, outliving the stored 'static surface.
+        let surface = unsafe {
+            instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(raw_display_handle),
+                    raw_window_handle,
+                })
+                .map_err(|err| format!("failed to create wgpu surface: {err}"))?
+        };
+        Ok(NativeSurface { surface, native: window })
+    }
+
+    /// Validate configuration before replacing any existing target.
+    fn window_target(core: &Core, adapter: &wgpu::Adapter, drawable: NativeSurface, width: u32, height: u32) -> Result<WindowTarget, String> {
+        let surface = &drawable.surface;
+        core.extent(width, height)?;
+        // Surface configuration defines the swapchain textures wgpu will present into.
+        let mut config = surface
+            .get_default_config(adapter, width.max(1), height.max(1))
+            .ok_or_else(|| "surface is not supported by adapter".to_string())?;
+        // Retain the output transfer policy using a format the surface actually offers.
+        let capabilities = surface.get_capabilities(adapter);
+        config.format = surface_format(&capabilities.formats)?;
+        if direct_capture(config.format, capabilities.usages) {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        let depth_target = Self::configure_target(core, surface, &config)?;
+        Ok(WindowTarget {
+            drawable,
+            presentation: Presentation::Ready { config, depth: depth_target },
+        })
+    }
+
+    /// Attach a compatible drawable to the existing adapter, queue and device.
+    pub(crate) fn open_window(&self, window: NativeWindow, size: Size) -> Result<WindowTarget, String> {
+        if size.width <= 0 || size.height <= 0 {
+            return Err("initial wgpu extent must be positive".into());
+        }
+        let drawable = Self::native_surface(&self.instance, window)?;
+        Self::window_target(&self.core, &self.adapter, drawable, size.width as u32, size.height as u32)
+    }
+
+    /// Retain configuration and depth across switches between differently sized windows.
+    pub(crate) fn replace_window(&mut self, next: WindowTarget) -> WindowTarget {
+        std::mem::replace(&mut self.window, next)
+    }
+
 
     /// Shared physical lifetime has no input, renderer, submissions or channel receiver authority.
     #[cfg(test)]
@@ -537,11 +579,11 @@ impl WgpuRenderer {
     /// Reconfigure the physical surface without a transfer source usage.
     #[cfg(test)]
     pub(crate) fn force_render_only(&mut self) {
-        let mut config = self.presentation.config().clone();
+        let mut config = self.window.presentation.config().clone();
         config.usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        self.presentation.invalidate();
-        let depth = Self::configure_target(&self.core, &self.surface, &config).unwrap();
-        self.presentation = Presentation::Ready { config, depth };
+        self.window.presentation.invalidate();
+        let depth = Self::configure_target(&self.core, &self.window.drawable.surface, &config).unwrap();
+        self.window.presentation = Presentation::Ready { config, depth };
     }
 
     /// Keep the configured opaque depth view even when rendering color
@@ -579,7 +621,7 @@ impl WgpuRenderer {
     ) -> Result<PreparedBlock, String> {
         let signature = match output {
             Some(output) => output.signature(),
-            None => generic::Signature::single(self.presentation.config().format, true),
+            None => generic::Signature::single(self.window.presentation.config().format, true),
         };
         self.generic.prepare_inputs(block, signature, outputs)
     }
@@ -636,7 +678,7 @@ impl WgpuRenderer {
             let target = match output {
                 Some(output) => FrameTarget::Texture(output),
                 None => {
-                    let actual = self._window.size().map_err(crate::gpu::abi::RenderError::from)?;
+                    let actual = self.window.drawable.native.size().map_err(crate::gpu::abi::RenderError::from)?;
                     if (actual.width, actual.height) != (self.width as i32, self.height as i32) {
                         return Err(FrameError::window_retry("WGPU drawable changed before acquisition"));
                     }
@@ -677,9 +719,9 @@ impl WgpuRenderer {
         if std::mem::take(&mut self.present_failure) {
             // WGPU removes presentation before rejecting an existing acquired output. Deliberately
             // reach that native prefix to exercise real present-error propagation, not a fake Result.
-            let config = self.presentation.config().clone();
+            let config = self.window.presentation.config().clone();
             let rejected = self.core.scoped(|| {
-                self.surface.configure(&self.core.device, &config);
+                self.window.drawable.surface.configure(&self.core.device, &config);
                 Ok(())
             });
             assert!(rejected.is_err(), "fixture requires an acquired output");
@@ -689,7 +731,7 @@ impl WgpuRenderer {
             Ok(())
         });
         if result.is_err() {
-            self.presentation.invalidate();
+            self.window.presentation.invalidate();
         }
         result.map_err(FrameError::new)
     }
@@ -770,7 +812,7 @@ impl WgpuRenderer {
             FrameTarget::Texture(output) => {
                 {
                     depth = if output.window_depth {
-                        Some((self.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth), None))
+                        Some((self.window.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth), None))
                     } else {
                         None
                     };
@@ -779,7 +821,7 @@ impl WgpuRenderer {
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
             FrameTarget::Window(_) => {
-                depth = Some((self.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth), None));
+                depth = Some((self.window.presentation.depth()?.view.clone(), wgpu::LoadOp::Clear(self.clear_depth), None));
                 colors[0] = Some(color_attachment(&view, self.clear_color.map(f64::from), false));
             }
         }

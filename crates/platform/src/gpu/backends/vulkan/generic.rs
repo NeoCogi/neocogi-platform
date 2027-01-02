@@ -478,7 +478,7 @@ pub struct Core {
     /// Loader must remain live until instance and device destruction completes.
     _entry: Entry,
     /// Parent of the logical device; no swapchain or cache is owned here.
-    instance: ash::Instance,
+    pub(super) instance: ash::Instance,
     /// Shared native dispatch and allocation owner, never a drawing capability.
     pub(in crate::gpu::backends::vulkan) device: ash::Device,
     /// Query handle and immutable native limits belong to this exact logical device.

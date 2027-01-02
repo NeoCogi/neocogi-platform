@@ -487,7 +487,7 @@ fn rust_window_rejects_stale_prepared_blocks_before_acquiring() {
     let owner = sampled::block(&mut gpu, &resources, root, Size { width: 1, height: 1 }, &[255; 4]);
     let block = gpu.block_snapshot(owner.as_com_ref()).unwrap();
     let stale = renderer.lower_native(&block, false).unwrap();
-    let format = renderer.context.swapchain_format;
+    let format = renderer.context.window.swapchain_format;
     window.set_size(80, 64).unwrap();
     WINDOW_PROBE.with_borrow_mut(|slot| slot.as_mut().unwrap().exclude_format = Some(format));
     let size = renderer.drawable_size().unwrap();
@@ -498,7 +498,7 @@ fn rust_window_rejects_stale_prepared_blocks_before_acquiring() {
     let error = frame.finish().err().unwrap().to_string();
     assert!(error.contains("attachment signature"), "{error}");
     assert_eq!(renderer.context.presentation, PresentationState::Ready);
-    assert_ne!(renderer.context.swapchain_format.as_raw(), format.as_raw());
+    assert_ne!(renderer.context.window.swapchain_format.as_raw(), format.as_raw());
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().acquires, 0));
 
     renderer.prepare_window(size).unwrap();
@@ -646,7 +646,7 @@ fn rebuilt_window_composition_is_admitted_before_native_creation() {
             scope.assert_observed(0);
             assert_eq!(result, Err("Vulkan surface does not support opaque window composition".to_owned()));
             assert_eq!(renderer.context.presentation, PresentationState::Unavailable);
-            assert_eq!(renderer.context.swapchain, vk::SwapchainKHR::null());
+            assert_eq!(renderer.context.window.swapchain, vk::SwapchainKHR::null());
             assert!(renderer.ensure_usable().is_err());
             assert!(
                 renderer
@@ -763,7 +763,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
         assert_eq!(pixels(&renderer, &edited), expected);
     }
     assert_eq!(pixels(&renderer, &first), source);
-    assert_eq!((renderer.context.extent.width, renderer.context.extent.height), (64, 64));
+    assert_eq!((renderer.context.window.extent.width, renderer.context.window.extent.height), (64, 64));
     let output = renderer.create_render_texture(Size { width: 3, height: 1 }).unwrap();
     let next = renderer
         .texture_frame(FrameInfo::try_new(Dimensioni::new(3, 1), color(17, 31, 63, 255)).unwrap(), output)
@@ -895,7 +895,7 @@ fn independent_texture_frames_preserve_pixels_and_native_surface_configuration()
             .finish()
             .unwrap();
         assert_eq!(pixels(&renderer, &first), source, "presentation/resize mutated a retained output");
-        assert_eq!((renderer.context.extent.width, renderer.context.extent.height), (width, height));
+        assert_eq!((renderer.context.window.extent.width, renderer.context.window.extent.height), (width, height));
     }
 }
 
@@ -945,10 +945,10 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
         assert_eq!(renderer.context.presentation, PresentationState::Ready);
         renderer.frame(info).unwrap().finish().unwrap();
         // Runtime minimization does not destroy an already complete generation.
-        let caps = renderer.context.surface.capabilities().unwrap();
-        let old_generation = renderer.context.swapchain;
+        let caps = renderer.context.window.surface.capabilities().unwrap();
+        let old_generation = renderer.context.window.swapchain;
         renderer.context.recreate_selected(caps, vk::Extent2D { width: 0, height: 0 }).unwrap();
-        assert_eq!(renderer.context.swapchain, old_generation);
+        assert_eq!(renderer.context.window.swapchain, old_generation);
         renderer.frame(info).unwrap().finish().unwrap();
         // A real successful post-present reconstruction restores Acquired until finish.
         renderer.context.force_suboptimal = true;
@@ -973,12 +973,12 @@ fn swapchain_rebuild_restores_the_previous_phase_or_disables_native_work() {
                 .into_result()
                 .unwrap();
             let snapshot = gpu.texture_snapshot(image.as_com_ref()).unwrap();
-            assert!(renderer.context.swapchain_images.len() >= 2);
+            assert!(renderer.context.window.swapchain_images.len() >= 2);
             let output = renderer.create_render_texture(Size { width: 2, height: 2 }).unwrap();
             renderer.context.rebuild_failure = Some(point);
             let error = match entry {
                 0 => {
-                    renderer.context.reconfigure = true;
+                    renderer.context.window.reconfigure = true;
                     renderer.frame(info).err().unwrap().to_string()
                 }
                 1 => renderer.context.recover_acquisition().err().unwrap().to_string(),

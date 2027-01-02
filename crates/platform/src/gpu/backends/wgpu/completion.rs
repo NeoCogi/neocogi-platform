@@ -168,7 +168,7 @@ impl super::WgpuRenderer {
     pub(super) fn prepare_capture(&self, capture: &crate::gpu::readback::WindowCapture<CompletionFence>) -> Result<Staging, String> {
         debug_assert!(capture.fence.is_none());
         use wgpu::TextureFormat::*;
-        let config = self.presentation.config();
+        let config = self.window.presentation.config();
         // Emulated capture reads the private RGBA image.
         let read = if !super::direct_capture(config.format, config.usage) {
             capture.read
