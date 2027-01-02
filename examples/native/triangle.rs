@@ -2,7 +2,7 @@
 use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
 use neocogi_platform_examples::sdk::render::abi::*;
 use neocogi_platform_examples::sdk::render::platform::*;
-use neocogi_platform_examples::sdk::render::app::{Application, CloseDecision, SingleWindow, Step, Update, WindowInput};
+use neocogi_platform_examples::sdk::render::app::{Application, CloseDecision, SingleWindow, Step, Update, WindowBorrow, WindowInput};
 
 /// Initial OS window request; actual drawable pixels may differ through scaling or later resize.
 pub const INITIAL_SIZE: Size = Size { width: 320, height: 240 };
@@ -44,8 +44,8 @@ pub fn render_frames(window: ComBox<IPlatformWindowAbi>, frames: u32) -> Result<
     loop {
         match runner.tick(|app, window| app.update(window, frames))? {
             Step::Closed(count) => return Ok(count),
-            Step::Running(()) | Step::Cancelled => {}
-            Step::Draining => std::thread::yield_now(),
+            Step::Running | Step::Cancelled => {}
+            Step::Idle | Step::Draining => std::thread::yield_now(),
         }
     }
 }
@@ -65,11 +65,11 @@ struct Triangle {
 impl Application for Triangle {
     type Output = u32;
 
-    fn on_close_requested(&mut self) -> CloseDecision {
-        CloseDecision::Accept
+    fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError> {
+        Ok(CloseDecision::Accept)
     }
 
-    fn shutdown(&mut self) -> Result<u32, RenderError> {
+    fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<u32, RenderError> {
         Ok(self.rendered)
     }
 }
@@ -97,7 +97,7 @@ impl Triangle {
     }
 
     /// Stop polling as soon as a close is delivered, before querying size.
-    fn update(&mut self, window: &mut IPlatformWindowWrapper, frames: u32) -> Result<Update<()>, RenderError> {
+    fn update(&mut self, window: &mut IPlatformWindowWrapper, frames: u32) -> Result<Update, RenderError> {
         if self.rendered == frames {
             return Ok(Update::Complete);
         }
@@ -118,7 +118,7 @@ impl Triangle {
         if size.width == 0 || size.height == 0 {
             // Suspension submits no native frame and receives no presentation pacing.
             std::thread::sleep(std::time::Duration::from_millis(16));
-            return Ok(Update::Continue(()));
+            return Ok(Update::Continue);
         }
         let mut frame = device.begin_frame().into_result()?;
         let recording = (|| -> Result<_, NcStatus> {
@@ -156,6 +156,6 @@ impl Triangle {
             Err(error) if error.status == RENDER_E_WINDOW_RETRY => std::thread::sleep(std::time::Duration::from_millis(16)),
             Err(error) => return Err(error),
         }
-        Ok(if self.rendered == frames { Update::Complete } else { Update::Continue(()) })
+        Ok(if self.rendered == frames { Update::Complete } else { Update::Continue })
     }
 }

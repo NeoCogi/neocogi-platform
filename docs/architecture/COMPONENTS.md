@@ -1,7 +1,7 @@
 # Platform and graphics ownership
 
 The three published packages share one set of generated types.
-`neocogi-platform-contracts` owns the six [NCIDL namespaces](../../crates/platform-contracts/schemas/neocogi),
+`neocogi-platform-contracts` owns the seven [NCIDL namespaces](../../crates/platform-contracts/schemas/neocogi),
 validation, resource limits, upload producers and typed buffer helpers.
 The optional `build` module generates schemas in the consumer's OUT_DIR.
 Applications own their deployment and choose their asset naming policy.
@@ -29,6 +29,7 @@ See [release qualification](../project/RELEASING.md).
 | `renderer` | `render::abi` | Public renderer, compiler requests and results |
 | `audio` | `audio` | PCM services independent of graphics |
 | `platform` | `render::platform` | Application discovery, window, input and audio access |
+| `application` | `render::app` | Exclusive application callbacks and scheduling decisions |
 | `shader` | `render::shader::ir` | Typed arena nodes, frozen program tables and CPU writer |
 | `backend` | `render::backend::abi` | Backend profile, drawable, native targets and exclusive render device |
 | `assembly` | `render::platform::assembly` | Trusted binding of host, input and backend |
@@ -106,12 +107,17 @@ This also applies to graphics-only attachments.
 ### Standalone application lifetime
 
 Triangle, Gallery and the viewer use [`render::app::SingleWindow`](../../crates/platform-contracts/src/render/app.rs).
-One application owns one full window or canvas for its run. Its host owns the
-service and loader. Embedders and hosts with independent windows keep the
-low-level ownership contract above. The lifecycle hooks stay inside their plugin or executable.
+The host owns one application and its window or canvas, plus the service and
+loader. The window owns the device. For COM clients, `ApplicationSession` takes
+exclusive ownership of [`IApplication`](../../crates/platform-contracts/schemas/neocogi/application/session.ncidl)
+and the window before calling `init`. Its `tick` supplies elapsed seconds and
+uses the same runner. Keep the application and window providers loaded through
+final release. Embedders with independent windows control their own teardown.
 
 * Initialize with a short window borrow. Each tick lends the app and the
-  window to one update while the session is running. Apply input in order.
+  window to one update while the session is running. The window lends its
+  device. Return `Update::Continue` or `Update::Idle` to schedule the next tick.
+  Unknown actions and close decisions fail with `NC_E_INVALID_ARG`. Apply input in order.
   [`WindowInput`](../../crates/platform-contracts/src/render/app.rs) validates
   each event for apps that ignore text. Editors copy validated text in
   their own sink. A gesture cancellation never requests shutdown.
@@ -249,12 +255,12 @@ needed to reclaim the device's resources.
 3. Any independent private owner releases its final backing through the
    retained physical dependencies when it drops. It cannot submit or present.
 
-The normal application runner drops the application before the window.
-A host can still retain a texture returned through `Update::Continue(texture)`
-and `Step::Running(texture)`. Its size and identity remain readable after
-shutdown. Surviving metadata and expired views cannot recover
-the device or keep its resources alive. Dropping one after shutdown
-requires no call into the driver.
+The runner drops the application before the window. Tick results only carry
+scheduling decisions. Linked shutdown output must be detached CPU data, such
+as a copied screenshot. A global, external cache, pending callback or output
+that outlives the application with a device resource violates the application
+contract. A short window borrow cannot prevent an independently owned COM
+reference from escaping.
 
 ### SDL input ownership
 
@@ -303,7 +309,7 @@ The contracts crate contains the sole authored `schemas/neocogi` declarations an
 compiles generated bindings once. Its own `build.rs` uses its embedded source helper.
 Downstream build scripts depend on `neocogi-platform-contracts` with `build-support`,
 then call `build::{sources, build}` with explicit `Module` selections. Each of the
-six modules above has a matching `Module` variant. External imports refer
+seven modules above has a matching `Module` variant. External imports refer
 to the canonical Rust modules. Each independent projection generates in
 its own OUT_DIR from embedded canonical bytes. The SDK owns
 no schemas, generator, staging implementation or generated binding copies.

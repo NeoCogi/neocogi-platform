@@ -2,7 +2,7 @@
 //! Inspect the actual default framebuffer before the browser composites it.
 use neocogi_com_sdk::{ComArc, NcCopyFromBufferOffset};
 use neocogi_platform::render::platform::PlatformAbi;
-use neocogi_render_gallery::{Frame, Gallery, Scene};
+use neocogi_render_gallery::{Gallery, Scene};
 use neocogi_platform::render::app::{CloseDecision, SingleWindow, Step, Update};
 use neocogi_platform::render::platform::IPlatformWindowWrapper;
 use wasm_bindgen::prelude::*;
@@ -97,8 +97,15 @@ fn error(e: impl std::fmt::Display) -> JsValue {
 
 /// Inspect or configure the current scene only while the runner is live.
 fn command<T>(run: &mut SingleWindow<Gallery>, f: impl FnOnce(&mut Gallery, &mut IPlatformWindowWrapper) -> T) -> Result<T, JsValue> {
-    match run.tick(|app, window| Ok(Update::Continue(f(app, window)))).map_err(error)? {
-        Step::Running(value) => Ok(value),
+    let mut value = None;
+    match run
+        .tick(|app, window| {
+            value = Some(f(app, window));
+            Ok(Update::Continue)
+        })
+        .map_err(error)?
+    {
+        Step::Running => Ok(value.unwrap()),
         _ => Err(error("Gallery closed before a test command")),
     }
 }
@@ -109,8 +116,8 @@ async fn frame(run: &mut SingleWindow<Gallery>, expect: &str) -> Result<Vec<u8>,
     for _ in 0..120 {
         JsFuture::from(next_task()).await?;
         match run.tick(|app, window| app.update(window, 0., false)).map_err(error)? {
-            Step::Running(Frame::Idle) => continue,
-            Step::Running(Frame::Presented) => {}
+            Step::Idle => continue,
+            Step::Running => {}
             _ => return Err(error("Gallery closed early")),
         }
         let (scene, detail) = command(run, |app, _| (app.scene(), app.detail().to_owned()))?;
@@ -246,7 +253,7 @@ pub(super) async fn run(platform: &ComArc<PlatformAbi>) -> Result<(), JsValue> {
             Step::Closed(summary) => {
                 assert_eq!(summary.detail, "4704 TRIANGLES CAPTURED");
                 assert!(!mounted());
-                assert!(app.tick::<()>(|_, _| panic!("stale update")).is_err());
+                assert!(app.tick(|_, _| panic!("stale update")).is_err());
                 return Ok(());
             }
             Step::Draining => {

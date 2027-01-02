@@ -4,7 +4,7 @@ mod native {
     use neocogi_com_sdk::{NC_E_INVALID_ARG, NcCopyFromBufferOffset};
     use neocogi_platform_examples::{Application, Assembly, Backend, parse_backend, sdk::render::abi::RenderError};
     use neocogi_platform_examples::sdk::render::app::{CloseDecision, SingleWindow, Step, Update};
-    use neocogi_render_gallery::{Frame, Gallery, Scene};
+    use neocogi_render_gallery::{Gallery, Scene};
     use std::{
         io::{self, Write},
         path::{PathBuf, Path},
@@ -76,7 +76,7 @@ mod native {
                 let seconds = if frames.is_some() { 1. / 60. } else { (now - previous).as_secs_f32() };
                 let last = frames.is_some_and(|n| count + 1 == u64::from(n));
                 let step = app.update(window, seconds, last && output.is_some())?;
-                if !matches!(step, Update::Continue(Frame::Presented)) {
+                if !matches!(step, Update::Continue) {
                     return Ok(step);
                 }
                 previous = now;
@@ -103,8 +103,8 @@ mod native {
                 Ok(step)
             })?;
             match step {
-                Step::Running(Frame::Presented) | Step::Cancelled => {}
-                Step::Running(Frame::Idle) | Step::Draining => std::thread::sleep(Duration::from_millis(2)),
+                Step::Running | Step::Cancelled => {}
+                Step::Idle | Step::Draining => std::thread::sleep(Duration::from_millis(2)),
                 Step::Closed(summary) => {
                     if frames.is_some_and(|n| count == u64::from(n)) {
                         println!("{} {} {}", backend.name(), summary.scene.name(), summary.detail);

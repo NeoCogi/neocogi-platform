@@ -1,0 +1,41 @@
+extern neocogi.platform;
+use neocogi.platform::{IPlatformWindow};
+
+/// The host accepts only a scheduling decision from an application tick.
+/// Keep GPU objects in the application, including across idle ticks.
+enum ApplicationAction: u8 {
+    /// Continue at the ordinary cadence.
+    Continue = 0,
+    /// Yield before the next tick, for example while minimized.
+    Idle = 1,
+    /// Ask whether to close after all input and recording borrows end.
+    RequestClose = 2,
+    /// Finish a controlled run without asking for a close decision.
+    Complete = 3,
+}
+
+/// One decision per ordered request. Failure begins terminal drain.
+enum CloseDecision: u8 {
+    /// Stop ordinary ticks permanently.
+    Accept = 0,
+    /// Resume on the next tick with the same window.
+    Cancel = 1,
+}
+
+/// One exclusively owned application per run. Each window borrow ends
+/// on return. All device-bound owners must be released with the application.
+/// The host releases the application before its window even on init failure
+/// or forced teardown. Forced teardown does not promise lifecycle callbacks.
+interface IApplication {
+    /// Called once after the window and device are ready.
+    fn init(&mut self, window: &mut IPlatformWindow) -> ComResult<(), Status>;
+    /// Process input and optionally render. Time is supplied by the host.
+    fn tick(&mut self, window: &mut IPlatformWindow, elapsed_seconds: f64) -> ComResult<ApplicationAction, Status>;
+    /// Decide outside event delivery and recording.
+    fn on_close_requested(&mut self) -> ComResult<CloseDecision, Status>;
+    /// Observe outstanding work without submitting more. True signals
+    /// readiness for shutdown. False asks the host to yield and retry.
+    fn drain(&mut self, window: &mut IPlatformWindow) -> ComResult<bool, Status>;
+    /// Final callback after drain completes or fails. Detach late replies.
+    fn shutdown(&mut self, window: &mut IPlatformWindow) -> ComResult<(), Status>;
+}

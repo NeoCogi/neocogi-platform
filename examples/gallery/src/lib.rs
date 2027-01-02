@@ -3,7 +3,7 @@
 #![deny(missing_docs)]
 use neocogi_com_sdk::{com_object, ComBox, ComArc, ComRef, ComOption, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_INVALID_ARG};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
-use neocogi_platform_contracts::render::app::{Application, CloseDecision, Update, WindowInput};
+use neocogi_platform_contracts::render::app::{Application, CloseDecision, Update, WindowBorrow, WindowInput};
 use std::{collections::VecDeque, task::Poll};
 
 mod controls;
@@ -36,15 +36,6 @@ type Texture = ComBox<IGpuTextureAbi>;
 type Sampler = ComBox<IGpuSamplerAbi>;
 type Geometry = ComBox<IGpuGeometryAbi>;
 type Work = ComBox<IGpuSubmissionAbi>;
-
-/// The host should yield between attempts when rendering is suspended.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Frame {
-    /// A new frame was accepted.
-    Presented,
-    /// Window minimized, in-flight limit reached or swapchain recovering.
-    Idle,
-}
 
 /// Detached terminal results. No scene or window authority escapes.
 #[derive(Debug)]
@@ -173,14 +164,14 @@ impl Gallery {
         let time = self.controls.time;
         let step = self.update(window, seconds, false);
         let submitted = !std::mem::take(&mut self.stale_window);
-        assert_eq!(step?, Update::Continue(Frame::Idle));
+        assert_eq!(step?, Update::Idle);
         assert_eq!(self.controls.time, time);
         Ok(submitted)
     }
 
     /// Process ordered input even while suspended or GPU-busy. A veto
     /// resumes at the next event. A close never advances the scene clock.
-    pub fn update(&mut self, device: &mut Window, seconds: f32, capture: bool) -> Result<Update<Frame>> {
+    pub fn update(&mut self, device: &mut Window, seconds: f32, capture: bool) -> Result<Update> {
         if !seconds.is_finite() || seconds < 0. || (cfg!(target_arch = "wasm32") && capture) {
             return Err(NC_E_INVALID_ARG.into());
         }
@@ -224,26 +215,26 @@ impl Gallery {
             return Ok(Update::RequestClose);
         }
         self.work.progress(device, &mut self.active)?;
-        self.render(device, size, layout, seconds, capture).map(Update::Continue)
+        self.render(device, size, layout, seconds, capture)
     }
 
     /// Submit at most one visible frame, tracking picking and readback separately.
-    fn render(&mut self, device: &mut Window, size: Size, layout: Layout, seconds: f32, capture: bool) -> Result<Frame> {
+    fn render(&mut self, device: &mut Window, size: Size, layout: Layout, seconds: f32, capture: bool) -> Result<Update> {
         let generation = self.controls.generation;
         if size.width < 2 || size.height < 2 || self.work.blocked(generation, self.controls.scene == Scene::Picking) {
-            return Ok(Frame::Idle);
+            return Ok(Update::Idle);
         }
         let attempt = self.work.reserve(generation)?;
         let previous_time = self.controls.time;
 
-        let result = (|| -> Result<Frame> {
+        let result = (|| -> Result<Update> {
             if self.active.is_none() {
                 let exhibit = Exhibit::new(device, &self.surface, &self.caps, self.controls.scene)?;
                 self.active = Some((generation, exhibit));
             }
             let (_, scene) = self.active.as_mut().ok_or(RENDER_E_STATE)?;
             if !scene.ready_to_prepare(device, &mut self.controls, attempt)? {
-                return Ok(Frame::Idle);
+                return Ok(Update::Idle);
             }
             if !self.controls.paused {
                 self.controls.time += seconds.min(0.1);
@@ -286,7 +277,7 @@ impl Gallery {
             )?;
 
             scene.window_accepted(device)?;
-            Ok(Frame::Presented)
+            Ok(Update::Continue)
         })();
         // An accepted read or presentation must never be replayed.
         let retryable = attempt.empty();
@@ -298,7 +289,7 @@ impl Gallery {
                 if error.status == RENDER_E_BUSY {
                     device.device().into_result()?.maintain()?;
                 }
-                Ok(Frame::Idle)
+                Ok(Update::Idle)
             }
             Err(error) => Err(error),
         }
@@ -308,15 +299,15 @@ impl Gallery {
 impl Application for Gallery {
     type Output = Summary;
 
-    fn on_close_requested(&mut self) -> CloseDecision {
-        (self.close)()
+    fn on_close_requested(&mut self) -> Result<CloseDecision> {
+        Ok((self.close)())
     }
 
-    fn drain(&mut self, window: &mut Window) -> Result<Poll<()>> {
-        self.work.retire(window, &mut self.active)
+    fn drain(&mut self, mut window: WindowBorrow<'_>) -> Result<Poll<()>> {
+        self.work.retire(&mut window, &mut self.active)
     }
 
-    fn shutdown(&mut self) -> Result<Summary> {
+    fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<Summary> {
         Ok(Summary {
             scene: self.scene(),
             detail: self.detail().to_owned(),

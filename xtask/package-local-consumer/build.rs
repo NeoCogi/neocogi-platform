@@ -23,10 +23,11 @@ fn main() {
     let shader = (Module::Shader, "local_projection::shader_ir");
     let backend = (Module::Backend, "local_projection::renderer_backend");
     let assembly = (Module::Assembly, "local_projection::assembly");
+    let session = (Module::Application, "local_projection::session");
     let audio_only = project(&[audio]);
-    let application = project(&[renderer, audio, platform]);
+    let application = project(&[renderer, audio, platform, session]);
     let graphics = project(&[renderer, shader, backend]);
-    let request = sources(&[renderer, audio, shader, backend, assembly, platform])
+    let request = sources(&[renderer, audio, shader, backend, assembly, platform, session])
         .expect("prepare shared Platform sources")
         .include_root("schemas")
         .module("sample.a_b", "local_projection::first")

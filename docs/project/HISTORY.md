@@ -1,5 +1,12 @@
 # 0.5.0-alpha.1 (unreleased)
 
+`render::app::ApplicationSession` hosts exclusive COM applications. The new
+`neocogi.application` namespace preserves the existing window ABI. Linked
+`SingleWindow` users should return `Update::Continue` or `Update::Idle` without
+a payload, return a result from the close hook and accept a window borrow in
+drain and shutdown. Keep resources in application state until automatic release.
+Only detached CPU data may leave the session.
+
 Linked Rust callers should replace `neocogi_platform::render::compiler` with
 `neocogi_platform::gpu::compiler`. The SDK now re-exports the contracts
 crate's `render` module directly. Shader types remain in `render::shader`.

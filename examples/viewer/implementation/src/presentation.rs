@@ -9,7 +9,7 @@ use neocogi_platform_contracts::render::source::{Bytes, PipelineDesc};
 use neocogi_platform_contracts::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
 
 use scene::{MAX_JOINTS, Scene, VERTEX_STRIDE, floats, matrix_bytes};
-use neocogi_platform_contracts::render::app::{Application as WindowApp, CloseDecision, SingleWindow, Step, Update, WindowInput};
+use neocogi_platform_contracts::render::app::{Application as WindowApp, CloseDecision, SingleWindow, Step, Update, WindowBorrow, WindowInput};
 use std::time::{Duration, Instant};
 
 /// Initial physical viewport. Subsequent frames always query the current drawable extent.
@@ -608,8 +608,8 @@ fn present(
             .map_err(|error| error.to_string())?
         {
             Step::Closed(count) => return Ok(count),
-            Step::Running(()) | Step::Cancelled => {}
-            Step::Draining => std::thread::yield_now(),
+            Step::Running | Step::Cancelled => {}
+            Step::Idle | Step::Draining => std::thread::yield_now(),
         }
     }
 }
@@ -638,18 +638,18 @@ struct Presentation {
 impl WindowApp for Presentation {
     type Output = u64;
 
-    fn on_close_requested(&mut self) -> CloseDecision {
-        CloseDecision::Accept
+    fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError> {
+        Ok(CloseDecision::Accept)
     }
 
-    fn shutdown(&mut self) -> Result<u64, RenderError> {
+    fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<u64, RenderError> {
         Ok(self.rendered)
     }
 }
 
 impl Presentation {
     /// Consume ordered input before painting. Resize can arrive during a poll.
-    fn update(&mut self, window: &mut IPlatformWindowWrapper, elapsed: f32, options: &ViewerOptions) -> Result<Update<()>, RenderError> {
+    fn update(&mut self, window: &mut IPlatformWindowWrapper, elapsed: f32, options: &ViewerOptions) -> Result<Update, RenderError> {
         if !self.paused {
             self.seconds += elapsed;
         }
@@ -702,7 +702,7 @@ impl Presentation {
                         return Ok(Update::Complete);
                     }
                     if options.no_frame_cap {
-                        return Ok(Update::Continue(()));
+                        return Ok(Update::Continue);
                     }
                 }
                 Err(error) if error.status == RENDER_E_WINDOW_RETRY => {}
@@ -711,6 +711,6 @@ impl Presentation {
         }
         // Always back off on suspension or retry, even during an uncapped run.
         std::thread::sleep(Duration::from_millis(8));
-        Ok(Update::Continue(()))
+        Ok(Update::Continue)
     }
 }

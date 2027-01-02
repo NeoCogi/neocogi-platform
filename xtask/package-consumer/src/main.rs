@@ -34,6 +34,11 @@ mod platform_contracts {
     include!(env!("IDL_NEOCOGI_PLATFORM"));
 }
 
+/// Project application callbacks against this consumer's own window interface.
+pub mod session {
+    include!(env!("IDL_NEOCOGI_APPLICATION"));
+}
+
 /// A separately generated caller reads nested enums and typed arrays from a canonical producer.
 fn typed_pipeline_contract() {
     use neocogi_platform::render::{abi, source::PipelineDesc};

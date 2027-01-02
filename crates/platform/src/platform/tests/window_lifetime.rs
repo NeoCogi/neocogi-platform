@@ -270,7 +270,7 @@ fn window_release_stops_input_and_execution_together() {
 fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     use neocogi_platform::render::{
         abi::RenderError,
-        app::{Application, CloseDecision, SingleWindow, Step, Update},
+        app::{Application, CloseDecision, SingleWindow, Step, Update, WindowBorrow},
     };
     use sdl2::event::Event;
 
@@ -282,11 +282,11 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     }
     impl Application for Session {
         type Output = (usize, usize);
-        fn on_close_requested(&mut self) -> CloseDecision {
+        fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError> {
             self.decisions += 1;
-            if self.decisions == 1 { CloseDecision::Cancel } else { CloseDecision::Accept }
+            Ok(if self.decisions == 1 { CloseDecision::Cancel } else { CloseDecision::Accept })
         }
-        fn shutdown(&mut self) -> Result<Self::Output, RenderError> {
+        fn shutdown(&mut self, _: WindowBorrow<'_>) -> Result<Self::Output, RenderError> {
             Ok((self.decisions, self.presentations))
         }
     }
@@ -305,7 +305,7 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     text.borrow_mut().clear();
     let mut app = SingleWindow::new(window, |_| Ok(Session::default())).unwrap();
     let empty = ComArc::<IRenderStreamAbi>::new(Empty);
-    let update = |app: &mut Session, window: &mut IPlatformWindowWrapper| -> Result<_, RenderError> {
+    let update = |app: &mut Session, window: &mut WindowBorrow<'_>| -> Result<_, RenderError> {
         for _ in 0..64 {
             match window.poll(sink.as_com_ref()).into_result()? {
                 PollStatus::Close => return Ok(Update::RequestClose),
@@ -320,7 +320,7 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
             .into_result()?
             .render_window(RenderInfo { block_count: 0, ..info() }, empty.as_com_ref())?;
         app.presentations += 1;
-        Ok(Update::Continue(()))
+        Ok(Update::Continue)
     };
     let events = sdl2::init().unwrap().event().unwrap();
     push_sdl_text(id, "A");
@@ -330,7 +330,7 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
     assert_eq!(app.tick(update).unwrap(), Step::Cancelled);
     assert_eq!(&*text.borrow(), &["A"]);
     assert!(host.queues.borrow().contains_key(&id));
-    assert_eq!(app.tick(update).unwrap(), Step::Running(()));
+    assert_eq!(app.tick(update).unwrap(), Step::Running);
     assert_eq!(&*text.borrow(), &["A", "B"]);
     events.push_event(Event::Quit { timestamp: 0 }).unwrap();
     assert_eq!(app.tick(update).unwrap(), Step::Closed((2, 1)));

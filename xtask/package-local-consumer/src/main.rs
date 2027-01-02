@@ -39,6 +39,11 @@ mod host {
     include!(env!("IDL_NEOCOGI_PLATFORM"));
 }
 
+/// Project application callbacks against this consumer's own window interface.
+pub mod session {
+    include!(env!("IDL_NEOCOGI_APPLICATION"));
+}
+
 /// Consumer-owned declarations from `sample.a_b`.
 #[allow(dead_code)]
 mod first {

@@ -1,5 +1,5 @@
-//! One standalone application owns one window for one run. The surrounding
-//! host owns its service, loader and event clock. Embedders can continue to
+//! The host owns one application and its window for each run, along with
+//! the service, loader and event clock. Embedders can continue to
 //! use independent windows and external targets directly.
 //!
 //! Return [`Update::RequestClose`] for a user exit, including native
@@ -13,31 +13,21 @@ use super::{
 use neocogi_com_sdk::{com_object, ComArc, ComBox, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_INVALID_ARG};
 use std::{cell::Cell, rc::Rc, task::Poll};
 
-/// Synchronous response to one delivered close request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloseDecision {
-    /// Stop ordinary updates permanently and begin draining.
-    Accept,
-    /// Consume this request and keep the same window and application.
-    Cancel,
-}
+include!(env!("IDL_NEOCOGI_APPLICATION"));
 
-/// Result of one ordinary update, after releasing all window projections.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Update<T> {
-    /// Continue at the host's normal cadence.
-    Continue(T),
-    /// Ask the app before accepting an ordered user or host exit.
-    RequestClose,
-    /// Finish a controlled run, such as a completed capture tour.
-    Complete,
-}
+/// The only ordinary tick results, shared by linked and COM applications.
+pub use ApplicationAction as Update;
+
+/// A short exclusive window projection. The window owns its rendering device.
+pub type WindowBorrow<'a> = neocogi_com_sdk::ComMut<'a, IPlatformWindowAbi>;
 
 /// The host schedules another tick for every outcome except closure or error.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Step<T, O> {
-    /// Value returned by an ordinary update.
-    Running(T),
+pub enum Step<O> {
+    /// Continue at the ordinary cadence.
+    Running,
+    /// Yield until the next update opportunity.
+    Idle,
     /// The app vetoed this request. Resume on the next tick.
     Cancelled,
     /// Only completion work remains. Yield to the event loop.
@@ -46,26 +36,29 @@ pub enum Step<T, O> {
     Closed(O),
 }
 
-/// Lifecycle hooks run locally in the application or its plugin. No trait
-/// object is passed to Platform. Dropping a runner never calls these hooks.
+/// Linked application hooks. The host owns this value until shutdown finishes.
+/// Keep all device-bound objects inside the session, including those reachable
+/// through callbacks. Returning them in output or stashing them elsewhere
+/// violates the application contract and can delay physical destruction.
+/// Forced release drops state in order without invoking lifecycle callbacks.
 pub trait Application {
     /// Detached results, such as a frame count, with no live session owners.
     type Output;
 
     /// Decide once per request, outside input delivery and recording.
-    fn on_close_requested(&mut self) -> CloseDecision;
+    fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError>;
 
     /// Observe already issued work and detach callbacks. Do not poll input,
     /// prepare another frame or issue new work here. Return pending to yield
     /// (always yield on the Web). An error ends drain and leaves protection
     /// of any unproven GPU use to device teardown.
-    fn drain(&mut self, _window: &mut IPlatformWindowWrapper) -> Result<Poll<()>, RenderError> {
+    fn drain(&mut self, _window: WindowBorrow<'_>) -> Result<Poll<()>, RenderError> {
         Ok(Poll::Ready(()))
     }
 
     /// Called once after drain ends, including on update or drain failure.
     /// Invalidate any destinations for late replies before returning.
-    fn shutdown(&mut self) -> Result<Self::Output, RenderError>;
+    fn shutdown(&mut self, window: WindowBorrow<'_>) -> Result<Self::Output, RenderError>;
 }
 
 /// Only this owner may advance the application. A closed runner is inert,
@@ -111,25 +104,26 @@ impl<A: Application> SingleWindow<A> {
     /// and end or abort any recording before returning from the closure.
     /// Never recursively enter this runner. A terminal result releases
     /// both owners before returning and subsequent calls fail with state.
-    pub fn tick<T>(
-        &mut self,
-        update: impl FnOnce(&mut A, &mut IPlatformWindowWrapper) -> Result<Update<T>, RenderError>,
-    ) -> Result<Step<T, A::Output>, RenderError> {
+    pub fn tick(&mut self, update: impl FnOnce(&mut A, &mut WindowBorrow<'_>) -> Result<Update, RenderError>) -> Result<Step<A::Output>, RenderError> {
         let session = self.session.as_mut().ok_or(RENDER_E_STATE)?;
         if matches!(session.phase, Phase::Running) {
-            let error = match update(&mut session.app, &mut session.window) {
-                Ok(Update::Continue(value)) => return Ok(Step::Running(value)),
+            let error = match update(&mut session.app, &mut session.window.as_com_mut()) {
+                Ok(Update::Continue) => return Ok(Step::Running),
+                Ok(Update::Idle) => return Ok(Step::Idle),
                 Ok(Update::RequestClose) => match session.app.on_close_requested() {
-                    CloseDecision::Cancel => return Ok(Step::Cancelled),
-                    CloseDecision::Accept => None,
+                    Ok(CloseDecision::Cancel) => return Ok(Step::Cancelled),
+                    Ok(CloseDecision::Accept) => None,
+                    Ok(_) => Some(NC_E_INVALID_ARG.into()),
+                    Err(error) => Some(error),
                 },
                 Ok(Update::Complete) => None,
+                Ok(_) => Some(NC_E_INVALID_ARG.into()),
                 Err(error) => Some(error),
             };
             session.phase = Phase::Draining(error);
         }
         let Phase::Draining(first) = &mut session.phase else { unreachable!() };
-        match session.app.drain(&mut session.window) {
+        match session.app.drain(session.window.as_com_mut()) {
             Ok(Poll::Pending) => return Ok(Step::Draining),
             Ok(Poll::Ready(())) => {}
             Err(error) => {
@@ -138,7 +132,7 @@ impl<A: Application> SingleWindow<A> {
         }
         let error = first.take();
         let mut session = self.session.take().expect("active session");
-        let result = session.app.shutdown();
+        let result = session.app.shutdown(session.window.as_com_mut());
         let result = match error {
             Some(error) => {
                 drop(result);
@@ -148,6 +142,53 @@ impl<A: Application> SingleWindow<A> {
         };
         drop(session);
         result
+    }
+}
+
+/// The host owns both exclusive COM objects. Only scheduling decisions and
+/// status cross this boundary. Keep both providers loaded through release.
+pub struct ApplicationSession(SingleWindow<Plugin>);
+
+/// Private so callers cannot bypass initialization or take the application.
+struct Plugin(ComBox<IApplicationAbi>);
+
+impl ApplicationSession {
+    /// Install both owners before init. On failure, partial application state
+    /// is destroyed while its original window is still alive.
+    pub fn new(window: ComBox<IPlatformWindowAbi>, app: ComBox<IApplicationAbi>) -> Result<Self, RenderError> {
+        let mut session = Session {
+            app: Plugin(app),
+            phase: Phase::Running,
+            window,
+        };
+        session.app.0.init(session.window.as_com_mut()).into_result()?;
+        Ok(Self(SingleWindow { session: Some(session) }))
+    }
+
+    /// Supply elapsed seconds for one tick. A draining session only observes
+    /// existing work. Yield to the host between pending drain attempts.
+    pub fn tick(&mut self, elapsed_seconds: f64) -> Result<Step<()>, RenderError> {
+        self.0.tick(|app, window| Ok(app.0.tick(window.as_com_mut(), elapsed_seconds).into_result()?))
+    }
+}
+
+impl Application for Plugin {
+    type Output = ();
+
+    fn on_close_requested(&mut self) -> Result<CloseDecision, RenderError> {
+        Ok(self.0.on_close_requested().into_result()?)
+    }
+
+    fn drain(&mut self, window: WindowBorrow<'_>) -> Result<Poll<()>, RenderError> {
+        Ok(if self.0.drain(window).into_result()? {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        })
+    }
+
+    fn shutdown(&mut self, window: WindowBorrow<'_>) -> Result<(), RenderError> {
+        Ok(self.0.shutdown(window).into_result()?)
     }
 }
 

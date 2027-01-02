@@ -132,7 +132,7 @@ output directory. The
 consumer then loads the library and uses a second handle to the linked host
 to acquire its root and call the built-in compiler. Both consumers also call the
 packaged Platform audio service. The mixed caller uses canonical audio types and
-the build-only caller uses six local namespaces with custom Rust locators and
+the build-only caller uses seven local namespaces with custom Rust locators and
 two consumer-owned namespaces with distinct include aliases.
 The optional `--stable-toolchain stable` run builds the shim and both callers
 outside the repository's nightly configuration. It also runs a locked

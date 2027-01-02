@@ -19,7 +19,7 @@ const SDK: &str = "neocogi-platform";
 /// The normal native provider selected by the extracted consumers.
 const SHIM: &str = "neocogi-platform-dylib";
 /// Complete authored declarations, including platform PCM services.
-const SCHEMA_COUNT: usize = 23;
+const SCHEMA_COUNT: usize = 24;
 /// The complete release set; adding a workspace tool must not add a published crate.
 const RELEASE_ORDER: &[&str] = &[CONTRACTS, SDK, SHIM];
 /// Files needed by each implementation package's self-contained README.

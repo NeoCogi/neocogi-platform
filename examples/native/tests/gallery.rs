@@ -2,11 +2,10 @@
 //! provider. The deployed dynamic tour uses the same application entry points.
 #![cfg(all(not(target_arch = "wasm32"), feature = "static"))]
 use neocogi_platform_examples::{Application, Assembly};
-use neocogi_render_gallery::{Frame, Gallery, Scene};
+use neocogi_render_gallery::{Gallery, Scene};
 use neocogi_platform_examples::sdk::render::{
     abi::{RenderError, Size, RENDER_E_STATE},
-    app::{CloseDecision, SingleWindow, Step, Update},
-    platform::IPlatformWindowWrapper,
+    app::{CloseDecision, SingleWindow, Step, Update, WindowBorrow},
 };
 use neocogi_com_sdk::NcCopyFromBufferOffset;
 
@@ -14,11 +13,19 @@ use neocogi_com_sdk::NcCopyFromBufferOffset;
 struct Fixture(SingleWindow<Gallery>);
 
 impl Fixture {
-    fn inspect<T>(&mut self, read: impl FnOnce(&mut Gallery, &mut IPlatformWindowWrapper) -> T) -> T {
-        let Step::Running(value) = self.0.tick(|app, window| Ok(Update::Continue(read(app, window)))).unwrap() else {
+    fn inspect<T>(&mut self, read: impl FnOnce(&mut Gallery, &mut WindowBorrow<'_>) -> T) -> T {
+        let mut value = None;
+        let Step::Running = self
+            .0
+            .tick(|app, window| {
+                value = Some(read(app, window));
+                Ok(Update::Continue)
+            })
+            .unwrap()
+        else {
             panic!("no live Gallery")
         };
-        value
+        value.unwrap()
     }
 
     fn detail(&mut self) -> String {
@@ -29,11 +36,12 @@ impl Fixture {
         self.inspect(|app, window| app.finish(window))
     }
 
-    fn tick(&mut self, seconds: f32, capture: bool) -> Result<Frame, RenderError> {
-        let Step::Running(frame) = self.0.tick(|app, window| app.update(window, seconds, capture))? else {
-            panic!("gallery closed early")
-        };
-        Ok(frame)
+    fn tick(&mut self, seconds: f32, capture: bool) -> Result<bool, RenderError> {
+        match self.0.tick(|app, window| app.update(window, seconds, capture))? {
+            Step::Running => Ok(true),
+            Step::Idle => Ok(false),
+            _ => panic!("gallery closed early"),
+        }
     }
 }
 
@@ -52,14 +60,9 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     let open = || open_with(|| CloseDecision::Accept);
     let advance = |app: &mut Fixture, seconds, capture| {
         let start = Instant::now();
-        loop {
-            match app.tick(seconds, capture).unwrap() {
-                Frame::Presented => return,
-                Frame::Idle => {
-                    assert!(start.elapsed() < Duration::from_secs(10), "receipt did not retire");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
+        while !app.tick(seconds, capture).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(10), "receipt did not retire");
+            std::thread::sleep(Duration::from_millis(1));
         }
     };
     let present = |app: &mut Fixture, capture| advance(app, 1. / 60., capture);
@@ -102,7 +105,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
         stalled.inspect(|g, _| g.select(Scene::Garden));
         advance(&mut stalled, 0., false);
         assert_eq!(stalled.inspect(|g, _| g.outstanding_attempts()), 2);
-        assert_eq!(stalled.tick(0.1, false).unwrap(), Frame::Idle);
+        assert!(!stalled.tick(0.1, false).unwrap());
         assert_eq!(stalled.inspect(|g, _| g.outstanding_reports()), 2);
         stalled.inspect(|g, _| g.set_probe(Probe::Normal));
         advance(&mut stalled, 0., false);
@@ -123,7 +126,7 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
             app.inspect(|app, window| {
                 assert_eq!(app.update(window, 0., false).unwrap_err().message, diagnostic);
                 assert_eq!(app.outstanding_reports(), 1);
-                assert!(app.drain(window).unwrap().is_ready());
+                assert!(app.drain(window.as_com_mut()).unwrap().is_ready());
                 assert_eq!(app.outstanding_reports(), 0);
             });
             drop(app);
@@ -198,16 +201,16 @@ fn switch_with_pending_work_and_reopen_after_dropping_the_gallery() {
     let mut veto = open_with(|| CloseDecision::Cancel);
     veto.inspect(|g, _| g.select(Scene::Trails));
     present(&mut veto, true);
-    assert!(matches!(veto.0.tick::<()>(|_, _| Ok(Update::RequestClose)).unwrap(), Step::Cancelled));
+    assert!(matches!(veto.0.tick(|_, _| Ok(Update::RequestClose)).unwrap(), Step::Cancelled));
     assert!(veto.finish().unwrap().is_some());
     assert!(veto.detail().contains("LIVE REPLAY") || veto.detail().contains("FEEDBACK UNAVAILABLE"));
     present(&mut veto, false);
-    assert!(matches!(veto.0.tick::<()>(|_, _| Ok(Update::Complete)).unwrap(), Step::Closed(_)));
+    assert!(matches!(veto.0.tick(|_, _| Ok(Update::Complete)).unwrap(), Step::Closed(_)));
     drop(veto);
     let mut terminal = open();
     terminal.inspect(|g, _| g.select(Scene::Trails));
     present(&mut terminal, true);
-    let close = || terminal.0.tick::<()>(|_, _| Ok(Update::RequestClose)).unwrap();
+    let close = || terminal.0.tick(|_, _| Ok(Update::RequestClose)).unwrap();
     #[cfg(feature = "test-support")]
     let step = {
         let (step, events) = neocogi_platform_examples::sdk::gpu::testing::trace_vertices(close);
@@ -458,14 +461,14 @@ fn check_picking_versions(app: &mut Fixture, advance: impl Fn(&mut Fixture, f32,
     // Submit a read, then queue another click before the first is consumed.
     app.finish().unwrap();
     app.inspect(|g, _| g.pick(edge)).unwrap();
-    assert_eq!(app.tick(0., false).unwrap(), Frame::Idle);
+    assert!(!app.tick(0., false).unwrap());
     app.inspect(|g, _| g.pick(center)).unwrap();
     advance(app, 0., false);
     assert!(app.detail().ends_with("ID 15"));
     for navigate in [false, true] {
         app.finish().unwrap();
         app.inspect(|g, _| g.pick(edge)).unwrap();
-        assert_eq!(app.tick(0., false).unwrap(), Frame::Idle);
+        assert!(!app.tick(0., false).unwrap());
         if navigate {
             app.inspect(|g, _| g.select(Scene::Orbit));
             advance(app, 0., false);

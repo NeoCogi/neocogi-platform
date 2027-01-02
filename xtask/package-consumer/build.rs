@@ -8,6 +8,7 @@ fn main() {
         (Module::Renderer, "package_projection::gpu_contracts"),
         (Module::Shader, "package_projection::shader_ir"),
         (Module::Backend, "package_projection::renderer_backend"),
+        (Module::Application, "package_projection::session"),
         (Module::Assembly, "package_projection::assembly"),
         (Module::Platform, "package_projection::platform_contracts"),
     ])

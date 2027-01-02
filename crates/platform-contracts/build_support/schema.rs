@@ -31,16 +31,19 @@ pub enum Module {
     Backend,
     /// Trusted assembly isolated from public application interface identities.
     Assembly,
+    /// Exclusive application callbacks in render::app.
+    Application,
 }
 
 /// Complete set used by local generation and by default import resolution.
-pub(crate) const MODULES: [Module; 6] = [
+pub(crate) const MODULES: [Module; 7] = [
     Module::Renderer,
     Module::Audio,
     Module::Shader,
     Module::Backend,
     Module::Platform,
     Module::Assembly,
+    Module::Application,
 ];
 
 impl Module {
@@ -53,6 +56,7 @@ impl Module {
             Self::Shader => "neocogi.shader",
             Self::Backend => "neocogi.backend",
             Self::Assembly => "neocogi.assembly",
+            Self::Application => "neocogi.application",
         }
     }
 
@@ -65,6 +69,7 @@ impl Module {
             Self::Shader => "neocogi_platform_contracts::render::shader::ir",
             Self::Backend => "neocogi_platform_contracts::render::backend::abi",
             Self::Assembly => "neocogi_platform_contracts::render::platform::assembly",
+            Self::Application => "neocogi_platform_contracts::render::app",
         }
     }
 }
@@ -72,6 +77,10 @@ impl Module {
 /// Canonical files embedded from the one authored tree. Embedding lets a cached
 /// helper survive Cargo relocating or removing the dependency's source directory.
 const SOURCES: &[(&str, &[u8])] = &[
+    (
+        "neocogi/application/session.ncidl",
+        include_bytes!("../schemas/neocogi/application/session.ncidl"),
+    ),
     ("neocogi/audio/audio.ncidl", include_bytes!("../schemas/neocogi/audio/audio.ncidl")),
     (
         "neocogi/platform/dependencies.ncidl",
@@ -235,6 +244,7 @@ pub fn build(request: SharedSources) -> Result<Vec<BuildOutput>, BuildError> {
         (Module::Shader, "IDL_NEOCOGI_SHADER"),
         (Module::Backend, "IDL_NEOCOGI_BACKEND"),
         (Module::Assembly, "IDL_NEOCOGI_ASSEMBLY"),
+        (Module::Application, "IDL_NEOCOGI_APPLICATION"),
     ] {
         if let Some(output) = modules.iter().find(|output| output.module_name == canonical.name()) {
             println!("cargo::rustc-env={alias}={}", output.include.display());

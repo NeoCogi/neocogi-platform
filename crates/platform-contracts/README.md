@@ -57,18 +57,25 @@ An independent generator consumer declares `neocogi-com-sdk` directly at the
 same version. Rebuild providers and generated consumers together when changing
 the toolchain. The schema determines declaration identities and exact signatures.
 The sibling `neocogi.renderer`, `neocogi.audio`, `neocogi.shader`,
-`neocogi.backend`, `neocogi.platform` and `neocogi.assembly` namespaces
+`neocogi.backend`, `neocogi.platform`, `neocogi.application` and `neocogi.assembly` namespaces
 live in matching schema folders. For example, pass
 `sources(&[(Module::Audio, "app_projection::audio")])`, declare
 `extern crate self as app_projection`, and include `IDL_NEOCOGI_AUDIO` in `audio`.
-With all six namespaces selected, generated cross-namespace references use those
+With all seven namespaces selected, generated cross-namespace references use those
 local paths and Contracts is only a build dependency. Reachable namespaces left
 out of the selection use their canonical Rust definitions and require Contracts
 as a regular dependency. Platform imports its audio service types from the audio
-namespace in either case.
+namespace in either case. The application namespace imports the platform window.
+Adding callbacks leaves existing window and clipboard identities unchanged.
+
+`render::app::ApplicationSession` owns an exclusive `IApplication` and its window.
+Each callback borrows the window, which in turn lends the device. Keep every
+device-bound object inside the application. The host drops it before its window,
+even on failed initialization or forced release. Linked Rust applications use
+`SingleWindow` with the same shutdown order and may return detached CPU results.
 
 `build` publishes `IDL_NEOCOGI_RENDERER`, `IDL_NEOCOGI_AUDIO`, `IDL_NEOCOGI_SHADER`,
-`IDL_NEOCOGI_BACKEND`, `IDL_NEOCOGI_ASSEMBLY` and `IDL_NEOCOGI_PLATFORM` for the corresponding canonical modules when generated.
+`IDL_NEOCOGI_BACKEND`, `IDL_NEOCOGI_ASSEMBLY`, `IDL_NEOCOGI_APPLICATION` and `IDL_NEOCOGI_PLATFORM` for the corresponding canonical modules when generated.
 For a consumer-owned module, look up its exact dotted name in the returned
 `BuildOutput` values and publish `include` with an alias chosen by the consumer.
 This build-script example defines an include for a module with no shared imports.

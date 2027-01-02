@@ -3,7 +3,7 @@
 use neocogi_com_sdk::{ComInterface, NcGuid};
 use neocogi_platform_contracts::{
     audio,
-    render::{shader::ir, abi, platform, backend::abi as backend, platform::assembly},
+    render::{shader::ir, abi, app, platform, backend::abi as backend, platform::assembly},
 };
 
 /// Compare canonical UUID bytes and the full signature with the original bindings.
@@ -30,6 +30,16 @@ fn interface<T: ComInterface>(uuid: &str, expected: &str) {
 /// Pin both ends of each device transfer and the unchanged audio contracts.
 #[test]
 fn existing_application_contracts() {
+    check(
+        app::MODULE_ID,
+        &app::ABI_FINGERPRINT,
+        "9a849078dfcc5c33b1c19d356a0793c0",
+        "8b026a9e74a5ccc6a2e18a72d5a6b9fd430ebf7d31eb0f1c35467e35111e791e",
+    );
+    interface::<app::IApplicationAbi>(
+        "87e3c9445d455b6c9ef0609482f40c50",
+        "f4708bf0d894b2e06a3469d5fd0604e3e5dceac22d8d840aa3f6653ff5d4379a",
+    );
     check(
         ir::MODULE_ID,
         &ir::ABI_FINGERPRINT,

@@ -176,7 +176,7 @@ LLDB arguments; control characters and unsupported/corrupt metadata reject
 before output. This replaces the former Python debugger import hook.
 
 `package-consumer/` exercises local generation with a canonical import.
-`package-local-consumer/` generates all six canonical namespaces with Contracts
+`package-local-consumer/` generates all seven canonical namespaces with Contracts
 as a build-only dependency and includes two additional namespaces under explicit
 aliases. Qualification copies both fixtures outside the checkout
 before invoking Cargo there. It compares the eight shared screenshots,
