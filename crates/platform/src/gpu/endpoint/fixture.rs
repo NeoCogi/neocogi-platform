@@ -366,9 +366,6 @@ impl<B: NativeResources> TestDevice<B> {
     pub(crate) fn block_snapshot(&mut self, block: ComRef<'_, IRenderViewBlockAbi>) -> Result<Rc<Block<B>>, NcStatus> {
         let snapshot = self.local()?.resources.block_snapshot(block)?;
         snapshot.freeze_uploads();
-        // Direct native tests prepare this snapshot without passing through
-        // the production stream. Do the same CPU linking before driver use.
-        snapshot.prepare_links().map_err(|error| error.status)?;
         Ok(snapshot)
     }
     /// For internal backend validation, use the physical owner of this test driver.

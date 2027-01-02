@@ -975,7 +975,8 @@ interface IRenderEncoder {
     /// backend artifact and reflection on success.
     fn create_shader_result(&mut self, stage: GpuShaderStage,
                             code: &IGpuDataSource, entry: &[u8]) -> ComResult<ComBox<IShaderCreationResult>, Status>;
-    /// Capture live shader artifacts and validate the complete pipeline layout.
+    /// Validate the layout and link raster and requested capture stages before
+    /// publication. Retry writer failure here. Native variants depend on the pass.
     fn create_pipeline(&mut self, surface: &IRenderSurface, desc: &IGpuPipelineSource,
                        vertex: &IGpuShader, fragment: &IGpuShader) -> ComResult<ComBox<IGpuPipeline>, Status>;
     /// Create ready geometry with non-indexed ranges. Slots hold per-vertex streams.

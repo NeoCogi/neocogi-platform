@@ -373,7 +373,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> Result<(D::Prepared, PassImages<B::Image>), RenderError> {
         let target = target(surface)?;
         let init = pass.resolve(heads, target)?;
-        let blocks = blocks.take()?;
+        let blocks = blocks.take();
         let writes = heads.writes(target)?;
         let prepared = self.driver.prepare(pass.frame, blocks, Some(init), Some(queries))?;
         let images = D::prepared_images(&prepared);
@@ -447,7 +447,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     }
                     Op::Blit(src, dst, region) => self.plan_blit(&mut heads, src, dst, *region)?,
                     Op::Pass(Destination::Window(_surface, _), pass, blocks) => {
-                        let prepared = self.driver.prepare(pass.frame, blocks.take()?, None, Some(queries))?;
+                        let prepared = self.driver.prepare(pass.frame, blocks.take(), None, Some(queries))?;
                         let info = self.driver.window_info(pass.info.size)?;
                         if capture.is_some() && info.window_capture == GpuSupport::Unsupported {
                             return Err(RENDER_E_UNSUPPORTED.into());

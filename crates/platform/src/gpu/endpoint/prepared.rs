@@ -58,7 +58,7 @@ impl<B: NativeResources> Submission<B> {
     }
     /// Validate authenticated snapshots after all stream callbacks return.
     pub(super) fn validate(self, core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<ValidatedBlocks<B>, RenderError> {
-        ValidatedBlocks::admit(self.blocks, core, target, &[])?.take()
+        Ok(ValidatedBlocks::admit(self.blocks, core, target, &[])?.take())
     }
 }
 
@@ -89,7 +89,7 @@ impl<B: NativeResources> ValidatedBlocks<B> {
     pub(super) fn new(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<Self, RenderError> {
         let mut pending = crate::gpu::resource::batch::reserve(blocks.len())?;
         pending.extend_from_slice(blocks);
-        Self::admit(pending, core, target, &[])?.take()
+        Ok(Self::admit(pending, core, target, &[])?.take())
     }
     /// An accepted batch prefix is append-only. Check membership once
     /// against that prefix, before committing this operation to the list.
@@ -112,14 +112,11 @@ impl<B: NativeResources> ValidatedBlocks<B> {
 
     /// Move the list into native preparation. Until this point later
     /// recordings may still append disjoint slices to the same upload.
-    pub(super) fn take(&mut self) -> Result<Self, RenderError> {
+    pub(super) fn take(&mut self) -> Self {
         for block in &self.blocks {
             block.freeze_uploads();
         }
-        for block in &self.blocks {
-            block.prepare_links()?;
-        }
-        Ok(Self { blocks: std::mem::take(&mut self.blocks), destination: self.destination })
+        Self { blocks: std::mem::take(&mut self.blocks), destination: self.destination }
     }
 
     /// Only trusted window blocks can draw to the physical presentation image.

@@ -110,13 +110,13 @@ pub(crate) fn pipeline<B: NativeResources>(
         core: parent.core.clone(),
         target_layout: parent.target_layout,
         info,
+        raster: super::resource::Raster::capture(&parent.vertex, &layout)?,
         feedback: Pipeline::Capture(layout),
         procedural_indices: false,
         input: parent.input.clone(),
         bindings: parent.bindings.clone(),
         vertex: parent.vertex.clone(),
         fragment: parent.fragment.clone(),
-        raster: Default::default(),
         variants: Default::default(),
     })))
 }

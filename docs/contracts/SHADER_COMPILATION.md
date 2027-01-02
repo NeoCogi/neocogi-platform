@@ -1258,36 +1258,26 @@ copy. It checks the copied entry and code encoding and rechecks the
 provider metadata. Reject malformed or inconsistent exports without
 publishing a shader. A fallible allocation failure returns `NC_E_OUT_OF_MEMORY`.
 
-The shader retains the provider report for later specialization. Pipelines
+The shader retains the provider report for specialization at pipeline creation. Pipelines
 can keep the report alive after the public shader drops. Temporary export
 handles are released after import. Queued native commands retain the
 storage they use through completion.
 
 ### Linked raster stages
 
-Before native preparation a device specializes stages with
-interstage varyings through the two retained compilation reports. The
-pipeline assigns physical locations from the vertex outputs. It passes the
-matching subset to the fragment writer. Stages without any linkage use
-their standalone code. The device holds no registry borrow
-during the calls. It checks the report identities and entry points before
-and after each specialization, imports code using the stage's original
-format and byte limit and retains both stages only after successful import.
+`create_pipeline` finishes the portable raster link and any requested
+capture specialization before it publishes a pipeline. Both stages use the
+same physical mapping of the matched interface. A stage needing no changes
+shares its standalone code. The device checks the report identity and entry
+point around each writer call, with no mutable resource borrow held. It
+imports each result under the original stage format and byte ceiling.
 
-A recorded pipeline fixes the device, programs, writer identities, target,
-revision and ordered assignments. Blocks can share that pipeline. A
-pipeline-local `OnceCell` holds one successful pair across all native target
-variants. A failed second stage releases the first candidate and leaves the
-slot empty. No draw can use a partially prepared pair. Replaying an accepted
-pair requires no more writer calls.
-
-The device collects dropped resource handles after the last stream
-callback. It reserves at most the remaining device bytes for the incoming
-export. `IShaderCompilation::specialize_result(request, assignments,
-captures, max_code_bytes)` takes that current allowance as its final
-argument, excluding the entry point. The compiler passes the smaller of
-this amount and its original code ceiling to the writer. The caller can
-reduce this limit for a single emission without changing the report.
+If a writer fails, the call returns its error status and releases all
+candidate code. Retry pipeline creation. The encoder returns a status
+only. Direct callers of `IShaderCompilation::specialize_result` can inspect
+the writer's diagnostic on the variant result. The device never needs to
+call a writer while replaying a recorded draw. Native compilation and
+linking for the actual attachment signature can still fail during preparation.
 
 Import the selected bytes using the same bounded copy checks. A stage
 identical to the standalone code can share that code. Otherwise the

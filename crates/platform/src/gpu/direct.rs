@@ -91,13 +91,10 @@ impl<B: NativeResources> Replay<B> {
         Ok(())
     }
 
-    /// Check every link before starting native preparation.
+    /// Lower the accepted blocks in painter order.
     pub(crate) fn lower<T>(&self, mut lower: impl FnMut(&Block<B>) -> Result<T, FrameError>) -> Result<Vec<T>, FrameError> {
         self.check()?;
         let mut commands = crate::gpu::resource::batch::reserve(self.blocks.len()).map_err(RenderError::from)?;
-        for block in &self.blocks {
-            block.prepare_links()?;
-        }
         for block in &self.blocks {
             commands.push(lower(block)?);
         }

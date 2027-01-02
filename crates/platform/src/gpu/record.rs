@@ -85,17 +85,6 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
         }
         Ok(())
     }
-
-    /// Resolve shader variants on the CPU before any native driver borrows
-    /// the block. This never consults a mutable registration table.
-    pub(crate) fn prepare_links(&self) -> Result<(), RenderError> {
-        for command in &self.commands {
-            if let Command::Draw(draw) = command {
-                draw.pipeline.prepare_link()?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Weak proof of a frame issued by this device.

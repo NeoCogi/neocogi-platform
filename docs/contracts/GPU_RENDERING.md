@@ -2553,9 +2553,9 @@ vocabulary as callers. Shared triangle-aligned vertex buffers span UI operations
 drawing contributions seal the preceding UI block and retain their original painter
 positions. A UI overlay that skips depth clears, tests and writes preserves
 the depth from earlier draws. Image surfaces accept only blocks bound to
-that exact target. The device borrows each block directly and checks ownership, bounds and cumulative cost. It resolves
-[linked shaders](SHADER_COMPILATION.md#linked-raster-stages) using immutable
-snapshots. A callback may release original scene handles without revoking
+that exact target. The device authenticates each borrowed block and checks its
+bounds. Recorded draws retain the immutable pipeline and its
+[linked shaders](SHADER_COMPILATION.md#linked-raster-stages). A callback may release original scene handles without revoking
 captured commands. The last drawable check still applies. Vulkan checks
 the actual swapchain size during native preparation. Scratch storage
 releases every snapshot on return or unwind and retains vector capacity.

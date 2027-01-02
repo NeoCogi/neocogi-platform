@@ -3,6 +3,7 @@
 //! Recorded draws keep only the exact immutable versions that they use.
 mod buffer;
 mod link;
+pub(crate) use link::Raster;
 pub(crate) mod metadata;
 
 mod texture;
@@ -497,9 +498,8 @@ pub struct PipelineVersion<B: NativeResources> {
     pub(crate) vertex: Rc<ShaderVersion<B>>,
     /// Immutable validated fragment dependency.
     pub(crate) fragment: Rc<ShaderVersion<B>>,
-    /// Blocks share this immutable pipeline. Only its first successful raster
-    /// link initializes the pair. No borrow guard spans a writer callback.
-    pub(crate) raster: std::cell::OnceCell<link::Raster>,
+    /// Creation finishes the portable link before publishing any pipeline.
+    pub(crate) raster: Raster,
     /// Required shared memoization; no borrow spans native pipeline construction.
     pub(crate) variants: RefCell<PipelineVariants<B>>,
 }
@@ -655,26 +655,17 @@ impl<B: NativeResources> SamplerVersion<B> {
     }
 }
 impl<B: NativeResources> PipelineVersion<B> {
-    /// Code for the selected vertex entry after CPU preparation.
+    /// Linked stages share unchanged code with the original shader.
     pub fn vertex_code(&self) -> &crate::render::shader::ShaderCode {
-        if let Some(code) = self.raster.get().and_then(link::Raster::vertex) {
-            return code;
-        }
-        &self.vertex.artifact.code
+        self.raster.vertex.as_ref().unwrap_or(&self.vertex.artifact.code)
     }
-    /// Code for the selected fragment entry after CPU preparation.
+    /// Native variants always see the same linked fragment program.
     pub fn fragment_code(&self) -> &crate::render::shader::ShaderCode {
-        if let Some(code) = self.raster.get().and_then(link::Raster::fragment) {
-            return code;
-        }
-        &self.fragment.artifact.code
+        self.raster.fragment.as_ref().unwrap_or(&self.fragment.artifact.code)
     }
     /// Target-dependent variants belong to this source, never a global resource-id map.
     pub fn native(&self, key: B::PipelineKey, preparation: &mut B::Preparation<'_>) -> Result<Rc<B::Pipeline>, String> {
         check_core::<B>(&self.core, preparation)?;
-        if self.needs_link() {
-            return Err("raster shaders were not prepared".into());
-        }
         if let Some((_, value)) = self
             .variants
             .try_borrow()

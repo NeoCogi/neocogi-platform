@@ -161,7 +161,7 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
         target_layout,
         core: core.clone(),
         variants: std::cell::RefCell::new(Vec::new()),
-        raster: std::cell::OnceCell::new(),
+        raster: resource::Raster::link(&vertex, &fragment, info.primitive.topology == GpuPrimitiveTopology::Points)?,
         feedback: crate::gpu::feedback::Pipeline::Ordinary,
         info,
         procedural_indices: resource::primitive_list(info.primitive.topology) != info.primitive.topology
