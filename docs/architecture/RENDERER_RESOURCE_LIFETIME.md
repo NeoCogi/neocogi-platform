@@ -100,10 +100,11 @@ backend when it can drop its references. A strong count alone cannot tell
 the backend when the GPU has finished.
 
 The [three append buffers](../contracts/GPU_RENDERING.md#shared-upload-storage)
-belong to the device. Vulkan appends into its persistent mapping. Other
-backends keep a CPU vector alongside the native allocation. A cancelled
-preparation leaves the prefix available for replay. Acceptance clears any
-pooled vector, releasing displaced vectors. The current slot holds the
+belong to the device. Vulkan writes directly into the final mapping.
+wgpu writes into mapped staging and copies the sealed prefix on the GPU.
+Cancellation before issue leaves the unmapped staging available for retry.
+GLES and WebGL upload from a CPU vector, clearing pooled vectors on
+acceptance and releasing displaced ones. The current slot holds the
 largest capacity. A smaller slot catches up when selected. Restart requires
 exclusive access to both the version and its native store. Growth releases
 the device's reference to the displaced slot. Other users keep the exact

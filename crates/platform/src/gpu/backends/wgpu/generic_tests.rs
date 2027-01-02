@@ -923,7 +923,7 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
     );
     // Reserving native capacity must leave each unused slot immediately writable.
     for slot in [&pinned.0, &pinned.1] {
-        executor.reserve_buffer(slot).unwrap();
+        assert!(slot.initial().is_none());
         assert!(slot.native.idle());
     }
     let readback = native.create_buffer(&wgpu::BufferDescriptor {
@@ -941,11 +941,10 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
         let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
         drop(page);
         let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
-        if expected.is_none() {
-            executor.reserve_buffer(&source).unwrap();
-            assert!(source.native.idle());
-            assert_eq!(source.dirty_range(), 0..source.byte_len());
-        }
+        assert!(source.initial().is_none());
+        assert!(source.native.idle());
+        let mapped = source.native.inspect(false).unwrap().unwrap().mapped_staging().unwrap();
+        assert_eq!(staging.get_or_insert_with(|| mapped.clone()), &mapped);
         let backing = source.native(&mut executor.test_preparation()).unwrap();
         let texture = pixels.native(&mut executor.test_preparation()).unwrap();
         let identity = (backing.destination().clone(), Rc::as_ptr(&texture));
@@ -1546,9 +1545,28 @@ fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = Fixture::new(executor.core.clone()).unwrap();
 
-    let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1, 2, 3, 4, 5]).unwrap();
+    // Abandon a cancelled stream. Reuse its destination with fresh writable staging.
+    let old = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[9; 260]).unwrap();
+    let abandoned = gpu.input_snapshot(old.as_com_ref()).unwrap();
+    let native_slot = abandoned.native.inspect(false).unwrap().unwrap();
+    let destination = native_slot.destination().clone();
+    let discarded = native_slot.mapped_staging().unwrap();
+    drop(native_slot);
+    abandoned.native(&mut executor.test_preparation()).unwrap();
+    executor.cancel_batch();
+    drop((abandoned, old));
+
+    // Reuse the open mapping after dropping an unsubmitted prefix. Its stale
+    // bytes must not escape through the uniform gap or the final copy word.
+    crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[9; 260]).unwrap();
+    let page = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[1, 2, 3, 4, 5]).unwrap();
+    let _uniform = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &[6]).unwrap();
     let source = gpu.input_snapshot(page.as_com_ref()).unwrap();
-    executor.reserve_buffer(&source).unwrap();
+    assert_eq!(source.byte_len(), 257);
+    assert!(source.initial().is_none());
+    assert_eq!(*source.native.inspect(false).unwrap().unwrap().destination(), destination);
+    let original = source.native.inspect(false).unwrap().unwrap().mapped_staging().unwrap();
+    assert_ne!(original, discarded);
     executor.begin_batch(crate::gpu::backends::Delivery::Synchronous).unwrap();
     executor.preflight(|executor| source.native(&mut executor.test_preparation())).unwrap();
     assert!(executor.end_batch(None, Vec::new(), Vec::new()).unwrap().is_none());
@@ -1560,7 +1578,7 @@ fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     assert!(executor.upload_state.attempted());
     let readback = native.create_buffer(&wgpu::BufferDescriptor {
         label: Some("linear retry pixels"),
-        size: 8,
+        size: 260,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -1569,10 +1587,13 @@ fn rejected_linear_plan_retries_the_complete_revision_without_polling() {
     executor.queue.submit(Some(encoder.finish()));
     readback.map_async(wgpu::MapMode::Read, .., |result| result.unwrap());
     native.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-    assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &[1, 2, 3, 4, 5, 0, 0, 0]);
+    let mut expected = [0; 260];
+    expected[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+    expected[256] = 6;
+    assert_eq!(&readback.get_mapped_range(..).unwrap()[..], &expected);
     readback.unmap();
     executor.collect().unwrap();
-    assert!(source.native.inspect(false).unwrap().unwrap().mapped_staging().is_some());
+    assert_eq!(source.native.inspect(false).unwrap().unwrap().mapped_staging(), Some(original));
     assert!(pollster::block_on(scope.pop()).is_none());
 }
 

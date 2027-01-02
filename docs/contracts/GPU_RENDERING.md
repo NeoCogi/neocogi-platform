@@ -233,8 +233,12 @@ Vulkan writes each append directly into its final persistent mapping.
 The slot has no CPU vector. Writes zero alignment gaps and the final
 16-byte binding tail. The first consuming draw or standalone copy flushes
 noncoherent memory before GPU access. A rejected preparation can retry
-from the same bytes. GLES, WebGL and wgpu use a reusable CPU vector per
-slot and upload the initialized prefix at first use.
+from the same bytes.
+
+wgpu reserves a mapped staging buffer alongside each device destination.
+Appends write directly into staging. Preparation unmaps it and records
+one GPU copy of the initialized prefix, rounded up to a zero-padded word.
+GLES and WebGL upload from a reusable CPU vector per slot at first use.
 
 One cursor serves all vertex and uniform appends across encoder borrows.
 Each append takes a nonempty input at offset zero. The physical base is
@@ -623,7 +627,8 @@ for matrix in matrices {
 
 Check `GpuFeature::BufferAppend`. GLES3 and WebGL2 upload the initialized
 prefix at preparation. Vulkan flushes noncoherent append mappings before
-first use. Host reads always use [ordered transfers](#ordered-buffer-transfers).
+first use. wgpu copies from mapped staging as described under
+[shared upload storage](#shared-upload-storage). Host reads always use [ordered transfers](#ordered-buffer-transfers).
 
 The 0.5 Rust inspection API exposes `BufferVersion::byte_len()` for the
 initialized backing prefix. The previous `BufferVersion::bytes()`,
@@ -648,7 +653,8 @@ leaves the bytes available for retry. A ready alias reuses the same
 destination without recording another copy.
 
 wgpu releases one-shot upload staging after the consuming submission.
-Cancellation discards unissued staging and permits an immediate retry.
+Cancelling a one-shot upload discards its staging and keeps the original
+input for retry.
 
 Each native wgpu readback or occlusion staging buffer has one mapping
 generation at a time. The executor starts its callback only after submission
@@ -2633,8 +2639,9 @@ Each Vulkan graphics slot has a persistent command buffer, fence and
 acquire semaphore. Its current use owns all recorded draws, attachment
 images, staging, capture and descriptor allocations. Four descriptor
 sets per draw are allocated in one call per block, in painter order.
-Planning deduplicates uploads by exact source revision. Mapped writes
-and copy commands follow admission of the entire batch. Publication
+Planning deduplicates uploads by exact source revision. For appends,
+mapped bytes are already written. Flushes and copy commands follow
+admission of the entire batch. Publication
 of physical initialization follows successful graphics submission,
 even if presentation then fails. Public results still require success.
 
@@ -2658,12 +2665,13 @@ lifetimes. In a render operation, Vulkan and wgpu defer initialization
 until the dependent graphics submission. The executor retains native
 buffer, image and uniform owners until it observes completion. Explicit scoped buffer creation and
 checked mapped writes return native allocation errors without mapped-helper panics.
-A wgpu append destination can retain one staging buffer at its current
-capacity. The executor requests an asynchronous write mapping only after
-submission. Both successful remapping and queue completion are required
-before that buffer returns to its destination. A cancelled plan discards
-its staging and retries the full initialized prefix on the next use.
-A failed remap only prevents reuse. Neither path waits for a mapping.
+A wgpu append destination starts with one staging buffer of matching
+capacity. A cancelled plan keeps the unmapped source for immediate retry.
+After submission the executor requests an asynchronous write mapping.
+Only successful remapping and queue completion together return the
+staging buffer for further appends. If remapping fails, or an application
+abandons a cancelled prefix, the next exclusive reuse starts at zero
+with fresh mapped staging. Appending never waits for a remap.
 
 Every WGPU error scope is popped, including failures after capturing imported
 ordinary-image initialization. Each candidate's scopes finish before its native

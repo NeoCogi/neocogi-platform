@@ -298,10 +298,6 @@ impl NativeDevice {
         // and capability reads separate that selection from this reservation.
         #[cfg(any(feature = "glow", feature = "webgl"))]
         self.driver.reserve_appends(&self.resources.appends)?;
-        #[cfg(feature = "wgpu")]
-        for slot in &self.resources.appends {
-            self.driver.reserve_buffer(slot)?;
-        }
         Ok(ComBox::try_new(self)?)
     }
 }

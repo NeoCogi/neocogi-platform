@@ -128,7 +128,7 @@ and physical memory limits independently.
 
 | `GpuLimits` field | Constant | Value | Scope |
 | --- | --- | ---: | --- |
-| `append_buffers` | `APPEND_BUFFER_COUNT` | 3 | Reusable slots reserved at device creation. Vulkan appends directly into mapped storage. Each starts at 4 KiB or the smaller word-aligned device limit. A smaller peer catches up to the largest when selected. [Retained slices](../contracts/GPU_RENDERING.md#shared-upload-storage) can keep displaced allocations alive |
+| `append_buffers` | `APPEND_BUFFER_COUNT` | 3 | Reusable slots reserved at device creation. Vulkan maps the final buffer. wgpu maps matching staging storage. Each starts at 4 KiB or the smaller word-aligned device limit. A smaller peer catches up to the largest when selected. [Retained slices](../contracts/GPU_RENDERING.md#shared-upload-storage) can keep displaced allocations alive |
 | `max_graphics_submissions_in_flight` | `MAX_GRAPHICS_SUBMISSIONS_IN_FLIGHT` | 2 | Shared by window and offscreen graphics. A batch occupies one slot until the backend observes completion. [Admission and retry](../contracts/GPU_RENDERING.md#graphics-submissions-in-flight) apply before issue |
 
 The third buffer lets the CPU record while two submissions are outstanding.

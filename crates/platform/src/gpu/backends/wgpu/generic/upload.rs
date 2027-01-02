@@ -11,20 +11,17 @@ pub(super) struct LinearCopy {
     buffer: Rc<Buffer>,
     /// Unmapped before encoding. Only a completed transient copy may recycle it.
     staging: wgpu::Buffer,
-    /// Word-aligned source and destination interval.
-    span: std::ops::Range<u64>,
+    /// Length of the initialized prefix including its final word.
+    len: u64,
     /// A callback can only resolve its own generation. Immutable uploads stay one-shot.
     remap: Option<Arc<std::sync::OnceLock<Result<(), wgpu::BufferAsyncError>>>>,
 }
 
 impl LinearCopy {
-    /// Called only for a known completed submission. Cancellation, failed maps
-    /// and uncertain submission teardown all discard the staging allocation.
+    /// Only completion plus a successful write remap returns reusable storage.
     pub(super) fn retire(&self) {
-        if let Some(slot) = &self.buffer.staging
-            && matches!(self.remap.as_ref().and_then(|result| result.get()), Some(Ok(())))
-        {
-            slot.set(Some(self.staging.clone()));
+        if matches!(self.remap.as_ref().and_then(|result| result.get()), Some(Ok(()))) {
+            self.buffer.staging.replace(UploadSource::Mapped(self.staging.clone()));
         }
     }
 }
@@ -208,24 +205,26 @@ impl ImageCopy {
     }
 }
 
+impl Core {
+    /// Observe creation scopes before touching the mapped range.
+    pub(super) fn staging(&self, size: u64) -> Result<wgpu::Buffer, String> {
+        self.scoped(|| {
+            Ok(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("neocogi.pending.upload"),
+                size,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            }))
+        })
+    }
+}
+
 impl Executor {
     /// Recover the original application status at the endpoint boundary.
     pub(super) fn admission<T>(&mut self, value: Result<T, NcStatus>) -> Result<T, String> {
         value.map_err(|status| {
             self.upload_status.get_or_insert(status);
             status.to_string()
-        })
-    }
-
-    /// Observe creation scopes before touching the mapped range.
-    fn staging(&self, size: u64) -> Result<wgpu::Buffer, String> {
-        self.core.scoped(|| {
-            Ok(self.core.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("neocogi.pending.upload"),
-                size,
-                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: true,
-            }))
         })
     }
 
@@ -269,7 +268,7 @@ impl Executor {
         let mut copies = Vec::new();
         self.admission(copies.try_reserve_exact(pending.len()).map_err(|_| neocogi_com_sdk::NC_E_OUT_OF_MEMORY))?;
         for region in pending {
-            let staging = self.staging(region.size as u64)?;
+            let staging = self.core.staging(region.size as u64)?;
             {
                 let mut mapped = staging.get_mapped_range_mut(..).map_err(|e| e.to_string())?;
                 let pitch = region.pitch as usize;
@@ -297,23 +296,30 @@ impl Executor {
         Ok(())
     }
 
-    /// A transient store lends its last successful mapping without polling.
-    /// A new mapping spans its capacity, but the copy includes only the initialized words.
-    pub(super) fn fill_buffer(&mut self, buffer: &Rc<Buffer>, source: &BufferVersion, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<(), String> {
+    /// Reserve before taking the only copy of an append. Retry an unissued
+    /// source as-is, without remapping it or reading back its contents.
+    pub(super) fn fill_buffer(&mut self, buffer: &Rc<Buffer>, source: &BufferVersion) -> Result<(), String> {
         self.reserve_uploads(1)?;
-        let staging = match buffer.staging.as_ref().and_then(std::cell::Cell::take) {
-            Some(mapped) => mapped,
-            None => self.staging(buffer.raw.size())?,
+        let staging = match buffer.staging.replace(UploadSource::Empty) {
+            UploadSource::Cancelled(Some(staging)) => staging,
+            UploadSource::Mapped(staging) => {
+                staging.unmap();
+                staging
+            }
+            UploadSource::Empty | UploadSource::Cancelled(None) => {
+                let staging = self.core.staging(buffer.raw.size())?;
+                Buffer::write(&staging, 0, 0, &source.upload_bytes()?)?;
+                staging.unmap();
+                staging
+            }
         };
-        let span = Self::write_mapped(&staging, bytes, dirty)?;
         self.uploads.push(Upload::Copy(LinearCopy {
             input: source.initial().cloned(),
             buffer: buffer.clone(),
             staging,
-            span,
-            remap: buffer.staging.as_ref().map(|_| Arc::default()),
+            len: source.byte_len().next_multiple_of(4) as u64,
+            remap: source.transient().then(Arc::default),
         }));
-        buffer.retry.set(false);
         Ok(())
     }
 
@@ -330,8 +336,9 @@ impl Executor {
                 mapped_at_creation: false,
             }))
         })?;
-        let staging = self.staging(32)?;
-        Self::write_mapped(&staging, bytes, 0..32)?;
+        let staging = self.core.staging(32)?;
+        Buffer::write(&staging, 0, 0, bytes)?;
+        staging.unmap();
         self.uploads.push(Upload::Clear { raw: raw.clone(), staging });
         Ok(raw)
     }
@@ -351,8 +358,7 @@ impl Executor {
                 });
                 match upload {
                     Upload::Copy(copy) => {
-                        let span = &copy.span;
-                        encoder.copy_buffer_to_buffer(&copy.staging, span.start, &copy.buffer.raw, span.start, span.end - span.start);
+                        encoder.copy_buffer_to_buffer(&copy.staging, 0, &copy.buffer.raw, 0, copy.len);
                     }
                     Upload::Image(copy) => copy.encode(encoder),
                     Upload::Clear { raw, staging, .. } => encoder.copy_buffer_to_buffer(staging, 0, raw, 0, raw.size()),
@@ -368,7 +374,11 @@ impl Executor {
         self.batch = false;
         for upload in self.uploads.drain(..) {
             match upload {
-                Upload::Copy(copy) => copy.buffer.retry.set(true),
+                Upload::Copy(copy) => {
+                    // An append has no other copy. Keep its unmapped source ready for retry.
+                    let staging = copy.remap.is_some().then_some(copy.staging);
+                    copy.buffer.staging.replace(UploadSource::Cancelled(staging));
+                }
                 Upload::Compressed(copy) => copy.image.retry.set(true),
                 Upload::Image(copy) => copy.image.retry.set(true),
                 _ => {}

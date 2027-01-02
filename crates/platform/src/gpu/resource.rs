@@ -548,7 +548,7 @@ impl<B: NativeResources> BufferVersion<B> {
     }
 
     /// Called only by a refresh after native and logical ownership checks.
-    #[cfg(any(test, feature = "glow", feature = "webgl", feature = "wgpu"))]
+    #[cfg(any(test, feature = "glow", feature = "webgl"))]
     pub(crate) fn dirty_range(&self) -> std::ops::Range<usize> {
         let (start, end) = self.pending_upload().expect("refresh requires pending bytes");
         start..end

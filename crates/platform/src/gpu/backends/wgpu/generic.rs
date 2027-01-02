@@ -213,7 +213,31 @@ fn view_dimension(dimension: GpuTextureDimension) -> wgpu::TextureViewDimension 
     }
 }
 
-impl crate::gpu::native::physical::Buffer<Core> for Buffer {}
+impl crate::gpu::native::physical::Buffer<Core> for Buffer {
+    /// Reserve both halves before publishing the slot, including on growth.
+    fn mapped(core: &Rc<Core>, capacity: usize) -> Result<Option<Self>, String> {
+        let role = LinearRole::Buffer(GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM);
+        let mut buffer = Self::allocate(core, role, capacity)?;
+        *buffer.staging.get_mut() = UploadSource::Mapped(core.staging(buffer.raw.size())?);
+        Ok(Some(buffer))
+    }
+
+    /// An abandoned cancelled copy or a failed remap can only restart at zero.
+    /// Fresh staging avoids waiting for an old mapping or retaining a CPU copy.
+    fn append(&mut self, start: usize, base: usize, input: &[u8]) -> Result<(), String> {
+        let slot = self.staging.get_mut();
+        if let UploadSource::Mapped(target) = slot {
+            return Self::write(target, start, base, input);
+        }
+        if base != 0 {
+            return Err("missing mapping for open append".into());
+        }
+        let target = self.core.staging(self.raw.size())?;
+        Self::write(&target, 0, 0, input)?;
+        *slot = UploadSource::Mapped(target);
+        Ok(())
+    }
+}
 impl crate::gpu::native::physical::Device for Core {
     fn storage_available(&self) -> Result<(), String> {
         self.check()
@@ -357,7 +381,7 @@ impl NativeResources for Backend {
         image.size
     }
     fn buffer_needs_upload(native: &Rc<Buffer>, _: &mut Preparation<'_>) -> bool {
-        native.retry.get()
+        matches!(*native.staging.borrow(), UploadSource::Cancelled(_))
     }
     fn image_needs_upload(native: &Image) -> bool {
         native.retry.get()
@@ -370,7 +394,7 @@ impl NativeResources for Backend {
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         let executor = &mut preparation.executor;
         let core = executor.core.clone();
-        core.scoped(|| executor.fill_buffer(native, source, &source.upload_bytes()?, source.dirty_range()))
+        core.scoped(|| executor.fill_buffer(native, source))
     }
     /// A cancelled upload may include the original compressed prefix.
     fn update_image(source: &TextureVersion, native: &Rc<Image>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -414,18 +438,73 @@ impl NativeResources for Backend {
         Ok(image)
     }
 }
-/// Linear storage and all persistent mapping handles share one reservation.
+/// Only the first consumer takes a mapping. Later uses share the destination.
+enum UploadSource {
+    /// No local staging while a copy owns it, after failed remap or before one-shot initialization.
+    Empty,
+    /// Writable until preparation unmaps the sealed prefix.
+    Mapped(wgpu::Buffer),
+    /// Before issue, preserve unmapped appends. One-shot inputs can be restaged.
+    Cancelled(Option<wgpu::Buffer>),
+}
+
+/// A reusable append destination has one staging buffer of matching capacity.
 pub struct Buffer {
     /// Native destination retained through the final GPU use.
     raw: wgpu::Buffer,
-    /// Only transient destinations can reuse a write mapping. The shared native
-    /// owner lends it to one upload and receives it back on confirmed retirement.
-    staging: Option<std::cell::Cell<Option<wgpu::Buffer>>>,
-    /// A pre-issue abort must replay the whole current version on next use.
-    retry: std::cell::Cell<bool>,
-
+    /// Preparation, cancellation and retirement exchange ownership through a shared native handle.
+    staging: std::cell::RefCell<UploadSource>,
     /// Compatible device without execution or presentation authority.
-    _core: Rc<Core>,
+    core: Rc<Core>,
+}
+
+impl Buffer {
+    /// Create a word-aligned device destination without submitting any work.
+    fn allocate(core: &Rc<Core>, role: LinearRole, capacity: usize) -> Result<Self, String> {
+        let usage = match role {
+            LinearRole::Index => wgpu::BufferUsages::INDEX,
+            LinearRole::Buffer(mask) => {
+                let mut flags = wgpu::BufferUsages::empty();
+                if mask.contains(GpuBufferUsage::VERTEX) {
+                    flags |= wgpu::BufferUsages::VERTEX;
+                }
+                if mask.contains(GpuBufferUsage::UNIFORM) {
+                    flags |= wgpu::BufferUsages::UNIFORM;
+                }
+                flags | wgpu::BufferUsages::COPY_SRC
+            }
+        };
+        let size = capacity.checked_next_multiple_of(4).ok_or("linear size overflow")? as u64;
+        if size > core.device.limits().max_buffer_size {
+            return Err("allocation exceeds the maximum buffer size".into());
+        }
+        // Resolve validation/OOM scopes before touching mapped memory.
+        // A failed create_buffer may return a placeholder handle.
+        let raw = core.scoped(|| {
+            Ok(core.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("neocogi.storage"),
+                size,
+                usage: usage | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        })?;
+        Ok(Self { core: core.clone(), raw, staging: std::cell::RefCell::new(UploadSource::Empty) })
+    }
+
+    /// Use a temporary view of the existing mapping, starting at zero for map alignment.
+    /// Initialize just the gap, new bytes and final copy word. Earlier slices stay intact.
+    fn write(target: &wgpu::Buffer, start: usize, base: usize, input: &[u8]) -> Result<(), String> {
+        let end = base.checked_add(input.len()).ok_or("upload size overflow")?;
+        let padded = end.checked_next_multiple_of(4).ok_or("upload padding overflow")?;
+        if start > base || input.is_empty() || padded as u64 > target.size() {
+            return Err("invalid mapped upload interval".into());
+        }
+        let mut mapped = target.get_mapped_range_mut(0..padded as u64).map_err(|e| e.to_string())?;
+        mapped.slice(start..base).fill(0);
+        mapped.slice(base..end).copy_from_slice(input);
+        mapped.slice(end..).fill(0);
+        Ok(())
+    }
 }
 
 /// Native sampler owned directly by its logical version and prepared uses.
@@ -446,10 +525,10 @@ impl Buffer {
 
     /// Inspect the returned mapping without holding the destination live.
     pub(super) fn mapped_staging(&self) -> Option<wgpu::Buffer> {
-        let slot = self.staging.as_ref()?;
-        let mapped = slot.take()?;
-        slot.set(Some(mapped.clone()));
-        Some(mapped)
+        match &*self.staging.borrow() {
+            UploadSource::Mapped(buffer) => Some(buffer.clone()),
+            _ => None,
+        }
     }
 
     /// Let native tests read the actual destination after its staging copy
@@ -985,8 +1064,7 @@ impl Executor {
     /// Reserve a checked destination without queueing any initialization.
     /// The first consumer uploads a complete image, including the tail word.
     pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
-        let core = self.core.clone();
-        source.native.realize(|| core.scoped(|| self.allocate_buffer(source, None)))?;
+        source.native.realize(|| self.allocate_buffer(source))?;
         // WebGPU guarantees zero initialization for a fresh buffer.
         if !source.zero_initial() {
             source.mark_dirty(0..source.byte_len());
@@ -994,72 +1072,18 @@ impl Executor {
         Ok(())
     }
 
-    /// Ordered transfer candidates arrive initialized.
+    /// Internal inputs need an initial upload on first use.
     fn buffer(&mut self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
-        self.allocate_buffer(source, Some(&source.upload_bytes()?))
+        let buffer = self.allocate_buffer(source)?;
+        self.fill_buffer(&buffer, source)?;
+        Ok(buffer)
     }
 
-    /// Reserve the same physical usage for both eager and internal allocations.
-    fn allocate_buffer(&mut self, source: &BufferVersion, bytes: Option<&[u8]>) -> Result<Rc<Buffer>, String> {
-        // Immutable buffers use the same first-use copy as internal inputs.
-        let usage = match source.role() {
-            LinearRole::Index => wgpu::BufferUsages::INDEX,
-            LinearRole::Buffer(mask) => {
-                let mut flags = wgpu::BufferUsages::empty();
-                if mask.contains(GpuBufferUsage::VERTEX) {
-                    flags |= wgpu::BufferUsages::VERTEX;
-                }
-                if mask.contains(GpuBufferUsage::UNIFORM) {
-                    flags |= wgpu::BufferUsages::UNIFORM;
-                }
-                flags | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
-            }
-        };
-        let size = source.capacity().checked_next_multiple_of(4).ok_or("linear size overflow")? as u64;
-        if size > self.core.device.limits().max_buffer_size {
-            return Err("allocation exceeds the maximum buffer size".into());
-        }
-        // Resolve validation/OOM scopes before touching mapped memory.
-        // A failed create_buffer may return a placeholder handle.
-        let raw = self.core.scoped(|| {
-            let raw = self.core.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("neocogi.storage"),
-                size,
-                usage: usage | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            Ok(raw)
-        })?;
-        let value = Rc::new(Buffer {
-            _core: self.core.clone(),
-            raw,
-            retry: std::cell::Cell::new(false),
-            staging: source.transient().then(Default::default),
-        });
-        if let Some(bytes) = bytes {
-            self.fill_buffer(&value, source, bytes, 0..bytes.len())?;
-        }
-        Ok(value)
+    /// Copy destinations and eager reservations start without a pending copy.
+    fn allocate_buffer(&self, source: &BufferVersion) -> Result<Rc<Buffer>, String> {
+        Buffer::allocate(&self.core, source.role(), source.capacity()).map(Rc::new)
     }
 
-    /// Map from zero to satisfy native alignment. Only the word-aligned
-    /// initialized interval, including the zeroed tail, may be copied.
-    fn write_mapped(target: &wgpu::Buffer, bytes: &[u8], dirty: std::ops::Range<usize>) -> Result<std::ops::Range<u64>, String> {
-        let end = dirty.end.next_multiple_of(4) as u64;
-        if dirty.is_empty() || dirty.end > bytes.len() || end > target.size() {
-            return Err("invalid mapped upload interval".into());
-        }
-        let span = (dirty.start & !3) as u64..end;
-        {
-            let mut mapped = target.get_mapped_range_mut(0..end).map_err(|e| e.to_string())?;
-            write_aligned(bytes, dirty, |offset, chunk| {
-                let start = offset as usize;
-                mapped.slice(start..start + chunk.len()).copy_from_slice(chunk);
-            });
-        }
-        target.unmap();
-        Ok(span)
-    }
     /// Scope validation before a sampler can become the version's native Ready value.
     fn sampler(&mut self, source: &SamplerVersion) -> Result<Rc<Sampler>, String> {
         let [min_lod, max_lod] = source.lod_bounds();
@@ -1784,52 +1808,6 @@ impl PreparedBlock {
     }
 }
 
-/// Buffer copies require four-byte offsets and lengths. Recover neighboring
-/// bytes from this exact snapshot and zero only the final allocation padding.
-/// All input lengths are bounded by the renderer's linear resource limit.
-fn write_aligned(bytes: &[u8], dirty: std::ops::Range<usize>, mut write: impl FnMut(u64, &[u8])) {
-    if dirty.start == dirty.end {
-        return;
-    }
-    let start = dirty.start & !3;
-    let end = dirty.end.next_multiple_of(4);
-    let full = end.min(bytes.len() & !3);
-    if start < full {
-        write(start as u64, &bytes[start..full]);
-    }
-    if full < end {
-        let mut tail = [0; 4];
-        tail[..bytes.len() - full].copy_from_slice(&bytes[full..]);
-        write(full as u64, &tail);
-    }
-}
-
-/// Every misaligned prefix and suffix must preserve neighboring logical bytes.
-#[test]
-fn aligned_updates_preserve_neighbors_and_only_pad_the_last_word() {
-    for len in 1usize..=17 {
-        let bytes: Vec<u8> = (1..=len as u8).collect();
-        for start in 0..=len {
-            for end in start..=len {
-                let mut actual = [0xff; 20];
-                let mut expected = actual;
-                if start < end {
-                    let low = start & !3;
-                    let high = end.next_multiple_of(4);
-                    expected[low..high].fill(0);
-                    expected[low..high.min(len)].copy_from_slice(&bytes[low..high.min(len)]);
-                }
-                write_aligned(&bytes, start..end, |offset, data| {
-                    assert!(offset.is_multiple_of(4) && data.len().is_multiple_of(4));
-                    actual[offset as usize..][..data.len()].copy_from_slice(data);
-                });
-                assert_eq!(actual, expected);
-            }
-        }
-    }
-}
-
-
 impl super::WgpuRenderer {
     /// Encode all preservation and patch commands after lazy uploads.
     pub(crate) fn direct_copy(&mut self, copy: crate::gpu::endpoint::DirectCopy<'_, Backend>) -> Result<super::CompletionFence, String> {
@@ -1842,7 +1820,7 @@ impl super::WgpuRenderer {
                 match (copy.src, copy.dst) {
                     (Buffer(input), Buffer(output)) => {
                         let src = input.native(&mut Preparation { executor })?;
-                        let dst = output.native.realize(|| executor.allocate_buffer(output, None))?;
+                        let dst = output.native.realize(|| executor.allocate_buffer(output))?;
                         if let Some(old) = copy.previous {
                             let previous = old.native(&mut Preparation { executor })?;
                             let end = copy.target + copy.len;
@@ -1863,7 +1841,7 @@ impl super::WgpuRenderer {
                     }
                     (Image(input), Buffer(output)) => {
                         let src = input.native(&mut Preparation { executor })?;
-                        let dst = output.native.realize(|| executor.allocate_buffer(output, None))?;
+                        let dst = output.native.realize(|| executor.allocate_buffer(output))?;
                         if let Some(old) = copy.previous {
                             let old = old.native(&mut Preparation { executor })?;
                             encoder.copy_buffer_to_buffer(&old.raw, 0, &dst.raw, 0, dst.raw.size());
