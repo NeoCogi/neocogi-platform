@@ -437,10 +437,9 @@ impl NativeResources for Backend {
     /// Exclusive logical/native slot admission permits updating this mapped capacity.
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         Self::check(preparation)?;
-        let range = source.dirty_range();
-        native.allocation.patch(range.start, &source.upload_bytes()?[range], source.byte_len())?;
-        source.commit_input();
-        Ok(())
+        // Standalone copies consume the same mapping as graphics uploads.
+        debug_assert!(source.transient());
+        native.allocation.flush()
     }
     /// Images retain their actual handle and reusable upload allocation.
     fn update_image(source: &TextureVersion, native: &Rc<Texture>, preparation: &mut Preparation<'_>) -> Result<(), String> {
@@ -857,20 +856,24 @@ impl Allocation {
         Ok(())
     }
 
-    /// A shorter epoch can expose previous data in the last native word.
-    /// Clear only this suffix before the single non-coherent flush.
-    fn patch(&self, offset: usize, bytes: &[u8], initialized: usize) -> Result<(), String> {
-        let padded = Self::padded_size(initialized)?;
-        if padded > self.size || offset.checked_add(bytes.len()).is_none_or(|end| end > initialized) {
+    /// Fill only the new suffix. Visibility is established once at first
+    /// use, after the final append, including for a noncoherent mapping.
+    fn write(&self, start: usize, base: usize, bytes: &[u8]) -> Result<(), String> {
+        let end = base.checked_add(bytes.len()).ok_or("native buffer extent overflow")?;
+        let padded = Self::padded_size(end)?;
+        if start > base || padded > self.size {
             return Err("native buffer extent mismatch".into());
         }
-        // SAFETY: The interval lies within the full persistent mapping.
-        // Exclusive slot admission excludes all other CPU and GPU readers.
+        // SAFETY: The complete interval lies within the persistent mapping.
+        // Fresh allocations have no readers. For appends the slot grants
+        // unique native access and earlier slices end at or before start.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.memory.pointer.as_ptr().add(offset), bytes.len());
-            std::ptr::write_bytes(self.memory.pointer.as_ptr().add(initialized), 0, padded as usize - initialized);
+            let dst = self.memory.pointer.as_ptr();
+            std::ptr::write_bytes(dst.add(start), 0, base - start);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(base), bytes.len());
+            std::ptr::write_bytes(dst.add(end), 0, padded as usize - end);
         }
-        self.flush()
+        Ok(())
     }
 
     /// Writes fixed physical capacity after common logical/native exclusivity
@@ -939,6 +942,17 @@ pub struct Buffer {
     /// Persistent initialized storage is destroyed after its final native owner retires.
     allocation: Allocation,
 }
+impl crate::gpu::native::physical::Buffer<Core> for Buffer {
+    fn mapped(core: &Rc<Core>, capacity: usize) -> Result<Option<Self>, String> {
+        let usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
+        Ok(Some(Self { allocation: Allocation::reserve(core, capacity, usage)? }))
+    }
+
+    fn append(&mut self, start: usize, base: usize, input: &[u8]) -> Result<(), String> {
+        self.allocation.write(start, base, input)
+    }
+}
+
 impl Buffer {
     /// Native owner of an exported transform feedback buffer.
     pub(in crate::gpu) fn core(&self) -> &Core {
@@ -1710,15 +1724,9 @@ impl Executor {
         })
     }
 
-    /// Reserve only capacity for append storage. Even a sealed prefix
-    /// belongs to its first consuming upload, which may still be cancelled.
     /// Persistent inputs commit when their new mapping has been flushed.
     pub(super) fn reserve_buffer(&mut self, source: &BufferVersion) -> Result<(), String> {
         source.native.realize(|| {
-            if source.transient() {
-                let allocation = Allocation::reserve(&self.core, source.capacity(), Self::buffer_usage(source))?;
-                return Ok(Rc::new(Buffer { allocation }));
-            }
             let native = self.buffer(source)?;
             source.commit_input();
             Ok(native)
@@ -1750,7 +1758,8 @@ impl Executor {
             allocation.overwrite(source.byte_len(), None)?;
         } else {
             let bytes = source.upload_bytes()?;
-            allocation.patch(0, &bytes, bytes.len())?;
+            allocation.write(0, 0, &bytes)?;
+            allocation.flush()?;
         }
         Ok(Rc::new(Buffer { allocation }))
     }

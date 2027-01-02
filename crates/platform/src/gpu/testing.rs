@@ -310,6 +310,7 @@ impl Drop for Pipeline {
         self.core.destroyed.set(self.core.destroyed.get() + 1);
     }
 }
+impl crate::gpu::native::physical::Buffer<Core> for Storage {}
 impl crate::gpu::native::physical::Device for Core {
     fn storage_available(&self) -> Result<(), String> {
         if self.available.get() {

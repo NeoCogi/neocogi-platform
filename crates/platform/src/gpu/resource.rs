@@ -25,7 +25,7 @@ pub(crate) mod batch;
 
 pub(crate) use buffer::BufferObject;
 
-use crate::gpu::{abi::*};
+use crate::gpu::{abi::*, attachment::OpenError};
 use crate::render::shader::Shader;
 #[cfg(test)]
 use neocogi_com_sdk::com_object;
@@ -119,8 +119,8 @@ resource_object!(SamplerObject, SamplerVersion);
 resource_object!(PipelineObject, PipelineVersion);
 
 impl<B: NativeResources> ResourceManager<B> {
-    /// Reserve all three CPU buffers before the device reserves their native peers.
-    pub(crate) fn new(core: &Rc<B::Core>, window: &Rc<crate::gpu::endpoint::WindowState>) -> Result<Self, NcStatus> {
+    /// Reserve all three slots before export, preserving native setup diagnostics.
+    pub(crate) fn new(core: &Rc<B::Core>, window: &Rc<crate::gpu::endpoint::WindowState>) -> Result<Self, OpenError> {
         let mut last_storage = 0;
         let initial = buffer::initial_capacity::<B>(core);
         let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, initial);
@@ -298,8 +298,8 @@ pub(crate) enum VersionBytes {
     Device { len: usize, initial: Option<InitialData> },
     /// The logical extent survives clearing or releasing the scratch vector.
     Transient {
-        /// First-use data and reusable capacity while this is a pool member.
-        data: InitialData,
+        /// Only backends without mapped appends keep a CPU vector.
+        data: Option<InitialData>,
         /// Valid native prefix, updated by a shared append before sealing.
         len: Cell<usize>,
         /// Logical reservation shared by CPU and GPU, excluding native padding.
@@ -548,6 +548,7 @@ impl<B: NativeResources> BufferVersion<B> {
     }
 
     /// Called only by a refresh after native and logical ownership checks.
+    #[cfg(any(test, feature = "glow", feature = "webgl", feature = "wgpu"))]
     pub(crate) fn dirty_range(&self) -> std::ops::Range<usize> {
         let (start, end) = self.pending_upload().expect("refresh requires pending bytes");
         start..end

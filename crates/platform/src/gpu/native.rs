@@ -74,6 +74,19 @@ pub(crate) mod physical {
             Ok(())
         }
     }
+    /// Backends with writable mappings store appends in native memory.
+    /// GL and the CPU fixture use the common vector.
+    pub trait Buffer<C>: Sized {
+        /// Reserve a mapping for a whole slot, including alignment padding.
+        fn mapped(_core: &std::rc::Rc<C>, _capacity: usize) -> Result<Option<Self>, String> {
+            Ok(None)
+        }
+        /// Write the unused suffix and zero both the gap and native tail.
+        /// Failure must preserve the existing prefix.
+        fn append(&mut self, _start: usize, _base: usize, _input: &[u8]) -> Result<(), String> {
+            unreachable!("host vector")
+        }
+    }
     /// Check the physical owner independently from public metadata.
     pub trait Image<C> {
         /// Compare lifetime owners without exposing the image's core.
@@ -178,7 +191,7 @@ pub trait NativeResources: crate::gpu::resource::handle::LocalBackend + Sized + 
     /// Hardware/context lifetime only; no renderer, resource map, channel endpoint or submitted work.
     type Core: physical::Device + 'static;
     /// Initialized native vertex/index allocation, independent of its source version.
-    type Buffer: 'static;
+    type Buffer: physical::Buffer<Self::Core> + 'static;
     /// Shared initialized native image, with no public COM owner or source-version back-reference.
     type Image: physical::Image<Self::Core> + 'static;
     /// Immutable native sampling state.
@@ -282,6 +295,17 @@ impl<T, C: Default> NativeSlot<T, C> {
             State::Ready(value, _) if !writing || (Rc::strong_count(value) == 1 && Rc::weak_count(value) == 0) => Ok(Some(value.clone())),
             State::Ready(..) => Err("native resource still has prepared or submitted owners".into()),
         }
+    }
+
+    /// Earlier slices can share the logical version. No prepared command
+    /// or queue operation may own the mapping while it is being extended.
+    pub(crate) fn append<Core>(&self, start: usize, base: usize, input: &[u8]) -> Result<(), String>
+    where
+        T: physical::Buffer<Core>,
+    {
+        let mut state = self.state.borrow_mut();
+        let State::Ready(value, _) = &mut *state else { unreachable!("reserved append") };
+        Rc::get_mut(value).ok_or("append buffer in use")?.append(start, base, input)
     }
 
     /// Inspect the native upload state without creating a second owner.

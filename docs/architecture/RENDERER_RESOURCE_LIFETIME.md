@@ -100,16 +100,14 @@ backend when it can drop its references. A strong count alone cannot tell
 the backend when the GPU has finished.
 
 The [three append buffers](../contracts/GPU_RENDERING.md#shared-upload-storage)
-belong to the device. Each keeps a CPU vector and a native allocation from
-startup through idle periods. The current slot holds the largest capacity.
-A smaller slot catches up when selected. Restart requires exclusive access
-to both the version and its native store. Growth or replacement releases
-the device's reference to the displaced pair. Other users keep the exact
-native allocation through last use. Accepted uploads clear the vector
-while pooled and release it when displaced. A slot displaced after upload
-releases the cleared vector immediately. A cancelled preparation leaves
-input available for replay. Neither clearing nor releasing input grants
-permission to overwrite the native allocation.
+belong to the device. Vulkan appends into its persistent mapping. Other
+backends keep a CPU vector alongside the native allocation. A cancelled
+preparation leaves the prefix available for replay. Acceptance clears any
+pooled vector, releasing displaced vectors. The current slot holds the
+largest capacity. A smaller slot catches up when selected. Restart requires
+exclusive access to both the version and its native store. Growth releases
+the device's reference to the displaced slot. Other users keep the exact
+native allocation through last use.
 
 | Boundary | Required behavior |
 | --- | --- |

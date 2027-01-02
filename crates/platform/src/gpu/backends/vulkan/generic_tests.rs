@@ -49,8 +49,8 @@ fn uncertain_upload_status_retains_owners_until_idle_and_rejects_reuse() {
         let mut target = Target::new(core.clone(), 8, 8);
         target.render_color(&mut executor, Vec::new(), Size { width: 8, height: 8 }, [0.25, 0.5, 0.75, 1.]);
         let previous = target.read(&target.pixels);
-        let baseline = core.memory_count.get();
         let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::vulkan::Backend>::new(executor.core.clone()).unwrap();
+        let baseline = core.memory_count.get();
 
         let image = gpu
             .create_texture(
@@ -1021,7 +1021,7 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
         .image_extent(vk::Format::R8G8B8A8_UNORM, width, 1, vk::ImageUsageFlags::SAMPLED)
         .unwrap_err();
     assert_eq!(error, "Vulkan image dimensions exceed device limits");
-    assert_eq!(core.memory_count.get(), 0);
+    assert_eq!(core.memory_count.get(), APPEND_BUFFER_COUNT as u32);
     assert!(!executor.unusable());
     let valid = gpu
         .create_texture(
@@ -1037,10 +1037,11 @@ fn logical_images_exceeding_native_dimensions_reject_before_native_allocation() 
             pass: vk::RenderPass::null(),
         })
         .unwrap();
-    assert_eq!(core.memory_count.get(), 1);
+    assert_eq!(core.memory_count.get(), APPEND_BUFFER_COUNT as u32 + 1);
     drop(native);
     drop(valid);
     gpu.maintain().unwrap();
+    drop(gpu);
     drop(executor);
     assert_eq!(core.memory_count.get(), 1, "returned version owns native storage beyond the driver");
     drop(version);
@@ -1290,7 +1291,7 @@ fn observed_device_loss_rejects_previously_realized_native_storage() {
             pass: vk::RenderPass::null(),
         })
         .unwrap();
-    assert_eq!(core.live_allocations(), 1);
+    assert_eq!(core.live_allocations(), APPEND_BUFFER_COUNT as u32);
     // Exercise the same error classifier used by actual Vulkan calls; deliberately losing a
     // physical device is neither deterministic nor necessary to test the authoritative latch.
     assert!(
@@ -1537,7 +1538,6 @@ fn uploads_reuse_idle_buffers_and_textures_without_overwriting_captures() {
     );
     // Reserving native capacity must leave each unused slot immediately writable.
     for slot in [&pinned.0, &pinned.1] {
-        executor.reserve_buffer(slot).unwrap();
         assert!(slot.native.idle());
     }
     let mut handles = None;
@@ -1549,15 +1549,14 @@ fn uploads_reuse_idle_buffers_and_textures_without_overwriting_captures() {
         drop(page);
         let pixels = gpu.texture_snapshot(image.as_com_ref()).unwrap();
         if handles.is_none() {
-            executor.reserve_buffer(&source).unwrap();
             assert!(source.native.idle());
             assert_eq!(core.live_allocations(), 3);
         }
         if fill == 1 || fill == 2 {
-            // The first attempt aborts before any native write. The second records
-            // the complete list but loses its acquisition before submission.
+            // Both attempts can abort with the bytes already in the final
+            // mapping. Neither attempt may require a host copy for retry.
             let allocations = core.live_allocations();
-            assert_eq!(source.upload_bytes().unwrap().as_ref(), vec![fill; len]);
+            assert!(source.initial().is_none());
             let buffer_dirty = source.plan_native().unwrap().1;
             let (prior, image_dirty) = pixels.plan_native().unwrap();
             let first = prior.is_none();
@@ -1617,7 +1616,7 @@ fn uploads_reuse_idle_buffers_and_textures_without_overwriting_captures() {
                 // recorded or pending operation can access these mappings yet.
                 unsafe {
                     assert_eq!(*texture.upload.as_ref().unwrap().memory.pointer.as_ptr().add(64), 1);
-                    assert_eq!(*linear.allocation.memory.pointer.as_ptr(), 1, "planning cannot overwrite the previous upload");
+                    assert_eq!(*linear.allocation.memory.pointer.as_ptr(), fill, "append precedes planning");
                     let cmd = core
                         .device
                         .allocate_command_buffers(
@@ -1784,6 +1783,8 @@ fn uncertain_texture_rewrites_exclude_uploads_and_other_compatible_executors() {
         drop((pinned, native, changed, failed, image));
         gpu.maintain().unwrap();
         compatible.collect().unwrap();
+        assert_eq!(core.live_allocations(), APPEND_BUFFER_COUNT as u32);
+        drop(gpu);
         assert_eq!(core.live_allocations(), 0);
     }
 }

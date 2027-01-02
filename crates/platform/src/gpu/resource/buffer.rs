@@ -1,6 +1,7 @@
 //! Immutable storage versions and reusable device-local append storage.
 
 use super::*;
+use crate::gpu::native::physical::Buffer as _;
 
 impl<B: NativeResources> BufferVersion<B> {
     /// A dependent CPU operation must observe successful completion first.
@@ -121,7 +122,7 @@ impl<B: NativeResources> BufferVersion<B> {
     pub(crate) fn input(&self) -> Option<InputBytes<'_>> {
         match &self.bytes {
             VersionBytes::Transient { data, len, .. } => {
-                let pin = data.pin()?;
+                let pin = data.as_ref()?.pin()?;
                 (pin.len() == len.get()).then_some(InputBytes::Pinned(pin))
             }
             VersionBytes::Device { initial, .. } => Some(InputBytes::Pinned(initial.as_ref()?.pin()?)),
@@ -142,7 +143,7 @@ impl<B: NativeResources> BufferVersion<B> {
     pub(crate) fn initial(&self) -> Option<&InitialData> {
         match &self.bytes {
             VersionBytes::Device { initial, .. } => initial.as_ref(),
-            VersionBytes::Transient { data, .. } => Some(data),
+            VersionBytes::Transient { data, .. } => data.as_ref(),
         }
     }
 
@@ -161,7 +162,7 @@ impl<B: NativeResources> BufferVersion<B> {
         read(&bytes)
     }
 
-    /// First consumption freezes the exact prefix without moving the vector.
+    /// First consumption freezes the prefix for upload or mapped visibility.
     pub(crate) fn seal(&self) {
         if self.transient() && matches!(*self.upload.borrow(), UploadState::Open) {
             self.upload.replace(UploadState::Dirty(0, self.byte_len()));
@@ -178,15 +179,21 @@ impl<B: NativeResources> BufferVersion<B> {
 
     /// The private owner and native reservation already exist. A zero
     /// base restarts idle or new storage, dropping any abandoned prefix.
-    fn append_at(&self, base: usize, input: &[u8]) {
+    fn append_at(&self, base: usize, input: &[u8]) -> Result<(), NcStatus> {
         let VersionBytes::Transient { data, len, .. } = &self.bytes else { unreachable!("append storage") };
-        let mut bytes = data.cursor();
-        bytes.resize(base, 0);
-        bytes.extend_from_slice(input);
-        len.set(bytes.len());
+        if let Some(data) = data {
+            let mut bytes = data.cursor();
+            bytes.resize(base, 0);
+            bytes.extend_from_slice(input);
+        } else {
+            let start = if base == 0 { 0 } else { len.get() };
+            self.native.append::<B::Core>(start, base, input).map_err(|_| RENDER_E_BACKEND)?;
+        }
+        len.set(base + input.len());
         if base == 0 {
             self.upload.replace(UploadState::Open);
         }
+        Ok(())
     }
 }
 
@@ -195,23 +202,32 @@ fn append_limit<B: NativeResources>(core: &B::Core) -> usize {
     B::max_buffer_bytes(core).min(MAX_BUFFER_BYTES as u64) as usize & !3
 }
 
-/// Initial byte capacity of each CPU vector and its matching native buffer.
+/// Initial byte capacity of each reusable append slot.
 pub(super) fn initial_capacity<B: NativeResources>(core: &B::Core) -> usize {
     4096.min(append_limit::<B>(core))
 }
 
 impl<B: NativeResources> BufferVersion<B> {
-    /// Reserve an empty prefix and let the backend allocate its native
-    /// peer without uploading any uninitialized bytes.
-    pub(super) fn scratch(core: &Rc<B::Core>, key: ContentKey, capacity: usize) -> Result<Rc<Self>, NcStatus> {
+    /// Allocate exactly one place for application bytes per slot.
+    pub(super) fn scratch(core: &Rc<B::Core>, key: ContentKey, capacity: usize) -> Result<Rc<Self>, OpenError> {
         if capacity > append_limit::<B>(core) {
-            return Err(NC_E_OUT_OF_RANGE);
+            return Err(NC_E_OUT_OF_RANGE.into());
         }
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+        let mapped = B::Buffer::mapped(core, capacity)?;
+        let data = if mapped.is_none() {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(capacity).map_err(|_| NC_E_OUT_OF_MEMORY)?;
+            Some(InitialData::pooled(bytes))
+        } else {
+            None
+        };
         let role = LinearRole::Buffer(GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM);
-        let empty = VersionBytes::Transient { data: InitialData::pooled(bytes), len: Cell::new(0), capacity };
-        Ok(Rc::new(Self::linear(core, key, role, empty)))
+        let empty = VersionBytes::Transient { data, len: Cell::new(0), capacity };
+        let slot = Self::linear(core, key, role, empty);
+        if let Some(buffer) = mapped {
+            slot.native.realize(|| Ok(Rc::new(buffer)))?;
+        }
+        Ok(Rc::new(slot))
     }
 }
 
@@ -235,7 +251,7 @@ impl<B: NativeResources> ResourceManager<B> {
             if base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)? <= capacity {
                 let input = BufferObject { desc, base: base as u64, current: current.clone() };
                 let public = self.issue::<ITransientGpuBufferAbi>((), Rc::new(input))?;
-                self.appends[0].append_at(base, data);
+                self.appends[0].append_at(base, data)?;
                 return Ok(public);
             }
         }
@@ -260,7 +276,11 @@ impl<B: NativeResources> ResourceManager<B> {
         };
         let key = self.content_key()?;
         let replacement = if idle.is_none() || size < target {
-            Some(BufferVersion::scratch(&self.appends[index].core, key, target)?)
+            // Unlike device creation, append returns only a call status.
+            Some(BufferVersion::scratch(&self.appends[index].core, key, target).map_err(|error| match error {
+                OpenError::Call(status) => status,
+                OpenError::Rejected(_) => RENDER_E_BACKEND,
+            })?)
         } else {
             // No logical or native reader can observe this unused identity
             // if owner allocation fails. The bytes and cursor stay intact.
@@ -269,14 +289,19 @@ impl<B: NativeResources> ResourceManager<B> {
         };
         let current = replacement.as_ref().unwrap_or(&self.appends[index]).clone();
         let public = self.issue::<ITransientGpuBufferAbi>((), Rc::new(BufferObject { desc, base: 0, current }))?;
+        if let Some(replacement) = &replacement
+            && replacement.initial().is_some()
+        {
+            reserve(replacement)?;
+        }
+        replacement.as_ref().unwrap_or(&self.appends[index]).append_at(0, data)?;
         if let Some(replacement) = replacement {
-            reserve(&replacement)?;
-            let VersionBytes::Transient { data, .. } = &self.appends[index].bytes else { unreachable!("append storage") };
-            data.displace();
+            if let Some(previous) = self.appends[index].initial() {
+                previous.displace();
+            }
             self.appends[index] = replacement;
         }
         self.appends[..=index].rotate_right(1);
-        self.appends[0].append_at(0, data);
         Ok(public)
     }
 }

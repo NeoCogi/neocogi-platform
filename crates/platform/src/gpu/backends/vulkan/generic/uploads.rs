@@ -1,7 +1,6 @@
 //! Upload planning spans every pass and segment in one graphics submission.
 //! Preparation reserves owners only. Queue acceptance publishes their contents.
 use super::*;
-use std::ops::Range;
 use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
 
 /// Dense writes in first-use order. The source slot remembers a possible
@@ -21,8 +20,6 @@ struct Linear {
     source: Option<Rc<BufferVersion>>,
     /// Owned by prepared draws and this transaction.
     native: Rc<Buffer>,
-    /// Includes every pending change, or the entire fresh version.
-    span: Range<usize>,
 }
 
 /// A complete upload operation. Staging survives until the graphics fence.
@@ -71,15 +68,15 @@ impl Preparation<'_> {
         }
         let (existing, dirty) = source.plan_native()?;
         let len = source.byte_len();
-        let (native, span) = match existing {
+        let native = match existing {
             Some(native) if !dirty => return Ok(native),
-            Some(native) => (native, source.dirty_range()),
+            Some(native) => native,
             None => {
                 let allocation = Allocation::reserve(core, source.capacity(), Executor::buffer_usage(source))?;
-                (Rc::new(Buffer { allocation }), 0..len)
+                Rc::new(Buffer { allocation })
             }
         };
-        if span.start > span.end || span.end > len || Allocation::padded_size(len)? > native.allocation.size {
+        if Allocation::padded_size(len)? > native.allocation.size {
             return Err("invalid Vulkan buffer update range".into());
         }
         plan.buffers.try_reserve(1).map_err(|e| e.to_string())?;
@@ -87,7 +84,6 @@ impl Preparation<'_> {
         plan.buffers.push(Linear {
             source: Some(source.clone()),
             native: native.clone(),
-            span,
         });
         Ok(native)
     }
@@ -169,13 +165,15 @@ impl Preparation<'_> {
 
 impl Uploads {
     /// Record once, on the graphics queue's primary command buffer, outside
-    /// all render passes. No mapped write precedes complete CPU preparation.
-    /// Even a failed flush leaves the published dirty ranges intact for retry.
+    /// all render passes. Appends already reside in their final mapping.
+    /// A failed flush leaves the same sealed prefix available for retry.
     pub(in crate::gpu::backends::vulkan) fn record(&self, command: vk::CommandBuffer) -> Result<(), String> {
         for step in &self.buffers {
             let source = step.source.as_ref().ok_or("published Vulkan buffer upload")?;
-            let bytes = source.upload_bytes()?;
-            step.native.allocation.patch(step.span.start, &bytes[step.span.clone()], bytes.len())?;
+            if !source.transient() {
+                step.native.allocation.write(0, 0, &source.upload_bytes()?)?;
+            }
+            step.native.allocation.flush()?;
         }
         for step in &self.images {
             let source = step.source.as_ref().ok_or("published Vulkan image upload")?;

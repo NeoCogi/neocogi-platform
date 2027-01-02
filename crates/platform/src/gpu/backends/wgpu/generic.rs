@@ -213,6 +213,7 @@ fn view_dimension(dimension: GpuTextureDimension) -> wgpu::TextureViewDimension 
     }
 }
 
+impl crate::gpu::native::physical::Buffer<Core> for Buffer {}
 impl crate::gpu::native::physical::Device for Core {
     fn storage_available(&self) -> Result<(), String> {
         self.check()

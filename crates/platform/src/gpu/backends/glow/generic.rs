@@ -263,6 +263,7 @@ pub struct Preparation<'a> {
     /// The existing driver owns queues and completion tracking, not the shared physical core.
     executor: &'a mut Executor,
 }
+impl crate::gpu::native::physical::Buffer<Core> for Buffer {}
 impl crate::gpu::native::physical::Device for Core {
     fn health(&self) -> Result<(), String> {
         self.ensure_live()

@@ -1,4 +1,4 @@
-//! End-to-end transfers from immutable native images through real COM handles.
+//! End-to-end transfers from retained buffers and native images through real COM handles.
 use super::*;
 
 /// Observe the same result twice, including all requested prefix and row padding.
@@ -9,6 +9,33 @@ fn verify(device: &mut ComBox<IRenderDeviceAbi>, work: ComBox<IGpuSubmissionAbi>
         let mut out = NcOutputBuffer::new();
         q.readback(work.as_com_ref(), out.output(0, expected.len())).into_result().unwrap();
         assert_eq!(out.as_slice(), expected);
+    }
+}
+
+/// Retain each displaced mapping through its first GPU consumer. The
+/// second slice starts after an alignment gap in the original allocation.
+#[test]
+#[ignore = "requires a native display and graphics adapter"]
+fn append_growth_keeps_each_copy_source_until_its_first_transfer() {
+    let _session = native_session();
+    let mut native = window();
+    let device = &mut native.window.device;
+    let mut sources = Vec::new();
+    for (i, size) in [5, 4, 4096, 8192, 16384].into_iter().enumerate() {
+        let bytes = vec![i as u8 + 1; size];
+        let source = device.append_buffer(GpuBufferUsage::UNIFORM, neocogi_com_sdk::NcCopyFromBufferOffset::new(0, &bytes)).into_result().unwrap();
+        sources.push((source, bytes));
+    }
+    let mut dst = device.create_writable_buffer(GpuBufferDesc { usage: GpuBufferUsage::NONE, byte_len: 4 }).into_result().unwrap();
+    for (source, bytes) in sources.into_iter().rev() {
+        let region = GpuBufferCopy { src_offset: (bytes.len() as u64 - 4) & !3, dst_offset: 0, byte_len: 4 };
+        let copy = device.query_mut::<IRenderTransferAbi>().unwrap()
+            .copy_buffer_result(source.query_ref::<IGpuBufferAbi>().unwrap(), dst.as_com_mut(), region).into_result().unwrap();
+        drop(source);
+        wait(device, &copy, NC_OK);
+        let read = device.query_mut::<IRenderTransferAbi>().unwrap()
+            .read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 0, byte_len: 4 }).into_result().unwrap();
+        verify(device, read, &bytes[..4]);
     }
 }
 

@@ -104,7 +104,8 @@ impl VulkanRenderer {
                 let size = buffer.byte_len();
                 let allocation = Allocation::reserve(core, size, Executor::buffer_usage(buffer))?;
                 if size as u64 != allocation.size {
-                    allocation.patch(size, &[], size)?;
+                    allocation.write(size, size, &[])?;
+                    allocation.flush()?;
                 }
                 Ok(Rc::new(Buffer { allocation }))
             })?),

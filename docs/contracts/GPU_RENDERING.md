@@ -225,13 +225,16 @@ Later index replacements and transient uploads can fail at native preparation.
 
 ### Shared upload storage
 
-Opening a device reserves three pairs of CPU vectors and native buffers
-on GLES, WebGL, Vulkan and wgpu. Each starts at 4 KiB or the device's
-smaller word-aligned buffer limit. The usual total is 12 KiB on each
-side before driver overhead and staging. The CPU vector batches borrowed
-input into one upload and supplies bytes for buffer and texture copies
-and GL uniform padding. A failed reservation
-fails device creation. No application payload is uploaded at this point.
+Opening a device reserves three append slots on GLES, WebGL, Vulkan and
+wgpu. Each starts at 4 KiB or the device's smaller word-aligned buffer
+limit. A failed reservation fails device creation.
+
+Vulkan writes each append directly into its final persistent mapping.
+The slot has no CPU vector. Writes zero alignment gaps and the final
+16-byte binding tail. The first consuming draw or standalone copy flushes
+noncoherent memory before GPU access. A rejected preparation can retry
+from the same bytes. GLES, WebGL and wgpu use a reusable CPU vector per
+slot and upload the initialized prefix at first use.
 
 One cursor serves all vertex and uniform appends across encoder borrows.
 Each append takes a nonempty input at offset zero. The physical base is
@@ -240,34 +243,29 @@ The logical length excludes gaps and padding. Bounds checks use that length.
 The renderer adds the private base once when recording the physical address.
 
 An open prefix can grow several times during one recording. When the next
-append cannot fit, the device replaces that slot with a pair large enough
+append cannot fit, the device replaces that slot with one large enough
 for the new input, normally doubling capacity up to the device limit. Earlier
 slices stay on their original allocations until their last consumers finish.
-The device selects the backing and offset before allocating the slice
-handle. Only after the handle and any new native storage are ready can
-it advance the cursor or displace a slot. A failed reservation leaves
-the previous prefix usable and the slot order unchanged.
+Only after the owner, storage and first write succeed can the device
+advance the cursor or displace a slot. Failure leaves the previous prefix
+usable and the slot order unchanged.
 
 Capturing a pass pins its slices. Later passes can append disjoint ranges
-until submission validation freezes the prefix. An explicit copy can
-freeze it earlier. Cancelling preparation preserves the data for replay.
-Only the initialized prefix and required padding are uploaded. Once
-the backend accepts the upload, the device clears the CPU vector and
-retains its capacity. The native allocation and the captured range
-continue to serve draws and copies. Clearing does not erase memory.
+until submission freezes the prefix. An explicit copy can freeze it earlier.
+Only the initialized prefix and required padding are consumed. Once a
+backend accepts a vector upload, the device clears the pooled vector and
+retains its capacity. Clearing does not erase memory.
 
-The next stream reuses an idle pair, clears any abandoned input and assigns
-a fresh content identity. A smaller pair grows to match the largest when selected.
-All three keep their capacity through idle periods. Each must be free of
-both logical and native users before reuse. Neither presentation nor the
-start of a recording invalidates a slice.
+The next stream reuses an idle slot, discards abandoned input and assigns
+a fresh content identity. A smaller slot grows to match the largest when
+selected. Each must be free of both logical and native users before reuse.
+Neither presentation nor the start of a recording invalidates a slice.
 
 A handle, geometry, pending transfer or replayable block can keep a whole
-allocation alive. If all three pairs are pinned, the renderer replaces
-the least recently selected pair. Its previous users keep the displaced
-native allocation. A displaced CPU vector is released immediately if
-already consumed. Otherwise it lives until the first successful upload
-or the last owner drops. The three slots bound reusable storage. Live older allocations
+allocation alive. If all three slots are pinned, the renderer replaces
+the least recently selected slot. Prior users retain its allocation.
+A displaced CPU vector survives until upload acceptance or the last
+owner drops. The three slots bound reusable storage. Live older allocations
 can raise memory use beyond those slots. Use immutable buffers for long-lived
 assets. The device releases its scratch storage at shutdown.
 
@@ -624,8 +622,8 @@ for matrix in matrices {
 ```
 
 Check `GpuFeature::BufferAppend`. GLES3 and WebGL2 upload the initialized
-prefix at preparation. Vulkan writes mapped storage and flushes noncoherent
-intervals. Host reads always use [ordered transfers](#ordered-buffer-transfers).
+prefix at preparation. Vulkan flushes noncoherent append mappings before
+first use. Host reads always use [ordered transfers](#ordered-buffer-transfers).
 
 The 0.5 Rust inspection API exposes `BufferVersion::byte_len()` for the
 initialized backing prefix. The previous `BufferVersion::bytes()`,
