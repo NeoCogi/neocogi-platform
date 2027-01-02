@@ -32,7 +32,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// follows the last source callback and precedes registration of any bytes.
     fn allocate_buffer<I>(&mut self, desc: GpuBufferDesc, source: Option<ComRef<'_, IGpuDataSourceAbi>>) -> Result<ComBox<I>, NcStatus>
     where
-        I: handle::Class<B, Data = Rc<BufferBinding<B>>, Metadata = GpuBufferDesc, Object = ComBox<I>>,
+        I: handle::Class<B, Data = Rc<BufferObject<B>>, Metadata = (), Object = ComBox<I>>,
     {
         self.render.discard_dropped_frame();
         desc.checked_len()?;
@@ -55,7 +55,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         });
         let registered = (|| {
             self.reserve_slots(std::slice::from_ref(&buffer.current))?;
-            self.resources.issue::<I>(desc, BufferBinding::ready(buffer))
+            self.resources.issue::<I>((), Rc::new(buffer))
         })().inspect_err(|_| self.collect());
         #[cfg(any(test, feature = "test-support"))]
         if let (Ok(_), Some(event)) = (&registered, event) {
@@ -446,13 +446,8 @@ impl<B: NativeResources, D: Driver<B>> IRenderEncoder for Device<B, D> {
         ComResult::from_fn(|| {
             self.select_storage()?;
             let input = self.resources.input(buffer)?;
-            let previous = self
-                .resources
-                .get(geometry.as_com_ref())?
-                .borrow_mut()
-                .set_stream(slot, &input.read(), stream)?;
-            // The edit is committed. Release the old stream outside both
-            // borrows, then settle any nested destruction before returning.
+            let previous = self.resources.get(geometry.as_com_ref())?.borrow_mut().set_stream(slot, input, stream)?;
+            // Release the old stream outside the geometry borrow and settle nested destruction.
             drop(previous);
             self.collect_storage()
         })

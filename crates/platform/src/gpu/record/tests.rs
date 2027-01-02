@@ -445,6 +445,46 @@ fn uniform_draws_share_backings_and_replay_after_three_growths() {
     }
 }
 
+/// Only an active view observes the owner. Sealed commands must keep the
+/// old version through a later write, even after the last public drop.
+#[test]
+fn writable_uniform_can_change_after_sealing_and_frame_abandonment() {
+    let mut gpu = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let surface = gpu.framebuffer().unwrap();
+    let pipeline = transform_pipeline(&mut gpu, &surface);
+    let desc = GpuBufferDesc { usage: GpuBufferUsage::UNIFORM, byte_len: 64 };
+    for abandon in [false, true] {
+        let mut dst = gpu.create_writable_buffer(desc).into_result().unwrap();
+        let original = gpu.buffer_snapshot(dst.as_com_ref()).unwrap();
+        let mut frame = gpu.begin_frame().into_result().unwrap();
+        let mut view = gpu.begin_view(frame.as_com_mut(), surface.as_com_ref(), root()).into_result().unwrap();
+        gpu.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();
+        let input = dst.query_ref::<IGpuBufferAbi>().unwrap();
+        gpu.bind_uniform_buffer(view.as_com_mut(), GpuShaderStage::Vertex, 0, input, GpuBufferRange { offset: 0, byte_len: 64 })
+            .into_result().unwrap();
+        gpu.draw(view.as_com_mut(), 3, 1, 0).into_result().unwrap();
+        let block = if abandon {
+            drop(frame);
+            None
+        } else {
+            gpu.end_view(view.as_com_mut()).into_result().unwrap();
+            let block = gpu.take_block(frame.as_com_mut()).into_result().unwrap();
+            gpu.end_frame(frame.as_com_mut()).into_result().unwrap();
+            Some(block)
+        };
+        let region = GpuBufferCopy { src_offset: 0, dst_offset: 32, byte_len: 32 };
+        let work = gpu.transfer().copy_within_buffer_result(dst.as_com_mut(), region).into_result().unwrap();
+        assert_eq!(work.accepted().into_result(), Ok(true));
+        assert!(!Rc::ptr_eq(&original, &gpu.buffer_snapshot(dst.as_com_ref()).unwrap()));
+        assert_eq!(dst.desc().into_result().unwrap().byte_len, desc.byte_len);
+        drop(dst);
+        if let Some(block) = block {
+            let retained = gpu.block_snapshot(block.as_com_ref()).unwrap();
+            assert!(Rc::ptr_eq(&original, &retained.draws().next().unwrap().uniforms[0].data.buffer));
+        }
+    }
+}
+
 /// Multiple initialized ranges can share one generation through replay.
 #[test]
 fn same_frame_uniform_draws_capture_only_the_requested_revisions() {

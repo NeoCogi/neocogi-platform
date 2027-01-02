@@ -3,12 +3,12 @@
 //! state, while recorded versions retain their own physical dependencies.
 use super::*;
 use crate::gpu::record::{FrameToken, ViewToken};
-use neocogi_com_sdk::{ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner, __ComSharedInner};
+use neocogi_com_sdk::{ComExclusiveObject, ComMut, ComObject, IUnknownVTable, NcObjectUnknownVTable, __ComBoxedInner, __ComSharedInner};
 use std::{ffi::c_void, ptr::NonNull};
 
 /// Local state is reachable only through its authenticated COM projection.
 pub(crate) struct Handle<B: NativeResources, I: Class<B>> {
-    /// Descriptors are accessible even during a mutation of the current version.
+    /// Immutable metadata for classes that need it outside the payload.
     meta: I::Metadata,
     /// Interior mutability is restricted to state edited via shared projections.
     data: I::Data,
@@ -69,7 +69,7 @@ macro_rules! exclusive {
     (ComBox, $abi:ident) => {
         // SAFETY: only the boxed constructor can issue this class. Mutable
         // borrows are exclusive reborrows of its unique COM owner.
-        unsafe impl<B: NativeResources> neocogi_com_sdk::ComExclusiveObject for Handle<B, $abi> {
+        unsafe impl<B: NativeResources> ComExclusiveObject for Handle<B, $abi> {
             unsafe fn borrow_abi_mut<'a>(object: NonNull<c_void>) -> Result<&'a mut Self, NcStatus> {
                 // SAFETY: the caller grants exclusive access to this live box.
                 Ok(unsafe { __ComBoxedInner::<Self>::borrow_mut(object) })
@@ -155,12 +155,12 @@ macro_rules! classes {
 // a weak core reference to prevent cross-device mutation and address reuse.
 // The recorder checks frame and view tokens against the exact live scope.
 classes! {
-    IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => IMMUTABLE_INPUT
-        |h, core| h.data.belongs_to(core)?;
-    WRITABLE IWritableGpuBufferAbi IWritableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => WRITABLE_INPUT
-        |h, core| h.data.belongs_to(core)?;
-    TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => TRANSIENT_INPUT
-        |h, core| h.data.belongs_to(core)?;
+    IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferObject<B>>, ()) => IMMUTABLE_INPUT
+        |h, core| Rc::ptr_eq(&h.data.current.core, core);
+    WRITABLE IWritableGpuBufferAbi IWritableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferObject<B>>, ()) => WRITABLE_INPUT
+        |h, core| Rc::ptr_eq(&h.data.current.core, core);
+    TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferObject<B>>, ()) => TRANSIENT_INPUT
+        |h, core| Rc::ptr_eq(&h.data.current.core, core);
     MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<Geometry<B>>, Weak<B::Core>)
         |h, core| h.meta.as_ptr() == Rc::as_ptr(core);
     TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<RefCell<TextureObject<B>>>, GpuTextureDesc)
@@ -187,26 +187,44 @@ classes! {
         |h, core| Rc::ptr_eq(&h.data.target().core, core);
 }
 
-/// Descriptor queries never borrow mutable recording state.
-macro_rules! described {
-    ($abi:ident, $interface:ident, $desc:ident $(, $leaf:ident)?) => {
-        $(impl<B: NativeResources> $leaf for Handle<B, $abi> {})?
-        impl<B: NativeResources> $interface for Handle<B, $abi> {
-            fn desc(&self) -> ComResult<$desc, NcStatus> {
-                ComResult::Ok(self.meta)
+impl<B: NativeResources> IGpuTexture for Handle<B, IGpuTextureAbi> {
+    fn desc(&self) -> ComResult<GpuTextureDesc, NcStatus> {
+        ComResult::Ok(self.meta)
+    }
+}
+
+/// All projections read the same descriptor, including after device shutdown.
+macro_rules! buffer {
+    ($abi:ident, $leaf:ident) => {
+        impl<B: NativeResources> $leaf for Handle<B, $abi> {}
+        impl<B: NativeResources> IGpuBuffer for Handle<B, $abi> {
+            fn desc(&self) -> ComResult<GpuBufferDesc, NcStatus> {
+                ComResult::Ok(self.data.desc)
             }
         }
     };
 }
-described!(IGpuTextureAbi, IGpuTexture, GpuTextureDesc);
-described!(IImmutableGpuBufferAbi, IGpuBuffer, GpuBufferDesc, IImmutableGpuBuffer);
-described!(IWritableGpuBufferAbi, IGpuBuffer, GpuBufferDesc, IWritableGpuBuffer);
-described!(ITransientGpuBufferAbi, IGpuBuffer, GpuBufferDesc, ITransientGpuBuffer);
+buffer!(IImmutableGpuBufferAbi, IImmutableGpuBuffer);
+buffer!(IWritableGpuBufferAbi, IWritableGpuBuffer);
+buffer!(ITransientGpuBufferAbi, ITransientGpuBuffer);
 
 impl<B: NativeResources> ResourceManager<B> {
+    /// Transfers require an idle recorder, so it has released all weak
+    /// bindings. Geometry and commands retain versions independently.
+    /// Acquire exclusive access before issue so publication cannot fail.
+    pub(crate) fn writable<'a>(&self, object: ComMut<'a, IWritableGpuBufferAbi>) -> Result<&'a mut BufferObject<B>, NcStatus> {
+        self.get(object.as_com_ref())?;
+        let ptr = NonNull::new(object.as_raw().object).ok_or(RENDER_E_OWNER)?;
+        // SAFETY: get authenticated this exact boxed projection and core.
+        // Its shared reborrow ended above. Consuming ComMut grants exclusive
+        // access for 'a, and the SDK box stays live for the entire borrow.
+        let handle = unsafe { Handle::<B, IWritableGpuBufferAbi>::borrow_abi_mut(ptr)? };
+        Rc::get_mut(&mut handle.data).ok_or(RENDER_E_BUSY)
+    }
+
     /// Authenticate the concrete allocation before accessing its shared input.
     /// No client-supplied getter participates in ownership or bounds checks.
-    pub(crate) fn input<'a>(&self, object: ComRef<'a, IGpuBufferAbi>) -> Result<&'a Rc<BufferBinding<B>>, NcStatus> {
+    pub(crate) fn input<'a>(&self, object: ComRef<'a, IGpuBufferAbi>) -> Result<&'a Rc<BufferObject<B>>, NcStatus> {
         let raw = object.as_raw();
         macro_rules! accept {
             ($table:ident, $leaf:ident) => {
@@ -214,7 +232,7 @@ impl<B: NativeResources> ResourceManager<B> {
                     // SAFETY: Only the indicated leaf installs this private base
                     // table. ComRef guarantees a live matching object for 'a.
                     let handle: &'a Handle<B, $leaf> = unsafe { Handle::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)? };
-                    if !handle.data.belongs_to(&self.framebuffer.core)? {
+                    if !Rc::ptr_eq(&handle.data.current.core, &self.framebuffer.core) {
                         return Err(RENDER_E_OWNER);
                     }
                     return Ok(&handle.data);

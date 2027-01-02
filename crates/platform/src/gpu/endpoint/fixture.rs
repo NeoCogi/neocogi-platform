@@ -391,15 +391,13 @@ impl<B: NativeResources> TestDevice<B> {
     /// Capture the same immutable version used in command validation.
     pub fn input_snapshot(&mut self, handle: ComRef<'_, IGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
         let resources = &mut self.local()?.resources;
-        let value = resources.input(handle)?.read().current.clone();
+        let value = resources.input(handle)?.current.clone();
         value.seal();
         Ok(value)
     }
     /// Inspect a fixed device destination.
     pub fn buffer_snapshot(&mut self, handle: ComRef<'_, IWritableGpuBufferAbi>) -> Result<Rc<BufferVersion<B>>, NcStatus> {
-        let value = self.local()?.resources.get(handle)?;
-        let value = value.read();
-        Ok(value.current.clone())
+        Ok(self.local()?.resources.get(handle)?.current.clone())
     }
     /// Capture the same immutable version used in command validation.
     pub fn texture_snapshot(&mut self, handle: ComRef<'_, IGpuTextureAbi>) -> Result<Rc<TextureVersion<B>>, NcStatus> {

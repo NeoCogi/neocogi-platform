@@ -40,35 +40,9 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
     }
 }
 
-/// Every public owner starts with a complete slice. Only writable
-/// destinations replace the current version during a transfer.
-pub(crate) struct BufferBinding<B: NativeResources>(RefCell<BufferObject<B>>);
-
-impl<B: NativeResources> BufferBinding<B> {
-    /// Both the public base and its typed projections use the current physical
-    /// buffer. A replacement always stays on the same core.
-    pub(super) fn belongs_to(&self, core: &Rc<B::Core>) -> Result<bool, NcStatus> {
-        let value = self.0.try_borrow().map_err(|_| RENDER_E_BUSY)?;
-        Ok(Rc::ptr_eq(&value.current.core, core))
-    }
-
-    /// Build the weak binding from an initialized buffer.
-    pub(crate) fn ready(value: BufferObject<B>) -> Rc<Self> {
-        Rc::new(Self(RefCell::new(value)))
-    }
-
-    /// Only published owners can reach an input or recording.
-    pub(crate) fn read(&self) -> std::cell::Ref<'_, BufferObject<B>> {
-        self.0.borrow()
-    }
-
-    /// The device holds the exclusive writable projection during transfer.
-    pub(crate) fn edit(&self) -> std::cell::RefMut<'_, BufferObject<B>> {
-        self.0.borrow_mut()
-    }
-}
-
-/// Logical slice and current storage. Only the writable projection can replace it.
+/// The exclusive COM owner holds one strong reference. Instance and
+/// uniform bindings observe it weakly until draw. Only the writable
+/// projection can change the version, between recordings.
 pub(crate) struct BufferObject<B: NativeResources> {
     /// Public length and permitted shader bindings.
     pub(crate) desc: GpuBufferDesc,
@@ -260,7 +234,7 @@ impl<B: NativeResources> ResourceManager<B> {
             let base = current.byte_len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;
             if base.checked_add(minimum).ok_or(NC_E_OUT_OF_RANGE)? <= capacity {
                 let input = BufferObject { desc, base: base as u64, current: current.clone() };
-                let public = self.issue::<ITransientGpuBufferAbi>(desc, BufferBinding::ready(input))?;
+                let public = self.issue::<ITransientGpuBufferAbi>((), Rc::new(input))?;
                 self.appends[0].append_at(base, data);
                 return Ok(public);
             }
@@ -294,7 +268,7 @@ impl<B: NativeResources> ResourceManager<B> {
             None
         };
         let current = replacement.as_ref().unwrap_or(&self.appends[index]).clone();
-        let public = self.issue::<ITransientGpuBufferAbi>(desc, BufferBinding::ready(BufferObject { desc, base: 0, current }))?;
+        let public = self.issue::<ITransientGpuBufferAbi>((), Rc::new(BufferObject { desc, base: 0, current }))?;
         if let Some(replacement) = replacement {
             reserve(&replacement)?;
             let VersionBytes::Transient { data, .. } = &self.appends[index].bytes else { unreachable!("append storage") };

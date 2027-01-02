@@ -78,11 +78,10 @@ impl<B: NativeResources> Geometry<B> {
                 }
                 continue;
             };
-            let input = resources.input(input)?.read();
+            let input = resources.input(input)?;
             crate::gpu::vertex::validate_span(span, input.initialized()?)?;
-            let buffer = &input.current;
             capacity = Some(capacity.map_or(span.element_count, |n| n.min(span.element_count)));
-            streams[slot] = Some(Stream { buffer: buffer.clone(), base: input.base, span });
+            streams[slot] = Some(Stream { buffer: input.current.clone(), base: input.base, span });
         }
 
         let limit = match &data {

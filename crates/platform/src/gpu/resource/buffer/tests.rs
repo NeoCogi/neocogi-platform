@@ -18,11 +18,10 @@ fn growth_keeps_exact_extents_and_does_not_copy_older_appends() {
     for i in 0..5 {
         let bytes = vec![i; 4096 << i];
         let input = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &bytes).unwrap();
-        let payload = gpu.resources().input(input.as_com_ref()).unwrap().read();
+        let payload = gpu.resources().input(input.as_com_ref()).unwrap();
         assert_eq!(payload.base, 0);
         assert_eq!(payload.current.with_prefix(<[u8]>::len), bytes.len());
         versions.push(Rc::downgrade(&payload.current));
-        drop(payload);
         owners.push(input);
     }
     for (i, owner) in owners.iter().enumerate() {
@@ -31,7 +30,7 @@ fn growth_keeps_exact_extents_and_does_not_copy_older_appends() {
         assert_eq!(owner.desc().into_result().unwrap().byte_len, 4096 << i);
     }
     let after = testing::upload(&mut gpu, GpuBufferUsage::NONE, &[1]).unwrap();
-    assert_eq!(gpu.resources().input(after.as_com_ref()).unwrap().read().base, 0);
+    assert_eq!(gpu.resources().input(after.as_com_ref()).unwrap().base, 0);
     drop(owners);
     // The last size remains in the rotation. Intermediate sizes have
     // no device owner, even though each still has a weak test observer.
@@ -47,8 +46,8 @@ fn alignment_gaps_and_failed_registration_are_private() {
     assert_eq!(testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[99]).err(), Some(NC_E_OUT_OF_MEMORY));
     let second = testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[4]).unwrap();
     let third = testing::upload(&mut gpu, GpuBufferUsage::VERTEX | GpuBufferUsage::UNIFORM, &[5]).unwrap();
-    assert_eq!(gpu.resources().input(second.as_com_ref()).unwrap().read().base, 4);
-    assert_eq!(gpu.resources().input(third.as_com_ref()).unwrap().read().base, 256);
+    assert_eq!(gpu.resources().input(second.as_com_ref()).unwrap().base, 4);
+    assert_eq!(gpu.resources().input(third.as_com_ref()).unwrap().base, 256);
     let version = gpu.input_snapshot(first.as_com_ref()).unwrap();
     assert!(Rc::ptr_eq(&version, &gpu.input_snapshot(third.as_com_ref()).unwrap()));
     let bytes = version.upload_bytes().unwrap();

@@ -38,6 +38,19 @@ map, slot, free list or channel. A weak binding upgrades locally for
 capture or fails with `NC_E_DROPPED`. A new allocation cannot revive it.
 Do not introduce a backend copy of the old registration tables.
 
+A buffer box owns one `Rc<BufferObject>` holding its descriptor, base
+offset and current version. The recorder uses `Weak<BufferObject>` for
+instance and uniform bindings so the owner can expire independently of
+the backing. A sealed draw and a geometry stream retain only the selected
+`Rc<BufferVersion>` and range. They can outlive the box or a later write.
+
+Only a writable buffer lends exclusive access for version replacement.
+Transfers require an idle recorder, which has released its weak bindings.
+After authenticating the writable `ComMut`, the device obtains the unique
+buffer object before native issue. An outstanding observer would reject
+the write with `RENDER_E_BUSY`. The new version becomes current only after
+successful issue. Its completion state still governs readiness.
+
 For example, [a draw captures the current index buffer](../../crates/platform/src/gpu/resource/geometry.rs)
 by cloning its version's `Rc` locally. It sends no message to the backend.
 Dropping the geometry releases its streams and index storage. An existing

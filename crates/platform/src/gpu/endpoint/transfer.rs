@@ -294,11 +294,11 @@ impl Handle<'_> {
         if allowed { Ok(()) } else { Err(RENDER_E_PERMISSION) }
     }
     /// Lookup occurs after storage selection and retirement callbacks.
-    fn capture<B: NativeResources>(self, resources: &mut ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
+    fn capture<B: NativeResources>(self, resources: &ResourceManager<B>) -> Result<Capture<B>, NcStatus> {
         Ok(match self {
-            Self::Input(b) => Capture::buffer(&resources.input(b)?.read()),
-            Self::Writable(b) => Capture::buffer(&resources.get(b)?.read()),
-            Self::Immutable(b) => Capture::buffer(&resources.get(b)?.read()),
+            Self::Input(b) => Capture::buffer(resources.input(b)?),
+            Self::Writable(b) => Capture::buffer(resources.get(b)?),
+            Self::Immutable(b) => Capture::buffer(resources.get(b)?),
             Self::Texture(t) => Capture::Texture(resources.get(t)?.borrow().texture()?.clone()),
         })
     }
@@ -364,14 +364,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         work: ComRef<'_, IGpuSubmissionAbi>,
         index: GpuResultIndex,
         slot: u32,
-        dst: ComRef<'_, IWritableGpuBufferAbi>,
+        dst: ComMut<'_, IWritableGpuBufferAbi>,
         offset: u64,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         let authorization = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
             let output = self.work.feedback(work, index, slot)?;
-            let target = self.resources.get(dst)?;
-            let info = target.read().desc;
+            let info = self.resources.get(dst.as_com_ref())?.desc;
             if !offset.is_multiple_of(4) {
                 return Err(NC_E_INVALID_ARG.into());
             }
@@ -395,8 +394,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     return Ok((SubmissionFence::standalone(proof), None));
                 };
                 let input = source.current;
-                let target = self.resources.get(dst)?;
-                let mut target = target.edit();
+                let target = self.resources.writable(dst)?;
                 let previous = target.current.clone();
                 let candidate = target.replacement(range.len())?;
                 let copy = DirectCopy {
@@ -423,9 +421,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// A copy is installed only after the native upload and queue fence
     /// both succeed. An unpublished candidate can be dropped on any failure.
     fn transfer(&mut self, op: Operation<'_>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        let (from, to) = op.endpoints();
         let authorization = (|| -> Result<_, RenderError> {
             self.render.require_idle()?;
+            let (from, to) = op.endpoints();
             from.check(&self.resources, Access::Read)?;
             if let Some(dest) = to {
                 dest.check(&self.resources, Access::Write)?;
@@ -443,7 +441,8 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 // Observe completed uploads before reserving a new allocation.
                 self.driver.retire().map_err(failure)?;
                 crate::gpu::native::physical::Device::health(&**self.driver.core_ref()).map_err(failure)?;
-                let source = from.capture(&mut self.resources)?;
+                let (from, to) = op.endpoints();
+                let source = from.capture(&self.resources)?;
                 if let Capture::Buffer(version, _) = &source {
                     version.ready()?;
                 }
@@ -475,44 +474,39 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                     };
                     return finish(failed, proof, Inputs::Read { _source: source }, Some(result));
                 };
-                let previous = dst.capture(&mut self.resources)?;
+                let previous = dst.capture(&self.resources)?;
                 let (offset, target, len, area) = op.layout(&source, &previous, D::LINEAR_ALIGNMENT)?;
                 let preserve = len != previous.len()?;
-                let written = match dst {
-                    Handle::Texture(handle) => Capture::Texture(self.resources.get(handle)?.borrow().replacement()?),
-                    Handle::Writable(handle) => {
-                        let next = self.resources.get(handle)?.read().replacement(len)?;
+                // Resolve the exclusive destination and construct its new
+                // revision before sealing the source or issuing any work.
+                let mut copy = |dst: CopyStorage<'_, B>| {
+                    if let Capture::Buffer(input, _) = &source {
+                        input.seal();
+                    }
+                    let copy = DirectCopy {
+                        src: source.storage(), dst, offset, target, len, area,
+                        previous: match &previous { Capture::Buffer(old, _) if preserve => Some(old), _ => None },
+                        previous_image: match &previous { Capture::Texture(old) if preserve => Some(old), _ => None },
+                    };
+                    issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy))
+                };
+                let (written, proof) = match op {
+                    Operation::Texture(_, handle, _) | Operation::Unpack(_, _, handle, _) => {
+                        let mut head = self.resources.get(handle.as_com_ref())?.borrow_mut();
+                        let next = head.replacement()?;
+                        let proof = copy(CopyStorage::Image(&next));
+                        if proof.is_ok() { head.install_copy(next.clone()); }
+                        (Capture::Texture(next), proof)
+                    }
+                    Operation::Copy(_, handle, _) | Operation::Pack(_, _, handle, _) => {
+                        let head = self.resources.writable(handle)?;
+                        let next = head.replacement(len)?;
                         let extent = next.byte_len();
-                        Capture::Buffer(next, 0..extent)
+                        let proof = copy(CopyStorage::Buffer(&next));
+                        if proof.is_ok() { head.install_copy(next.clone()); }
+                        (Capture::Buffer(next, 0..extent), proof)
                     }
                     _ => unreachable!("authorized write"),
-                };
-                let copy = DirectCopy {
-                    src: source.storage(), dst: written.storage(), offset, target, len, area,
-                    previous: match &previous { Capture::Buffer(old, _) if preserve => Some(old), _ => None },
-                    previous_image: match &previous { Capture::Texture(old) if preserve => Some(old), _ => None },
-                };
-                if let Capture::Buffer(input, _) = &source {
-                    input.seal();
-                }
-                // Secure the destination before the first effect. No
-                // registration or other fallible work follows acceptance.
-                let proof = match (dst, &written) {
-                    (Handle::Texture(handle), Capture::Texture(next)) => {
-                        let record = self.resources.get(handle)?;
-                        let mut head = record.borrow_mut();
-                        let result = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
-                        if result.is_ok() { head.install_copy(next.clone()); }
-                        result
-                    }
-                    (Handle::Writable(handle), Capture::Buffer(next, _)) => {
-                        let record = self.resources.get(handle)?;
-                        let mut head = record.edit();
-                        let result = issue(failed, &mut self.driver, |d, state| d.direct_copy(state, copy));
-                        if result.is_ok() { head.install_copy(next.clone()); }
-                        result
-                    }
-                    _ => unreachable!("same destination kind"),
                 };
                 finish(failed, proof, Inputs::Copy { written, _source: source, _previous: previous }, None)
             })

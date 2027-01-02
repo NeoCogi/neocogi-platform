@@ -570,8 +570,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
             }
             self.select_resource_storage().map_err(|error| error.status)?;
             let buffer = self.captured_buffer(output)?;
-            self.resources
-                .issue::<IImmutableGpuBufferAbi>(buffer.desc, crate::gpu::resource::BufferBinding::ready(buffer))
+            self.resources.issue::<IImmutableGpuBufferAbi>((), Rc::new(buffer))
         })
     }
     fn store_feedback_result(
@@ -582,7 +581,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderCompletion for Device<B, D> {
         dst: neocogi_com_sdk::ComMut<'_, IWritableGpuBufferAbi>,
         dst_offset: u64,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.store_feedback(work, index, slot, dst.as_com_ref(), dst_offset)
+        self.store_feedback(work, index, slot, dst, dst_offset)
     }
     fn query_result(&mut self, work: ComRef<'_, IGpuSubmissionAbi>, index: GpuResultIndex) -> ComResult<u64, NcStatus> {
         self.work.query_result(work, index).into()

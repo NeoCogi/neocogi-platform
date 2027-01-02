@@ -429,10 +429,11 @@ pub(crate) enum DrawRequest<M> {
     },
 }
 
-/// A weak view binding. Geometry can retain the same storage independently.
+/// Binding establishes readiness through the view because writes require
+/// an idle recorder. The public owner can still expire before a draw.
 struct BoundInstance<B: NativeResources> {
     /// Exact public registration at the time of binding.
-    object: Weak<BufferBinding<B>>,
+    object: Weak<BufferObject<B>>,
     /// Byte offset, stride and count, independent of the shader's instance ID.
     stream: GpuVertexStreamInfo,
 }
@@ -467,8 +468,8 @@ struct BoundUniform<B: NativeResources> {
     stage: GpuShaderStage,
     /// Validated stage-local uniform index.
     slot: u32,
-    /// Actual registered buffer; wrappers pass their underlying driver resource.
-    object: Weak<BufferBinding<B>>,
+    /// Ready for this recording, subject to public owner liveness.
+    object: Weak<BufferObject<B>>,
     /// Aligned fixed-allocation byte base.
     offset: usize,
     /// Exact reflected shader byte extent.
@@ -601,7 +602,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     /// reference cannot substitute for the public instance registration.
     fn instance(&self, layout: &GpuVertexBufferLayout, needed: u32, empty: bool) -> Result<Option<VertexBinding<B>>, NcStatus> {
         let bound = self.scratch.instances[layout.slot as usize].as_ref().ok_or(RENDER_E_STATE)?;
-        let object = bound.object.upgrade().ok_or(NC_E_DROPPED)?;
+        let input = bound.object.upgrade().ok_or(NC_E_DROPPED)?;
         if bound.stream.stride != layout.stride {
             return Err(NC_E_INVALID_ARG);
         }
@@ -611,8 +612,6 @@ impl<B: NativeResources> Recorder<'_, B> {
         if empty {
             return Ok(None);
         }
-        let input = object.read();
-        input.current.ready()?;
         Ok(Some(VertexBinding {
             slot: layout.slot,
             buffer: input.current.clone(),
@@ -761,18 +760,15 @@ impl<B: NativeResources> Recorder<'_, B> {
                     if bound.len != byte_len as usize {
                         return Err(NC_E_INVALID_ARG);
                     }
-                    let owner = bound.object.upgrade().ok_or(NC_E_DROPPED)?;
+                    let input = bound.object.upgrade().ok_or(NC_E_DROPPED)?;
                     if empty {
                         continue;
                     }
-                    let input = owner.read();
-                    input.current.ready()?;
-                    let buffer = input.current.clone();
                     self.data.bindings.uniforms.push(UniformBinding {
                         stage: bound.stage,
                         slot: bound.slot,
                         data: UniformData {
-                            buffer,
+                            buffer: input.current.clone(),
                             offset: input.base as usize + bound.offset,
                             len: bound.len,
                         },
@@ -914,7 +910,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         let dst = self.scratch.instances.get_mut(slot as usize).ok_or(NC_E_INVALID_ARG)?;
         let input = resources.input(buffer)?;
         let object = Rc::downgrade(input);
-        let value = input.read().initialized()?;
+        let value = input.initialized()?;
         crate::gpu::vertex::validate_span(stream, value)?;
         *dst = Some(BoundInstance { object, stream });
         Ok(())
@@ -1011,7 +1007,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         }
         Ok(())
     }
-    /// Weak uniform binding is resolved at each draw; mapped resources cannot be captured.
+    /// Validate readiness and bounds once. Each draw still requires a live owner.
     pub(crate) fn bind_uniform_buffer(
         &mut self,
         resources: &ResourceManager<B>,
@@ -1027,7 +1023,7 @@ impl<B: NativeResources> Recorder<'_, B> {
         }
         let input = resources.input(buffer)?;
         let object = Rc::downgrade(input);
-        let buffer = input.read().initialized()?;
+        let buffer = input.initialized()?;
         if !buffer.usage.contains(GpuBufferUsage::UNIFORM) {
             return Err(RENDER_E_PERMISSION);
         }

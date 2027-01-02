@@ -165,6 +165,12 @@ bit is invalid. A binding must match its declared role. Private indices
 belong to geometry. The application retains its own copy of transient
 input if it needs the original bytes again.
 
+A writable buffer can change versions only between recordings. Instance
+and uniform bindings check readiness when bound. A draw requires the
+public owner to remain live until capture. Later writes leave captured
+ranges and the descriptor unchanged. Ending or abandoning a recording
+releases its temporary bindings, even if a sealed block remains live.
+
 `create_texture` returns an exclusive `IGpuTexture`. Its `desc()` reports
 the visible usage subset, including on imports. Texture usage still
 requires a nonempty set of permissions. Both descriptor getters return

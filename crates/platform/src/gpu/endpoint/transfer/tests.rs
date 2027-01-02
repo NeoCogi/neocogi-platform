@@ -213,6 +213,13 @@ fn rejected_copy_leaves_the_open_input_and_destination_unchanged() {
     rejected(&mut gpu, work, NC_E_OUT_OF_RANGE);
     let work = gpu.transfer().read_writable_buffer_result(dst.as_com_ref(), GpuBufferRange { offset: 7, byte_len: 2 }).into_result().unwrap();
     rejected(&mut gpu, work, NC_E_OUT_OF_RANGE);
+    // Simulate a leaked recorder observation. Reject before sealing the
+    // source, even when both the requested interval and owner are valid.
+    let observer = gpu.resources().observe(dst.as_com_ref()).unwrap();
+    let valid = GpuBufferCopy { byte_len: 1, ..region };
+    let work = gpu.transfer().copy_buffer_result(input, dst.as_com_mut(), valid).into_result().unwrap();
+    rejected(&mut gpu, work, RENDER_E_BUSY);
+    drop(observer);
     assert_eq!(gpu.buffer_snapshot(dst.as_com_ref()).unwrap().key.revision, 0);
     let next = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::VERTEX, &[9, 10]).unwrap();
     assert!(Rc::ptr_eq(&gpu.input_snapshot(input).unwrap(), &gpu.input_snapshot(next.as_com_ref()).unwrap()));

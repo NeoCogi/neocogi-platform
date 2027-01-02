@@ -23,7 +23,7 @@ pub(crate) use geometry::{primitive_list, Ramp};
 pub(crate) mod attachment;
 pub(crate) mod batch;
 
-pub(crate) use buffer::{BufferBinding, BufferObject};
+pub(crate) use buffer::BufferObject;
 
 use crate::gpu::{abi::*};
 use crate::render::shader::Shader;
