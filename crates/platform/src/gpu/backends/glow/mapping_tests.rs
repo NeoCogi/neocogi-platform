@@ -1,11 +1,11 @@
 //! Native mapping regressions share the production context and completion path.
 use super::*;
 
-/// Verify nonzero offsets, failure before a map exists and GL_FALSE without
-/// a GL error. The latter must never be published as a successful upload.
+/// Initialize the prefix and tail only. GL_FALSE without a GL error
+/// must never be published as a successful upload.
 #[test]
 #[ignore = "requires native GL ES3"]
-fn mapped_range_preserves_neighbors_and_propagates_both_failure_modes() {
+fn mapped_prefix_zeroes_padding_preserves_capacity_and_checks_unmap() {
     let _session = super::super::tests::NATIVE_SESSION.lock().unwrap_or_else(|error| error.into_inner());
     let sdl = sdl2::init().unwrap();
     let video = sdl.video().unwrap();
@@ -23,12 +23,10 @@ fn mapped_range_preserves_neighbors_and_propagates_both_failure_modes() {
         let buffer = gl.create_buffer().unwrap();
         gl.bind_buffer(target, Some(buffer));
         gl.buffer_data_u8_slice(target, &[1; 8], glow::STREAM_DRAW);
-        write_range(&core, 2, &[3, 4], 2).unwrap();
+        write_prefix(&core, &[3, 4], 2).unwrap();
         let read = gl.map_buffer_range(target, 0, 8, glow::MAP_READ_BIT);
         assert!(!read.is_null());
-        assert_eq!(std::slice::from_raw_parts(read, 8), &[1, 1, 3, 4, 0, 0, 1, 1]);
-        // A second map must fail and leave the existing one intact.
-        assert!(write_range(&core, 0, &[0], 0).unwrap_err().contains("map upload"));
+        assert_eq!(std::slice::from_raw_parts(read, 8), &[3, 4, 0, 0, 1, 1, 1, 1]);
         assert_ne!((core.unmap_buffer)(target), 0);
         // Simulate the driver's independent corruption indicator. The
         // stand-in leaves the real mapping for the test harness to close.
@@ -36,7 +34,7 @@ fn mapped_range_preserves_neighbors_and_propagates_both_failure_modes() {
             0
         }
         let real = std::mem::replace(&mut Rc::get_mut(&mut core).unwrap().unmap_buffer, invalidated);
-        let failed = write_range(&core, 2, &[5], 0);
+        let failed = write_prefix(&core, &[5], 0);
         assert_ne!(real(target), 0);
         assert!(failed.unwrap_err().contains("invalidated"));
         gl.delete_buffer(buffer);
@@ -65,10 +63,29 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
     // Make the second write shorter than the first, then extend it within
     // the same store. Old nonzero bytes must not leak into the final word.
     let mut name = None;
-    for len in [32, 17, 4000] {
-        let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![7; len]).unwrap();
+    for (len, fill) in [(32, 7), (17, 3), (4000, 9)] {
+        let input = crate::gpu::testing::upload(&mut gpu, GpuBufferUsage::UNIFORM, &vec![fill; len]).unwrap();
         let version = gpu.input_snapshot(input.as_com_ref()).unwrap();
+        if len == 17 {
+            // Force the refresh to fail by holding a read map on the idle store.
+            // SAFETY: the previous iteration retired this allocation. No CPU
+            // slice escapes the map and the rejected second map changes nothing.
+            unsafe {
+                gl.bind_buffer(glow::COPY_READ_BUFFER, name);
+                assert!(!gl.map_buffer_range(glow::COPY_READ_BUFFER, 0, 32, glow::MAP_READ_BIT).is_null());
+                let failed = version.native(&mut Preparation { executor: &mut executor });
+                assert!(failed.err().unwrap().contains("map upload"));
+                assert_ne!((executor.core.unmap_buffer)(glow::COPY_READ_BUFFER), 0);
+                gl.bind_buffer(glow::COPY_READ_BUFFER, None);
+                executor.complete().unwrap();
+                gl.finish();
+            }
+            executor.collect().unwrap();
+            assert_eq!(&*version.upload_bytes().unwrap(), &[3; 17]);
+        }
         let backing = version.native(&mut Preparation { executor: &mut executor }).unwrap();
+        assert!(version.input().is_none());
+        assert_eq!(version.byte_len(), len);
         assert_eq!(*name.get_or_insert(backing.raw), backing.raw);
         executor.complete().unwrap();
         // SAFETY: The context is current and the private allocation remains
@@ -81,7 +98,7 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
             let ptr = gl.map_buffer_range(glow::COPY_READ_BUFFER, 0, size as i32, glow::MAP_READ_BIT);
             assert!(!ptr.is_null());
             let bytes = std::slice::from_raw_parts(ptr, size);
-            assert!(bytes[..len].iter().all(|&v| v == 7));
+            assert!(bytes[..len].iter().all(|&v| v == fill));
             assert!(bytes[len..].iter().all(|&v| v == 0));
             assert_ne!((executor.core.unmap_buffer)(glow::COPY_READ_BUFFER), 0);
             gl.bind_buffer(glow::COPY_READ_BUFFER, None);
@@ -135,7 +152,7 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
                 foreign.bind();
                 executor.reserve_buffer(&source).unwrap();
                 assert!(source.native.idle());
-                assert_eq!(source.dirty_range(), 0..source.byte_len());
+                assert!(source.plan_native().unwrap().1);
             }
             foreign.bind();
             // SAFETY: this context owns the application VAO and copy destination.
@@ -208,7 +225,7 @@ fn independent_uploads_preserve_bindings_and_reuse_idle_buffers_and_textures() {
                 foreign.bind();
                 executor.reserve_buffer(&source).unwrap();
                 assert!(source.native.idle());
-                assert_eq!(source.dirty_range(), 0..source.byte_len());
+                assert!(source.plan_native().unwrap().1);
             }
             foreign.bind();
             let backing = source.native(&mut Preparation { executor: &mut executor }).unwrap();

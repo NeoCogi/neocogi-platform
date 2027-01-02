@@ -227,11 +227,7 @@ impl<B: NativeResources> Geometry<B> {
     pub(crate) fn audit_indices(&self) -> (usize, Vec<u8>, bool) {
         let indices = self.indices.as_ref().unwrap();
         let buffer = &indices.storage;
-        (
-            Rc::as_ptr(buffer) as usize,
-            buffer.with_prefix(<[u8]>::to_vec),
-            matches!(*buffer.upload.borrow(), UploadState::Dirty(..)),
-        )
+        (Rc::as_ptr(buffer) as usize, buffer.with_prefix(<[u8]>::to_vec), buffer.pending_upload())
     }
 
     /// Compare against the number of unique vertex slots visited by the pipeline.

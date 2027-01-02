@@ -1067,7 +1067,7 @@ impl Executor {
         source.native.realize(|| self.allocate_buffer(source))?;
         // WebGPU guarantees zero initialization for a fresh buffer.
         if !source.zero_initial() {
-            source.mark_dirty(0..source.byte_len());
+            source.defer_upload();
         }
         Ok(())
     }

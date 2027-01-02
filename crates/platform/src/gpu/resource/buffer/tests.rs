@@ -225,10 +225,13 @@ fn only_the_last_growth_survives_and_restarts_with_a_fresh_identity() {
     assert!(Rc::ptr_eq(&version, &gpu.input_snapshot(large.as_com_ref()).unwrap()));
     assert_ne!(version.key, key);
     assert_eq!(version.upload_bytes().unwrap().as_ref().as_ptr(), pointer);
-    assert_eq!(version.dirty_range(), 0..capacity);
+    assert!(version.pending_upload());
+    assert_eq!(version.byte_len(), capacity);
     assert!(version.upload_bytes().unwrap().as_ref()[3..256].iter().all(|&x| x == 0));
     assert!(version.upload_bytes().unwrap().as_ref()[256..].iter().all(|&x| x == 5));
     drop(version.native(&mut prep).unwrap());
+    version.seal();
+    assert!(!version.pending_upload());
     assert_eq!(core.created(), 4);
     drop((version, small, large, gpu));
     assert_eq!(core.destroyed(), 4);

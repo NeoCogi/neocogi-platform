@@ -344,16 +344,16 @@ enum Contents {
     Submitted(std::cell::OnceCell<Result<(), NcStatus>>),
 }
 
-/// An open allocation cannot have a pending native upload. Reuse the
-/// space for the byte interval once the backing publishes its prefix.
-#[derive(Default)]
+/// Native preparation of the whole initialized prefix. Queue completion
+/// and any backend staging retained for retry are tracked separately.
+#[derive(Clone, Copy, Default)]
 enum UploadState {
-    /// No native update is pending.
+    /// No refresh required. First realization can still initialize a new store.
     #[default]
     Clean,
-    /// Prepared writes remain dirty until the backend accepts them.
-    Dirty(usize, usize),
-    /// The current append can accept disjoint writes until sealed.
+    /// A reserved store needs its input uploaded or mapped writes made visible.
+    Pending,
+    /// Disjoint appends may extend the prefix until its first consumer seals it.
     Open,
 }
 
@@ -367,8 +367,8 @@ pub struct BufferVersion<B: NativeResources> {
     contents: Contents,
     /// Fixed native target. Logical length is the initialized byte length.
     role: LinearRole,
-    /// Scoped CPU access only. No borrow crosses a native operation.
-    upload: RefCell<UploadState>,
+    /// Captured slices share a version when the first consumer seals or prepares it.
+    upload: Cell<UploadState>,
     /// Initialized fixed contents, immutable while any draw or native owner retains this slot.
     pub(crate) bytes: VersionBytes,
     /// Native memoization is private and may only publish backend-validated candidates.
@@ -523,49 +523,36 @@ macro_rules! native_resource {
 type PlannedBacking<T> = (Option<Rc<T>>, bool);
 
 impl<B: NativeResources> BufferVersion<B> {
-    /// Return a copy so no borrow follows the range into the driver.
-    fn pending_upload(&self) -> Option<(usize, usize)> {
-        match *self.upload.borrow() {
-            UploadState::Clean => None,
-            UploadState::Dirty(start, end) => Some((start, end)),
+    /// A prepared store is immutable until the last reader releases it.
+    fn pending_upload(&self) -> bool {
+        match self.upload.get() {
+            UploadState::Clean => false,
+            UploadState::Pending => true,
             UploadState::Open => unreachable!("seal before native preparation"),
         }
     }
 
-    /// Merge edits to the same slot until native preparation succeeds.
+    /// Defer initialization of a reserved store until first use. Empty
+    /// append slots acquire their first pending prefix only when sealed.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "wgpu"))]
-    pub(super) fn mark_dirty(&self, range: std::ops::Range<usize>) {
-        // An empty scratch reservation has no initial payload. Sealing a
-        // subsequent append will publish the first nonempty dirty interval.
-        if range.is_empty() {
-            return;
+    pub(super) fn defer_upload(&self) {
+        if self.byte_len() != 0 {
+            self.upload.set(UploadState::Pending);
         }
-        let span = match self.pending_upload() {
-            Some((start, end)) => UploadState::Dirty(start.min(range.start), end.max(range.end)),
-            None => UploadState::Dirty(range.start, range.end),
-        };
-        self.upload.replace(span);
-    }
-
-    /// Called only by a refresh after native and logical ownership checks.
-    #[cfg(any(test, feature = "glow", feature = "webgl"))]
-    pub(crate) fn dirty_range(&self) -> std::ops::Range<usize> {
-        let (start, end) = self.pending_upload().expect("refresh requires pending bytes");
-        start..end
     }
 
     /// A plan may retain a dirty backing only after checking exclusivity.
     #[cfg(any(feature = "glow", feature = "webgl", feature = "vulkan"))]
     pub(crate) fn plan_native(&self) -> Result<PlannedBacking<B::Buffer>, String> {
-        let dirty = self.pending_upload().is_some();
-        Ok((self.native.inspect(dirty)?, dirty))
+        let pending = self.pending_upload();
+        Ok((self.native.inspect(pending)?, pending))
     }
 
     /// Publish the exact initialization only at known queue acceptance.
     #[cfg(feature = "vulkan")]
     pub(crate) fn commit_planned(&self, native: &Rc<B::Buffer>) {
         self.native.commit_planned(native);
-        self.upload.replace(UploadState::Clean);
+        self.upload.set(UploadState::Clean);
         self.commit_input();
     }
 
@@ -573,7 +560,7 @@ impl<B: NativeResources> BufferVersion<B> {
     #[cfg(any(feature = "glow", feature = "webgl"))]
     pub(crate) fn publish_native(&self, native: &Rc<B::Buffer>) -> Result<(), String> {
         self.native.publish(native)?;
-        self.upload.replace(UploadState::Clean);
+        self.upload.set(UploadState::Clean);
         self.commit_input();
         Ok(())
     }
@@ -583,13 +570,15 @@ impl<B: NativeResources> BufferVersion<B> {
         check_core::<B>(&self.core, preparation)?;
         #[cfg(feature = "wgpu")]
         if self.native.needs_upload(|native| B::buffer_needs_upload(native, preparation))? {
-            self.mark_dirty(0..self.byte_len());
+            // A retry can consume the cancellation marker and then fail.
+            // Keep the prefix pending until preparation actually succeeds.
+            self.upload.set(UploadState::Pending);
         }
-        if self.pending_upload().is_some() {
+        if self.pending_upload() {
             self.native.refresh(|native| B::update_buffer(self, native, preparation))?;
         }
         let native = self.native.realize(|| B::buffer(self, preparation))?;
-        self.upload.replace(UploadState::Clean);
+        self.upload.set(UploadState::Clean);
         Ok(native)
     }
 }

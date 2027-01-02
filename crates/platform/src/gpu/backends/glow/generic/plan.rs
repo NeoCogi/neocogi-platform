@@ -19,16 +19,12 @@ enum Key {
 
 /// A fully allocated, unpublished write or refresh of a proven-idle store.
 enum Step {
-    /// A full first write or the dirty interval of a subsequent write.
+    /// A complete prefix, including gaps and any required uniform tail.
     Buffer {
         /// Preserves the exact CPU bytes until initialization succeeds.
         source: Rc<BufferVersion>,
         /// An idle existing store or the unpublished candidate.
         native: Rc<Buffer>,
-        /// Byte interval and private zero extension for this upload.
-        span: Range<usize>,
-        /// Only the final interval of a padded store writes the zero tail.
-        padding: usize,
     },
     /// An isolated std140 binding must not expose adjacent source bytes.
     Uniform {
@@ -106,27 +102,17 @@ impl Plan {
         if !Rc::ptr_eq(&executor.core, &source.core) {
             return Err("incompatible buffer driver".into());
         }
-        let (existing, dirty) = source.plan_native()?;
-        let (target, hint, size) = buffer_layout(source)?;
-        let len = source.byte_len();
-        let (native, span) = match existing {
-            Some(native) if !dirty => return Ok(native),
-            Some(native) => (native, source.dirty_range()),
+        let (existing, pending) = source.plan_native()?;
+        let native = match existing {
+            Some(native) if !pending => return Ok(native),
+            Some(native) => native,
             None => {
+                let (target, hint, size) = buffer_layout(source)?;
                 executor.core.current()?;
-                (executor.allocate_buffer(None, target, hint, size)?, 0..len)
+                executor.allocate_buffer(None, target, hint, size)?
             }
         };
-        let padding = if span.end == len { buffer_padding(target, len) } else { 0 };
-        self.push(
-            key,
-            Step::Buffer {
-                source: source.clone(),
-                native: native.clone(),
-                span,
-                padding,
-            },
-        )?;
+        self.push(key, Step::Buffer { source: source.clone(), native: native.clone() })?;
         Ok(native)
     }
 
@@ -247,12 +233,8 @@ impl Plan {
     fn issue(&mut self, executor: &mut Executor) -> Result<(), String> {
         for step in &self.steps {
             match step {
-                Step::Buffer { source, native, span, padding } => {
-                    let bytes = source.upload_bytes()?;
-                    executor
-                        .write_buffer(native, span.start as i32, &bytes[span.clone()], *padding)
-                        .inspect_err(|_| source.mark_dirty(0..bytes.len()))?;
-                    drop(bytes);
+                Step::Buffer { source, native } => {
+                    executor.write_buffer(native, source)?;
                     source.publish_native(native)?;
                 }
                 Step::Uniform { source, input, native, span, padding } => {
@@ -347,17 +329,19 @@ impl Executor {
         self.check()
     }
 
-    /// Never map or write through an unchecked bind. Record the native owner
-    /// immediately before the first possible effect and retain it on uncertainty.
-    pub(super) fn write_buffer(&mut self, native: &Rc<Buffer>, offset: i32, bytes: &[u8], padding: usize) -> Result<(), String> {
+    /// Pin the entire prefix through the checked write. Even if unmapping
+    /// invalidates the store, the caller retains all input for another attempt.
+    pub(super) fn write_buffer(&mut self, native: &Rc<Buffer>, source: &BufferVersion) -> Result<(), String> {
         self.core.current()?;
+        let bytes = source.upload_bytes()?;
+        let padding = buffer_padding(buffer_target(source), bytes.len());
         let restore = super::super::bindings::TransferBuffer::CopyWrite.save(&self.core)?;
         // SAFETY: the selected generation owns this exact idle or fresh store.
         unsafe { self.gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(native.raw)) };
         let result = self.core.check_error("bind upload buffer").and_then(|()| {
             self.uploads.push(Upload::Buffer { _resource: native.clone() });
             self.upload_state.begin();
-            write_range(&self.core, offset, bytes, padding)
+            write_prefix(&self.core, &bytes, padding)
         });
         let cleanup = self.core.ensure_live().and_then(|()| {
             restore();

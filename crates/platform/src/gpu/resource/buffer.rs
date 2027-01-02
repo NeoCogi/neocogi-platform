@@ -26,7 +26,7 @@ impl<B: NativeResources> BufferVersion<B> {
             key,
             role,
             contents: Contents::Ready,
-            upload: RefCell::default(),
+            upload: Cell::default(),
             bytes,
             native: NativeSlot::default(),
         }
@@ -164,8 +164,8 @@ impl<B: NativeResources> BufferVersion<B> {
 
     /// First consumption freezes the prefix for upload or mapped visibility.
     pub(crate) fn seal(&self) {
-        if self.transient() && matches!(*self.upload.borrow(), UploadState::Open) {
-            self.upload.replace(UploadState::Dirty(0, self.byte_len()));
+        if matches!(self.upload.get(), UploadState::Open) {
+            self.upload.set(UploadState::Pending);
         }
     }
 
@@ -191,7 +191,7 @@ impl<B: NativeResources> BufferVersion<B> {
         }
         len.set(base + input.len());
         if base == 0 {
-            self.upload.replace(UploadState::Open);
+            self.upload.set(UploadState::Open);
         }
         Ok(())
     }
@@ -244,7 +244,7 @@ impl<B: NativeResources> ResourceManager<B> {
         let limit = append_limit::<B>(&current.core);
         let minimum = data.len().checked_next_multiple_of(4).filter(|n| *n <= limit).ok_or(NC_E_OUT_OF_RANGE)?;
         let capacity = current.capacity();
-        let open = Rc::get_mut(current).is_none() && matches!(*current.upload.borrow(), UploadState::Open);
+        let open = Rc::get_mut(current).is_none() && matches!(current.upload.get(), UploadState::Open);
         if open {
             let alignment = if desc.usage.contains(GpuBufferUsage::UNIFORM) { crate::gpu::UNIFORM_ALIGNMENT as usize } else { 4 };
             let base = current.byte_len().checked_next_multiple_of(alignment).ok_or(NC_E_OUT_OF_RANGE)?;

@@ -256,9 +256,18 @@ usable and the slot order unchanged.
 
 Capturing a pass pins its slices. Later passes can append disjoint ranges
 until submission freezes the prefix. An explicit copy can freeze it earlier.
-Only the initialized prefix and required padding are consumed. Once a
-backend accepts a vector upload, the device clears the pooled vector and
-retains its capacity. Clearing does not erase memory.
+Each linear upload covers the entire initialized prefix from byte zero,
+including alignment gaps, plus the required native padding. For example,
+three vertex bytes followed by five uniform bytes at offset 256 give a
+261-byte prefix. wgpu copies 264 bytes and GL writes 272 bytes with padding.
+The two public slices still expose only three and five bytes respectively.
+Texture regions and ordered GPU copies keep their own offsets and extents.
+
+Successful preparation allows another use of the same version. It does
+not establish GPU completion. A failed upload retains the input needed
+to retry the whole prefix. Once a backend accepts a vector upload, the
+device clears the pooled vector and retains its capacity. Clearing does
+not erase memory.
 
 The next stream reuses an idle slot, discards abandoned input and assigns
 a fresh content identity. A smaller slot grows to match the largest when
@@ -2465,12 +2474,11 @@ rejects before allocation. Each uniform input must match its reflected byte
 length. Vertex streams have explicit byte offsets, stride,
 step mode and formats. WebGL uses separate native targets for vertex data and private indices.
 
-Native GLES3 refreshes idle linear allocations with `glMapBufferRange` for
-writing, invalidating only the replaced interval. The backend initializes
-any exposed uniform padding and checks both GL errors and the boolean from
-`glUnmapBuffer`. A failed refresh requires a complete rewrite before reuse.
-WebGL2 uses `bufferSubData` on the already classified buffer. Both refresh
-paths restore the caller's copy-write binding and preserve the current VAO.
+Native GLES3 maps an idle store from offset zero through the initialized
+prefix and its std140 tail with `glMapBufferRange`. It initializes every
+mapped byte and checks both GL errors and the boolean from `glUnmapBuffer`.
+WebGL2 uses `bufferSubData` from offset zero and zeroes the same tail.
+Both paths restore the caller's copy-write binding and preserve the current VAO.
 
 Every GL/WebGL CPU texture upload establishes the same complete unpack state,
 including in-place refresh of dynamic and streamed native slots. The adapter
@@ -2700,8 +2708,8 @@ GL prepares every pass in one ordered operation before the first user
 upload, clear, copy or draw. The plan reserves command and binding arrays,
 frame arrays, programs, samplers, texture storage and private uniform ranges.
 An interior 20-byte uniform followed by nonzero neighboring data needs a
-separate 32-byte store. Rejection for insufficient backing preserves dirty
-bytes for retry. Repeated uses within the plan share one write. Up to 16
+separate 32-byte store. Rejection for insufficient backing preserves the
+input for retry. Repeated uses within the plan share one write. Up to 16
 weak cache entries per source can find still-live private ranges across plans.
 This lookup never caps the number of distinct bindings or pins idle storage.
 

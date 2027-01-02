@@ -194,15 +194,18 @@ fn buffer_padding(target: u32, len: usize) -> usize {
     if target == glow::UNIFORM_BUFFER { len.wrapping_neg() & 15 } else { 0 }
 }
 
-/// Select a legal target, usage and native allocation size before any
-/// binding changes. Refresh and initial upload use the same admission.
-fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
-    let target = match source.role() {
+/// Allocation and prefix upload must agree on which stores need std140 padding.
+fn buffer_target(source: &BufferVersion) -> u32 {
+    match source.role() {
         LinearRole::Index => glow::ELEMENT_ARRAY_BUFFER,
-        // Select the padded store for buffers with both vertex and uniform access.
         LinearRole::Buffer(mask) if mask.contains(GpuBufferUsage::UNIFORM) => glow::UNIFORM_BUFFER,
         LinearRole::Buffer(_) => glow::ARRAY_BUFFER,
-    };
+    }
+}
+
+/// Check native capacity before allocating the store or changing bindings.
+fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
+    let target = buffer_target(source);
     let hint = if source.transient() { glow::STREAM_DRAW } else { glow::STATIC_DRAW };
     let len = source.capacity();
     let native_len = if target == glow::UNIFORM_BUFFER {
@@ -213,16 +216,16 @@ fn buffer_layout(source: &BufferVersion) -> Result<(u32, u32, i32), String> {
     Ok((target, hint, native_len))
 }
 
-/// Upload one checked interval of the selected copy-write buffer. No GL
+/// Upload the initialized prefix of the selected copy-write buffer. No GL
 /// object, callback, allocation or error branch may interrupt a live map.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_range(core: &Core, offset: i32, data: &[u8], padding: usize) -> Result<(), String> {
+fn write_prefix(core: &Core, data: &[u8], padding: usize) -> Result<(), String> {
     let target = glow::COPY_WRITE_BUFFER;
     let len = i32::try_from(data.len() + padding).map_err(|_| "invalid GL map length")?;
     let flags = glow::MAP_WRITE_BIT | glow::MAP_INVALIDATE_RANGE_BIT;
     // SAFETY: the caller bound the idle allocation and checked its capacity.
     // Only the requested interval is invalidated. Nothing reads mapped bytes.
-    let dst = unsafe { core.dispatch().map_buffer_range(target, offset, len, flags) };
+    let dst = unsafe { core.dispatch().map_buffer_range(target, 0, len, flags) };
     if dst.is_null() {
         core.check_error("map upload buffer")?;
         return Err("glMapBufferRange returned null".into());
@@ -243,14 +246,14 @@ fn write_range(core: &Core, offset: i32, data: &[u8], padding: usize) -> Result<
 
 /// WebGL2 exposes synchronous copies. The private tail is at most 15 bytes.
 #[cfg(target_arch = "wasm32")]
-fn write_range(core: &Core, offset: i32, data: &[u8], padding: usize) -> Result<(), String> {
+fn write_prefix(core: &Core, data: &[u8], padding: usize) -> Result<(), String> {
     // SAFETY: both ranges fit the current idle store. JS does not retain the
     // borrowed Wasm view after bufferSubData returns.
     unsafe {
-        core.dispatch().buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, offset, data);
+        core.dispatch().buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, 0, data);
         if padding != 0 {
             core.dispatch()
-                .buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, offset + data.len() as i32, &[0; 15][..padding]);
+                .buffer_sub_data_u8_slice(glow::COPY_WRITE_BUFFER, data.len() as i32, &[0; 15][..padding]);
         }
     }
     core.check_error("copy upload buffer")
@@ -353,17 +356,8 @@ impl NativeResources for Backend {
     /// path has already classified WebGL index objects as element arrays.
     fn update_buffer(source: &BufferVersion, native: &Rc<Buffer>, preparation: &mut Preparation<'_>) -> Result<(), String> {
         let executor = &mut preparation.executor;
-        executor.core.current()?;
         executor.uploads.try_reserve(1).map_err(|error| error.to_string())?;
-        let (target, _, _) = buffer_layout(source)?;
-        let span = source.dirty_range();
-        let bytes = source.upload_bytes()?;
-        let tail = if span.end == bytes.len() { buffer_padding(target, bytes.len()) } else { 0 };
-        // GL_FALSE from unmap can invalidate even bytes outside this range.
-        executor
-            .write_buffer(native, span.start as i32, &bytes[span], tail)
-            .inspect_err(|_| source.mark_dirty(0..bytes.len()))?;
-        drop(bytes);
+        executor.write_buffer(native, source)?;
         source.commit_input();
         Ok(())
     }
@@ -1002,13 +996,13 @@ impl Executor {
                 // zero its entire checked length before returning ownership.
                 unsafe { gl.bind_buffer(glow::COPY_WRITE_BUFFER, Some(native.raw)) };
                 let result = self.core.check_error("bind zero buffer")
-                    .and_then(|()| write_range(&self.core, 0, &[], len as usize));
+                    .and_then(|()| write_prefix(&self.core, &[], len as usize));
                 restore();
                 result?;
                 self.core.check_error("initialize zero buffer")?;
             }
         } else {
-            source.mark_dirty(0..source.byte_len());
+            source.defer_upload();
         }
         drop(native);
         Ok(())
