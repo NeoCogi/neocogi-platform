@@ -1549,6 +1549,7 @@ impl Executor {
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
     ) -> Result<PreparedBlock, String> {
+        block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.prepare_checked(block, pass, signature, outputs).map_err(|error| error.to_string())
     }
 
@@ -1560,7 +1561,6 @@ impl Executor {
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Texture>],
     ) -> Result<PreparedBlock, RenderError> {
-        block.admit_on(&self.core)?;
         let backend = |message: String| RenderError::new(RENDER_E_BACKEND, message);
         if self.unusable() {
             return Err(backend("Vulkan graphics executor is unavailable after a native submission failure".into()));

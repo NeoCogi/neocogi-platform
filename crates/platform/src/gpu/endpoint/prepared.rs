@@ -57,8 +57,8 @@ impl<B: NativeResources> Submission<B> {
         Ok(())
     }
     /// Validate authenticated snapshots after all stream callbacks return.
-    pub(super) fn validate(self, core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<ValidatedBlocks<B>, RenderError> {
-        Ok(ValidatedBlocks::admit(self.blocks, core, target, &[])?.take())
+    pub(super) fn validate(self, target: &Rc<SurfaceTarget<B>>) -> Result<ValidatedBlocks<B>, RenderError> {
+        Ok(ValidatedBlocks::admit(self.blocks, target, &[])?.take())
     }
 }
 
@@ -86,21 +86,21 @@ pub(crate) struct ValidatedBlocks<B: NativeResources> {
 }
 impl<B: NativeResources> ValidatedBlocks<B> {
     /// Copy borrowed snapshots for trusted internal passes.
-    pub(super) fn new(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<Self, RenderError> {
+    pub(super) fn new(blocks: &[Rc<Block<B>>], target: &Rc<SurfaceTarget<B>>) -> Result<Self, RenderError> {
         let mut pending = crate::gpu::resource::batch::reserve(blocks.len())?;
         pending.extend_from_slice(blocks);
-        Ok(Self::admit(pending, core, target, &[])?.take())
+        Ok(Self::admit(pending, target, &[])?.take())
     }
+    /// The device obtained the block and destination through local handles or
+    /// its own private pass. Exact target identity includes its physical core.
     /// An accepted batch prefix is append-only. Check membership once
     /// against that prefix, before committing this operation to the list.
     pub(super) fn admit(
         blocks: Vec<Rc<Block<B>>>,
-        core: &Rc<B::Core>,
         target: &Rc<SurfaceTarget<B>>,
         prior: &[crate::gpu::resource::batch::Op<B>],
     ) -> Result<Self, RenderError> {
         for block in &blocks {
-            block.admit_on(core)?;
             target.check(block.target())?;
             for input in block.inputs() {
                 batch::check_input(prior, input)?;
@@ -121,8 +121,8 @@ impl<B: NativeResources> ValidatedBlocks<B> {
 
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-    pub(super) fn present(target: &Rc<SurfaceTarget<B>>, blocks: &[Rc<Block<B>>], core: &Rc<B::Core>) -> Result<Self, RenderError> {
-        let mut validated = Self::new(blocks, core, target)?;
+    pub(super) fn present(target: &Rc<SurfaceTarget<B>>, blocks: &[Rc<Block<B>>]) -> Result<Self, RenderError> {
+        let mut validated = Self::new(blocks, target)?;
         validated.destination = Destination::Present;
         Ok(validated)
     }

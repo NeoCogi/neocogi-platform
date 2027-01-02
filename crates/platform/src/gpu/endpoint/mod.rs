@@ -359,7 +359,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             self.check_health()?;
-            let batch = submission.validate(self.driver.core_ref(), target)?;
+            let batch = submission.validate(target)?;
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window {
                 target.drawable()?;

@@ -78,8 +78,9 @@ impl<B: crate::gpu::native::NativeResources> Block<B> {
             SampleSource::Texture(_) => None,
         })
     }
-    /// Native executors validate driver ownership even for clear-only blocks with no resources.
-    pub fn admit_on(&self, core: &Rc<B::Core>) -> Result<(), NcStatus> {
+    /// Direct replay and backend fixtures receive raw snapshots without the
+    /// device handle boundary. Empty blocks also require the issuing core.
+    pub(crate) fn admit_on(&self, core: &Rc<B::Core>) -> Result<(), NcStatus> {
         if !Rc::ptr_eq(&self.target.core, core) {
             return Err(RENDER_E_OWNER);
         }

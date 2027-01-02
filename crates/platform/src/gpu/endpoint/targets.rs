@@ -390,7 +390,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let block = self.blit_block(draw, &cache, &cache.target, size);
             self.render.discard_dropped_frame();
             let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-            let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), &cache.target)?;
+            let blocks = ValidatedBlocks::new(&snapshots, &cache.target)?;
             let frame = FrameInfo::try_new_float(Dimensioni::new(size.width, size.height), [0.; 4]).map_err(|_| NC_E_INVALID_ARG)?;
             let prepared = self.driver.prepare(
                 frame,

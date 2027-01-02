@@ -856,6 +856,7 @@ impl Executor {
     /// Tests can isolate one preparation without beginning a render pass.
     #[cfg(all(test, feature = "glow"))]
     pub(in crate::gpu::backends::glow) fn prepare(&mut self, block: &Block, offscreen: bool) -> Result<PreparedBlock, String> {
+        block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.begin_plan()?;
         let compiled = self.prepare_inputs(block, offscreen, &[]).map_err(|e| super::FrameError::new(e).into());
         self.end_plan(0, &mut Default::default(), compiled).map_err(|error| error.to_string())
@@ -868,7 +869,6 @@ impl Executor {
         offscreen: bool,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
-        block.admit_on(&self.core).map_err(|e| e.to_string())?;
         let mut plan = self.plan.take().ok_or("missing graphics preparation")?;
         let result = self.prepare_inner(&mut plan, block, offscreen, outputs);
         self.plan = Some(plan);

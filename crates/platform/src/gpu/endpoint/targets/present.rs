@@ -263,7 +263,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let block = self.blit_block(Blit { source: image.clone(), region }, &cache, target, size);
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let batch = ValidatedBlocks::present(target, &snapshots, self.driver.core_ref())?;
+        let batch = ValidatedBlocks::present(target, &snapshots)?;
         if !D::VALIDATES_WINDOW_SIZE {
             check_window_extent(
                 size,

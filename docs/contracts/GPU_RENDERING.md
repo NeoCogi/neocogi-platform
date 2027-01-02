@@ -1299,6 +1299,9 @@ blocks during the receiver borrow. A failure preserves all earlier indices.
 Dropping the builder cancels unsubmitted work. Submission consumes the
 builder on success or rejection. Recreate it before retrying.
 
+The device checks the local implementation and physical owner of each
+borrowed block before retaining it. A peer window can share the same core,
+format and size, so a matching device alone cannot authorize replay.
 Pass construction checks the exact target, declared bounds and dependencies
 of each block against the accepted operations. The list only grows, so these
 guarantees hold until submission. The builder retains the decoded attachment

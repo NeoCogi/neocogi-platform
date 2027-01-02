@@ -108,7 +108,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn standalone(&mut self, dest: Destination<B>, pass: GpuPassInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<Op<B>, RenderError> {
         let pass = self.pass_info(&dest, pass, true)?;
         let blocks = self.snapshot_pass(&dest, pass.info, stream)?;
-        let blocks = ValidatedBlocks::admit(blocks, self.driver.core_ref(), dest.surface(), &[])?;
+        let blocks = ValidatedBlocks::admit(blocks, dest.surface(), &[])?;
         Ok(Op::Pass(dest, pass, blocks))
     }
 
@@ -206,7 +206,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let builder = self.resources.get(batch.as_com_ref())?;
         let mut builder = builder.borrow_mut();
         let entries = builder.list.as_ref().ok_or(RENDER_E_STATE)?;
-        let blocks = ValidatedBlocks::admit(blocks, self.driver.core_ref(), dest.surface(), entries)?;
+        let blocks = ValidatedBlocks::admit(blocks, dest.surface(), entries)?;
         Ok(builder.push(Op::Pass(dest, pass, blocks))?)
     }
     /// Capture a fixed explicit target, including otherwise empty clear passes.
@@ -309,7 +309,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             let (depth, aspects) = self.depth_init(heads, src, dst, blit)?;
             let write = heads.blit_write(dst.depth.as_ref().ok_or(NC_E_INVALID_ARG)?)?;
-            let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), to)?;
+            let blocks = ValidatedBlocks::new(&[], to)?;
             let prepared = self.driver.prepare(
                 frame,
                 blocks,
@@ -340,7 +340,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let block = self.blit_block(draw, &cache, &cache.target, size);
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), &cache.target)?;
+        let blocks = ValidatedBlocks::new(&snapshots, &cache.target)?;
         let write = heads.blit_write(destination)?;
         let prepared = self.driver.prepare(
             frame,

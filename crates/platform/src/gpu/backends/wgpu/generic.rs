@@ -700,6 +700,7 @@ impl Executor {
     /// Use the destination signature for all pipelines, including regional clears.
     #[cfg(test)]
     pub(super) fn prepare_for(&mut self, block: &Block, signature: Signature) -> Result<PreparedBlock, String> {
+        block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.prepare_inputs(block, signature, &[])
     }
     /// Resolve each dependency against this invocation before lowering the draw.
@@ -709,7 +710,6 @@ impl Executor {
         signature: Signature,
         outputs: &[crate::gpu::blit::PassImages<Image>],
     ) -> Result<PreparedBlock, String> {
-        block.admit_on(&self.core).map_err(|e| e.to_string())?;
         self.preflight(|executor| executor.prepare_inner(block, signature, outputs))
     }
     /// Reserve space for the eventual owner before acquisition, without
