@@ -165,9 +165,9 @@ Native allocation can still fail for a valid descriptor.
 
 | Descriptor | Dimensions | Submission | Local depth |
 | --- | --- | --- | --- |
-| `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(surface, info, stream)` | Window depth attachment |
-| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, stream)` | None. May sample imported depth |
-| `IRenderTargets::create_target` | [Selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) share one fixed extent. Up to four normalized or integer color slots | `targets.submit_result(surface, pass, stream)` | Present when selected. Depth-only targets and shared depth storage depend on device capabilities |
+| `RenderSurfaceDesc::Framebuffer` | `host.surface_size(surface)` observes physical pixels | `device.render_window(surface, info, blocks)` | Window depth attachment |
+| `RenderSurfaceDesc::Image(Size)` | Bounded nonnegative physical pixels | `host.render_image(surface, info, blocks)` | None. May sample imported depth |
+| `IRenderTargets::create_target` | [Selected attachments](GPU_RENDERING.md#explicit-offscreen-targets) share one fixed extent. Up to four normalized or integer color slots | `targets.submit_result(surface, pass, blocks)` | Present when selected. Depth-only targets and shared depth storage depend on device capabilities |
 
 Local depth and stencil operations require the selected aspects. A sampled
 [stored depth image](GPU_RENDERING.md#depth-only-and-combined-passes)
@@ -192,8 +192,14 @@ and image blocks cannot be exchanged.
 
 ## Submission and callbacks
 
-A stream lends a block for the receiver borrow. The caller chooses a
-nonzero invocation and the device forwards it unchanged. Streams reject
+Pass `RenderBlocks::Empty` for attachment operations without draws or
+`RenderBlocks::One(block.as_com_ref())` for a direct contribution with
+count one. Use `RenderBlocks::Stream(provider.as_com_ref())` to supply
+a dynamic sequence. The caller owns the direct block or provider until
+the call returns. A stream lends each block for the receiver borrow.
+
+The caller chooses a
+nonzero invocation for every form. The device forwards it unchanged to streams. Streams reject
 out-of-bounds indices and may restrict invocation values themselves.
 The issuing device, target matching and retained snapshots establish
 ownership. Reusing a caller value does not revoke earlier work or prove
@@ -221,9 +227,9 @@ A nonpositive request or malformed pass stays invalid. A matching extent
 does not excuse malformed commands. A later size query cannot establish
 what caused an earlier error, even if the window has since changed back.
 
-The device checks physical ownership, exact target identity and total
-work across all occurrences before issuing the batch. Linking uses the
-captured shader versions. Dropping a scene from a stream, writer, extent
+The device authenticates the physical owner at handle entry and matches each
+block to its exact destination when building the pass. Recorded draws own
+their linked pipeline versions. Dropping a scene from a stream, writer, extent
 or context callback cannot revoke a sealed block. At an unchanged extent
 both synchronous rendering and receipt-based submission remain valid.
 The final drawable check and Vulkan swapchain negotiation still apply.

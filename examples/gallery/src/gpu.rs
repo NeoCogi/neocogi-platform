@@ -6,22 +6,6 @@ use neocogi_platform_contracts::render::{
     geometry::{create_geometry, GpuGeometryDesc, GpuIndexDesc, GpuIndexData, GpuVertexStream},
 };
 
-/// Hold the single sealed block for exactly the duration of submission.
-#[com_object(persist = false, interfaces(IRenderStream))]
-struct Stream {
-    /// Immutable commands and their recorded resource versions.
-    block: ComBox<IRenderViewBlockAbi>,
-}
-impl IRenderStream for Stream {
-    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        if index == 0 {
-            ComResult::Ok(self.block.as_com_ref())
-        } else {
-            ComResult::Err(NC_E_INVALID_ARG)
-        }
-    }
-}
-
 /// Use a single producer and explicitly named stage entries.
 pub(crate) fn pipeline(device: &mut Encoder<'_>, surface: ComRef<'_, IRenderSurfaceAbi>, source: &str, desc: PipelineDesc) -> Result<Pipeline> {
     let code = Bytes::source(source.as_bytes().to_vec());
@@ -84,7 +68,7 @@ pub(crate) fn record(
     surface: ComRef<'_, IRenderSurfaceAbi>,
     size: Size,
     draw: impl FnOnce(&mut Device, &mut View) -> Result<()>,
-) -> Result<ComArc<IRenderStreamAbi>> {
+) -> Result<ComBox<IRenderViewBlockAbi>> {
     let mut frame = device.begin_frame().into_result()?;
     let result = (|| {
         let bounds = rect(size);
@@ -94,9 +78,8 @@ pub(crate) fn record(
         draw(device, &mut view)?;
         device.end_view(view.as_com_mut()).into_result()?;
         let block = device.take_block(frame.as_com_mut()).into_result()?;
-        let stream = ComArc::try_new(Stream { block })?;
         device.end_frame(frame.as_com_mut()).into_result()?;
-        Ok(stream)
+        Ok(block)
     })();
     result.inspect_err(|_| {
         let _ = device.abort_frame(frame.as_com_mut());

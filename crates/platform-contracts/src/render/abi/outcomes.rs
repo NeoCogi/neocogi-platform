@@ -537,9 +537,9 @@ impl IRenderDeviceWrapper {
 }
 impl IRenderDeviceWrapper {
     /// Submits one frame and returns that submission's complete owned failure, if any.
-    pub fn render_window(&mut self, surface: neocogi_com_sdk::ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>) -> Result<(), RenderError> {
+    pub fn render_window(&mut self, surface: neocogi_com_sdk::ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, blocks: RenderBlocks<'_>) -> Result<(), RenderError> {
         let report = self
-            .render_window_result(surface, info, stream)
+            .render_window_result(surface, info, blocks)
             .into_result()
             .map_err(|status| RenderError::from(status).context("render"))?;
         check_outcome(&report, "render")
@@ -551,10 +551,10 @@ impl IRenderHostWrapper {
         &mut self,
         surface: neocogi_com_sdk::ComRef<'_, IRenderSurfaceAbi>,
         info: RenderInfo,
-        stream: neocogi_com_sdk::ComRef<'_, IRenderStreamAbi>,
+        blocks: RenderBlocks<'_>,
     ) -> Result<(), RenderError> {
         let report = self
-            .render_image_result(surface, info, stream)
+            .render_image_result(surface, info, blocks)
             .into_result()
             .map_err(|s| RenderError::from(s).context("render image"))?;
         check_outcome(&report, "render image")

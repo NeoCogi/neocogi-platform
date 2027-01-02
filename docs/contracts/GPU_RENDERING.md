@@ -1204,14 +1204,25 @@ for the normalized outputs while integer outputs bypass blending.
 The global channel write mask still applies to every output.
 
 Release the targets borrow before recording views.
-After closing the frame, submit the sealed stream. A clear-only pass
-uses a zero block count and never calls the stream. Use a nonzero
-invocation and the exact selected extent.
+After closing the frame, choose the input for this pass. The same three
+forms apply to synchronous rendering, receipt submissions and batch adds.
+Supply the exact positive extent and a nonzero invocation for each form.
+
+| Input | `block_count` | Borrow |
+| --- | --- | --- |
+| `RenderBlocks::Empty` | 0 | No provider or block is required |
+| `RenderBlocks::One(block.as_com_ref())` | 1 | The caller owns the sealed block through the call |
+| `RenderBlocks::Stream(stream.as_com_ref())` | Any count, including zero | The provider lends each occurrence in order through `view(invocation, index)` |
+
+A mismatched direct count returns `NC_E_INVALID_ARG` before reserving block
+storage or reading the provider. Direct and streamed blocks share the same
+handle, bounds, target and dependency checks. Only captured versions survive
+the call. Rebuild providers and consumers together for these ABI signatures.
 
 ```rust
-let pass = GpuPassInfo::color(info.size, 1, block_count, [0.1, 0.2, 0.3, 1.0]);
+let pass = GpuPassInfo::color(info.size, 1, 1, [0.1, 0.2, 0.3, 1.0]);
 let mut targets = device.query_mut::<IRenderTargetsAbi>()?;
-let work = targets.submit_result(target.as_com_ref(), pass, stream.as_com_ref())
+let work = targets.submit_result(target.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()))
     .into_result()?;
 check_outcome(&work, "offscreen pass")?;
 let image = targets.completed_attachment(color.as_com_ref()).into_result()?;
@@ -1266,10 +1277,10 @@ A resizable image surface remains a standalone destination. A submitted batch mu
 ```rust
 let mut batch = device.create_batch().into_result()?;
 let shadow_index = device.add_pass(
-    batch.as_com_mut(), shadow_target.as_com_ref(), shadow, casters.as_com_ref(),
+    batch.as_com_mut(), shadow_target.as_com_ref(), shadow, RenderBlocks::Stream(casters.as_com_ref()),
 ).into_result()?;
 let camera_index = device.add_window_pass(
-    batch.as_com_mut(), window_surface.as_com_ref(), camera, scene.as_com_ref(), ComOption::None,
+    batch.as_com_mut(), window_surface.as_com_ref(), camera, RenderBlocks::Stream(scene.as_com_ref()), ComOption::None,
 ).into_result()?;
 let work = device.submit_batch_result(batch.as_com_mut()).into_result()?;
 ```
@@ -1293,7 +1304,7 @@ the same storage does not redirect a binding. Replaying the block needs
 a compatible producer at the same ordinal in that batch. Use an ordinary
 texture import to retain pixels from an earlier submission.
 
-Each add reads the supplied stream once, passing the caller's nonzero
+Each streamed add reads the supplied stream once, passing the caller's nonzero
 invocation unchanged. The device authenticates and retains the immutable
 blocks during the receiver borrow. A failure preserves all earlier indices.
 Dropping the builder cancels unsubmitted work. Submission consumes the
@@ -1399,7 +1410,7 @@ The following example uses the full drawable extent and one recorded block.
 
 ```rust
 let pass = GpuPassInfo::window(size, invocation, 1, [0.08, 0.1, 0.12, 1.]);
-let receipt = device.submit_window_result(window_surface.as_com_ref(), pass, stream.as_com_ref(), ComOption::None)
+let receipt = device.submit_window_result(window_surface.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()), ComOption::None)
     .into_result()?;
 let status = receipt.status().into_result()?;
 ```
@@ -2546,10 +2557,10 @@ use `block.draw_at(command_index)` or `block.draws()` to borrow the captured sli
 The root in `encoder.view_info(view)` gives the visible rectangle in widget-local
 coordinates. Its initial viewport is `(0,0,width,height)` relative to that root.
 The runtime derives both from committed content geometry and clipping; caller
-tokens or supplied painter rectangles cannot redefine them. Sealed blocks have
-exclusive owners through synchronous GFX submission. `IRenderStream::view`
-returns a block borrowed from the stream. Preparation can keep authenticated
-native snapshots after that borrow ends.
+tokens or supplied painter rectangles cannot redefine them. Direct input
+borrows a sealed block for the call. `IRenderStream::view` lends a block
+for one receiver borrow. The renderer owns a snapshot before requesting the
+next occurrence, so a later callback can release the previous block.
 
 A UI compositor owns its shader, packed vertex layout and geometry expansion. It records
 UI triangles and ordinary immutable images through the same generic command
@@ -2561,8 +2572,9 @@ that exact target. The device authenticates each borrowed block and checks its
 bounds. Recorded draws retain the immutable pipeline and its
 [linked shaders](SHADER_COMPILATION.md#linked-raster-stages). A callback may release original scene handles without revoking
 captured commands. The last drawable check still applies. Vulkan checks
-the actual swapchain size during native preparation. Scratch storage
-releases every snapshot on return or unwind and retains vector capacity.
+the actual swapchain size during native preparation. Failed collection
+drops the partial list. Successful collection moves its allocation through
+pass construction to native preparation.
 
 Normalized graphics positions use positive Y upward and depth in `[0,1]`.
 Sampled texture row zero and fragment-position Y use the top-left convention.

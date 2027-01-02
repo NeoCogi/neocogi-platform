@@ -13,20 +13,19 @@ fn reads_exact_earlier_output_across_alias_rewrite_and_blit() {
     let alias = select(device, &colors, 1);
     let copy = select(device, &other, 1);
     let screen = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let empty = stream(vec![]);
     let consumer = stream(vec![sample_block(device, &screen, Sample::Pass(0, &colors[0]), false)]);
     let camera = GpuPassInfo::window(SIZE, 9, 1, [0.; 4]);
     let mut batch = device.create_batch().into_result().unwrap();
     // No producer exists. An invalid addition cannot consume the window position.
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, consumer.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, RenderBlocks::Stream(consumer.as_com_ref()), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );
     assert_eq!(
         device
-            .add_pass(batch.as_com_mut(), first.as_com_ref(), pass(1, 0), empty.as_com_ref())
+            .add_pass(batch.as_com_mut(), first.as_com_ref(), pass(1, 0), RenderBlocks::Empty)
             .into_result(),
         Ok(0)
     );
@@ -45,28 +44,28 @@ fn reads_exact_earlier_output_across_alias_rewrite_and_blit() {
     );
     let blue = GpuPassInfo::color(EXTENT, 2, 0, [0., 0., 1., 1.]);
     assert_eq!(
-        device.add_pass(batch.as_com_mut(), alias.as_com_ref(), blue, empty.as_com_ref()).into_result(),
+        device.add_pass(batch.as_com_mut(), alias.as_com_ref(), blue, RenderBlocks::Empty).into_result(),
         Ok(2)
     );
     let mut stale = camera;
     stale.size.width -= 1;
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), stale, consumer.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), stale, RenderBlocks::Stream(consumer.as_com_ref()), ComOption::None)
             .into_result(),
         Err(RENDER_E_WINDOW_RETRY)
     );
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, consumer.as_com_ref(), ComOption::Some(FULL))
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, RenderBlocks::Stream(consumer.as_com_ref()), ComOption::Some(FULL))
             .into_result(),
         Ok(3)
     );
     assert_eq!(
-        device.add_pass(batch.as_com_mut(), alias.as_com_ref(), blue, empty.as_com_ref()).into_result(),
+        device.add_pass(batch.as_com_mut(), alias.as_com_ref(), blue, RenderBlocks::Empty).into_result(),
         Err(RENDER_E_STATE)
     );
-    drop((consumer, empty, alias, colors, other, screen));
+    drop((consumer, alias, colors, other, screen));
     let work = device.submit_batch_result(batch.as_com_mut()).into_result().unwrap();
     check_outcome(&work, "ordered window").unwrap();
     assert_eq!(work.accepted().into_result(), Ok(true));
@@ -96,17 +95,16 @@ fn preflight_failure_preserves_heads_and_large_batches_submit() {
     let target = select(device, &colors, 1);
     let fresh = attachments(device);
     let absent = select(device, &fresh, 1);
-    let empty = stream(vec![]);
     submit(device, &target, pass(1, 0), vec![], NC_OK);
     let mut batch = device.create_batch().into_result().unwrap();
     let blue = GpuPassInfo::color(EXTENT, 2, 0, [0., 0., 1., 1.]);
     assert_eq!(
-        device.add_pass(batch.as_com_mut(), target.as_com_ref(), blue, empty.as_com_ref()).into_result(),
+        device.add_pass(batch.as_com_mut(), target.as_com_ref(), blue, RenderBlocks::Empty).into_result(),
         Ok(0)
     );
     assert_eq!(
         device
-            .add_pass(batch.as_com_mut(), absent.as_com_ref(), pass(1, 1), empty.as_com_ref())
+            .add_pass(batch.as_com_mut(), absent.as_com_ref(), pass(1, 1), RenderBlocks::Empty)
             .into_result(),
         Ok(1)
     );
@@ -117,7 +115,7 @@ fn preflight_failure_preserves_heads_and_large_batches_submit() {
     let mut full = device.create_batch().into_result().unwrap();
     for i in 0..257 {
         assert_eq!(
-            device.add_pass(full.as_com_mut(), target.as_com_ref(), blue, empty.as_com_ref()).into_result(),
+            device.add_pass(full.as_com_mut(), target.as_com_ref(), blue, RenderBlocks::Empty).into_result(),
             Ok(i)
         );
     }
@@ -129,12 +127,12 @@ fn preflight_failure_preserves_heads_and_large_batches_submit() {
     let foreign = stream(vec![sample_block(device, &screen, Sample::Pass(0, &fresh[0]), false)]);
     let camera = GpuPassInfo::window(SIZE, 2, 1, [0.; 4]);
     device
-        .add_pass(batch.as_com_mut(), target.as_com_ref(), pass(1, 0), empty.as_com_ref())
+        .add_pass(batch.as_com_mut(), target.as_com_ref(), pass(1, 0), RenderBlocks::Empty)
         .into_result()
         .unwrap();
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, foreign.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), screen.as_com_ref(), camera, RenderBlocks::Stream(foreign.as_com_ref()), ComOption::None)
             .into_result(),
         Err(RENDER_E_OWNER)
     );
@@ -144,12 +142,12 @@ fn preflight_failure_preserves_heads_and_large_batches_submit() {
     }
     let mut discarded = device.create_batch().into_result().unwrap();
     device
-        .add_pass(discarded.as_com_mut(), absent.as_com_ref(), discard, empty.as_com_ref())
+        .add_pass(discarded.as_com_mut(), absent.as_com_ref(), discard, RenderBlocks::Empty)
         .into_result()
         .unwrap();
     assert_eq!(
         device
-            .add_window_pass(discarded.as_com_mut(), screen.as_com_ref(), camera, foreign.as_com_ref(), ComOption::None)
+            .add_window_pass(discarded.as_com_mut(), screen.as_com_ref(), camera, RenderBlocks::Stream(foreign.as_com_ref()), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );
@@ -167,7 +165,6 @@ fn single_load_rejects_undefined_contents_but_batch_loads_see_prior_stores() {
     let device = &mut native.window.device;
     let colors = attachments(device);
     let target = select(device, &colors, 1);
-    let empty = stream(vec![]);
     for discarded in [false, true] {
         if discarded {
             let mut discard = pass(1, 0);
@@ -175,11 +172,12 @@ fn single_load_rejects_undefined_contents_but_batch_loads_see_prior_stores() {
             color.store = GpuStore::Discard;
             submit(device, &target, discard, vec![], NC_OK);
         }
+        // A missing load must win before the first callback on a short stream.
         let malformed = GpuPassInfo { block_count: 1, ..pass(1, 1) };
         let refused = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
-            .submit_result(target.as_com_ref(), malformed, empty.as_com_ref())
+            .submit_result(target.as_com_ref(), malformed, RenderBlocks::Stream(stream(vec![]).as_com_ref()))
             .into_result()
             .unwrap();
         assert_eq!(refused.accepted().into_result(), Ok(false));
@@ -188,7 +186,7 @@ fn single_load_rejects_undefined_contents_but_batch_loads_see_prior_stores() {
         for load in [0, 1] {
             assert_eq!(
                 device
-                    .add_pass(batch.as_com_mut(), target.as_com_ref(), pass(1, load), empty.as_com_ref())
+                    .add_pass(batch.as_com_mut(), target.as_com_ref(), pass(1, load), RenderBlocks::Empty)
                     .into_result(),
                 Ok(u32::from(load))
             );
@@ -321,7 +319,7 @@ fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure()
             let work = gpu
                 .query_mut::<IRenderTargetsAbi>()
                 .unwrap()
-                .submit_result(target, p, first.as_com_ref())
+                .submit_result(target, p, RenderBlocks::Stream(first.as_com_ref()))
                 .into_result()
                 .unwrap();
             assert_eq!(work.accepted().into_result(), Ok(true));
@@ -331,7 +329,7 @@ fn isolated_uniform_admission_precedes_all_uploads_and_survives_cache_pressure()
         let work = gpu
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
-            .submit_result(target, p, draws.as_com_ref())
+            .submit_result(target, p, RenderBlocks::Stream(draws.as_com_ref()))
             .into_result()
             .unwrap();
         let issued = calls::take();
@@ -384,7 +382,7 @@ fn leading_private_blit_and_public_draws_can_be_repeated() {
             .add_window_pass(
                 batch.as_com_mut(),
                 screen.as_com_ref(), GpuPassInfo::window(SIZE, 1, 3, [0.; 4]),
-                draws.as_com_ref(),
+                RenderBlocks::Stream(draws.as_com_ref()),
                 ComOption::None,
             )
             .into_result()

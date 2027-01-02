@@ -107,7 +107,7 @@ fn canonical_position_at_varying_limit_has_one_color_and_stencil_contribution() 
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(target.as_com_ref(), pass, stream.as_com_ref())
+        .submit_result(target.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()))
         .into_result()
         .unwrap();
     wait(device, &work, NC_OK);

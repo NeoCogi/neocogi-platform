@@ -1,7 +1,7 @@
 //! An interactive gallery built exclusively against the public rendering
 //! and platform contracts. Both hosts drive the same state one frame at a time.
 #![deny(missing_docs)]
-use neocogi_com_sdk::{com_object, ComBox, ComArc, ComRef, ComOption, ComResult, NcCopyFromBufferOffset, NcStatus, NC_E_INVALID_ARG};
+use neocogi_com_sdk::{ComBox, ComArc, ComRef, ComOption, NcCopyFromBufferOffset, NC_E_INVALID_ARG};
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use neocogi_platform_contracts::render::app::{Application, QuitDecision, Update, HostBorrow, WindowInput};
 use std::{collections::VecDeque, task::Poll};
@@ -254,7 +254,7 @@ impl Gallery {
                 scene,
                 self.caps.limits().into_result()?,
             )?;
-            let stream = gpu::record(&mut device.device().into_result()?, self.surface.as_com_ref(), size, |device, view| {
+            let block = gpu::record(&mut device.device().into_result()?, self.surface.as_com_ref(), size, |device, view| {
                 device.push_view(view.as_com_mut(), layout.stage).into_result()?;
                 scene.draw(device, view, &self.controls)?;
                 device.pop(view.as_com_mut()).into_result()?;
@@ -270,7 +270,7 @@ impl Gallery {
             let ordinal = device
                 .device()
                 .into_result()?
-                .add_window_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, stream.as_com_ref(), capture.then(|| gpu::rect(size)).into())
+                .add_window_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()), capture.then(|| gpu::rect(size)).into())
                 .into_result()?;
             attempt.submit(
                 Purpose::Present {

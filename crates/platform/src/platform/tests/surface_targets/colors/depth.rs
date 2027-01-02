@@ -245,7 +245,7 @@ fn depth_only_load_discard_and_sampling_use_the_selected_storage() {
         assert_eq!(read(device, &destination, 0, NC_OK), [[64, 191, 0, 255]; 8]);
         let render = RenderInfo { size: EXTENT, ..super::info() };
         device
-            .render_image(convenience.as_com_ref(), render, stream(vec![image_sample]).as_com_ref())
+            .render_image(convenience.as_com_ref(), render, RenderBlocks::One(image_sample.as_com_ref()))
             .unwrap();
         assert_eq!(read(device, &convenience, 0, NC_OK), [[64, 191, 0, 255]; 8]);
     }

@@ -111,11 +111,10 @@ fn entry_checks_loss_while_retiring_abandoned_commands() {
             let (mut device, probe, counts) = fixture();
             let owner = surface(&mut device);
             let image = device.create_surface(RenderSurfaceDesc::Image(SIZE)).into_result().unwrap();
-            let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
             {
                 // Settle setup before isolating the abandoned recording.
                 let _wait = crate::gpu::backends::glow::WaitOverride::complete();
-                device.query_mut::<IRenderHostAbi>().unwrap().render_image(image.as_com_ref(), INFO, empty.as_com_ref()).unwrap();
+                device.query_mut::<IRenderHostAbi>().unwrap().render_image(image.as_com_ref(), INFO, RenderBlocks::Empty).unwrap();
             }
             let pipeline = crate::gpu::testing::sampled::tint_pipeline(&mut device, &owner);
             let (frame, _view) = recorded_view(&mut device, &owner, Some(pipeline.as_com_ref()));
@@ -149,9 +148,8 @@ fn feedback_and_raster_survive_builder_release() {
         let owner = surface(&mut device);
         let pipeline = crate::gpu::testing::feedback::pipeline(&mut device, &owner, GpuFeedbackMode::Interleaved, false);
         let mut builder = device.create_batch().into_result().unwrap();
-        let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
         let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        device.add_window_pass(builder.as_com_mut(), drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), empty.as_com_ref(), neocogi_com_sdk::ComOption::None).into_result().unwrap();
+        device.add_window_pass(builder.as_com_mut(), drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), RenderBlocks::Empty, neocogi_com_sdk::ComOption::None).into_result().unwrap();
         let mut frame = device.begin_frame().into_result().unwrap();
         let mut view = device.begin_view(frame.as_com_mut(), owner.as_com_ref(), RenderViewRoot { local: ROOT, target: ROOT }).into_result().unwrap();
         device.bind_pipeline(view.as_com_mut(), pipeline.as_com_ref()).into_result().unwrap();

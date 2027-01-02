@@ -281,7 +281,7 @@ fn rotate_four_mips_patch_and_replay_both_generations() {
         let work = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
-            .submit_result(target.as_com_ref(), p, blocks.as_com_ref())
+            .submit_result(target.as_com_ref(), p, RenderBlocks::Stream(blocks.as_com_ref()))
             .into_result()
             .unwrap();
         wait(device, &work, NC_OK);

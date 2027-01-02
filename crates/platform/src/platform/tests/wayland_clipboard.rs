@@ -133,10 +133,9 @@ fn poll(window: &ComBox<IPlatformWindowAbi>, sink: &ComArc<IInputSinkAbi>) {
 fn map_window(application: &mut ComBox<IApplicationHostAbi>, window: &ComBox<IPlatformWindowAbi>) {
     let size = window.size().into_result().unwrap();
     let mut renderer = application.device().into_result().unwrap();
-    let empty = ComArc::<IRenderStreamAbi>::new(Empty);
     let drawable = window.surface().into_result().unwrap();
     renderer
-        .render_window(drawable.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, empty.as_com_ref())
+        .render_window(drawable.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, RenderBlocks::Empty)
         .unwrap();
 }
 

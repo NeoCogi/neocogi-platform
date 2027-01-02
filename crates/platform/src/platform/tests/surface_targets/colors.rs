@@ -93,7 +93,7 @@ fn submit(
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(surface.as_com_ref(), pass, blocks.as_com_ref())
+        .submit_result(surface.as_com_ref(), pass, RenderBlocks::Stream(blocks.as_com_ref()))
         .into_result()
         .unwrap();
     wait(device, &work, expected);

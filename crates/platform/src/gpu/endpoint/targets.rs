@@ -487,9 +487,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
         &mut self,
         target: ComRef<'_, IRenderSurfaceAbi>,
         pass: GpuPassInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
+        input: RenderBlocks<'_>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.single_target(target, pass, stream).into()
+        self.single_target(target, pass, input).into()
     }
 }
 

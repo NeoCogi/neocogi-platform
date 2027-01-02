@@ -338,10 +338,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         &mut self,
         target: &Rc<SurfaceTarget<B>>,
         info: RenderInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
+        input: RenderBlocks<'_>,
     ) -> Result<Option<ComArc<ITextureAbi>>, RenderError> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
+        prepared::validate_count(&input, info.block_count)?;
         let window = target.kind() == RenderSurfaceKind::Framebuffer;
         let result = (|| {
             // Even entry rejection must retire prior work before promising a retry.
@@ -354,7 +355,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.work.maintain();
             self.driver.retire().map_err(failure)?;
             self.collect_result()?;
-            let blocks = snapshot_blocks(&self.resources, info, stream)?;
+            let blocks = snapshot_blocks(&self.resources, info, input)?;
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             self.check_health()?;
@@ -444,9 +445,9 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         batch: ComMut<'_, IRenderBatchAbi>,
         target: ComRef<'_, IRenderSurfaceAbi>,
         pass: GpuPassInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
+        input: RenderBlocks<'_>,
     ) -> ComResult<u32, NcStatus> {
-        self.batch_add_pass(batch, target, pass, stream).into()
+        self.batch_add_pass(batch, target, pass, input).into()
     }
     fn add_blit(
         &mut self,
@@ -462,10 +463,10 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         batch: ComMut<'_, IRenderBatchAbi>,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         pass: GpuPassInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
+        input: RenderBlocks<'_>,
         capture: ComOption<Rect>,
     ) -> ComResult<u32, NcStatus> {
-        self.batch_add_window_pass(batch, surface, pass, stream, capture).into()
+        self.batch_add_window_pass(batch, surface, pass, input, capture).into()
     }
     fn submit_batch_result(&mut self, batch: ComMut<'_, IRenderBatchAbi>) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.submit_batch(batch).into()
@@ -491,21 +492,21 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         &mut self,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         pass: GpuPassInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
+        input: RenderBlocks<'_>,
         capture: neocogi_com_sdk::ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
-        self.submit_window(surface, completion::Window::Draw(pass, stream), capture).into()
+        self.submit_window(surface, completion::Window::Draw(pass, input), capture).into()
     }
     fn render_window_result(
         &mut self,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         info: RenderInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
+        input: RenderBlocks<'_>,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| {
             let target = self.resources.get(surface)?.borrow().target.clone();
             target.drawable()?;
-            self.submit(&target, info, stream).map(|_| ())
+            self.submit(&target, info, input).map(|_| ())
         })();
         ComResult::Ok(self.complete(result, "render window"))
     }
@@ -644,7 +645,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         &mut self,
         surface: ComRef<'_, IRenderSurfaceAbi>,
         info: RenderInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
+        input: RenderBlocks<'_>,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         let result = (|| -> Result<(), RenderError> {
             self.render.require_idle()?;
@@ -655,7 +656,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             let target = record.target.clone();
             drop(record);
-            let image = self.submit(&target, info, stream)?.ok_or(RENDER_E_BACKEND)?;
+            let image = self.submit(&target, info, input)?.ok_or(RENDER_E_BACKEND)?;
             // Commit before dropping the displaced image. Its destructor may
             // select GL. Late loss stays latched for the next operation.
             let previous = owner.borrow_mut().completed.replace(image);

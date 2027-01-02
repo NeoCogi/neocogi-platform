@@ -77,7 +77,7 @@ async fn browser_pixel_readback() {
                 invocation: 1,
                 block_count: 0,
             },
-            stream.as_com_ref(),
+            RenderBlocks::Stream(stream.as_com_ref()),
         )
         .unwrap();
     // Exercise a standalone fence through the browser's single-threaded
@@ -177,14 +177,14 @@ async fn browser_surface_targets() {
         block_count: 1,
     };
     device
-        .render_image(image.as_com_ref(), info, image_stream.as_com_ref())
+        .render_image(image.as_com_ref(), info, RenderBlocks::Stream(image_stream.as_com_ref()))
         .map_err(|error| error.status)
         .unwrap();
     let old = device.completed_image(image.as_com_ref()).into_result().unwrap();
     let other = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
     assert_eq!(
         device
-            .render_image(other.as_com_ref(), info, image_stream.as_com_ref())
+            .render_image(other.as_com_ref(), info, RenderBlocks::Stream(image_stream.as_com_ref()))
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
@@ -194,13 +194,13 @@ async fn browser_surface_targets() {
     ));
     assert_eq!(
         device
-            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, image_stream.as_com_ref())
+            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, RenderBlocks::Stream(image_stream.as_com_ref()))
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
     );
     let clear = surface_clear(device, &framebuffer);
     device
-        .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, clear.as_com_ref())
+        .render_window(presentation_surface.as_com_ref(), RenderInfo { size: drawable, ..info }, RenderBlocks::Stream(clear.as_com_ref()))
         .map_err(|error| error.status)
         .unwrap();
     let mut inside = [0u8; 4];
@@ -231,16 +231,15 @@ async fn browser_surface_targets() {
     }
     assert_eq!(inside, [255, 0, 0, 255]);
     assert_eq!(outside, [0, 255, 0, 255]);
-    let empty: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: vec![] });
     // Both earlier submissions are still pending in this browser task.
     // Saturation cannot publish a new image or wait on the browser thread.
     let next = RenderInfo { block_count: 0, clear: 0xff00ffff, ..info };
-    assert_eq!(device.render_image(image.as_com_ref(), next, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
+    assert_eq!(device.render_image(image.as_com_ref(), next, RenderBlocks::Empty).unwrap_err().status, RENDER_E_BUSY);
     assert_eq!(identity(&old), identity(&device.completed_image(image.as_com_ref()).into_result().unwrap()));
-    let busy = device.submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(drawable, 3, 0, [0.; 4]), empty.as_com_ref(), neocogi_com_sdk::ComOption::None).into_result().unwrap();
+    let busy = device.submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(drawable, 3, 0, [0.; 4]), RenderBlocks::Empty, neocogi_com_sdk::ComOption::None).into_result().unwrap();
     assert_eq!(busy.status().into_result(), Ok(RENDER_E_BUSY.code()));
     assert_eq!(busy.accepted().into_result(), Ok(false));
-    submit_when_ready(|| device.render_image(image.as_com_ref(), next, empty.as_com_ref())).await;
+    submit_when_ready(|| device.render_image(image.as_com_ref(), next, RenderBlocks::Empty)).await;
     assert_ne!(identity(&old), identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     let imported = device.import_texture(old.as_com_ref()).unwrap();
     device.prepare_texture(imported.as_com_ref()).unwrap();
@@ -288,12 +287,12 @@ fn clamped_drawing_buffer_uses_physical_coordinates() {
     };
     assert_eq!(
         device
-            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: requested, ..info }, stream.as_com_ref())
+            .render_window(presentation_surface.as_com_ref(), RenderInfo { size: requested, ..info }, RenderBlocks::Stream(stream.as_com_ref()))
             .unwrap_err()
             .status,
         RENDER_E_WINDOW_RETRY
     );
-    device.render_window(presentation_surface.as_com_ref(), info, stream.as_com_ref()).unwrap();
+    device.render_window(presentation_surface.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
     let mut top = [0; 4];
     // SAFETY: The renderer just cleared this live drawing buffer. The actual
     // top row is inside its reported extent and fits this one-pixel output.
@@ -384,10 +383,10 @@ fn drawable_loss_keeps_render_diagnostics() {
         clear: 0,
         block_count: 1,
     };
-    let post_callback = device.render_window(presentation_surface.as_com_ref(), info, stream.as_com_ref()).unwrap_err();
+    let post_callback = device.render_window(presentation_surface.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
     assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
     assert_eq!(device.surface_size(framebuffer.as_com_ref(),), ComResult::Err(RENDER_E_BACKEND));
-    let preflight = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
+    let preflight = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
     assert_eq!(post_callback.status, RENDER_E_BACKEND);
     assert_eq!(preflight.status, RENDER_E_BACKEND);
     assert!(post_callback.message.contains("WebGL context was lost; recreate the driver and its resources"));
@@ -414,7 +413,7 @@ async fn restoration_requires_a_fresh_driver() {
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();
     let attributes = (canvas.width(), canvas.height());
     canvas.style().set_css_text("width:11px;height:13px");
-    let failure = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref()).unwrap_err();
+    let failure = device.render_window(presentation_surface.as_com_ref(), RenderInfo { invocation: 2, ..info }, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
     assert_eq!(failure.status, RENDER_E_BACKEND);
     assert!(failure.message.contains("WebGL context was lost"));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale renderer must not reset the canvas");
@@ -444,7 +443,7 @@ async fn restoration_requires_a_fresh_driver() {
         .unwrap();
     let presentation_surface = replacement.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let size = replacement.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
-    replacement.render_window(presentation_surface.as_com_ref(), RenderInfo { size, ..info }, stream.as_com_ref()).unwrap();
+    replacement.render_window(presentation_surface.as_com_ref(), RenderInfo { size, ..info }, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
     drop(replacement);
     canvas.remove();
 }
@@ -1296,7 +1295,7 @@ fn browser_shortcuts_through_com() {
         .device()
         .into_result()
         .unwrap()
-        .submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(size, 1, 1, [0., 1., 0., 1.]), stream.as_com_ref(), capture)
+        .submit_window_result(presentation_surface.as_com_ref(), GpuPassInfo::window(size, 1, 1, [0., 1., 0., 1.]), RenderBlocks::Stream(stream.as_com_ref()), capture)
         .into_result()
         .unwrap();
     check_outcome(&receipt, "draw").unwrap();
@@ -1849,7 +1848,7 @@ async fn supplied_canvas() {
                 block_count: 0,
                 invocation: 1,
             },
-            stream.as_com_ref(),
+            RenderBlocks::Stream(stream.as_com_ref()),
         )
         .unwrap();
     wasm_bindgen_futures::JsFuture::from(restore_test_context(&canvas, false)).await.unwrap();

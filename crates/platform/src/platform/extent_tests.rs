@@ -179,14 +179,14 @@ pub(super) fn run() {
         let result = if explicit {
             let pass = GpuPassInfo::window(before, info.invocation, info.block_count, [1.; 4]);
             let rect = Rect { x: 0, y: 0, width: 1, height: 1 };
-            let work = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), Some(rect).into()).into_result().unwrap();
+            let work = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), Some(rect).into()).into_result().unwrap();
             assert_eq!(
                 device.query_mut::<IRenderCompletionAbi>().unwrap().poll(work.as_com_ref()).into_result(),
                 Err(RENDER_E_OWNER)
             );
             check_outcome(&work, "explicit window")
         } else {
-            device.render_window(drawable.as_com_ref(), info, stream.as_com_ref())
+            device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref()))
         };
         assert_eq!(observed.calls.get(), 2);
         let after = window.size().into_result().unwrap();
@@ -213,7 +213,7 @@ pub(super) fn run() {
             );
             assert_eq!(
                 device
-                    .render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info }, stream.as_com_ref())
+                    .render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info }, RenderBlocks::Stream(stream.as_com_ref()))
                     .unwrap_err()
                     .status,
                 RENDER_E_WINDOW_RETRY
@@ -236,7 +236,7 @@ pub(super) fn run() {
             None
         };
         device
-            .render_window(drawable.as_com_ref(), RenderInfo { size: after, block_count: 0, ..info }, stream.as_com_ref())
+            .render_window(drawable.as_com_ref(), RenderInfo { size: after, block_count: 0, ..info }, RenderBlocks::Stream(stream.as_com_ref()))
             .unwrap();
         let recovered = rendered_pixels(&probe, device);
         for y in 0..preserved.height as usize {
@@ -383,9 +383,9 @@ pub(super) async fn run_window_depth() {
         // The third frame can require a browser task boundary. Keep the same
         // sealed blocks until admission and sample pixels before yielding again.
         #[cfg(target_arch = "wasm32")]
-        super::input::tests::submit_when_ready(|| device.render_window(drawable.as_com_ref(), info, stream.as_com_ref())).await;
+        super::input::tests::submit_when_ready(|| device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref()))).await;
         #[cfg(not(target_arch = "wasm32"))]
-        device.render_window(drawable.as_com_ref(), info, stream.as_com_ref()).unwrap();
+        device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
         let pixels = rendered_pixels(&probe, device);
         let center = pixels[(size.height as usize / 2) * size.width as usize + size.width as usize / 2];
         (center, pixels[0])

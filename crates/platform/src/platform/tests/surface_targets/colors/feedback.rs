@@ -83,7 +83,7 @@ fn capture_complete_primitives_and_reuse_written_prefixes() {
             device
                 .query_mut::<IRenderTargetsAbi>()
                 .unwrap()
-                .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, n, [0.; 4]), stream.as_com_ref())
+                .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, n, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
                 .into_result()
                 .unwrap()
         };
@@ -228,7 +228,7 @@ fn feedback_buffer_reuses_the_capture_after_registration_retry_and_receipt_drop(
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), stream.as_com_ref())
+        .submit_result(target.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
         .into_result()
         .unwrap();
     let register = |device: &mut Device, slot| {
@@ -557,7 +557,7 @@ fn completed_feedback_and_queries_outlive_the_scene() {
         device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
-            .submit_result(surface.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), blocks.as_com_ref())
+            .submit_result(surface.as_com_ref(), GpuPassInfo::color(EXTENT, 1, 1, [0.; 4]), RenderBlocks::Stream(blocks.as_com_ref()))
             .into_result()
             .unwrap()
     };

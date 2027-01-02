@@ -699,7 +699,6 @@ pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSo
     let mut endpoint = result.take_device().into_result().unwrap();
     assert_eq!(result.take_device().into_result().err(), Some(RENDER_E_STATE));
 
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);
     let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let size = endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap();
     let info = RenderInfo {
@@ -710,11 +709,11 @@ pub(super) unsafe fn exercise(root: &PlatformObject, source: &ComArc<IDrawableSo
     };
     assert!(
         endpoint
-            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..info }, stream.as_com_ref())
+            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..info }, RenderBlocks::Empty)
             .is_err()
     );
     endpoint
-        .render_window(drawable.as_com_ref(), RenderInfo { invocation: 2, ..info }, stream.as_com_ref())
+        .render_window(drawable.as_com_ref(), RenderInfo { invocation: 2, ..info }, RenderBlocks::Empty)
         .unwrap();
     assert!(root.host.borrow().upgrade().is_none());
     endpoint

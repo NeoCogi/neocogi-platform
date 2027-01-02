@@ -307,7 +307,7 @@ fn warm_recording_and_repeated_block_admission() {
         calls.set(0);
         let pass = GpuPassInfo::window(size, 1, count, [0.; 4]);
         assert_eq!(
-            gpu.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None)
+            gpu.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None)
                 .into_result(),
             Ok(0)
         );

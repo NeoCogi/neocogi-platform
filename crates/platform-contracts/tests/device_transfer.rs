@@ -26,7 +26,7 @@ impl IRenderDevice for Device {
         _batch: ComMut<'_, IRenderBatchAbi>,
         _target: ComRef<'_, IRenderSurfaceAbi>,
         _pass: GpuPassInfo,
-        _stream: ComRef<'_, IRenderStreamAbi>,
+        _stream: RenderBlocks<'_>,
     ) -> ComResult<u32, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
@@ -43,7 +43,7 @@ impl IRenderDevice for Device {
         &mut self,
         _batch: ComMut<'_, IRenderBatchAbi>, _surface: ComRef<'_, IRenderSurfaceAbi>,
         _pass: GpuPassInfo,
-        _stream: ComRef<'_, IRenderStreamAbi>,
+        _stream: RenderBlocks<'_>,
         _capture: ComOption<Rect>,
     ) -> ComResult<u32, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
@@ -63,12 +63,12 @@ impl IRenderDevice for Device {
     fn submit_window_result(
         &mut self, _surface: ComRef<'_, IRenderSurfaceAbi>,
         _pass: GpuPassInfo,
-        _stream: ComRef<'_, IRenderStreamAbi>,
+        _stream: RenderBlocks<'_>,
         _capture: ComOption<Rect>,
     ) -> ComResult<ComBox<IGpuSubmissionAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
-    fn render_window_result(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>, _info: RenderInfo, _stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn render_window_result(&mut self, _surface: ComRef<'_, IRenderSurfaceAbi>, _info: RenderInfo, _stream: RenderBlocks<'_>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }
     fn create_image_result(&mut self, _size: Size, _pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -95,7 +95,7 @@ impl IRenderHost for Device {
         &mut self,
         _surface: ComRef<'_, IRenderSurfaceAbi>,
         _info: RenderInfo,
-        _stream: ComRef<'_, IRenderStreamAbi>,
+        _stream: RenderBlocks<'_>,
     ) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         ComResult::Err(NC_E_INVALID_ARG)
     }

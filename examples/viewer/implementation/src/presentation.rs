@@ -14,23 +14,6 @@ use std::time::{Duration, Instant};
 
 /// Initial physical viewport. Subsequent frames always query the current drawable extent.
 const SIZE: Size = Size { width: 960, height: 720 };
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// One immutable owned block, retained through synchronous render and captured GPU work.
-struct Stream {
-    /// Exclusive public block owner; renderer borrows it from this stream.
-    block: ComBox<IRenderViewBlockAbi>,
-}
-impl IRenderStream for Stream {
-    /// Return a reference to the stream's only sealed block at index zero.
-    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        if index == 0 {
-            ComResult::Ok(self.block.as_com_ref())
-        } else {
-            ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG)
-        }
-    }
-}
-
 /// Exclusive GPU owners for a primitive; geometry remains immutable during animation.
 struct Mesh {
     /// Matches this mesh to its immutable material and sampled transform count.
@@ -538,13 +521,11 @@ impl Target {
                 .into_result()?;
             record(encoder.as_com_mut(), view.as_com_mut())?;
             encoder.end_view(view.as_com_mut()).into_result()?;
-            let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
-                block: encoder.take_block(frame.as_com_mut()).into_result()?,
-            })?;
+            let block = encoder.take_block(frame.as_com_mut()).into_result()?;
             encoder.end_frame(frame.as_com_mut()).into_result()?;
-            Ok(stream)
+            Ok(block)
         })();
-        let stream = recording.inspect_err(|_| {
+        let block = recording.inspect_err(|_| {
             if let Ok(mut device) = host.device().into_result() {
                 let _ = device.abort_frame(frame.as_com_mut());
             }
@@ -557,7 +538,7 @@ impl Target {
                 invocation,
                 block_count: 1,
             },
-            stream.as_com_ref(),
+            RenderBlocks::One(block.as_com_ref()),
         )
     }
 }

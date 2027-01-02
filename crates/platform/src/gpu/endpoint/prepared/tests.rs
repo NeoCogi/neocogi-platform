@@ -162,11 +162,61 @@ fn envelope_limits_precede_stream_callbacks() {
         },
     ] {
         let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-        assert_eq!(device.render_window(drawable.as_com_ref(), bad, stream.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
+        assert_eq!(device.render_window(drawable.as_com_ref(), bad, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err().status, NC_E_INVALID_ARG);
     }
     assert_eq!(calls.get(), 0);
 
-    assert!(snapshot_blocks(device.resources(), info(0), stream.as_com_ref()).unwrap().is_empty());
+    assert!(snapshot_blocks(device.resources(), info(0), RenderBlocks::Stream(stream.as_com_ref())).unwrap().is_empty());
+}
+
+/// Exercise generated calls for direct inputs, including a failed addition
+/// with an armed allocation fault and a borrowed owner dropped after success.
+#[test]
+fn direct_counts_precede_reservation_and_only_the_batch_retains_the_snapshot() {
+    use crate::gpu::testing::FAIL_AFTER;
+    let mut device = fixture();
+    let target = explicit_color(&mut device);
+    let owner = block(&mut device, &target, ROOT);
+    let snapshot = Rc::downgrade(&device.resources().block_snapshot(owner.as_com_ref()).unwrap());
+    let mut batch = device.create_batch().into_result().unwrap();
+    let pass = |count| GpuPassInfo::color(info(0).size, 1, count, [0.; 4]);
+    for (count, input) in [
+        (1, RenderBlocks::Empty),
+        (0, RenderBlocks::One(owner.as_com_ref())),
+        (u32::MAX, RenderBlocks::One(owner.as_com_ref())),
+    ] {
+        FAIL_AFTER.set(Some(0));
+        let result = device.add_pass(batch.as_com_mut(), target.as_com_ref(), pass(count), input).into_result();
+        assert_eq!(FAIL_AFTER.take(), Some(0));
+        assert_eq!(result, Err(NC_E_INVALID_ARG));
+    }
+    assert_eq!(device.add_pass(batch.as_com_mut(), target.as_com_ref(), pass(0), RenderBlocks::Empty).into_result(), Ok(0));
+    let input = RenderBlocks::One(owner.as_com_ref());
+    assert_eq!(device.add_pass(batch.as_com_mut(), target.as_com_ref(), pass(1), input).into_result(), Ok(1));
+    drop(owner);
+    assert!(snapshot.upgrade().is_some());
+    drop(batch);
+    assert!(snapshot.upgrade().is_none());
+}
+
+/// A direct block and a stream occurrence keep the same captured versions
+/// and use the same bounds and local handle checks.
+#[test]
+fn direct_and_streamed_blocks_share_authentication_and_bounds() {
+    let mut device = fixture();
+    let surface = device.framebuffer().unwrap();
+    let owner = block(&mut device, &surface, ROOT);
+    let direct = snapshot_blocks(device.resources(), info(1), RenderBlocks::One(owner.as_com_ref())).unwrap();
+    let small = RenderInfo { size: Size { width: 1, height: 1 }, ..info(1) };
+    let rejected = snapshot_blocks(device.resources(), small, RenderBlocks::One(owner.as_com_ref()));
+    assert_eq!(rejected.err().unwrap().status, NC_E_INVALID_ARG);
+    let forged = ComBox::<IRenderViewBlockAbi>::new(Forged);
+    let rejected = snapshot_blocks(device.resources(), info(1), RenderBlocks::One(forged.as_com_ref()));
+    assert_eq!(rejected.err().unwrap().status, RENDER_E_OWNER);
+    let (stream, calls) = source(vec![owner], None);
+    let streamed = snapshot_blocks(device.resources(), info(1), RenderBlocks::Stream(stream.as_com_ref())).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(Rc::ptr_eq(&direct[0], &streamed[0]));
 }
 
 /// Pass capture pins each logical interval. Native validation is the first
@@ -181,7 +231,7 @@ fn pass_capture_shares_an_open_upload_until_validation() {
     let mut capture = || {
         let owner = testing::sampled::uniform_update_block(&mut device, &surface);
         let (stream, _) = source(vec![owner], None);
-        let blocks = snapshot_blocks(device.resources(), info(1), stream.as_com_ref()).unwrap();
+        let blocks = snapshot_blocks(device.resources(), info(1), RenderBlocks::Stream(stream.as_com_ref())).unwrap();
         ValidatedBlocks::admit(blocks, &device.resources().framebuffer, &[]).unwrap()
     };
     let mut first = capture();
@@ -211,25 +261,25 @@ fn stale_window_retires_once_before_reading_the_stream() {
     let stale = info(1);
     assert_ne!(actual, stale.size);
     let before = device.retirements();
-    let error = device.render_window(drawable.as_com_ref(), stale, stream.as_com_ref()).unwrap_err();
+    let error = device.render_window(drawable.as_com_ref(), stale, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
     assert_eq!(error.status, RENDER_E_WINDOW_RETRY);
     assert_eq!(device.retirements(), before + 1);
 
     let pass = GpuPassInfo::window(stale.size, 1, 1, [0.; 4]);
-    let rejected = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), Some(ROOT).into()).into_result().unwrap();
+    let rejected = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), Some(ROOT).into()).into_result().unwrap();
     assert_eq!(rejected.status().into_result().unwrap(), RENDER_E_WINDOW_RETRY.code());
     assert_eq!(device.retirements(), before + 2);
     assert_eq!(device.completion().poll(rejected.as_com_ref()).into_result(), Err(RENDER_E_OWNER));
 
     // Malformed capture bounds take precedence even when the drawable differs.
     let bad = Rect { x: -1, ..ROOT };
-    let invalid = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), Some(bad).into()).into_result().unwrap();
+    let invalid = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), Some(bad).into()).into_result().unwrap();
     assert_eq!(invalid.status().into_result().unwrap(), NC_E_INVALID_ARG.code());
     assert_eq!(device.retirements(), before + 2);
     assert_eq!(calls.get(), 0);
 
     // A matching extent exposes the missing block. It remains a caller error.
-    let error = device.render_window(drawable.as_com_ref(), RenderInfo { size: actual, ..stale }, stream.as_com_ref()).unwrap_err();
+    let error = device.render_window(drawable.as_com_ref(), RenderInfo { size: actual, ..stale }, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
     assert_eq!(error.status, NC_E_INVALID_ARG);
     assert_eq!(calls.get(), 1);
     assert_eq!(rejected.status().into_result().unwrap(), RENDER_E_WINDOW_RETRY.code());
@@ -272,7 +322,7 @@ fn check_snapshot_cleanup(unwind: bool) {
     let (stream, calls) = source(vec![block(&mut device, &r, ROOT), block(&mut device, &r, other)], None);
     let mut observed = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let blocks = snapshot_blocks(device.resources(), info(2), stream.as_com_ref()).unwrap();
+        let blocks = snapshot_blocks(device.resources(), info(2), RenderBlocks::Stream(stream.as_com_ref())).unwrap();
         let batch = ValidatedBlocks::admit(blocks, &device.resources().framebuffer, &[]).unwrap();
         drop(stream);
         assert_eq!(batch.blocks.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
@@ -313,7 +363,7 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
         blocks.extend(bad);
         let (stream, calls) = source(blocks, None);
         assert_eq!(
-            snapshot_blocks(device.resources(), info(2), stream.as_com_ref()).err().unwrap().status,
+            snapshot_blocks(device.resources(), info(2), RenderBlocks::Stream(stream.as_com_ref())).err().unwrap().status,
             expected
         );
         assert_eq!(calls.get(), 2);
@@ -336,7 +386,7 @@ fn close_expires_views_and_unissued_batches_without_destroying_device() {
     let pass = GpuPassInfo::window(size, 1, 0, [0.; 4]);
     let (empty, _) = source(Vec::new(), None);
     let mut batch = device.create_batch().into_result().unwrap();
-    device.add_window_pass(batch.as_com_mut(), surface.as_com_ref(), pass, empty.as_com_ref(), ComOption::None).into_result().unwrap();
+    device.add_window_pass(batch.as_com_mut(), surface.as_com_ref(), pass, RenderBlocks::Stream(empty.as_com_ref()), ComOption::None).into_result().unwrap();
     drop(window);
     let dropped = neocogi_com_sdk::NC_E_DROPPED;
     assert_eq!(device.synchronize_size(surface.as_com_ref()).into_result(), Err(dropped));
@@ -378,11 +428,11 @@ fn close_during_stream_read_invalidates_the_selected_drawable() {
         let dropped = neocogi_com_sdk::NC_E_DROPPED;
         if receipt {
             let pass = GpuPassInfo::window(size, 1, 1, [0.; 4]);
-            let work = device.submit_window_result(surface.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+            let work = device.submit_window_result(surface.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None).into_result().unwrap();
             assert_eq!(work.accepted().into_result(), Ok(false));
             assert_eq!(work.status().into_result(), Ok(dropped.code()));
         } else {
-            let error = device.render_window(surface.as_com_ref(), RenderInfo { size, ..info(1) }, stream.as_com_ref()).unwrap_err();
+            let error = device.render_window(surface.as_com_ref(), RenderInfo { size, ..info(1) }, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
             assert_eq!(error.status, dropped);
         }
     }
@@ -400,13 +450,13 @@ fn window_blocks_require_the_exact_drawable_on_all_submission_paths() {
     let other = SurfaceTarget::framebuffer(device.core(), &device.resources().framebuffer.drawable().unwrap());
     let wrong = device.resources().register_surface(other, None).unwrap();
     let (stream, _) = source(vec![block(&mut device, &wrong, ROOT)], Some(wrong));
-    let error = device.render_window(drawable.as_com_ref(), RenderInfo { size, ..info(1) }, stream.as_com_ref()).unwrap_err();
+    let error = device.render_window(drawable.as_com_ref(), RenderInfo { size, ..info(1) }, RenderBlocks::Stream(stream.as_com_ref())).unwrap_err();
     assert_eq!(error.status, RENDER_E_OWNER);
-    let work = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+    let work = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None).into_result().unwrap();
     assert_eq!(work.accepted().into_result(), Ok(false));
     assert_eq!(work.status().into_result(), Ok(RENDER_E_OWNER.code()));
     assert_eq!(
-        device.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result(),
+        device.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None).into_result(),
         Err(RENDER_E_OWNER)
     );
 
@@ -415,7 +465,7 @@ fn window_blocks_require_the_exact_drawable_on_all_submission_paths() {
     let surface = device.framebuffer().unwrap();
     let (stream, _) = source(vec![block(&mut device, &surface, ROOT)], Some(surface));
     assert_eq!(
-        device.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result(),
+        device.add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None).into_result(),
         Ok(0)
     );
 }
@@ -438,7 +488,7 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
             }
             let (stream, calls) = source(blocks, if release { Some(owner) } else { None });
             {
-                let blocks = snapshot_blocks(device.resources(), info(2), stream.as_com_ref()).unwrap();
+                let blocks = snapshot_blocks(device.resources(), info(2), RenderBlocks::Stream(stream.as_com_ref())).unwrap();
                 let error = ValidatedBlocks::admit(blocks, &device.resources().framebuffer, &[]).err().unwrap();
                 assert_eq!(error.status, RENDER_E_OWNER);
             }
@@ -517,7 +567,7 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     let stale = GpuPassInfo::window(info(1).size, 1, 1, [0.; 4]);
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), stale, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), stale, RenderBlocks::Stream(empty.as_com_ref()), ComOption::None)
             .into_result(),
         Err(RENDER_E_WINDOW_RETRY)
     );
@@ -526,7 +576,7 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     let large = GpuPassInfo::window(actual, 1, 1_048_577, [0.; 4]);
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), large, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), large, RenderBlocks::Stream(empty.as_com_ref()), ComOption::None)
             .into_result(),
         Err(NC_E_INVALID_ARG)
     );
@@ -536,14 +586,14 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     let mut pass = GpuPassInfo::window(actual, 1, 1, [0.; 4]);
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, fake.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(fake.as_com_ref()), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );
     pass.block_count = 0;
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(empty.as_com_ref()), ComOption::None)
             .into_result(),
         Ok(0)
     );
@@ -551,7 +601,7 @@ fn batch_authenticates_before_callbacks_and_consumes_only_registered_attempts() 
     assert_eq!(denied.accepted().into_result(), Ok(false));
     assert_eq!(
         device
-            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, empty.as_com_ref(), ComOption::None)
+            .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(empty.as_com_ref()), ComOption::None)
             .into_result(),
         Err(RENDER_E_STATE)
     );
@@ -596,7 +646,7 @@ fn undefined_single_load_precedes_stream_but_an_earlier_store_can_authorize_a_ba
     let (src, calls) = source(vec![block(&mut device, &target, ROOT)], None);
     let result = device
         .targets()
-        .submit_result(target.as_com_ref(), load, src.as_com_ref())
+        .submit_result(target.as_com_ref(), load, RenderBlocks::Stream(src.as_com_ref()))
         .into_result()
         .unwrap();
     assert_eq!(result.accepted().into_result(), Ok(false));
@@ -605,7 +655,7 @@ fn undefined_single_load_precedes_stream_but_an_earlier_store_can_authorize_a_ba
     let mut batch = device.create_batch().into_result().unwrap();
     for (index, pass) in [clear, load].into_iter().enumerate() {
         assert_eq!(
-            device.add_pass(batch.as_com_mut(), target.as_com_ref(), pass, src.as_com_ref()).into_result(),
+            device.add_pass(batch.as_com_mut(), target.as_com_ref(), pass, RenderBlocks::Stream(src.as_com_ref())).into_result(),
             Ok(index as u32)
         );
     }
@@ -630,7 +680,7 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
     let pass = GpuPassInfo::color(info(1).size, 1, 1, [0.; 4]);
 
     FAIL_AFTER.set(Some(0));
-    let error = snapshot_blocks(gpu.resources(), info(1), stream.as_com_ref()).err().unwrap().status;
+    let error = snapshot_blocks(gpu.resources(), info(1), RenderBlocks::Stream(stream.as_com_ref())).err().unwrap().status;
     assert_eq!(error, NC_E_OUT_OF_MEMORY);
     assert!(FAIL_AFTER.take().is_none());
 
@@ -641,7 +691,7 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
     for stage in 0..2 {
         let mut batch = gpu.create_batch().into_result().unwrap();
         assert_eq!(
-            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref())).into_result(),
             Ok(0)
         );
 
@@ -649,13 +699,13 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
         {
             FAIL_AFTER.set(Some(0));
             assert_eq!(
-                gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+                gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref())).into_result(),
                 Err(NC_E_OUT_OF_MEMORY)
             );
             assert!(FAIL_AFTER.take().is_none());
         }
         assert_eq!(
-            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref())).into_result(),
             Ok(1)
         );
 
@@ -670,7 +720,7 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
             assert_eq!(rejected.status().into_result(), Ok(NC_E_OUT_OF_MEMORY.code()));
         }
         assert_eq!(
-            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, stream.as_com_ref()).into_result(),
+            gpu.add_pass(batch.as_com_mut(), surface.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref())).into_result(),
             Err(RENDER_E_STATE)
         );
     }
@@ -708,14 +758,14 @@ fn empty_queries_do_not_limit_replay() {
         for _ in 0..2 {
             let pass = GpuPassInfo::color(info(0).size, 1, 512, [0.; 4]);
             device
-                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, full.as_com_ref())
+                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, RenderBlocks::Stream(full.as_com_ref()))
                 .into_result()
                 .unwrap();
         }
         if extra {
             let pass = GpuPassInfo::color(info(0).size, 1, 1, [0.; 4]);
             device
-                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, one.as_com_ref())
+                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, RenderBlocks::Stream(one.as_com_ref()))
                 .into_result()
                 .unwrap();
         }

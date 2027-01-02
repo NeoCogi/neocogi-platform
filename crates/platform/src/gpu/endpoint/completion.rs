@@ -6,8 +6,8 @@ use neocogi_com_sdk::INcStringAbi;
 
 /// A window operation consumes exactly one receipt and acquires at most once.
 pub(super) enum Window<'a> {
-    /// Host pass and its caller-provided block stream.
-    Draw(GpuPassInfo, ComRef<'a, IRenderStreamAbi>),
+    /// Host pass and its borrowed contributions.
+    Draw(GpuPassInfo, RenderBlocks<'a>),
     /// Independent transfer whose only block is constructed by this device.
     Blit(ComRef<'a, IRenderSurfaceAbi>, GpuBlit),
 }

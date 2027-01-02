@@ -22,16 +22,16 @@ fn native_operation_errors_and_success_reports_outlive_their_device() {
     assert!(failure.message.ends_with(&failure.status.to_string()));
     let text = failure.message.clone();
     drop(device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap());
-    let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let drawable = window.surface().into_result().unwrap();
     let other = device
         .render_window(
             drawable.as_com_ref(),
             RenderInfo {
                 size: Size { width: 1, height: 1 },
+                block_count: 0,
                 ..info()
             },
-            empty.as_com_ref(),
+            RenderBlocks::Empty,
         )
         .unwrap_err();
     assert_eq!(other.status, RENDER_E_WINDOW_RETRY);

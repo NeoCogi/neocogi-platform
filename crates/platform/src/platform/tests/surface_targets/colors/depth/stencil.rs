@@ -610,19 +610,18 @@ fn packed_blit_preserves_stencil_and_publishes_depth_to_the_declared_consumer() 
         flip_y: false,
         filter: GpuFilter::Nearest,
     };
-    let empty = stream(vec![]);
     let mut consume = pass(1, 0);
     consume.block_count = 1;
     let mut discarded = device.create_batch().into_result().unwrap();
     let discard = make_pass(0, GpuLoad::Clear, GpuStore::Discard);
     device
-        .add_pass(discarded.as_com_mut(), src.as_com_ref(), discard, empty.as_com_ref())
+        .add_pass(discarded.as_com_mut(), src.as_com_ref(), discard, RenderBlocks::Empty)
         .into_result()
         .unwrap();
     let invalid = stream(vec![block(device, &output, Draw::PassDepth(0, &a))]);
     assert_eq!(
         device
-            .add_pass(discarded.as_com_mut(), output.as_com_ref(), consume, invalid.as_com_ref())
+            .add_pass(discarded.as_com_mut(), output.as_com_ref(), consume, RenderBlocks::Stream(invalid.as_com_ref()))
             .into_result(),
         Err(RENDER_E_STATE)
     );
@@ -632,7 +631,7 @@ fn packed_blit_preserves_stencil_and_publishes_depth_to_the_declared_consumer() 
         let mut batch = device.create_batch().into_result().unwrap();
         let write = make_pass(0, GpuLoad::Clear, GpuStore::Store);
         let mut index = device
-            .add_pass(batch.as_com_mut(), src.as_com_ref(), write, empty.as_com_ref())
+            .add_pass(batch.as_com_mut(), src.as_com_ref(), write, RenderBlocks::Empty)
             .into_result()
             .unwrap();
         if copy {
@@ -649,7 +648,7 @@ fn packed_blit_preserves_stencil_and_publishes_depth_to_the_declared_consumer() 
             let blocks = stream(vec![block(device, &output, Draw::PassDepth(producer, binding))]);
             assert_eq!(
                 device
-                    .add_pass(batch.as_com_mut(), output.as_com_ref(), consume, blocks.as_com_ref())
+                    .add_pass(batch.as_com_mut(), output.as_com_ref(), consume, RenderBlocks::Stream(blocks.as_com_ref()))
                     .into_result(),
                 expected
             );

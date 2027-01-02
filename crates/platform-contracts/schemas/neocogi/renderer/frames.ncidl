@@ -8,7 +8,7 @@ struct RenderInfo {
     clear: u32,
     /// Caller-selected nonzero value passed unchanged to the stream.
     invocation: u64,
-    /// Exact bounded number of contributions in painter order.
+    /// Exact number of contributions in painter order.
     block_count: u32,
 }
 
@@ -17,6 +17,18 @@ interface IRenderStream {
     /// Borrows a sealed block from the stream. The stream keeps its box alive for the receiver borrow.
     /// Reject invalid indices. A stream may restrict invocations. The device authenticates each returned block.
     fn view(&self, invocation: u64, block: u32) -> ComResult<&IRenderViewBlock, Status>;
+}
+
+/// Ordered input borrowed for one render call or batch addition. The device
+/// snapshots each occurrence before the borrow ends. Every form requires a
+/// positive extent and a nonzero invocation in the corresponding descriptor.
+enum RenderBlocks: u8 {
+    /// No recorded blocks. Requires a count of zero. Attachment operations still apply.
+    Empty,
+    /// One sealed block borrowed directly. Requires a block count of one.
+    One(&IRenderViewBlock),
+    /// Supply exactly the declared number of blocks in order, including zero.
+    Stream(&IRenderStream),
 }
 
 /// Normalized source rectangle for one immutable texture; every edge lies in the unit square.

@@ -9,12 +9,21 @@ pub(super) fn validate_info(info: RenderInfo) -> Result<(), NcStatus> {
     Ok(())
 }
 
-/// Reserve before asking for any blocks. A failed callback or invalid borrow
-/// drops the prefix here, so only a complete list can reach pass construction.
+/// Reject an inconsistent direct input before observing a drawable,
+/// reserving the occurrence list or invoking an application provider.
+pub(super) fn validate_count(input: &RenderBlocks<'_>, count: u32) -> Result<(), NcStatus> {
+    match (input, count) {
+        (RenderBlocks::Empty, 0) | (RenderBlocks::One(_), 1) | (RenderBlocks::Stream(_), _) => Ok(()),
+        _ => Err(NC_E_INVALID_ARG),
+    }
+}
+
+/// The caller checked count and extent before querying live state. A failed
+/// callback or invalid borrow drops the prefix before pass construction.
 pub(super) fn snapshot_blocks<B: NativeResources>(
     resources: &ResourceManager<B>,
     info: RenderInfo,
-    stream: ComRef<'_, IRenderStreamAbi>,
+    input: RenderBlocks<'_>,
 ) -> Result<Vec<Rc<Block<B>>>, RenderError> {
     let mut blocks = crate::gpu::resource::batch::reserve(info.block_count as usize)?;
     let bounds = Rect {
@@ -23,16 +32,26 @@ pub(super) fn snapshot_blocks<B: NativeResources>(
         width: info.size.width,
         height: info.size.height,
     };
-    for index in 0..info.block_count {
-        let token = stream.view(info.invocation, index).into_result().map_err(|status| {
-            // A resize retry can be authorized only by our own drawable check.
-            preparation_error(if status == RENDER_E_WINDOW_RETRY { RENDER_E_STATE } else { status })
-        })?;
+    let mut capture = |token: ComRef<'_, IRenderViewBlockAbi>| -> Result<(), RenderError> {
         let block = resources.block_snapshot(token).map_err(preparation_error)?;
         if !crate::gpu::scope::contains(bounds, block.root().target) {
             return Err(preparation_error(NC_E_INVALID_ARG));
         }
         blocks.push(block);
+        Ok(())
+    };
+    match input {
+        RenderBlocks::Empty => {}
+        RenderBlocks::One(block) => capture(block)?,
+        RenderBlocks::Stream(provider) => {
+            for index in 0..info.block_count {
+                let token = provider.view(info.invocation, index).into_result().map_err(|status| {
+                    // Only the device can authorize a resize retry.
+                    preparation_error(if status == RENDER_E_WINDOW_RETRY { RENDER_E_STATE } else { status })
+                })?;
+                capture(token)?;
+            }
+        }
     }
     Ok(blocks)
 }

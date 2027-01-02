@@ -244,13 +244,12 @@ fn window_release_keeps_peer_and_device_alive() {
     let address = host.device().into_result().unwrap().as_raw().object;
     let a = first.surface().into_result().unwrap();
     let b = peer.surface().into_result().unwrap();
-    let stream = ComArc::<IRenderStreamAbi>::new(Empty);
     let present = |host: &mut ComBox<IApplicationHostAbi>, surface: &ComArc<IRenderSurfaceAbi>| {
         let mut device = host.device().into_result().unwrap();
         assert_eq!(device.as_raw().object, address);
         let size = device.synchronize_size(surface.as_com_ref()).into_result().unwrap();
         device
-            .render_window(surface.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, stream.as_com_ref())
+            .render_window(surface.as_com_ref(), RenderInfo { size, block_count: 0, ..info() }, RenderBlocks::Empty)
             .unwrap();
         size
     };
@@ -362,7 +361,6 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
         })
     })
     .unwrap();
-    let empty = ComArc::<IRenderStreamAbi>::new(Empty);
     let update = |app: &mut Session, window: &mut HostBorrow<'_>| -> Result<_, RenderError> {
         for _ in 0..64 {
             match app.window.poll(sink.as_com_ref()).into_result()? {
@@ -377,7 +375,7 @@ fn veto_coalesced_quit_then_present_and_accept_the_next_close() {
         window
             .device()
             .into_result()?
-            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info() }, empty.as_com_ref())?;
+            .render_window(drawable.as_com_ref(), RenderInfo { block_count: 0, ..info() }, RenderBlocks::Empty)?;
         app.presentations += 1;
         Ok(Update::Continue)
     };

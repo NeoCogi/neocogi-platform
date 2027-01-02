@@ -98,7 +98,7 @@ fn failed_batch_add_preserves_indices_and_leaves_uploads_open() {
                 batch.as_com_mut(),
                 target.as_com_ref(),
                 GpuPassInfo::color(SIZE, invocation, 2, [0.; 4]),
-                stream.as_com_ref(),
+                RenderBlocks::Stream(stream.as_com_ref()),
             )
             .into_result()
         };

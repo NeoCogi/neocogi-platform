@@ -141,7 +141,6 @@ fn supplied_xlib_window_presents_and_resizes() {
     assert!(weak.upgrade().is_some());
     let drawable = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     assert_eq!(endpoint.extent(drawable.as_com_ref()).into_result().unwrap().size().into_result().unwrap(), size);
-    let stream: ComArc<IRenderStreamAbi> = ComArc::new(crate::platform::tests::Empty);
     endpoint
         .render_window(
             drawable.as_com_ref(),
@@ -151,7 +150,7 @@ fn supplied_xlib_window_presents_and_resizes() {
                 block_count: 0,
                 clear: 0xff001122,
             },
-            stream.as_com_ref(),
+            RenderBlocks::Empty,
         )
         .unwrap();
     drop((drawable, endpoint));
@@ -267,7 +266,7 @@ mod callbacks {
                     } else {
                         ComOption::Some(Rect { x: 1, y: 1, width: 1, height: 1 })
                     };
-                    let work = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), crop).into_result().unwrap();
+                    let work = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), crop).into_result().unwrap();
                     check_outcome(&work, "window").unwrap();
                     let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();
                     assert_eq!(completion.wait(work.as_com_ref(), 5_000_000_000).into_result(), Ok(GpuCompletion::Complete));
@@ -287,7 +286,7 @@ mod callbacks {
                                 block_count: 1,
                                 clear: 0xff0000ff,
                             },
-                            stream.as_com_ref(),
+                            RenderBlocks::Stream(stream.as_com_ref()),
                         )
                         .unwrap();
                 }

@@ -2,7 +2,7 @@
 use super::*;
 use crate::gpu::source::Bytes;
 use crate::render::geometry::{create_geometry, GpuGeometryDesc, GpuVertexStream, GpuIndexDesc, GpuIndexData};
-use crate::platform::tests::{Empty, assert_no_bootstrap};
+use crate::platform::tests::assert_no_bootstrap;
 
 mod publication;
 
@@ -536,7 +536,7 @@ fn selection_expires_a_bound_uniform_before_the_draw_resumes() {
         calls: Rc::new(Cell::new(0)),
     });
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
+    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
     assert_eq!(counts.swaps.get(), 1);
 }
 
@@ -670,13 +670,12 @@ fn retirement_reclaims_released_builder_before_stream_inspection() {
 
     drop(snapshot);
     let mut builder = device.create_batch().into_result().unwrap();
-    let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     device
         .add_window_pass(
             builder.as_com_mut(),
             drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
-            empty.as_com_ref(),
+            RenderBlocks::Empty,
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -690,7 +689,7 @@ fn retirement_reclaims_released_builder_before_stream_inspection() {
     };
     stream.last.arm(1, || {});
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
-    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, stream.as_com_ref()).unwrap();
+    device.render_window(drawable.as_com_ref(), RenderInfo { block_count: 1, ..INFO }, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
     assert_eq!(counts.swaps.get(), 1);
 }
 
@@ -729,12 +728,12 @@ fn sealed_blocks_survive_surface_release_in_both_orders() {
             let stream: ComArc<IRenderStreamAbi> = ComArc::new(stream);
             let before = counts.swaps.get();
             let info = RenderInfo { block_count: 2, ..INFO };
-            let result = device.render_window(drawable.as_com_ref(), info, stream.as_com_ref()).map_err(|e| e.status);
+            let result = device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).map_err(|e| e.status);
             assert_eq!(result, Ok(()));
             assert_eq!(calls.get(), 2);
             assert_eq!(counts.swaps.get(), before + 1);
 
-            device.render_window(drawable.as_com_ref(), info, stream.as_com_ref()).unwrap();
+            device.render_window(drawable.as_com_ref(), info, RenderBlocks::Stream(stream.as_com_ref())).unwrap();
             assert_eq!(calls.get(), 4);
             assert_eq!(counts.swaps.get(), before + 2);
         }
@@ -750,15 +749,14 @@ fn preflight_observation_and_maintenance_are_serialized() {
     let (mut device, probe, counts) = fixture();
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
-    let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let before = counts.selections.get();
     let mut f = device.begin_frame().into_result().unwrap();
-    assert_eq!(device.render_window(drawable.as_com_ref(), INFO, empty.as_com_ref()).unwrap_err().status, RENDER_E_BUSY);
+    assert_eq!(device.render_window(drawable.as_com_ref(), INFO, RenderBlocks::Empty).unwrap_err().status, RENDER_E_BUSY);
     assert_eq!(device.synchronize_size(drawable.as_com_ref()), ComResult::Err(RENDER_E_BUSY));
     device.abort_frame(f.as_com_mut()).into_result().unwrap();
     {
         let info = RenderInfo { invocation: 0, ..INFO };
-        assert_eq!(device.render_window(drawable.as_com_ref(), info, empty.as_com_ref()).unwrap_err().status, NC_E_INVALID_ARG);
+        assert_eq!(device.render_window(drawable.as_com_ref(), info, RenderBlocks::Empty).unwrap_err().status, NC_E_INVALID_ARG);
     }
     assert_eq!(counts.selections.get(), before);
     // A well-formed stale request can select the context to retire older work.
@@ -766,9 +764,9 @@ fn preflight_observation_and_maintenance_are_serialized() {
         size: Size { width: 1, height: 1 },
         ..INFO
     };
-    assert_eq!(device.render_window(drawable.as_com_ref(), stale, empty.as_com_ref()).unwrap_err().status, RENDER_E_WINDOW_RETRY);
+    assert_eq!(device.render_window(drawable.as_com_ref(), stale, RenderBlocks::Empty).unwrap_err().status, RENDER_E_WINDOW_RETRY);
     probe.local(device.as_com_mut()).unwrap().reject_next_retirement();
-    let failed = device.render_window(drawable.as_com_ref(), stale, empty.as_com_ref()).unwrap_err();
+    let failed = device.render_window(drawable.as_com_ref(), stale, RenderBlocks::Empty).unwrap_err();
     assert_eq!(failed.status, RENDER_E_BACKEND);
     assert!(failed.message.contains("injected retirement failure"));
     assert_eq!(counts.swaps.get(), 0);
@@ -778,7 +776,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
             assert_no_bootstrap(&observer.query().unwrap());
             assert_eq!(observer.size().into_result().unwrap(), SIZE);
         });
-        device.render_window(drawable.as_com_ref(), INFO, empty.as_com_ref()).unwrap();
+        device.render_window(drawable.as_com_ref(), INFO, RenderBlocks::Empty).unwrap();
         assert_eq!(counts.extent.remaining.get(), 0);
         assert_eq!(counts.swaps.get(), n);
     }
@@ -790,7 +788,7 @@ fn preflight_observation_and_maintenance_are_serialized() {
     assert_eq!(counts.select.remaining.get(), 0);
     assert_eq!(counts.swaps.get(), 2);
     counts.fail_select.set(true);
-    let err = device.render_window(drawable.as_com_ref(), INFO, empty.as_com_ref()).unwrap_err();
+    let err = device.render_window(drawable.as_com_ref(), INFO, RenderBlocks::Empty).unwrap_err();
     assert_eq!(err.status, RENDER_E_BACKEND);
     assert!(err.message.contains("fixture selection failed"), "{err:?}");
 
@@ -855,7 +853,6 @@ fn deletion_failure_returns_rejected_target_submissions() {
         drop(released);
         let mut targets = device.query_mut::<IRenderTargetsAbi>().unwrap();
         let point = GpuAttachmentPoint::Color(0);
-        let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
         let receipt = match operation {
             0 => targets.blit_result(
                 surface.as_com_ref(),
@@ -871,7 +868,7 @@ fn deletion_failure_returns_rejected_target_submissions() {
                 },
             ),
             1 => targets.read_pixels_result(surface.as_com_ref(), point, ROOT, GpuImageLayout::tightly_packed(32, 8).unwrap()),
-            _ => targets.submit_result(surface.as_com_ref(), GpuPassInfo::color(SIZE, 1, 0, [0.; 4]), empty.as_com_ref()),
+            _ => targets.submit_result(surface.as_com_ref(), GpuPassInfo::color(SIZE, 1, 0, [0.; 4]), RenderBlocks::Empty),
         }
         .into_result()
         .unwrap();
@@ -960,13 +957,12 @@ fn block_destruction_reclaims_a_builder_before_the_next_command() {
     let old = crate::gpu::testing::sampled::uniform_update_block(&mut device, &owner);
     device.maintain().unwrap();
     let mut builder = device.create_batch().into_result().unwrap();
-    let empty: ComArc<IRenderStreamAbi> = ComArc::new(Empty);
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     device
         .add_window_pass(
             builder.as_com_mut(),
             drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]),
-            empty.as_com_ref(),
+            RenderBlocks::Empty,
             neocogi_com_sdk::ComOption::None,
         )
         .into_result()
@@ -1011,7 +1007,7 @@ fn async_retirement_precedes_implicit_and_explicit_pass_storage() {
         let mut batch = device.create_batch().into_result().unwrap();
         if explicit {
             device
-                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, stream.as_com_ref())
+                .add_pass(batch.as_com_mut(), target.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()))
                 .into_result()
                 .unwrap();
         }
@@ -1023,7 +1019,7 @@ fn async_retirement_precedes_implicit_and_explicit_pass_storage() {
             device
                 .query_mut::<IRenderTargetsAbi>()
                 .unwrap()
-                .submit_result(target.as_com_ref(), pass, stream.as_com_ref())
+                .submit_result(target.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()))
         }
         .into_result()
         .unwrap();
@@ -1063,7 +1059,7 @@ fn window_extent_can_release_the_previous_query_receipt() {
     });
     let pass = GpuPassInfo::window(SIZE, 1, 1, INFO.clear.to_le_bytes().map(|b| f32::from(b) / 255.));
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let previous = device.submit_window_result(drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+    let previous = device.submit_window_result(drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None).into_result().unwrap();
     assert_eq!(previous.status().into_result(), Ok(NC_OK.code()));
     assert_eq!(
         device
@@ -1075,7 +1071,7 @@ fn window_extent_can_release_the_previous_query_receipt() {
     );
     let mut batch = device.create_batch().into_result().unwrap();
     device
-        .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, stream.as_com_ref(), ComOption::None)
+        .add_window_pass(batch.as_com_mut(), drawable.as_com_ref(), pass, RenderBlocks::Stream(stream.as_com_ref()), ComOption::None)
         .into_result()
         .unwrap();
     counts.extent.arm(1, move || drop(previous));
@@ -1296,9 +1292,8 @@ fn direct_attachment_exports_check_the_last_texture_release() {
         let attachment = targets.create_attachment(GpuAttachmentDesc::color(SIZE)).into_result().unwrap();
         let source = crate::render::source::TargetDesc::color(attachment.clone()).source().unwrap();
         let target = targets.create_target(source.as_com_ref()).into_result().unwrap();
-        let empty = ComArc::<IRenderStreamAbi>::new(Empty);
         let work = targets
-            .submit_result(target.as_com_ref(), GpuPassInfo::color(SIZE, 1, 0, [0.; 4]), empty.as_com_ref())
+            .submit_result(target.as_com_ref(), GpuPassInfo::color(SIZE, 1, 0, [0.; 4]), RenderBlocks::Empty)
             .into_result()
             .unwrap();
         assert_eq!(work.status().into_result(), Ok(neocogi_com_sdk::NC_OK.code()));

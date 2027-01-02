@@ -73,7 +73,7 @@ fn terminal_cleanup(size: Size) {
                 .device
                 .query_mut::<IRenderTargetsAbi>()
                 .unwrap()
-                .submit_result(target.as_com_ref(), GpuPassInfo::color(size, 1, 1, [0.; 4]), stream.as_com_ref())
+                .submit_result(target.as_com_ref(), GpuPassInfo::color(size, 1, 1, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
                 .into_result()
                 .unwrap();
             assert_eq!(work.status().into_result(), Ok(RENDER_E_BACKEND.code()));
@@ -131,7 +131,7 @@ pub(super) async fn run() {
     let work = device
         .query_mut::<IRenderTargetsAbi>()
         .unwrap()
-        .submit_result(target.as_com_ref(), GpuPassInfo::color(size, 1, 1, [0.; 4]), stream.as_com_ref())
+        .submit_result(target.as_com_ref(), GpuPassInfo::color(size, 1, 1, [0.; 4]), RenderBlocks::Stream(stream.as_com_ref()))
         .into_result()
         .unwrap();
     drop(stream);

@@ -36,14 +36,14 @@ the block or the previous frame's scratch capacity.
    returning. The compositor takes each committed block in painter order.
 3. Return the blocks to the application. On a recording error abort the
    frame and discard the collected blocks. Otherwise resolve the last
-   view, end the frame and return the encoder before submitting the stream.
+   view, end the frame and return the encoder. Use `RenderBlocks::Empty`
+   for a clear, `RenderBlocks::One` for a single contribution or
+   `RenderBlocks::Stream` for a compositor providing ordered layers.
 
-For changing widget vertices and uniforms, allocate fixed `Upload` buffers
-when the widget is created. Acquire one page per buffer for the attempt.
-Append each complete value and bind its returned range. Include uniform
-alignment gaps in the creation size. Keep a range if two draws need the
-same value. A retained block pins its page even after GPU completion.
-Release obsolete blocks before relying on `maintain_result` for progress.
+Append changing widget vertices and uniforms through the device's
+[append storage](GPU_RENDERING.md). Keep a returned range if two draws
+need the same value. A retained block pins its captured version even
+after GPU completion. Release obsolete blocks when replay is no longer needed.
 
 Only the application calls `create_batch`. Add scene passes and blits
 before the final `add_window_pass` containing the ordered UI layers.

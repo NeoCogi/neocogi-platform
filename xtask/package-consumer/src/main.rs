@@ -228,7 +228,7 @@ fn main() {
 fn mixed_window(
     platform: &ComArc<platform_contracts::PlatformAbi>,
     info: gpu_contracts::RenderInfo,
-    stream: neocogi_com_sdk::ComRef<'_, gpu_contracts::IRenderStreamAbi>,
+    stream: gpu_contracts::RenderBlocks<'_>,
 ) {
     let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<platform_contracts::IApplicationHostResultAbi>, neocogi_com_sdk::NcStatus> =
         platform.create_host_result(NcCopyFromBufferOffset::new(0, b"Preview"), gpu_contracts::Size { width: 64, height: 64 });
@@ -245,7 +245,7 @@ fn mixed_window(
 fn sdk_window(
     platform: &ComArc<neocogi_platform::render::platform::PlatformAbi>,
     info: neocogi_platform::render::abi::RenderInfo,
-    stream: neocogi_com_sdk::ComRef<'_, neocogi_platform::render::abi::IRenderStreamAbi>,
+    stream: neocogi_platform::render::abi::RenderBlocks<'_>,
 ) {
     let result: neocogi_com_sdk::ComResult<neocogi_com_sdk::ComBox<neocogi_platform::render::platform::IApplicationHostResultAbi>, neocogi_com_sdk::NcStatus> =
         platform.create_host_result(

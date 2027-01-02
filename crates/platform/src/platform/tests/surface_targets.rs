@@ -226,7 +226,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
                 invocation: 1,
                 block_count: 2,
             },
-            blocks.as_com_ref(),
+            RenderBlocks::Stream(blocks.as_com_ref()),
         )
         .map_err(|error| error.status)
         .unwrap();
@@ -268,7 +268,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
                 invocation: 2,
                 block_count: 2,
             },
-            image_blocks.as_com_ref(),
+            RenderBlocks::Stream(image_blocks.as_com_ref()),
         )
         .map_err(|error| error.status)
         .unwrap();
@@ -312,7 +312,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
                     invocation: 3,
                     block_count: 2
                 },
-                image_blocks.as_com_ref()
+                RenderBlocks::Stream(image_blocks.as_com_ref())
             )
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
@@ -331,7 +331,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
                     invocation: 4,
                     block_count: 2
                 },
-                image_blocks.as_com_ref()
+                RenderBlocks::Stream(image_blocks.as_com_ref())
             )
             .map_err(|error| error.status),
         Err(RENDER_E_OWNER)
@@ -349,13 +349,13 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
                 invocation: 5,
                 block_count: 0,
             },
-            stream(Vec::new()).as_com_ref(),
+            RenderBlocks::Empty,
         )
         .map_err(|error| error.status)
         .unwrap();
     assert_ne!(old_identity, identity(&device.completed_image(image.as_com_ref(),).into_result().unwrap()));
     assert_eq!(old.size().into_result().unwrap(), extent);
-    let picture = stream(vec![image_block(device, &first, &old)]);
+    let picture = image_block(device, &first, &old);
     device
         .render_window(
             drawable.as_com_ref(),
@@ -365,7 +365,7 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
                 invocation: 6,
                 block_count: 1,
             },
-            picture.as_com_ref(),
+            RenderBlocks::One(picture.as_com_ref()),
         )
         .map_err(|error| error.status)
         .unwrap();
@@ -502,14 +502,14 @@ fn image_submission_survives_surface_reference_release_in_the_last_callback() {
         clear_block(device, &second, bounds, 0xffff0000),
     ];
     device
-        .render_image(image.as_com_ref(), RenderInfo { block_count: 0, ..info() }, stream(Vec::new()).as_com_ref())
+        .render_image(image.as_com_ref(), RenderInfo { block_count: 0, ..info() }, RenderBlocks::Empty)
         .map_err(|error| error.status)
         .unwrap();
     let completed = device.completed_image(image.as_com_ref()).into_result().unwrap();
     let source: ComArc<IRenderStreamAbi> = ComArc::new(ReleasingStream { blocks, release: Cell::new(Some(first)) });
     assert_eq!(
         device
-            .render_image(image.as_com_ref(), RenderInfo { block_count: 2, ..info() }, source.as_com_ref())
+            .render_image(image.as_com_ref(), RenderInfo { block_count: 2, ..info() }, RenderBlocks::Stream(source.as_com_ref()))
             .map_err(|error| error.status),
         Ok(())
     );
@@ -520,7 +520,7 @@ fn image_submission_survives_surface_reference_release_in_the_last_callback() {
     // A later render can replace that completed image again.
     let valid = stream(vec![clear_block(device, &second, bounds, 0xff00ffff)]);
     device
-        .render_image(image.as_com_ref(), info(), valid.as_com_ref())
+        .render_image(image.as_com_ref(), info(), RenderBlocks::Stream(valid.as_com_ref()))
         .map_err(|error| error.status)
         .unwrap();
     assert_ne!(
@@ -545,14 +545,13 @@ fn glow_image_publication_requires_successful_finish_retirement() {
     let core = probe.local(device.as_com_mut()).unwrap().physical().clone();
     let size = Size { width: 4, height: 4 };
     let image = device.create_surface(RenderSurfaceDesc::Image(size)).into_result().unwrap();
-    let empty = stream(Vec::new());
     let before = RenderInfo {
         size,
         clear: 0xff332211,
         invocation: 1,
         block_count: 0,
     };
-    device.render_image(image.as_com_ref(), before, empty.as_com_ref()).unwrap();
+    device.render_image(image.as_com_ref(), before, RenderBlocks::Empty).unwrap();
     let previous = device.completed_image(image.as_com_ref()).into_result().unwrap();
     let old_pixels = probe.local(device.as_com_mut()).unwrap().image(previous.as_com_ref()).unwrap();
     core.current().unwrap();
@@ -577,7 +576,7 @@ fn glow_image_publication_requires_successful_finish_retirement() {
         probe.local(device.as_com_mut()).unwrap().fail_image_registration();
         let waits = WaitOverride::first(glow::TIMEOUT_EXPIRED);
         let error = device
-            .render_image(image.as_com_ref(), RenderInfo { block_count: 1, ..after }, draws.as_com_ref())
+            .render_image(image.as_com_ref(), RenderInfo { block_count: 1, ..after }, RenderBlocks::Stream(draws.as_com_ref()))
             .unwrap_err();
         assert_eq!(error.status, neocogi_com_sdk::NC_E_OUT_OF_MEMORY);
         assert_eq!(waits.calls(), 0, "registration failure must precede issue");
@@ -587,7 +586,7 @@ fn glow_image_publication_requires_successful_finish_retirement() {
         );
     }
     let first_wait = WaitOverride::first(glow::WAIT_FAILED);
-    let error = device.render_image(image.as_com_ref(), after, empty.as_com_ref()).unwrap_err();
+    let error = device.render_image(image.as_com_ref(), after, RenderBlocks::Empty).unwrap_err();
     assert_eq!(error.status, RENDER_E_BACKEND);
     assert!(error.message.contains("failed to observe graphics completion"));
     assert_eq!(first_wait.calls(), 2, "COM must retire detached state after explicit finish fails");
@@ -597,7 +596,7 @@ fn glow_image_publication_requires_successful_finish_retirement() {
     assert_eq!(identity(&published), identity(&previous));
     assert_eq!(read_image(core.dispatch(), &old_pixels, 4, 4), [17, 34, 51, 255].repeat(16));
 
-    device.render_image(image.as_com_ref(), after, empty.as_com_ref()).unwrap();
+    device.render_image(image.as_com_ref(), after, RenderBlocks::Empty).unwrap();
     let published = device.completed_image(image.as_com_ref()).into_result().unwrap();
     assert_ne!(identity(&published), identity(&previous));
     let pixels = probe.local(device.as_com_mut()).unwrap().image(published.as_com_ref()).unwrap();
@@ -643,7 +642,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
         let work = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
-            .submit_result(target.as_com_ref(), pass, blocks.as_com_ref())
+            .submit_result(target.as_com_ref(), pass, RenderBlocks::Stream(blocks.as_com_ref()))
             .into_result()
             .unwrap();
         assert_eq!(work.status().into_result(), Ok(expected.code()));
@@ -825,7 +824,7 @@ fn explicit_passes_keep_their_last_stored_attachment_and_export_snapshots() {
                     clear: 0xff000000,
                     block_count: 1,
                 },
-                picture.as_com_ref(),
+                RenderBlocks::Stream(picture.as_com_ref()),
             )
             .map_err(|e| e.status)
             .unwrap();
@@ -882,7 +881,7 @@ fn pixel_readback_preserves_the_submitted_rectangle_on_every_backend() {
         let work = device
             .query_mut::<IRenderTargetsAbi>()
             .unwrap()
-            .submit_result(target.as_com_ref(), pass, blocks.as_com_ref())
+            .submit_result(target.as_com_ref(), pass, RenderBlocks::Stream(blocks.as_com_ref()))
             .into_result()
             .unwrap();
         assert_eq!(work.status().into_result(), Ok(NC_OK.code()));
@@ -1105,7 +1104,7 @@ fn offscreen_blits_preserve_prior_pixels_and_flip_either_axis() {
                 invocation: 1,
                 clear: 0xff000000,
             },
-            blocks.as_com_ref(),
+            RenderBlocks::Stream(blocks.as_com_ref()),
         )
         .unwrap();
     assert_eq!(pixels(device, &src, two), colors);
@@ -1339,7 +1338,7 @@ fn explicit_window_pass_validates_before_presenting_once() {
         assert!(matches!(info.presentation,ComOption::Some(format) if format==color));
         let capture = Rect { x: 0, y: 0, width: 1, height: 1 };
         let submit = |device: &mut ComBox<IRenderDeviceAbi>, pass, capture, status: NcStatus| {
-            let receipt = device.submit_window_result(surface.as_com_ref(), pass, blocks.as_com_ref(), capture).into_result().unwrap();
+            let receipt = device.submit_window_result(surface.as_com_ref(), pass, RenderBlocks::Stream(blocks.as_com_ref()), capture).into_result().unwrap();
             assert_eq!(receipt.status().into_result(), Ok(status.code()));
             let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
             if status == NC_OK {
@@ -1471,7 +1470,7 @@ fn capture_window_pixels(render_only: bool) {
     let blocks = stream(blocks);
     let submit = |device: &mut ComBox<IRenderDeviceAbi>, rect| {
         device
-            .submit_window_result(surface.as_com_ref(), pass, blocks.as_com_ref(), ComOption::Some(rect))
+            .submit_window_result(surface.as_com_ref(), pass, RenderBlocks::Stream(blocks.as_com_ref()), ComOption::Some(rect))
             .into_result()
             .unwrap()
     };
@@ -1531,7 +1530,6 @@ fn capture_window_pixels(render_only: bool) {
     WINDOW_PROBE.with_borrow(|slot| assert_eq!(slot.as_ref().unwrap().acquires, 1));
     #[cfg(feature = "glow")]
     assert_eq!(crate::platform::window::sdl::gles::SWAPS.get(), before + 1);
-    let empty = stream(vec![]);
     device
         .render_window(
             surface.as_com_ref(),
@@ -1541,7 +1539,7 @@ fn capture_window_pixels(render_only: bool) {
                 clear: 0xffffffff,
                 block_count: 0,
             },
-            empty.as_com_ref(),
+            RenderBlocks::Empty,
         )
         .unwrap();
     let mut queue = device.query_mut::<IRenderCompletionAbi>().unwrap();
@@ -1614,14 +1612,13 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
     assert_eq!(initial.window_capture, GpuSupport::Native);
     let ComOption::Some(format) = initial.presentation else { unreachable!() };
     eprintln!("Vulkan clear-only capture {format:?}");
-    let empty = stream(vec![]);
     let region = Rect { x: 1, y: 3, width: 1, height: 1 };
     let capture = |device: &mut ComBox<IRenderDeviceAbi>, invocation| {
         device
             .submit_window_result(
                 target.as_com_ref(),
                 GpuPassInfo::window(SIZE, invocation, 0, [1., 0.5, 0., 0.25]),
-                empty.as_com_ref(),
+                RenderBlocks::Empty,
                 ComOption::Some(region),
             )
             .into_result()
@@ -1664,7 +1661,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
                 clear: 0xff000000,
                 block_count: 0,
             },
-            empty.as_com_ref(),
+            RenderBlocks::Empty,
         )
         .unwrap();
     assert_eq!(acquires(), 4);
@@ -1681,7 +1678,7 @@ fn vulkan_capture_tracks_the_selected_generation_and_clear_only_ownership() {
                 clear: 0xff0000ff,
                 block_count: 0,
             },
-            empty.as_com_ref(),
+            RenderBlocks::Empty,
         )
         .unwrap();
     let point = GpuAttachmentPoint::Color(0);
@@ -1739,10 +1736,9 @@ fn two_graphics_submissions_share_slots_until_native_completion() {
     let _session = native_session();
     let mut host = window();
     let device = &mut host.window.device;
-    let empty = stream(Vec::new());
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let submit = |device: &mut ComBox<IRenderDeviceAbi>| {
-        device.submit_window_result(drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), empty.as_com_ref(), ComOption::None).into_result().unwrap()
+        device.submit_window_result(drawable.as_com_ref(), GpuPassInfo::window(SIZE, 1, 0, [0.; 4]), RenderBlocks::Empty, ComOption::None).into_result().unwrap()
     };
     #[cfg(feature = "glow")]
     let hold = crate::gpu::backends::glow::WaitOverride::pending();
@@ -1802,7 +1798,7 @@ fn submit_a_thousand_three_block_frames_in_pairs() {
     ]);
     let mut pair = || {
         for _ in 0..2 {
-            device.render_window(surface.as_com_ref(), RenderInfo { block_count: 3, ..info() }, blocks.as_com_ref()).unwrap();
+            device.render_window(surface.as_com_ref(), RenderInfo { block_count: 3, ..info() }, RenderBlocks::Stream(blocks.as_com_ref())).unwrap();
         }
         {
             let mut completion = device.query_mut::<IRenderCompletionAbi>().unwrap();

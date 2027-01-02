@@ -277,7 +277,7 @@ pub(super) fn supplied_canvas_admission() {
                     block_count: 0,
                     clear: 0xff234567,
                 },
-                stream.as_com_ref(),
+                RenderBlocks::Stream(stream.as_com_ref()),
             )
             .unwrap();
     }

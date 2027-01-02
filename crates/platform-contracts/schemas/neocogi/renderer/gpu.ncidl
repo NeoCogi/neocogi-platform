@@ -1327,11 +1327,11 @@ struct GpuStencilOps {
     clear: u32,
 }
 
-/// An ordered stream invocation against one immutable target selection.
+/// One ordered pass against an immutable target selection.
 struct GpuPassInfo {
     /// Must match the selected target size exactly.
     size: Size,
-    /// Caller-selected nonzero identity passed to the stream.
+    /// Nonzero invocation forwarded unchanged when using a stream.
     invocation: u64,
     /// Number of blocks to snapshot in order.
     block_count: u32,
@@ -1360,7 +1360,7 @@ interface IRenderTargets {
     /// Capture a top-left rectangle of a stored offscreen image. Read its pitched bytes through IRenderCompletion.
     fn read_pixels_result(&mut self, src: &IRenderSurface, point: GpuAttachmentPoint, rect: Rect, layout: GpuImageLayout) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Submit one offscreen pass. Use IRenderCompletion on the same device.
-    fn submit_result(&mut self, target: &IRenderSurface, pass: GpuPassInfo, stream: &IRenderStream) -> ComResult<ComBox<IGpuSubmission>, Status>;
+    fn submit_result(&mut self, target: &IRenderSurface, pass: GpuPassInfo, blocks: RenderBlocks) -> ComResult<ComBox<IGpuSubmission>, Status>;
 }
 
 /// Trusted operations on the same exclusive device, including starting a CPU frame.
@@ -1378,7 +1378,7 @@ interface IRenderHost: IRenderEncoder {
     fn completed_image(&mut self, surface: &IRenderSurface) -> ComResult<ComArc<ITexture>, Status>;
     /// Render to this image target. Preserve its previous image on failure.
     fn render_image_result(&mut self, surface: &IRenderSurface, info: RenderInfo,
-                           stream: &IRenderStream) -> ComResult<ComArc<IRenderOutcome>, Status>;
+                           blocks: RenderBlocks) -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Import a same-device immutable image with its published usage subset.
     fn import_texture_result(&mut self, image: &ITexture)
         -> ComResult<ComBox<ITextureImportResult>, Status>;
@@ -1386,7 +1386,7 @@ interface IRenderHost: IRenderEncoder {
     /// This never acquires a target or invokes a caller during native execution.
     fn prepare_texture_result(&mut self, texture: &IGpuTexture)
         -> ComResult<ComArc<IRenderOutcome>, Status>;
-    /// Start one CPU traversal with fresh attempted-work counters.
+    /// Begin exclusive CPU recording. A frame may yield several sealed blocks.
     fn begin_frame(&mut self) -> ComResult<ComBox<IRenderRecordingFrame>, Status>;
 }
 
@@ -1397,15 +1397,15 @@ interface IRenderBatch {}
 interface IRenderDevice: IRenderHost {
     /// Allocate an empty builder. Drop it to cancel an unsubmitted sequence.
     fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatch>, Status>;
-    /// Snapshot one stream for an explicit target, returning its operation index.
+    /// Snapshot the blocks for an explicit target, returning its operation index.
     fn add_pass(&mut self, batch: &mut IRenderBatch, target: &IRenderSurface,
-                pass: GpuPassInfo, stream: &IRenderStream) -> ComResult<u32, Status>;
+                pass: GpuPassInfo, blocks: RenderBlocks) -> ComResult<u32, Status>;
     /// Copy between explicit targets using the latest stored versions.
     fn add_blit(&mut self, batch: &mut IRenderBatch, src: &IRenderSurface,
                 dst: &IRenderSurface, blit: GpuBlit) -> ComResult<u32, Status>;
-    /// Snapshot the last stream for the drawable with optional capture before presentation.
+    /// Snapshot the final pass for the drawable with optional capture before presentation.
     fn add_window_pass(&mut self, batch: &mut IRenderBatch, surface: &IRenderSurface, pass: GpuPassInfo,
-                       stream: &IRenderStream, capture: ComOption<Rect>) -> ComResult<u32, Status>;
+                       blocks: RenderBlocks, capture: ComOption<Rect>) -> ComResult<u32, Status>;
     /// Consume the authenticated builder on every attempt. Inspect accepted before retry.
     fn submit_batch_result(&mut self, batch: &mut IRenderBatch) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Observe this window independently. Its extent expires when the window closes.
@@ -1415,15 +1415,15 @@ interface IRenderDevice: IRenderHost {
     /// Submit an explicitly initialized window pass and present once. Check target_info before requesting capture.
     /// A stale positive size before issue returns RENDER_E_WINDOW_RETRY, with no capture.
     /// Synchronize and record a new frame. Malformed envelopes remain invalid arguments.
-    fn submit_window_result(&mut self, surface: &IRenderSurface, pass: GpuPassInfo, stream: &IRenderStream, capture: ComOption<Rect>)
+    fn submit_window_result(&mut self, surface: &IRenderSurface, pass: GpuPassInfo, blocks: RenderBlocks, capture: ComOption<Rect>)
         -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Clear uncovered window pixels, blit from a stored offscreen color, then present once.
     /// On RENDER_E_WINDOW_RETRY synchronize and recompute the destination rectangle.
     fn blit_window_result(&mut self, surface: &IRenderSurface, src: &IRenderSurface, blit: GpuBlit) -> ComResult<ComBox<IGpuSubmission>, Status>;
-    /// Submit one complete stream to the selected window and present on success.
+    /// Submit a complete pass to the selected window and present on success.
     /// A stale positive size before issue returns RENDER_E_WINDOW_RETRY. Synchronize
     /// and record a new frame. A failure after issue never requests replay.
-    fn render_window_result(&mut self, surface: &IRenderSurface, info: RenderInfo, stream: &IRenderStream)
+    fn render_window_result(&mut self, surface: &IRenderSurface, info: RenderInfo, blocks: RenderBlocks)
         -> ComResult<ComArc<IRenderOutcome>, Status>;
     /// Create an immutable RGBA image. Absent data selects transparent black.
     fn create_image_result(&mut self, size: Size, pixels: ComOption<&IGpuDataSource>)

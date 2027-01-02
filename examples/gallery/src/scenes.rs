@@ -362,10 +362,10 @@ impl Target {
     }
     /// Record the pass without issuing any native commands.
     fn add(&self, d: &mut Host, batch: &mut Batch, pass: GpuPassInfo, draw: impl FnOnce(&mut Device, &mut View) -> Result<()>) -> Result<u32> {
-        let stream = gpu::record(&mut d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
+        let block = gpu::record(&mut d.device().into_result()?, self.surface.as_com_ref(), self.size, draw)?;
         Ok(d.device()
             .into_result()?
-            .add_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, stream.as_com_ref())
+            .add_pass(batch.as_com_mut(), self.surface.as_com_ref(), pass, RenderBlocks::One(block.as_com_ref()))
             .into_result()?)
     }
     /// Slot in the scene's fixed attachment selection.

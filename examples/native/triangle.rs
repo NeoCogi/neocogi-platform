@@ -1,28 +1,11 @@
 //! Application-owned triangle recording shared by the executable and native consumer regressions.
-use neocogi_com_sdk::{ComResult, ComBox, ComArc, NcCopyFromBufferOffset, NcStatus, com_object};
+use neocogi_com_sdk::{ComBox, ComArc, NcCopyFromBufferOffset, NcStatus};
 use neocogi_platform_examples::sdk::render::abi::*;
 use neocogi_platform_examples::sdk::render::platform::*;
 use neocogi_platform_examples::sdk::render::app::{Application, QuitDecision, ApplicationRunner, Step, Update, HostBorrow, WindowInput};
 
 /// Initial OS window request; actual drawable pixels may differ through scaling or later resize.
 pub const INITIAL_SIZE: Size = Size { width: 320, height: 240 };
-
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// Retains one sealed contribution until the synchronous renderer call finishes.
-struct Stream {
-    /// The application exclusively owns the immutable command block.
-    block: ComBox<IRenderViewBlockAbi>,
-}
-impl IRenderStream for Stream {
-    /// Return a reference to the stream's only sealed block at index zero.
-    fn view(&self, _: u64, index: u32) -> ComResult<neocogi_com_sdk::ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        if index == 0 {
-            ComResult::Ok(self.block.as_com_ref())
-        } else {
-            ComResult::Err(neocogi_com_sdk::NC_E_INVALID_ARG)
-        }
-    }
-}
 
 /// Keep rendering responsive even if a producer never becomes idle.
 const POLL_BUDGET: usize = 256;
@@ -138,13 +121,11 @@ impl Triangle {
             device.bind_pipeline(view.as_com_mut(), self.pipeline.as_com_ref()).into_result()?;
             device.draw(view.as_com_mut(), 3, 1, 0).into_result()?;
             device.end_view(view.as_com_mut()).into_result()?;
-            let stream: ComArc<IRenderStreamAbi> = ComArc::try_new(Stream {
-                block: device.take_block(frame.as_com_mut()).into_result()?,
-            })?;
+            let block = device.take_block(frame.as_com_mut()).into_result()?;
             device.end_frame(frame.as_com_mut()).into_result()?;
-            Ok(stream)
+            Ok(block)
         })();
-        let stream = recording.inspect_err(|_| {
+        let block = recording.inspect_err(|_| {
             let _ = device.abort_frame(frame.as_com_mut());
         })?;
         match device.render_window(
@@ -155,7 +136,7 @@ impl Triangle {
                 invocation: u64::from(self.rendered) + 1,
                 block_count: 1,
             },
-            stream.as_com_ref(),
+            RenderBlocks::One(block.as_com_ref()),
         ) {
             Ok(()) => self.rendered += 1,
             Err(error) if error.status == RENDER_E_WINDOW_RETRY => std::thread::sleep(std::time::Duration::from_millis(16)),

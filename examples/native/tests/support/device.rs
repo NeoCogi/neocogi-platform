@@ -159,7 +159,7 @@ impl<T: Observe> IRenderDevice for Observed<T> {
                 .size(self.inner.borrow_mut().device().into_result()?.synchronize_size(surface).into_result()?)
         })
     }
-    fn render_window_result(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
+    fn render_window_result(&mut self, surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: RenderBlocks<'_>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
         self.observer.enter("render_window_result");
         if let Err(error) = self.observer.before("render_window_result") {
             return ComResult::Err(error);
@@ -184,11 +184,11 @@ impl<T: Observe> IRenderDevice for Observed<T> {
     forward! {
             blit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, src:ComRef<'_,IRenderSurfaceAbi>,blit:GpuBlit)->ComBox<IGpuSubmissionAbi>;
     create_batch()->ComBox<IRenderBatchAbi>;
-    add_pass(batch:ComMut<'_,IRenderBatchAbi>, target:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:ComRef<'_,IRenderStreamAbi>)->u32;
+    add_pass(batch:ComMut<'_,IRenderBatchAbi>, target:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:RenderBlocks<'_>)->u32;
     add_blit(batch:ComMut<'_,IRenderBatchAbi>, src:ComRef<'_,IRenderSurfaceAbi>, dst:ComRef<'_,IRenderSurfaceAbi>, blit:GpuBlit)->u32;
-    add_window_pass(batch:ComMut<'_,IRenderBatchAbi>, surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:ComRef<'_,IRenderStreamAbi>, capture:ComOption<Rect>)->u32;
+    add_window_pass(batch:ComMut<'_,IRenderBatchAbi>, surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo, stream:RenderBlocks<'_>, capture:ComOption<Rect>)->u32;
     submit_batch_result(batch:ComMut<'_,IRenderBatchAbi>)->ComBox<IGpuSubmissionAbi>;
-            submit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo,stream:ComRef<'_,IRenderStreamAbi>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
+            submit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo,stream:RenderBlocks<'_>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
             create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
         }
 }
@@ -199,7 +199,7 @@ impl<T: Observe> IRenderHost for Observed<T> {
         surface_size(surface: ComRef<'_, IRenderSurfaceAbi>) -> Size;
         resize(surface: ComRef<'_, IRenderSurfaceAbi>, size: Size) -> ();
         completed_image(surface: ComRef<'_, IRenderSurfaceAbi>) -> ComArc<ITextureAbi>;
-        render_image_result(surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComArc<IRenderOutcomeAbi>;
+        render_image_result(surface: ComRef<'_, IRenderSurfaceAbi>, info: RenderInfo, stream: RenderBlocks<'_>) -> ComArc<IRenderOutcomeAbi>;
 
         import_texture_result(image: ComRef<'_, ITextureAbi>) -> ComBox<ITextureImportResultAbi>;
         prepare_texture_result(texture: ComRef<'_, IGpuTextureAbi>) -> ComArc<IRenderOutcomeAbi>;

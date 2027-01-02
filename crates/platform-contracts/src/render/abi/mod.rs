@@ -4,8 +4,8 @@
 //! or theme catalogs. UI and GFX plugins submit typed bulk frame data while a
 //! renderer plugin owns native textures, devices, and presentation.
 //!
-//! `IRenderStream::view` returns a sealed block borrowed from the stream.
-//! A renderer must finish inspecting the block before releasing the stream.
+//! `RenderBlocks` borrows an empty, single-block or streamed input for one call.
+//! `IRenderStream::view` lends each block until the renderer takes its snapshot.
 //!
 //! A mutable borrow of `IImmutableGpuBufferAbi` cannot receive a device write.
 //! ```compile_fail,E0308

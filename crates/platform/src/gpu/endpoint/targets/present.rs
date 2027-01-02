@@ -48,22 +48,6 @@ fn program(sample: GpuSampleType) -> Vec<u8> {
     .into_bytes()
 }
 
-#[com_object(persist = false, interfaces(IRenderStream))]
-/// Only the private transfer block may participate in this submission.
-struct Transfer {
-    /// The native image and uniforms are retained by the sealed block.
-    block: ComBox<IRenderViewBlockAbi>,
-}
-impl IRenderStream for Transfer {
-    fn view(&self, _: u64, index: u32) -> ComResult<ComRef<'_, IRenderViewBlockAbi>, NcStatus> {
-        if index == 0 {
-            ComResult::Ok(self.block.as_com_ref())
-        } else {
-            ComResult::Err(NC_E_INVALID_ARG)
-        }
-    }
-}
-
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Compile once per device and output format. Failed initialization releases temporary handles.
     pub(in crate::gpu::endpoint) fn blit_resources(&mut self, output: Option<GpuTextureFormat>) -> Result<Rc<BlitResources<B>>, RenderError> {
@@ -134,7 +118,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         target: &Rc<SurfaceTarget<B>>,
         src: ComRef<'_, IRenderSurfaceAbi>,
         region: GpuBlit,
-    ) -> Result<(GpuPassInfo, ComArc<IRenderStreamAbi>), RenderError> {
+    ) -> Result<(GpuPassInfo, ComBox<IRenderViewBlockAbi>), RenderError> {
         self.render.require_idle()?;
         self.collect_storage()?;
         if region.dst != GpuAttachmentPoint::Color(0) {
@@ -161,8 +145,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let block = self.blit_block(blit, &cache, target, size);
         // A failed recording may have dropped the last live frame handle.
         self.render.discard_dropped_frame();
-        let stream = ComArc::try_new(Transfer { block: block? })?;
-        Ok((GpuPassInfo::window(size, 1, 1, [0.; 4]), stream))
+        Ok((GpuPassInfo::window(size, 1, 1, [0.; 4]), block?))
     }
 
     /// Record against the actual destination. The cached pipeline is

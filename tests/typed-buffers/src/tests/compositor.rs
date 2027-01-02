@@ -170,7 +170,7 @@ fn application_submits_layers_after_borrowed_widget_and_compositor_calls() {
                 invocation: 1,
                 block_count: 2,
             },
-            stream.as_com_ref(),
+            RenderBlocks::Stream(stream.as_com_ref()),
         )
         .unwrap();
     let pixels = native.probe.pixels(window.device().into_result().unwrap()).unwrap();
