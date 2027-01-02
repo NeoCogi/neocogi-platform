@@ -9,57 +9,32 @@ pub(super) fn validate_info(info: RenderInfo) -> Result<(), NcStatus> {
     Ok(())
 }
 
-/// Synchronous inspection owns the authenticated prefix across callbacks.
-/// On success the same allocation moves into native preparation.
-pub(crate) struct Submission<B: NativeResources> {
-    /// The complete list fits before the first stream callback.
-    blocks: Vec<Rc<Block<B>>>,
-}
-
-impl<B: NativeResources> Submission<B> {
-    /// Reserve all references before asking the provider for any of them.
-    pub(super) fn new(count: usize) -> Result<Self, NcStatus> {
-        Ok(Self {
-            blocks: crate::gpu::resource::batch::reserve(count)?,
-        })
-    }
-
-    /// Only immutable snapshots survive the next provider call.
-    pub(super) fn read(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>, resources: &mut ResourceManager<B>) -> Result<(), RenderError> {
-        Self::read_into(&mut self.blocks, info, stream, resources)
-    }
-
-    /// Read into an already reserved list. Its owner handles cleanup on every exit.
-    pub(super) fn read_into(
-        destination: &mut Vec<Rc<Block<B>>>,
-        info: RenderInfo,
-        stream: ComRef<'_, IRenderStreamAbi>,
-        resources: &mut ResourceManager<B>,
-    ) -> Result<(), RenderError> {
-        debug_assert!(destination.is_empty() && destination.capacity() >= info.block_count as usize);
-        let bounds = Rect {
-            x: 0,
-            y: 0,
-            width: info.size.width,
-            height: info.size.height,
-        };
-        for index in 0..info.block_count {
-            let token = stream.view(info.invocation, index).into_result().map_err(|status| {
-                // A resize retry can be authorized only by our own drawable check.
-                preparation_error(if status == RENDER_E_WINDOW_RETRY { RENDER_E_STATE } else { status })
-            })?;
-            let block = resources.block_snapshot(token).map_err(preparation_error)?;
-            if !crate::gpu::scope::contains(bounds, block.root().target) {
-                return Err(preparation_error(NC_E_INVALID_ARG));
-            }
-            destination.push(block);
+/// Reserve before asking for any blocks. A failed callback or invalid borrow
+/// drops the prefix here, so only a complete list can reach pass construction.
+pub(super) fn snapshot_blocks<B: NativeResources>(
+    resources: &ResourceManager<B>,
+    info: RenderInfo,
+    stream: ComRef<'_, IRenderStreamAbi>,
+) -> Result<Vec<Rc<Block<B>>>, RenderError> {
+    let mut blocks = crate::gpu::resource::batch::reserve(info.block_count as usize)?;
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: info.size.width,
+        height: info.size.height,
+    };
+    for index in 0..info.block_count {
+        let token = stream.view(info.invocation, index).into_result().map_err(|status| {
+            // A resize retry can be authorized only by our own drawable check.
+            preparation_error(if status == RENDER_E_WINDOW_RETRY { RENDER_E_STATE } else { status })
+        })?;
+        let block = resources.block_snapshot(token).map_err(preparation_error)?;
+        if !crate::gpu::scope::contains(bounds, block.root().target) {
+            return Err(preparation_error(NC_E_INVALID_ARG));
         }
-        Ok(())
+        blocks.push(block);
     }
-    /// Validate authenticated snapshots after all stream callbacks return.
-    pub(super) fn validate(self, target: &Rc<SurfaceTarget<B>>) -> Result<ValidatedBlocks<B>, RenderError> {
-        Ok(ValidatedBlocks::admit(self.blocks, target, &[])?.take())
-    }
+    Ok(blocks)
 }
 
 /// Distinguish an application window pass from the final private draw

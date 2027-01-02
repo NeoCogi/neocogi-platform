@@ -114,8 +114,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
 
     /// Retain the exact snapshots for each successful add.
     fn snapshot_pass(&mut self, dest: &Destination<B>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<Vec<Rc<Block<B>>>, RenderError> {
-        let mut blocks = crate::gpu::resource::batch::reserve(info.block_count as usize)?;
-        Submission::read_into(&mut blocks, info, stream, &mut self.resources)?;
+        let blocks = snapshot_blocks(&self.resources, info, stream)?;
         if let Destination::Window(target, _) = dest {
             check_window_extent(info.size, self.synchronize(target)?, "window drawable size changed during frame preparation")?;
         }

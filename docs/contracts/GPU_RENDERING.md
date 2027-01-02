@@ -1319,8 +1319,9 @@ request publishes no outputs. If a failure occurs after native work may
 have started, the executor retains every required owner until it observes
 completion or establishes that teardown is safe.
 
-Synchronous window and image submissions move their single ordered list
-into preparation. No stream callback is repeated. After lowering, native
+All pass types use the same collection step. An invalid contribution or
+failed callback releases the entire prefix before returning. Only a complete
+list moves into pass construction. No stream callback is repeated. After lowering, native
 commands and uploads keep the actual resources they use, independently
 of the original stream, public blocks and submission receipt.
 

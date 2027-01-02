@@ -166,9 +166,7 @@ fn envelope_limits_precede_stream_callbacks() {
     }
     assert_eq!(calls.get(), 0);
 
-    let mut batch = Submission::new(0).unwrap();
-    batch.read(info(0), stream.as_com_ref(), device.resources()).unwrap();
-    assert!(batch.validate(&device.resources().framebuffer).unwrap().blocks.is_empty());
+    assert!(snapshot_blocks(device.resources(), info(0), stream.as_com_ref()).unwrap().is_empty());
 }
 
 /// Pass capture pins each logical interval. Native validation is the first
@@ -183,15 +181,14 @@ fn pass_capture_shares_an_open_upload_until_validation() {
     let mut capture = || {
         let owner = testing::sampled::uniform_update_block(&mut device, &surface);
         let (stream, _) = source(vec![owner], None);
-        let mut pass = Submission::new(1).unwrap();
-        pass.read(info(1), stream.as_com_ref(), device.resources()).unwrap();
-        pass
+        let blocks = snapshot_blocks(device.resources(), info(1), stream.as_com_ref()).unwrap();
+        ValidatedBlocks::admit(blocks, &device.resources().framebuffer, &[]).unwrap()
     };
-    let first = capture();
-    let second = capture();
-    let first = first.validate(&device.resources().framebuffer).unwrap();
+    let mut first = capture();
+    let mut second = capture();
+    let first = first.take();
     let later = testing::upload(&mut device, GpuBufferUsage::UNIFORM, &[9; 16]).unwrap();
-    let second = second.validate(&device.resources().framebuffer).unwrap();
+    let second = second.take();
     let a = &first.blocks[0].draws().next().unwrap().uniforms[0].data;
     let b = &second.blocks[0].draws().next().unwrap().uniforms[0].data;
     assert!(Rc::ptr_eq(&a.buffer, &b.buffer));
@@ -275,9 +272,8 @@ fn check_snapshot_cleanup(unwind: bool) {
     let (stream, calls) = source(vec![block(&mut device, &r, ROOT), block(&mut device, &r, other)], None);
     let mut observed = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut submission = Submission::new(2).unwrap();
-        submission.read(info(2), stream.as_com_ref(), device.resources()).unwrap();
-        let batch = submission.validate(&device.resources().framebuffer).unwrap();
+        let blocks = snapshot_blocks(device.resources(), info(2), stream.as_com_ref()).unwrap();
+        let batch = ValidatedBlocks::admit(blocks, &device.resources().framebuffer, &[]).unwrap();
         drop(stream);
         assert_eq!(batch.blocks.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
         observed.extend(batch.blocks.iter().map(Rc::downgrade));
@@ -313,18 +309,16 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
             _ => (Some(block(&mut device, &r, Rect { x: 1, ..ROOT })), NC_E_INVALID_ARG),
         };
         let mut blocks = vec![block(&mut device, &r, ROOT)];
+        let prefix = Rc::downgrade(&device.resources().block_snapshot(blocks[0].as_com_ref()).unwrap());
         blocks.extend(bad);
         let (stream, calls) = source(blocks, None);
         assert_eq!(
-            Submission::new(2)
-                .unwrap()
-                .read(info(2), stream.as_com_ref(), device.resources())
-                .unwrap_err()
-                .status,
+            snapshot_blocks(device.resources(), info(2), stream.as_com_ref()).err().unwrap().status,
             expected
         );
         assert_eq!(calls.get(), 2);
         drop(stream);
+        assert!(prefix.upgrade().is_none());
     }
 }
 
@@ -444,9 +438,8 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
             }
             let (stream, calls) = source(blocks, if release { Some(owner) } else { None });
             {
-                let mut submission = Submission::new(2).unwrap();
-                submission.read(info(2), stream.as_com_ref(), device.resources()).unwrap();
-                let error = submission.validate(&device.resources().framebuffer).err().unwrap();
+                let blocks = snapshot_blocks(device.resources(), info(2), stream.as_com_ref()).unwrap();
+                let error = ValidatedBlocks::admit(blocks, &device.resources().framebuffer, &[]).err().unwrap();
                 assert_eq!(error.status, RENDER_E_OWNER);
             }
             drop(stream);
@@ -637,7 +630,7 @@ fn allocation_faults_preserve_adds_but_consume_submitted_lists() {
     let pass = GpuPassInfo::color(info(1).size, 1, 1, [0.; 4]);
 
     FAIL_AFTER.set(Some(0));
-    let error = Submission::<Backend>::new(1).err().unwrap();
+    let error = snapshot_blocks(gpu.resources(), info(1), stream.as_com_ref()).err().unwrap().status;
     assert_eq!(error, NC_E_OUT_OF_MEMORY);
     assert!(FAIL_AFTER.take().is_none());
 

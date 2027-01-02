@@ -32,7 +32,7 @@ pub(crate) use transfer::ImageArea;
 pub(crate) use transfer::DIRECT_COPIES;
 pub(crate) use prepared::ValidatedBlocks;
 pub(crate) use targets::Pass;
-use prepared::Submission;
+use prepared::snapshot_blocks;
 use crate::gpu::{
     blit::{ColorInit, Colors, PassInit, PassImages, DepthInit},
     readback::WindowCapture,
@@ -354,12 +354,11 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             self.work.maintain();
             self.driver.retire().map_err(failure)?;
             self.collect_result()?;
-            let mut submission = Submission::new(info.block_count as usize)?;
-            submission.read(info, stream, &mut self.resources)?;
+            let blocks = snapshot_blocks(&self.resources, info, stream)?;
             // The stream may have dropped unrelated resources, including
             // the last owner of storage needed for variant admission.
             self.check_health()?;
-            let batch = submission.validate(target)?;
+            let batch = ValidatedBlocks::admit(blocks, target, &[])?.take();
             // Vulkan validates authoritative swapchain dimensions during prepare_window.
             if window {
                 target.drawable()?;
