@@ -44,9 +44,13 @@ pub(crate) struct WindowState {
 
 impl WindowState {
     /// Publish the observer only after the provider and native setup succeed.
-    pub(super) fn new(source: Rc<ExtentSource>, identity: DriverIdentity, parked: Option<WindowTarget>) -> Result<Rc<Self>, NcStatus> {
-        let extent = source.observer(identity)?;
-        Ok(Rc::new(Self { _source: source, extent, parked: parked.into() }))
+    pub(super) fn new(source: Rc<ExtentSource>, parked: Option<WindowTarget>) -> Result<Rc<Self>, NcStatus> {
+        let extent = source.observer()?;
+        Ok(Rc::new(Self {
+            _source: source,
+            extent,
+            parked: parked.into(),
+        }))
     }
 }
 
@@ -54,11 +58,9 @@ impl WindowState {
 pub(crate) type NativeDevice = Device<Backend, Renderer>;
 
 #[com_object(persist = false, interfaces(IRenderExtent))]
-/// The public observer can outlive a device without extending execution.
+/// The public observer may outlive its window without extending execution.
 struct Extent {
-    /// Same immutable identity as the original device.
-    identity: DriverIdentity,
-    /// Expired explicitly at the start of device teardown.
+    /// Expires when the window or graphics attachment releases its source.
     source: Weak<ExtentSource>,
 }
 
@@ -81,8 +83,8 @@ pub(super) enum ExtentSource {
 }
 impl ExtentSource {
     /// Create a new, separate COM identity for a read-only device observation.
-    pub(super) fn observer(self: &Rc<Self>, identity: DriverIdentity) -> Result<ComArc<IRenderExtentAbi>, NcStatus> {
-        ComArc::try_new(Extent { identity, source: Rc::downgrade(self) })
+    pub(super) fn observer(self: &Rc<Self>) -> Result<ComArc<IRenderExtentAbi>, NcStatus> {
+        ComArc::try_new(Extent { source: Rc::downgrade(self) })
     }
     /// Read only the provider selected for this device.
     fn size(&self) -> Result<Size, NcStatus> {
@@ -96,11 +98,6 @@ impl ExtentSource {
             #[cfg(any(test, feature = "test-support"))]
             Self::Fixed(size) => Ok(*size),
         }
-    }
-}
-impl IRenderDriverBound for Extent {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.identity.clone())
     }
 }
 impl IRenderExtent for Extent {
@@ -152,7 +149,7 @@ impl NativeDevice {
         #[cfg(feature = "wgpu")]
         let parked = self.driver.open_window(window, size)?;
         let source = Rc::new(ExtentSource::Native(drawable));
-        let state = WindowState::new(source, self.resources.images.identity.clone(), Some(parked))?;
+        let state = WindowState::new(source, Some(parked))?;
         let target = SurfaceTarget::framebuffer(self.driver.core_ref().clone(), &state);
         let surface = self.resources.register_surface(target, None)?;
         Ok(WindowBinding { state, surface })
@@ -205,9 +202,8 @@ impl NativeDevice {
         let max_side = driver.core_ref().max_texture_side();
         #[cfg(feature = "vulkan")]
         let drawable = driver.surface_observer();
-        let identity = new_driver_identity();
         let source = Rc::new(ExtentSource::Native(drawable));
-        let window_state = WindowState::new(source, identity.clone(), None)?;
+        let window_state = WindowState::new(source, None)?;
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
@@ -215,7 +211,7 @@ impl NativeDevice {
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
-            resources: ResourceManager::new(driver.core_ref(), identity, &window_state)?,
+            resources: ResourceManager::new(driver.core_ref(), &window_state)?,
             driver,
             compiler,
             active: Rc::downgrade(&window_state),
@@ -251,9 +247,8 @@ impl NativeDevice {
 
         let driver = Renderer::new(core.clone(), actual.width as u32, actual.height as u32)?;
         driver.synchronize(&window)?;
-        let identity = new_driver_identity();
         let source = Rc::new(ExtentSource::Canvas(core));
-        let window_state = WindowState::new(source, identity.clone(), None)?;
+        let window_state = WindowState::new(source, None)?;
         let device = Self {
             sampled_formats: capabilities::SampledFormats::probe::<Backend>(driver.core_ref()),
             limits: capabilities::limits(max_side),
@@ -261,7 +256,7 @@ impl NativeDevice {
             #[cfg(any(test, feature = "test-support"))]
             alive: Rc::new(()),
             render: RenderState::new(),
-            resources: ResourceManager::new(driver.core_ref(), identity, &window_state)?,
+            resources: ResourceManager::new(driver.core_ref(), &window_state)?,
             driver,
             compiler,
             active: Rc::downgrade(&window_state),

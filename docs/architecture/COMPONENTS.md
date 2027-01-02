@@ -35,9 +35,9 @@ See [release qualification](../project/RELEASING.md).
 | `assembly` | `render::platform::assembly` | Trusted binding of host, input and backend |
 
 The assembly namespace isolates changes to bootstrap interfaces. Callers
-and providers must agree on the Platform signature. Full window creation
-transfers [one window owner](#window-and-rendering-lifetime) with its
-device and context. Backend code can import its own contracts
+and providers must agree on the Platform signature. Host creation transfers
+[one application host](#window-and-rendering-lifetime) with a device and
+an initial window ready to take. Backend code can import its own contracts
 without importing window events or audio. The Rust
 `render::shader::ast` reader validates the frozen tables before emission.
 
@@ -53,8 +53,9 @@ The compiler optimizes the typed arena, selects the entry point and computes
 reflection. The [backends](../../crates/platform/src/gpu/backends)
 own CPU emission. Glow and WebGL share GLSL ES 3.00. Vulkan owns SPIR-V and
 WGPU owns WGSL. The [device](../../crates/platform/src/gpu/endpoint) owns one
-native driver and its identity. It keeps CPU recording in `RenderState` and
-storage keys and the shared driver identity in `ResourceManager`. The following ownership rules apply to every backend.
+native driver. It keeps CPU recording in `RenderState` and storage keys and
+private blit resources in `ResourceManager`. The following ownership rules
+apply to every backend.
 
 ### Window and rendering lifetime
 
@@ -233,7 +234,7 @@ arbitrary native code.
 
 [Handle](../../crates/platform/src/gpu/resource/handle.rs) borrows the
 typed payload directly from the SDK object. It checks the concrete
-projection and issuing device locally. All peer windows can use the same
+projection and physical owner locally. All peer windows can use the same
 buffers. There is no address lookup, resource ID,
 free list or per-handle message. Bindings are weak and cannot prolong
 ownership across callbacks. Pending receipts match their own queue entry

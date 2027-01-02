@@ -120,7 +120,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let geometry = self.finish_local(geometry)?;
         (|| {
             self.reserve_slots(geometry.index_slots())?;
-            let registered = self.resources.issue::<IGpuGeometryAbi>((), RefCell::new(geometry))?;
+            let registered = self
+                .resources
+                .issue::<IGpuGeometryAbi>(Rc::downgrade(self.driver.core_ref()), RefCell::new(geometry))?;
             #[cfg(any(test, feature = "test-support"))]
             crate::gpu::testing::vertex_event(crate::gpu::testing::VertexEvent::Geometry);
             Ok(registered)

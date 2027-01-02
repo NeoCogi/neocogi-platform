@@ -83,6 +83,31 @@ fn root() -> RenderViewRoot {
     }
 }
 
+/// Same-backend tokens are genuine COM objects, but only the exact active
+/// scopes may mutate either recording. A mismatch must leave both usable.
+#[test]
+fn foreign_frame_and_view_cannot_interrupt_the_active_recording() {
+    let mut first = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let mut second = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
+    let a = first.framebuffer().unwrap();
+    let b = second.framebuffer().unwrap();
+    let mut fa = first.begin_frame().into_result().unwrap();
+    let mut fb = second.begin_frame().into_result().unwrap();
+    let mut va = first.begin_view(fa.as_com_mut(), a.as_com_ref(), root()).into_result().unwrap();
+    let mut vb = second.begin_view(fb.as_com_mut(), b.as_com_ref(), root()).into_result().unwrap();
+
+    assert_eq!(first.abort_frame(fb.as_com_mut()), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(second.clear_color(va.as_com_mut(), 0), ComResult::Err(NC_E_DROPPED));
+    assert_eq!(first.cancel_view(vb.as_com_mut()), ComResult::Err(NC_E_DROPPED));
+    for (device, mut frame, mut view) in [(&mut first, fa, va), (&mut second, fb, vb)] {
+        device.clear_color(view.as_com_mut(), 0xff112233).into_result().unwrap();
+        device.end_view(view.as_com_mut()).into_result().unwrap();
+        let block = device.take_block(frame.as_com_mut()).into_result().unwrap();
+        assert_eq!(device.block_snapshot(block.as_com_ref()).unwrap().commands.len(), 1);
+        device.end_frame(frame.as_com_mut()).into_result().unwrap();
+    }
+}
+
 /// Dropping a view handle leaves unfinished recording under host control.
 #[test]
 fn dropping_unfinished_view_preserves_recording_until_host_expiry() {
@@ -1438,7 +1463,7 @@ fn geometry_capture_checks_ordinal_owner_and_pipeline_even_when_clipped() {
         neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
     ));
     let surface = device.framebuffer().unwrap();
-    let mut foreign = Fixture::new(device.core()).unwrap();
+    let mut foreign = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
     let pipeline = vertex_pipeline(&mut device, &surface);
     let v = positions(&mut device, floats(&[0.0; 9]));
     let good = triangle(&mut device, &v);

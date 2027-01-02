@@ -1,11 +1,3 @@
-/// Opaque retained identity of one compatible native driver instance; grants no device authority.
-interface IRenderDriverIdentity {}
-
-/// Read-only compatibility metadata. Providers still authenticate local resource provenance.
-interface IRenderDriverBound {
-    /// Stable process-local identity; independent devices/contexts return different tokens.
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentity>, Status>;
-}
 // Generic graphics resources and bounded CPU recording. Native objects never cross this ABI.
 /// Linear binding roles. Zero selects a transfer-only buffer.
 struct GpuBufferUsage {
@@ -868,11 +860,11 @@ struct GpuDrawRange {
 }
 
 /// Exclusive device-local geometry, compiled once before drawing.
-interface IGpuGeometry: IRenderDriverBound {}
+interface IGpuGeometry {}
 
 /// Common view of a linear allocation or the exact bytes of one append.
 /// Every buffer can serve as a copy source.
-interface IGpuBuffer: IRenderDriverBound {
+interface IGpuBuffer {
     /// Stable logical length and declared binding roles, excluding private padding.
     fn desc(&self) -> ComResult<GpuBufferDesc, Status>;
 }
@@ -887,13 +879,13 @@ interface IWritableGpuBuffer: IGpuBuffer {}
 interface ITransientGpuBuffer: IGpuBuffer {}
 
 /// Formatted GPU storage with independent binding and transfer permissions.
-interface IGpuTexture: IRenderDriverBound {
+interface IGpuTexture {
     /// Stable shape and permissions, including the published subset for imports.
     fn desc(&self) -> ComResult<GpuTextureDesc, Status>;
 }
 
 /// Application wrapper. The encoder accepts only the underlying registered buffer.
-interface ITypedGpuBuffer<T>: IRenderDriverBound {
+interface ITypedGpuBuffer<T> {
     /// Count of tightly packed elements in this handle.
     fn element_count(&self) -> ComResult<u64, Status>;
     /// Explicit GPU byte stride; COM layout alone does not establish shader packing.
@@ -903,13 +895,13 @@ interface ITypedGpuBuffer<T>: IRenderDriverBound {
 }
 
 /// Exclusive immutable sampler state.
-interface IGpuSampler: IRenderDriverBound {}
+interface IGpuSampler {}
 
 /// Exclusive validated portable shader; pipelines retain private artifact snapshots.
-interface IGpuShader: IRenderDriverBound {}
+interface IGpuShader {}
 
 /// Exclusive logical graphics pipeline with private target-compatible native variants.
-interface IGpuPipeline: IRenderDriverBound {}
+interface IGpuPipeline {}
 
 /// Immutable bounded CPU bytes copied synchronously before logical publication.
 interface IGpuDataSource {
@@ -957,7 +949,7 @@ interface IRenderViewBlock {
 interface IRenderRecordingFrame {}
 
 /// Borrowed device interface for creation, transfers and recording into a supplied view.
-interface IRenderEncoder: IRenderDriverBound {
+interface IRenderEncoder {
     /// Immutable rendering support on this device. Does not retain or grant access to the driver.
     fn capabilities(&self) -> ComResult<ComArc<IGpuCapabilities>, Status>;
     /// Initialize exactly desc.byte_len bytes once.
@@ -1128,7 +1120,7 @@ struct GpuTextureCopy {
 /// Native copies require valid backend alignment. Use four-byte offsets, lengths
 /// and row strides for portability. Explicit reads accept byte granularity.
 /// Observe accepted work through IRenderCompletion on the issuing device.
-interface IRenderTransfer: IRenderDriverBound {
+interface IRenderTransfer {
     /// Copy between distinct buffers on the same device, preserving all other bytes.
     fn copy_buffer_result(&mut self, src: &IGpuBuffer, dst: &mut IWritableGpuBuffer, region: GpuBufferCopy) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Copy disjoint ranges of one buffer using the revision visible on entry.
@@ -1154,7 +1146,7 @@ interface IRenderTransfer: IRenderDriverBound {
 }
 
 /// Optional exclusive projection of the same device for ordering and observing queued work.
-interface IRenderCompletion: IRenderDriverBound {
+interface IRenderCompletion {
     /// Insert an ordered completion point for all earlier work on this device.
     fn fence_result(&mut self) -> ComResult<ComBox<IGpuSubmission>, Status>;
     /// Observe without blocking. Accepted submissions remain pending until proven complete.
@@ -1182,7 +1174,7 @@ interface IRenderCompletion: IRenderDriverBound {
 }
 
 /// Immutable identity of host-controlled renderable storage.
-interface IRenderAttachment: IRenderDriverBound {}
+interface IRenderAttachment {}
 
 /// Device-only storage, including any explicit export rights.
 struct GpuAttachmentDesc {
@@ -1351,7 +1343,7 @@ struct GpuPassInfo {
 }
 
 /// Host projection on the exclusive rendering device.
-interface IRenderTargets: IRenderDriverBound {
+interface IRenderTargets {
     /// Reserve a distinct uninitialized attachment.
     fn create_attachment(&mut self, desc: GpuAttachmentDesc) -> ComResult<ComArc<IRenderAttachment>, Status>;
     /// Copy the bounded selections and retain their local storage.
@@ -1398,7 +1390,7 @@ interface IRenderHost: IRenderEncoder {
 }
 
 /// Exclusive, single-use sequence of passes and blits on one device.
-interface IRenderBatch: IRenderDriverBound {}
+interface IRenderBatch {}
 
 /// Exclusive driver owner. Lend its host or encoder for one phase at a time.
 interface IRenderDevice: IRenderHost {
@@ -1438,7 +1430,7 @@ interface IRenderDevice: IRenderHost {
 }
 
 /// Shareable size observer bound to one drawable. Never exposes the device.
-interface IRenderExtent: IRenderDriverBound {
+interface IRenderExtent {
     /// Read physical dimensions without synchronizing. After window or attachment teardown return NC_E_DROPPED.
     fn size(&self) -> ComResult<Size, Status>;
 }

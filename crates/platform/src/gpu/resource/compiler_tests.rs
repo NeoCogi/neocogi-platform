@@ -782,12 +782,11 @@ fn import_checks_each_location_qualifier() {
 fn compilation_report_lives_until_the_last_shader_version_owner() {
     let (mut device, _surface, probe) = fixture(NATIVE_TARGET, Fault::ReleaseReport);
 
-    let core = device.core();
     let source = crate::gpu::source::Bytes::source(SOURCE.as_bytes().to_vec());
     let shader = device
         .create_shader(GpuShaderStage::Vertex, source.as_com_ref(), NcCopyFromBufferOffset::new(0, b"vs"))
         .unwrap();
-    let version = device.resources().shader(&core, shader.as_com_ref()).unwrap();
+    let version = device.resources().get(shader.as_com_ref()).unwrap().clone();
 
     drop(shader);
     assert_eq!(device.resources().occupied::<IGpuShaderAbi>(), 0);

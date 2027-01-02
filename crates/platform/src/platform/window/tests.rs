@@ -442,7 +442,6 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
     let original = application.as_raw().object;
     let address = application.device().into_result().unwrap().as_raw().object;
     assert_ne!(address, original);
-    let first = application.device().into_result().unwrap().driver_identity().into_result().unwrap();
     // Each failed consuming query must restore the identical owner. Only
     // a scoped application method can lend one of the device's six interfaces.
     macro_rules! projection {
@@ -454,7 +453,6 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
             assert_eq!(application.query_mut::<$interface>().err(), Some(NC_E_NOINTERFACE));
             let view = application.$name().into_result().unwrap();
             assert_eq!(view.as_raw().object, address);
-            assert_eq!(identity(&view.driver_identity().into_result().unwrap()), identity(&first));
         }};
     }
     projection!(device, IRenderDeviceAbi);
@@ -476,7 +474,6 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
 
     let extent = application.device().into_result().unwrap().extent(drawable.as_com_ref()).into_result().unwrap();
     assert_ne!(extent.as_raw().object, address);
-    assert_eq!(identity(&extent.driver_identity().into_result().unwrap()), identity(&first));
     assert!(extent.query::<IRenderEncoderAbi>().is_err());
     assert!(extent.query::<IRenderTransferAbi>().is_err());
     assert_eq!(report.feature(GpuFeature::BufferCopy).into_result().unwrap(), GpuSupport::Native);
@@ -492,7 +489,6 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         );
         let projection = application.encoder().into_result().unwrap();
         assert_eq!(projection.as_raw().object, address);
-        assert_eq!(identity(&first), identity(&projection.driver_identity().into_result().unwrap()));
         // Append through the borrowed encoder and use the final logical slice.
         use crate::render::abi::{GpuBufferDesc, IGpuBufferAbi, GpuBufferRange};
         use neocogi_com_sdk::{NcCopyFromBufferOffset, NcOutputBuffer};
@@ -673,7 +669,6 @@ fn linked_window_and_graphics_share_reservation_but_not_input() {
         endpoint.query_mut::<IRenderCompletionAbi>().unwrap().poll(fence.as_com_ref()).into_result(),
         Ok(GpuCompletion::Complete)
     );
-    assert_ne!(identity(&first), identity(&endpoint.driver_identity().into_result().unwrap()));
     assert!(endpoint.query_ref::<IPlatformWindowAbi>().is_err());
     assert!(endpoint.query_ref::<IHostWindowAbi>().is_err());
     assert_eq!(state.attempts.get(), 6);

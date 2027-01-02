@@ -31,11 +31,6 @@ mod tests {
         inner: TypedGpuBuffer<Point, ITransientGpuBufferAbi>,
     }
     impl IPoints for Points {}
-    impl IRenderDriverBound for Points {
-        fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-            ComResult::from_fn(|| self.inner.as_input()?.driver_identity().into_result())
-        }
-    }
     impl TypedBufferContract for Points {
         fn element_count(&self) -> ComResult<u64, NcStatus> {
             ComResult::Ok(self.inner.element_count())

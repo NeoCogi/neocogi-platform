@@ -1,7 +1,6 @@
 //! CPU command recording owned directly by the device.
 //! Dropping an opaque handle never calls back into a mutably borrowed device.
 use crate::gpu::native::NativeResources;
-use crate::gpu::resource::attachment::Heads as _;
 use neocogi_com_sdk::NC_E_DROPPED;
 #[cfg(test)]
 use neocogi_com_sdk::com_object;
@@ -973,7 +972,7 @@ impl<B: NativeResources> Recorder<'_, B> {
     ) -> Result<(), NcStatus> {
         stage_slot(stage, slot, B::binding_limits(&self.data.target.core).textures)?;
         let storage = resources.get(attachment)?.clone();
-        let allocation = resources.images.contents(&storage)?.desc;
+        let allocation = storage.borrow().desc;
         let desc = allocation.texture;
         if allocation.samples != 1 || desc.dimension != GpuTextureDimension::D2 || desc.mip_count != 1 {
             return Err(RENDER_E_UNSUPPORTED);

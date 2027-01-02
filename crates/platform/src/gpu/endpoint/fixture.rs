@@ -34,7 +34,6 @@ struct Cpu<B: NativeResources> {
     /// Fail one wait after accepting an ordered transfer.
     #[cfg(test)]
     fail_transfer_wait: bool,
-
 }
 /// Deterministic stand-in for a device that needs one maintenance pass before signalling.
 struct CpuFence {
@@ -197,9 +196,8 @@ impl<B: NativeResources> TestDevice<B> {
 
     /// Fault injection is confined to test builds and this non-executing driver.
     pub(crate) fn with_compiler(core: Rc<B::Core>, compiler: ComArc<ShaderCompilerAbi>) -> Self {
-        let identity = new_driver_identity();
         let source = Rc::new(execute::ExtentSource::Fixed(Size { width: 64, height: 64 }));
-        let window_state = WindowState::new(source, identity.clone(), None).unwrap();
+        let window_state = WindowState::new(source, None).unwrap();
         let [max_render_width, max_render_height] = B::render_extent(&core).map(|n| n.min(16384));
         let [min_line_width, max_line_width] = B::line_widths(&core);
         let [min_point_size, max_point_size] = B::point_sizes(&core);
@@ -230,7 +228,7 @@ impl<B: NativeResources> TestDevice<B> {
             work: completion::Queue::new(),
             alive: Rc::new(()),
             sampled_formats,
-            resources: ResourceManager::new(&core, identity, &window_state).expect("fixture append buffers"),
+            resources: ResourceManager::new(&core, &window_state).expect("fixture append buffers"),
             driver: Cpu {
                 core,
                 #[cfg(test)]
@@ -1139,7 +1137,6 @@ fn completed_texture_owns_its_image_until_final_release() {
     let size = Size { width: 7, height: 3 };
     let mut device = TestDevice::<Backend>::new(Core::new()).unwrap();
     let core = Rc::downgrade(&device.core());
-    let driver = device.driver_identity().into_result().unwrap();
     let mut previous = Weak::<Image>::new();
     let mut last = None;
     for index in 0..64 {
@@ -1157,7 +1154,6 @@ fn completed_texture_owns_its_image_until_final_release() {
     drop(device);
     assert!(core.upgrade().is_some() && previous.upgrade().is_some());
     assert_eq!(handle.size().into_result().unwrap(), size);
-    assert_eq!(handle.driver_identity().into_result().unwrap().as_raw().object, driver.as_raw().object);
     drop(handle);
     assert!(core.upgrade().is_none() && previous.upgrade().is_none());
 }
@@ -1197,11 +1193,9 @@ fn fixed_extent_expires_with_its_device() {
     let mut device = TestDevice::<testing::Backend>::new(testing::Core::new()).unwrap();
     let drawable = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let extent = device.extent(drawable.as_com_ref()).into_result().unwrap();
-    let id = extent.driver_identity().into_result().unwrap();
     assert!(extent.size().into_result().is_ok());
     drop(device);
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
-    assert_eq!(extent.driver_identity().into_result().unwrap().as_raw().object, id.as_raw().object);
 }
 
 /// Reject a malformed blit before initializing private rendering resources.

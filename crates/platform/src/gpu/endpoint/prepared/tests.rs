@@ -128,8 +128,8 @@ fn direct_replay_preserves_three_owners_and_exact_image_identity() {
     drop((other, owner, abandoned));
 }
 
-/// Escaped blocks keep immutable snapshots without authorizing replay,
-/// even on a new device attached to the very same physical core.
+/// Escaped blocks keep immutable snapshots without authorizing replay
+/// on an independently opened device using the same backend.
 #[test]
 fn retained_block_owns_its_snapshot_but_cannot_authorize_replay() {
     let mut device = fixture();
@@ -140,7 +140,7 @@ fn retained_block_owns_its_snapshot_but_cannot_authorize_replay() {
     assert!(snapshot.upgrade().is_some());
     drop((device, resources));
     assert!(snapshot.upgrade().is_some());
-    let mut next = Fixture::new(core.upgrade().unwrap()).unwrap();
+    let mut next = fixture();
     assert_eq!(next.resources().block_snapshot(owner.as_com_ref()).err(), Some(RENDER_E_OWNER));
     drop(next);
     assert!(core.upgrade().is_some());
@@ -456,12 +456,12 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
     }
 }
 
-/// Exact destinations and device registrations survive a later frame abort independently.
-/// Equal layouts and even a shared native core cannot authenticate a different owner.
+/// Aborting the frame preserves the exact target of blocks already transferred.
+/// Reject another core as well as lookalike targets on the same core.
 #[test]
 fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
     let mut device = fixture();
-    let mut other = Fixture::new(device.core()).unwrap();
+    let mut other = fixture();
     let image = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
     let second = device.create_surface(RenderSurfaceDesc::Image(info(1).size)).into_result().unwrap();
     let selected = device.resources().get(image.as_com_ref()).unwrap().borrow().target.clone();

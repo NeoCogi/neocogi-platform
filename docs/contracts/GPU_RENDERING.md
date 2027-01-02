@@ -30,11 +30,11 @@ can still use the [typed shader program](SHADER_COMPILATION.md#typed-program-and
 and CPU writer without opening a display.
 
 The [device](../../crates/platform/src/gpu/endpoint/mod.rs) owns the selected
-native driver, the sole public identity, the extent observer and the
-[submission queue](../../crates/platform/src/gpu/endpoint/completion.rs). [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
+native driver and the [submission queue](../../crates/platform/src/gpu/endpoint/completion.rs).
+Each window has its own extent observer. [RenderState](../../crates/platform/src/gpu/record.rs) keeps the
 current frame, view, command storage and ordered submission scratch space.
-[ResourceManager](../../crates/platform/src/gpu/resource.rs) owns the local
-driver identity, storage keys and private blit resources.
+[ResourceManager](../../crates/platform/src/gpu/resource.rs) owns the initial
+framebuffer target, storage keys and private blit resources.
 Device methods have exclusive access to execution and mutation.
 
 Borrow the render host or encoder from the application host, or use `query_mut` on a graphics-only device. The host
@@ -54,9 +54,11 @@ or using an expired pointer violates the ABI and can break memory safety.
 See [trusted COM handles](../architecture/RENDERER_RESOURCE_LIFETIME.md#trusted-com-handles).
 
 Each handle owns its typed payload. Shared clones keep that same object
-alive. The device checks its concrete projection and local issuer directly,
-without an identity callback. A handle issued by a different device fails
-with `RENDER_E_OWNER`. A weak binding identifies one specific payload.
+alive. The device checks its concrete projection and physical owner directly
+without calling application code. A resource from another device fails with
+`RENDER_E_OWNER`. A genuine frame or view token from the same backend that
+does not match the active recording scope fails with `NC_E_DROPPED`.
+A weak binding identifies one specific payload.
 No strong binding survives a provider callback. Final release immediately
 invalidates weak bindings. A previously
 recorded operation keeps its own references.
@@ -100,7 +102,7 @@ values keep any of them alive beyond the application. Detach late callbacks.
 A count or a copied screenshot can outlive the session.
 
 [Device destruction](../architecture/COMPONENTS.md#device-destruction)
-ends execution, expires the extent, settles outstanding work according to
+ends execution, settles outstanding work according to
 the backend and releases device-owned state. With the contract satisfied
 there is no application resource left to pin the physical device. Actual
 GPU completion and the driver's return of memory follow backend rules.
@@ -110,8 +112,8 @@ separate COM owner from escaping. Retention alone remains memory-safe under
 the existing ABI, owner-thread and provider requirements. An escaped handle
 can retain memory, a physical context, a hidden window or an exclusive
 drawable reservation. In that case the host cannot guarantee timely release
-or immediate reattachment. Metadata remains readable. Another device rejects the
-handle with `RENDER_E_OWNER`, even on the same physical core. Final release
+or immediate reattachment. Resource descriptors remain readable. A new
+device rejects the old resources with `RENDER_E_OWNER`. Final release
 can select the original live GLES context. It cannot resume execution or
 revive a lost context.
 
@@ -132,12 +134,11 @@ Pass `InitialGpuData::None` to initialize zero pixels or
 The optional source is borrowed for this synchronous call. The caller retains
 ownership throughout the upload.
 
-The device, its extent and driver-bound child handles expose the
-same opaque `IRenderDriverIdentity` for one device. Independent devices
-return distinct identities even when sharing a physical core. Tokens own no native
-core or renderer authority and are process-local metadata, not persistent IDs.
-Only the issuing device may access a handle’s payload. Portable byte sources and compiler artifacts
-remain independent of a driver.
+One application host lends one device for the full run. Its windows can share
+resources. A window surface selects a specific presentation target. Public
+handles expose no driver identity. An independently opened graphics device
+has its own native core and cannot consume another device's resources.
+Portable byte sources and compiler artifacts remain independent of a driver.
 
 Use `IRenderHost::maintain` to poll pending work between frames. It acquires,
 clears and presents no target. Native transaction exits also service completed
@@ -148,8 +149,7 @@ while their provider can still make the owning context current.
 Create resources directly through the device's exclusive `IRenderEncoder`.
 Keep the concrete owner returned by each constructor. Borrow
 `IGpuBuffer` through `owner.query_ref::<IGpuBufferAbi>()?` for binding
-and copy input. The common interface has only `desc()` and inherited
-`driver_identity()`. Each object implements exactly one leaf interface.
+and copy input. The common buffer interface exposes only `desc()`. Each object implements exactly one leaf interface.
 Rebuild providers and clients together for this ABI.
 
 | Constructor | Owner | Contents | Copy destination | Host readback |
@@ -2566,7 +2566,7 @@ complete pipeline/binding state per draw. The renderer keeps the physical
 context alive while it releases native allocations. Deleting a native GL
 object requires selecting its own context. Selection failure or observed
 WebGL loss tears down that physical owner terminally; restoration requires a new
-core and identity. The physical owner observes the actual canvas's loss event
+core. The physical owner observes the actual canvas's loss event
 even when loss and restoration happen between Platform calls. A failed owner
 cannot resize the restored canvas. The page controls whether the browser
 restores the canvas. Immediate health and native error
@@ -2721,9 +2721,8 @@ Small host-only regional-clear variants are driver state, with no application
 resource identities.
 
 Every source, imported image, prepared block and consumed output checks its actual
-retained core against the selected driver. The device creates its own driver and
-issues its own token once. A matching backend type or metadata token alone
-cannot establish compatibility. Terminal
+retained core against the selected driver. Peer windows share a core. A
+separately opened driver has its own core even on the same GPU. Terminal
 native loss invalidates previously Ready slots and rejects future native realization.
 
 [Final native release](../architecture/RENDERER_RESOURCE_LIFETIME.md#final-native-release)
@@ -2846,9 +2845,11 @@ its own status normalization and lifecycle.
 
 Creation reports own each successful result until the corresponding mutable
 `take_*` call transfers it. A second take fails with `RENDER_E_STATE`.
-[Full window creation](RENDER_SURFACES.md#window-and-device-identity) and
-`attach_window` transfer the window once through `take_window`. Its device
-is borrowed through the window for the lifetime of each projection.
+[Host creation](RENDER_SURFACES.md#window-and-device-identity) and
+`attach_window` transfer the application host once through `take_host`.
+Borrow the device through that host and take its first window through
+`take_initial_window`. Each additional window report transfers one peer
+through `take_window`.
 [Graphics-only attachment](RENDER_SURFACES.md#linked-host-attachment) via
 `attach_graphics` or `attach_canvas` instead produces a device report with
 `take_device`. Dropping a report releases its untaken owner. Failed reports

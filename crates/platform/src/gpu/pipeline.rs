@@ -58,8 +58,8 @@ pub(crate) fn create<B: crate::gpu::native::NativeResources>(
     {
         return Err(NC_E_INVALID_ARG);
     }
-    let vertex = manager.shader(core, vertex)?;
-    let fragment = manager.shader(core, fragment)?;
+    let vertex = manager.get(vertex)?.clone();
+    let fragment = manager.get(fragment)?.clone();
     if vertex.artifact.stage != GpuShaderStage::Vertex || fragment.artifact.stage != GpuShaderStage::Fragment {
         return Err(NC_E_INVALID_ARG);
     }

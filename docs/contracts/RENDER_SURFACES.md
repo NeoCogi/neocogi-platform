@@ -152,7 +152,7 @@ target. The block keeps that identity through execution and replay. Multiple
 views of one window share the same logical target. A second window is a
 distinct target even with identical dimensions and format. Two offscreen targets
 remain distinct even if both select the same pixels. The rule applies to
-empty and clear-only blocks too. A driver token alone cannot prove membership.
+empty and clear-only blocks too.
 The device checks the [trusted COM projection](../architecture/RENDERER_RESOURCE_LIFETIME.md#trusted-com-handles)
 and the issuing device of each handle.
 
@@ -187,7 +187,7 @@ rejects and `host.completed_image(surface)` returns `NC_E_NOT_FOUND`.
 Releasing the public framebuffer view leaves existing captures usable.
 
 An image surface accepts only blocks recorded against that exact target.
-A matching size or driver token cannot authorize a different image. Framebuffer
+A matching size and device cannot authorize a different image. Framebuffer
 and image blocks cannot be exchanged.
 
 ## Submission and callbacks
@@ -271,8 +271,8 @@ Do not replay commands that may already have changed resources. Zero
 drawable dimensions defer reconstruction until the window can present again.
 An accepted suboptimal present can complete successfully. Device or surface
 loss and uncertain acquired-frame ownership produce terminal backend errors.
-The surface carries its creating device's identity. Matching public
-metadata alone cannot establish ownership.
+Each surface retains its exact target and the native core that owns it.
+Matching public metadata alone cannot establish ownership.
 
 ## Application resource policy
 

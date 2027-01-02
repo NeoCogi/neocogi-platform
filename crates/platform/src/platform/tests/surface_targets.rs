@@ -397,10 +397,8 @@ fn framebuffer_views_and_image_targets_select_actual_surfaces_without_ui_roles()
 }
 
 #[com_object(persist = false, interfaces(IRenderSurface))]
-/// A foreign surface can report the real driver token without being a target created by that driver.
+/// A foreign surface can describe a plausible framebuffer.
 struct ForgedSurface {
-    /// Deliberately copied public metadata must not replace local construction authentication.
-    driver: ComArc<IRenderDriverIdentityAbi>,
     /// Metadata access must remain unnecessary, including methods with possible side effects.
     metadata_calls: Rc<Cell<u32>>,
 }
@@ -409,13 +407,6 @@ impl IRenderSurface for ForgedSurface {
     fn kind(&self) -> ComResult<RenderSurfaceKind, NcStatus> {
         self.metadata_calls.set(self.metadata_calls.get() + 1);
         ComResult::Ok(RenderSurfaceKind::Framebuffer)
-    }
-}
-impl IRenderDriverBound for ForgedSurface {
-    /// Even a retained exact copy of the local driver token is insufficient authority.
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-        self.metadata_calls.set(self.metadata_calls.get() + 1);
-        ComResult::Ok(self.driver.clone())
     }
 }
 
@@ -431,10 +422,7 @@ fn begin_view_authenticates_surface_ownership_without_foreign_calls() {
     let mut _other = platform.window("other device", SIZE).unwrap();
     let foreign = &mut _other.device;
     let metadata_calls = Rc::new(Cell::new(0));
-    let forged: ComArc<IRenderSurfaceAbi> = ComArc::new(ForgedSurface {
-        driver: device.driver_identity().into_result().unwrap(),
-        metadata_calls: metadata_calls.clone(),
-    });
+    let forged: ComArc<IRenderSurfaceAbi> = ComArc::new(ForgedSurface { metadata_calls: metadata_calls.clone() });
     let other_surface = foreign.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     for invalid in [&forged, &other_surface] {
         let mut frame = device.begin_frame().into_result().unwrap();

@@ -135,7 +135,6 @@ fn supplied_xlib_window_presents_and_resizes() {
     let source = source(owner.clone()).unwrap();
     // SAFETY: one retained owner controls this exact dedicated display pair.
     let mut endpoint = unsafe { super::super::tests::exercise(&root, &source) };
-    let token = endpoint.driver_identity().into_result().unwrap();
     let size = Size { width: 80, height: 72 };
     owner.resize(size);
     drop((root, source, owner));
@@ -155,7 +154,6 @@ fn supplied_xlib_window_presents_and_resizes() {
             stream.as_com_ref(),
         )
         .unwrap();
-    assert_eq!(identity(&token), identity(&endpoint.driver_identity().into_result().unwrap()));
     drop((drawable, endpoint));
     assert!(weak.upgrade().is_none());
 }

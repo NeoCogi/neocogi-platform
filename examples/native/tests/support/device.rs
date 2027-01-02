@@ -53,14 +53,8 @@ pub fn observe_session<T: Observe>(mut inner: ComBox<IApplicationHostAbi>, obser
 fn wrap<T: Observe>(mut inner: ComBox<IApplicationHostAbi>, observer: Rc<T>, initial: Option<ComBox<IPlatformWindowAbi>>) -> ComBox<IApplicationHostAbi> {
     let device = inner.device().into_result().unwrap();
     let caps = device.capabilities().into_result().unwrap();
-    let identity = device.driver_identity().into_result().unwrap();
     let inner = Rc::new(RefCell::new(inner));
-    let device = ComBox::new(Observed {
-        inner: inner.clone(),
-        observer,
-        caps,
-        identity,
-    });
+    let device = ComBox::new(Observed { inner: inner.clone(), observer, caps });
     ComBox::new(Host { device, inner, initial })
 }
 
@@ -137,8 +131,6 @@ struct Observed<T: Observe> {
     inner: Rc<RefCell<ComBox<IApplicationHostAbi>>>,
     /// Device capabilities remain immutable.
     caps: ComArc<IGpuCapabilitiesAbi>,
-    /// Stable identity returned by the original device.
-    identity: ComArc<IRenderDriverIdentityAbi>,
     /// Test script independent of native state.
     observer: Rc<T>,
 }
@@ -199,12 +191,6 @@ impl<T: Observe> IRenderDevice for Observed<T> {
             submit_window_result(surface:ComRef<'_,IRenderSurfaceAbi>, pass:GpuPassInfo,stream:ComRef<'_,IRenderStreamAbi>,capture:ComOption<Rect>)->ComBox<IGpuSubmissionAbi>;
             create_image_result(size: Size, pixels: InitialGpuData<'_>) -> ComBox<ITextureCreationResultAbi>;
         }
-}
-impl<T: Observe> IRenderDriverBound for Observed<T> {
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-        self.observer.enter("driver_identity");
-        ComResult::Ok(self.identity.clone())
-    }
 }
 impl<T: Observe> IRenderHost for Observed<T> {
     forward! {

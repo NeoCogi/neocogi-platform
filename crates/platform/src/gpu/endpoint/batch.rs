@@ -96,7 +96,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             Destination::Target(surface) => {
                 let target = target(surface)?;
                 if standalone {
-                    targets::pass_inputs(&self.resources.images, target, pass)?;
+                    targets::pass_inputs(&self.resources, target, pass)?;
                 } else {
                     targets::validate_ops(target, pass)?;
                 }
@@ -443,16 +443,16 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         Destination::Target(surface) => (surface, None),
                     },
                     Op::Blit(from, to, blit) => {
-                        heads.stage(&self.resources.images, target(from)?.blit_plane(blit.src)?)?;
+                        heads.stage(target(from)?.blit_plane(blit.src)?)?;
                         (to, Some(blit.dst))
                     }
                 };
                 let selection = target(surface)?;
                 if let Some(point) = point {
-                    heads.stage(&self.resources.images, selection.blit_plane(point)?)?;
+                    heads.stage(selection.blit_plane(point)?)?;
                 } else {
                     for plane in selection.colors.iter().flatten().chain(&selection.depth) {
-                        heads.stage(&self.resources.images, plane)?;
+                        heads.stage(plane)?;
                     }
                 }
             }

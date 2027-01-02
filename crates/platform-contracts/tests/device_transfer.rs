@@ -3,18 +3,11 @@ use neocogi_com_sdk::*;
 use neocogi_platform_contracts::render::{abi::*, platform::*};
 use std::rc::Rc;
 
-#[com_object(persist = false, interfaces(IRenderDriverIdentity))]
-/// Local identity for this mock only. The production device issues its own.
-struct TestIdentity;
-impl IRenderDriverIdentity for TestIdentity {}
-
 #[com_object(persist = false, interfaces(IRenderDevice), ownership = exclusive)]
-/// Only identity and size synchronization are needed to exercise the owner.
+/// Only the borrowed projections participate in these transfer tests.
 struct Device {
     /// The sentinel for the lifetime of the exclusive device.
     _alive: Rc<()>,
-    /// Identical for all three borrowed interfaces.
-    identity: ComArc<IRenderDriverIdentityAbi>,
 }
 #[com_object(persist = false, interfaces(IApplicationHost),ownership=exclusive)]
 /// Separate COM identity for the only execution owner.
@@ -398,11 +391,6 @@ impl IRenderEncoder for Device {
         ComResult::Err(NC_E_INVALID_ARG)
     }
 }
-impl IRenderDriverBound for Device {
-    fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-        ComResult::Ok(self.identity.clone())
-    }
-}
 impl IApplicationHost for Host {
     /// Borrow the private device interface for this application.
     fn device(&mut self) -> ComResult<neocogi_com_sdk::ComMut<'_, IRenderDeviceAbi>, NcStatus> {
@@ -441,10 +429,7 @@ impl IApplicationHost for Host {
 
 /// Give each owner a separate destruction witness.
 fn device_owner(device: &Rc<()>) -> ComBox<IRenderDeviceAbi> {
-    ComBox::new(Device {
-        _alive: device.clone(),
-        identity: ComArc::new(TestIdentity),
-    })
+    ComBox::new(Device { _alive: device.clone() })
 }
 fn owner(host: &Rc<()>, device: &Rc<()>) -> ComBox<IApplicationHostAbi> {
     ComBox::new(Host {
@@ -469,14 +454,11 @@ fn one_transfer_and_exclusive_reborrows() {
     assert!(host.query_mut::<IRenderHostAbi>().is_err());
     let device = host.device().into_result().unwrap();
     let address = device.as_raw().object;
-    let identity = device.driver_identity().into_result().unwrap();
     assert_ne!(host.as_raw().object, address);
     let render = host.host().into_result().unwrap();
     assert_eq!(render.as_raw().object, address);
-    assert_eq!(render.driver_identity().into_result().unwrap().as_raw().object, identity.as_raw().object);
     let encoder = host.encoder().into_result().unwrap();
     assert_eq!(encoder.as_raw().object, address);
-    assert_eq!(encoder.driver_identity().into_result().unwrap().as_raw().object, identity.as_raw().object);
     // This partial fixture omits these three siblings. Each projection
     // must return the original query error without consuming the owner.
     assert_eq!(host.targets().into_result().err(), Some(NC_E_NOINTERFACE));

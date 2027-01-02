@@ -47,8 +47,8 @@ pub(super) fn check_observer<T: ComInterface>(owner: &ComArc<T>, extra: &[&NcInt
     Ok(())
 }
 
-/// A verified attachment moves intact into a full window. Only a graphics-only
-/// external attachment transfers its execution owner directly to the caller.
+/// During host setup, keep the execution owner and the observer of its
+/// initial drawable together until the first window receives its binding.
 pub(super) struct Attached {
     /// Sole execution owner.
     pub(super) device: ComBox<IRenderDeviceAbi>,
@@ -56,31 +56,11 @@ pub(super) struct Attached {
     pub(super) extent: ComArc<IRenderExtentAbi>,
 }
 impl Attached {
-    /// Check projection identity and token equality through short borrows.
+    /// Only the built-in backend issues the device. Acquire its independent
+    /// observer before the first drawable is handed to the application.
     pub(super) fn bind(mut device: ComBox<IRenderDeviceAbi>) -> Result<Self, NcStatus> {
-        let address = device.as_raw().object;
-        let token = device.driver_identity().into_result()?;
-        let check = |object, driver: ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus>| {
-            if address != object || identity(&driver.into_result()?) != identity(&token) {
-                return Err(RENDER_E_OWNER);
-            }
-            Ok(())
-        };
-        let host = device.query_mut::<IRenderHostAbi>()?;
-        check(host.as_raw().object, host.driver_identity())?;
-        let encoder = device.query_mut::<IRenderEncoderAbi>()?;
-        check(encoder.as_raw().object, encoder.driver_identity())?;
-        let targets = device.query_mut::<IRenderTargetsAbi>()?;
-        check(targets.as_raw().object, targets.driver_identity())?;
-        let transfer = device.query_mut::<IRenderTransferAbi>()?;
-        check(transfer.as_raw().object, transfer.driver_identity())?;
-        let completion = device.query_mut::<IRenderCompletionAbi>()?;
-        check(completion.as_raw().object, completion.driver_identity())?;
         let surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result()?;
         let extent = device.extent(surface.as_com_ref()).into_result()?;
-        if extent.as_raw().object == address || identity(&extent.driver_identity().into_result()?) != identity(&token) {
-            return Err(RENDER_E_OWNER);
-        }
         check_observer(&extent, &[&ITextClipboardAbi::INTERFACE_ID])?;
         Ok(Self { device, extent })
     }

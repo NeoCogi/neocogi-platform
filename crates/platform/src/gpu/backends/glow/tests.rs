@@ -1001,7 +1001,6 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     let weak_a = Rc::downgrade(&core_a);
     let mut renderer_a = GLRenderer::new(core_a, 4, 4).unwrap();
     let mut gpu_a = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer_a.core()).unwrap();
-    let metadata_a = gpu_a.driver_identity().into_result().unwrap();
     let domain_a = gpu_a.framebuffer().unwrap();
     let resources_a = domain_a.clone();
     let root = crate::gpu::abi::Rect { x: 0, y: 0, width: 4, height: 4 };
@@ -1020,7 +1019,6 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     let core_b = unsafe { Core::from_sdl(gl_b.clone(), window_b, context_b) }.unwrap();
     let mut renderer_b = GLRenderer::new(core_b, 4, 4).unwrap();
     let mut gpu_b = crate::gpu::testing::TestDevice::<crate::gpu::backends::glow::Backend>::new(renderer_b.core()).unwrap();
-    assert_ne!(metadata_a.as_raw().object, gpu_b.driver_identity().into_result().unwrap().as_raw().object);
     let domain_b = gpu_b.framebuffer().unwrap();
     let resources_b = domain_b.clone();
     let block_b = sampled::block(&mut gpu_b, &resources_b, root, size, &[0, 255, 0, 255]);
@@ -1035,7 +1033,7 @@ fn late_native_owners_preserve_their_context_and_next_driver_reselects_its_own()
     assert!(weak_a.upgrade().is_some(), "native handles retain their actual context");
     renderer_b.make_current().unwrap();
     drop(prepared_a);
-    assert!(weak_a.upgrade().is_none(), "metadata cannot retain A's physical context");
+    assert!(weak_a.upgrade().is_none(), "the last native owner releases A's physical context");
     let info = FrameInfo::try_new(Dimensioni::new(4, 4), Color { r: 99, g: 77, b: 55, a: 255 }).unwrap();
     let mut frame = renderer_b.frame(info).unwrap();
     frame.draw_block(&snapshot_b).unwrap();

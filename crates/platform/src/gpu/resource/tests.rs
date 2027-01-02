@@ -238,16 +238,11 @@ fn failed_sources_preserve_current_buffer_and_discard_candidates() {
 fn different_devices_and_forged_buffers_reject() {
     #[com_object(persist = false, interfaces(IGpuBuffer), ownership = exclusive)]
     /// Valid foreign COM implementation with no renderer provenance.
-    struct Forged {
-        identity: DriverIdentity,
-    }
-    impl neocogi_platform::render::abi::IRenderDriverBound for Forged {
-        fn driver_identity(&self) -> ComResult<neocogi_com_sdk::ComArc<neocogi_platform::render::abi::IRenderDriverIdentityAbi>, neocogi_com_sdk::NcStatus> {
-            ComResult::Ok(self.identity.clone())
-        }
-    }
+    struct Forged;
     impl IGpuBuffer for Forged {
-        fn desc(&self) -> ComResult<GpuBufferDesc, NcStatus> { panic!("foreign getters must not be called") }
+        fn desc(&self) -> ComResult<GpuBufferDesc, NcStatus> {
+            panic!("foreign getters must not be called")
+        }
     }
     let mut device = new_device(ComArc::new(
         neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
@@ -257,9 +252,7 @@ fn different_devices_and_forged_buffers_reject() {
     ));
 
     let owner = buffer(&mut device, &[0; 4]);
-    let forged: ComBox<IGpuBufferAbi> = ComBox::new(Forged {
-        identity: device.driver_identity().into_result().unwrap(),
-    });
+    let forged: ComBox<IGpuBufferAbi> = ComBox::new(Forged);
     assert!(matches!(other.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()), Err(RENDER_E_OWNER)));
     device.input_snapshot(owner.query_ref::<IGpuBufferAbi>().unwrap()).unwrap();
     assert!(matches!(device.input_snapshot(forged.as_com_ref()), Err(RENDER_E_OWNER)));
@@ -446,7 +439,7 @@ fn native_backing_keeps_only_the_physical_core_alive() {
     let weak_device = device.lifetime();
     let core = device.core();
     let weak_core = Rc::downgrade(&core);
-    let metadata = device.driver_identity().into_result().unwrap();
+    let metadata = device.capabilities().into_result().unwrap();
     let surface = device.framebuffer().unwrap();
 
     let owner = buffer(&mut device, &[1, 2, 3, 4]);
@@ -459,7 +452,7 @@ fn native_backing_keeps_only_the_physical_core_alive() {
     drop(native);
     assert!(weak_core.upgrade().is_none());
 
-    assert!(metadata.query::<IRenderDriverIdentityAbi>().is_ok());
+    assert!(metadata.limits().into_result().is_ok());
 }
 
 #[com_object(persist = false, interfaces(IGpuPipelineSource))]
@@ -796,14 +789,12 @@ fn independent_shader_stages_require_matching_interpolation() {
 fn owned_versions_stay_distinct_across_drivers_updates_and_owner_release() {
     let mut retained = Vec::new();
     let mut native = Vec::new();
-    let mut metadata = Vec::new();
     for pixel in [17, 233] {
         let mut device = new_device(ComArc::new(
             neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap(),
         ));
 
         let core = device.core();
-        metadata.push(device.driver_identity().into_result().unwrap());
         let mut texture = device
             .create_texture(
                 GpuTextureDesc::sampled_2d(Size { width: 1, height: 1 }, GpuTextureFormat::Rgba8Unorm, GpuTextureUpdate::Streamed),
@@ -828,7 +819,6 @@ fn owned_versions_stay_distinct_across_drivers_updates_and_owner_release() {
         retained.extend([before, after]);
         native.extend([a, b]);
     }
-    assert_ne!(metadata[0].as_raw().object, metadata[1].as_raw().object);
     assert_eq!(retained.len(), 4);
     assert_eq!(native.len(), 4);
 }
@@ -879,34 +869,6 @@ fn shape_wire_tags_and_static_lengths_are_checked_before_publication() {
         assert!(matches!(device.create_texture(texture, source), ComResult::Err(NC_E_INVALID_ARG)));
         assert_eq!(reads.get(), 0);
     }
-}
-
-/// Compatibility metadata is retained, distinct per device and cannot keep driver authority alive.
-#[test]
-fn driver_identity_is_stable_without_owning_the_driver() {
-    let compiler: ComArc<neocogi_platform::render::abi::ShaderCompilerAbi> =
-        ComArc::new(neocogi_platform::gpu::compiler::CompilerObject::new(neocogi_platform::render::shader::ShaderTarget::Wgsl).unwrap());
-    let mut first = new_device(compiler.clone());
-    let second = new_device(compiler);
-    let weak = first.lifetime();
-    let first_id = first.driver_identity().into_result().unwrap();
-    let second_id = second.driver_identity().into_result().unwrap();
-    let surface = first.framebuffer().unwrap();
-    let resource = first
-        .create_writable_buffer(GpuBufferDesc {
-                byte_len: 4,
-                usage: GpuBufferUsage::VERTEX,
-            })
-        .into_result()
-        .unwrap();
-    assert_eq!(first_id.as_raw().object, surface.driver_identity().into_result().unwrap().as_raw().object);
-    assert_eq!(first_id.as_raw().object, resource.driver_identity().into_result().unwrap().as_raw().object);
-    assert_ne!(first_id.as_raw().object, second_id.as_raw().object);
-    assert!(first_id.query::<IRenderHostAbi>().is_err());
-    assert!(first_id.query::<IRenderDeviceAbi>().is_err());
-    drop((resource, surface, first));
-    assert!(weak.upgrade().is_none());
-    assert!(first_id.query::<IRenderDriverIdentityAbi>().is_ok());
 }
 
 /// A matching nominal interface identity still requires the exact generated contract signature.

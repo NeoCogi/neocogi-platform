@@ -2,7 +2,7 @@
 //! The native driver is selected at compile time. Test fixtures can substitute
 //! a CPU driver while exercising the same generated interfaces and validator.
 use crate::{
-    render::{abi::*, backend::abi::*, source::DriverIdentity},
+    render::{abi::*, backend::abi::*},
     gpu::{
         native::{IssueState, NativeResources},
         record::{Block, RenderState},
@@ -48,16 +48,6 @@ pub(crate) struct WindowBinding {
     pub(crate) state: Rc<WindowState>,
     /// Repeated surface requests share this exact target.
     pub(crate) surface: ComArc<IRenderSurfaceAbi>,
-}
-
-#[com_object(persist = false, interfaces(IRenderDriverIdentity))]
-/// A retained token owns no execution, drawable or native resources.
-struct Identity;
-impl IRenderDriverIdentity for Identity {}
-
-/// Minted exactly once when a device is assembled.
-pub(crate) fn new_driver_identity() -> DriverIdentity {
-    ComArc::new(Identity)
 }
 
 /// Classify a successful drawable observation before any user commands issue.
@@ -170,7 +160,7 @@ pub(crate) struct Device<B: NativeResources, D: Driver<B>> {
     sampled_formats: capabilities::SampledFormats,
     /// Exclusive CPU recorder and frame scratch space.
     render: RenderState<B>,
-    /// Device identity and private resource state.
+    /// Private storage shared by all targets of this device.
     resources: ResourceManager<B>,
     /// Submitted operations outlive their public handles and retire before the driver.
     work: completion::Queue<transfer::SubmissionFence<B, D::Fence>>,
@@ -444,11 +434,6 @@ pub(crate) fn identity<I: ComInterface>(value: &ComArc<I>) -> usize {
     value.as_raw().object as usize
 }
 
-impl<B: NativeResources, D: Driver<B>> IRenderDriverBound for Device<B, D> {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.resources.images.identity.clone())
-    }
-}
 impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
     fn create_batch(&mut self) -> ComResult<ComBox<IRenderBatchAbi>, NcStatus> {
         self.create_batch_handle().into()
@@ -683,9 +668,6 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
         let result = (|| -> Result<_, RenderError> {
             self.render.discard_dropped_frame();
             let record = self.resources.texture_record(image)?;
-            if !record.compatible(self.driver.core_ref()) {
-                return Err(RENDER_E_OWNER.into());
-            }
             self.select_resource_storage()?;
             self.collect_storage()?;
             Ok(self.resources.import_texture(self.driver.core_ref(), &record)?)

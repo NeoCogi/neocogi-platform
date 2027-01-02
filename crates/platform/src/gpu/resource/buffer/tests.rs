@@ -73,11 +73,11 @@ fn buffer_authority_is_a_single_leaf_and_metadata_survives_shutdown() {
     assert!(writable.query_ref::<ITransientGpuBufferAbi>().is_err());
     assert!(transient.query_ref::<IImmutableGpuBufferAbi>().is_err());
     assert!(transient.query_ref::<IWritableGpuBufferAbi>().is_err());
-    let id = gpu.driver_identity().into_result().unwrap();
     drop(gpu);
+    let mut next = setup();
     for owner in [immutable.upcast::<IGpuBufferAbi>(), writable.upcast(), transient.upcast()] {
         assert_eq!(owner.desc().into_result().unwrap().byte_len, 3);
-        assert_eq!(owner.driver_identity().into_result().unwrap().as_raw().object, id.as_raw().object);
+        assert_eq!(next.resources().input(owner.as_com_ref()).err(), Some(RENDER_E_OWNER));
     }
 }
 

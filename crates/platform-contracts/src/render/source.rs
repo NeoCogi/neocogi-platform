@@ -87,9 +87,6 @@ fn copy<T: ComInlineValue>(data: &[T], mut output: NcOutputWriter<'_, T>) -> Res
     output.extend_from_slice(data.get(first..end).ok_or(NC_E_INVALID_ARG)?)
 }
 
-/// Retained compatibility metadata, independent of any native device/context lifetime.
-pub type DriverIdentity = ComArc<IRenderDriverIdentityAbi>;
-
 #[com_object(persist = false, interfaces(IRenderTargetSource))]
 /// Owned target selections. After creation the surface retains the
 /// selected storage independently of this source and its public handles.

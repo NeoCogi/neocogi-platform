@@ -402,7 +402,6 @@ async fn restoration_requires_a_fresh_driver() {
     canvas.style().set_css_text("width:8px;height:8px");
     let window = object.parts.extent.clone();
     let framebuffer = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
-    let original = device.driver_identity().into_result().unwrap();
     let stream: ComArc<IRenderStreamAbi> = ComArc::new(SurfaceBlocks { blocks: Vec::new() });
     let presentation_surface = device.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let info = RenderInfo {
@@ -421,7 +420,6 @@ async fn restoration_requires_a_fresh_driver() {
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale renderer must not reset the canvas");
     assert_eq!(window.size(), ComResult::Err(RENDER_E_BACKEND));
     assert_eq!(device.surface_size(framebuffer.as_com_ref(),), ComResult::Err(RENDER_E_BACKEND));
-    assert_eq!(identity(&original), identity(&device.driver_identity().into_result().unwrap()));
     assert_eq!((canvas.width(), canvas.height()), attributes, "the stale window must not resize the canvas");
 
     let busy = crate::platform::window::attach_canvas(&PlatformObject::new(), &canvas)
@@ -444,7 +442,6 @@ async fn restoration_requires_a_fresh_driver() {
         .take_device()
         .into_result()
         .unwrap();
-    assert_ne!(identity(&original), identity(&replacement.driver_identity().into_result().unwrap()));
     let presentation_surface = replacement.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let size = replacement.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     replacement.render_window(presentation_surface.as_com_ref(), RenderInfo { size, ..info }, stream.as_com_ref()).unwrap();
@@ -1837,7 +1834,6 @@ async fn supplied_canvas() {
     assert!(canvas.is_connected());
     let mut endpoint = attach().take_device().into_result().unwrap();
     busy();
-    let original = endpoint.driver_identity().into_result().unwrap();
     let presentation_surface = endpoint.create_surface(RenderSurfaceDesc::Framebuffer).into_result().unwrap();
     let initial = endpoint.synchronize_size(presentation_surface.as_com_ref()).into_result().unwrap();
     canvas.style().set_css_text("width:48px;height:16px");
@@ -1861,7 +1857,6 @@ async fn supplied_canvas() {
     busy();
     drop((presentation_surface, endpoint));
     let fresh = attach().take_device().into_result().unwrap();
-    assert_ne!(identity(&original), identity(&fresh.driver_identity().into_result().unwrap()));
     busy();
     drop(fresh);
     assert!(canvas.is_connected());

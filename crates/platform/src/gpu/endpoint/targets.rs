@@ -245,7 +245,7 @@ pub(super) fn window_pass(mut pass: GpuPassInfo) -> Result<(RenderInfo, FrameInf
 /// the surface as a transfer source until its new extent is initialized.
 fn stored<B: NativeResources>(resources: &ResourceManager<B>, record: &SurfaceRecord<B>, point: GpuAttachmentPoint) -> Result<Option<Rc<B::Image>>, NcStatus> {
     if let Some(target) = &record.target.selection {
-        return resources.images.image(target.color(point)?);
+        return resources.image(target.color(point)?);
     }
     if point != GpuAttachmentPoint::Color(0) {
         return Err(NC_E_INVALID_ARG);
@@ -309,7 +309,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
     fn completed_attachment(&mut self, attachment: ComRef<'_, IRenderAttachmentAbi>) -> ComResult<ComArc<ITextureAbi>, NcStatus> {
         let record = (|| {
             let id = self.resources.get(attachment)?;
-            let contents = self.resources.images.contents(id)?;
+            let contents = id.borrow();
             if contents.desc.samples != 1 || contents.desc.texture.format == GpuTextureFormat::Stencil8 {
                 return Err(RENDER_E_UNSUPPORTED);
             }
@@ -427,7 +427,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderTargets for Device<B, D> {
             let destination = self.resources.get(dst)?;
             let mut destination = destination.borrow_mut();
             let plane = surface.selection.as_ref().map(|target| target.color(blit.dst)).transpose()?;
-            let mut contents = plane.map(|p| self.resources.images.contents_mut(&p.storage)).transpose()?;
+            let mut contents = plane.map(|p| p.storage.borrow_mut());
             let write = contents
                 .as_mut()
                 .zip(plane)

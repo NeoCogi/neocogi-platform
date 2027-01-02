@@ -47,6 +47,13 @@ pub(crate) fn check_initial(update: GpuTextureUpdate, supplied: bool) -> Result<
 pub(crate) struct BufferBinding<B: NativeResources>(std::cell::OnceCell<RefCell<BufferObject<B>>>);
 
 impl<B: NativeResources> BufferBinding<B> {
+    /// Both the public base and its typed projections use the current physical
+    /// buffer. A replacement always stays on the same core.
+    pub(super) fn belongs_to(&self, core: &Rc<B::Core>) -> Result<bool, NcStatus> {
+        let value = self.0.get().ok_or(RENDER_E_STATE)?.try_borrow().map_err(|_| RENDER_E_BUSY)?;
+        Ok(Rc::ptr_eq(&value.current.core, core))
+    }
+
     /// Ordinary buffers are complete before the COM object is issued.
     pub(crate) fn ready(value: BufferObject<B>) -> Rc<Self> {
         Rc::new(Self(RefCell::new(value).into()))

@@ -170,13 +170,9 @@ fn native_order_ownership_reentry_and_final_release() {
     assert_no_bootstrap(&extent.query().unwrap());
     assert!(extent.query::<IPlatformWindowAbi>().is_err());
     let resources = window.surface().into_result().unwrap();
-    let driver = device.driver_identity().into_result().unwrap();
-    assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
-    assert_eq!(identity(&driver), identity(&resources.driver_identity().into_result().unwrap()));
     let initialized = device.create_image(Size { width: 1, height: 1 }, InitialGpuData::None).unwrap();
     assert_eq!(initialized.size().into_result().unwrap(), Size { width: 1, height: 1 });
     assert_no_bootstrap(&initialized.query().unwrap());
-    assert_eq!(identity(&driver), identity(&initialized.driver_identity().into_result().unwrap()));
     drop(initialized);
     let root = Rect { x: 0, y: 0, width: 64, height: 64 };
     let block = graphics(&resources, &mut device, RenderViewRoot { local: root, target: root });
@@ -250,7 +246,6 @@ fn native_order_ownership_reentry_and_final_release() {
     for _ in 0..3 {
         device.render_window(drawable.as_com_ref(), info(), stream.as_com_ref()).map_err(|error| error.status).unwrap();
     }
-    assert_ne!(identity(&driver), identity(&other.driver_identity().into_result().unwrap()));
     // Leave the second window with pending capture work, an untaken texture
     // and a partially filled upload page. The original window remains usable.
     use neocogi_com_sdk::ComOption;
@@ -305,8 +300,6 @@ fn native_order_ownership_reentry_and_final_release() {
     assert!(!probe.is_alive());
     assert!(probe.native_alive());
     assert_eq!(background.size().into_result().unwrap(), Size { width: 1, height: 1 });
-    assert_eq!(identity(&driver), identity(&background.driver_identity().into_result().unwrap()));
-    assert_eq!(identity(&driver), identity(&extent.driver_identity().into_result().unwrap()));
     assert_eq!(extent.size().into_result().err(), Some(neocogi_com_sdk::NC_E_DROPPED));
     drop((stream, background, open, input, resources, drawable, extent));
     assert!(!probe.native_alive());

@@ -598,26 +598,13 @@ mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
 
-    #[com_object(persist = false, interfaces(IRenderDriverIdentity))]
-    /// Local identity for this mock only. The production device issues its own.
-    struct TestIdentity;
-    impl IRenderDriverIdentity for TestIdentity {}
-
     #[com_object(persist = false, interfaces(IGpuShader), ownership = exclusive)]
     /// Minimal real COM shader owner records exactly one destruction after transfer or abandonment.
     struct Shader {
-        /// Ordinary driver identity keeps interface metadata concrete.
-        identity: ComArc<IRenderDriverIdentityAbi>,
         /// Observation only; no observer retains the resource itself.
         drops: Rc<Cell<usize>>,
     }
     impl IGpuShader for Shader {}
-    impl IRenderDriverBound for Shader {
-        /// Returns the immutable metadata identity, not a native owner.
-        fn driver_identity(&self) -> ComResult<ComArc<IRenderDriverIdentityAbi>, NcStatus> {
-            ComResult::Ok(self.identity.clone())
-        }
-    }
     impl Drop for Shader {
         /// Records actual final object destruction.
         fn drop(&mut self) {
@@ -626,10 +613,7 @@ mod tests {
     }
     /// Construct the actual exclusive COM capability used by result-transfer regressions.
     fn shader(drops: Rc<Cell<usize>>) -> ComBox<IGpuShaderAbi> {
-        ComBox::new(Shader {
-            identity: ComArc::new(TestIdentity),
-            drops,
-        })
+        ComBox::new(Shader { drops })
     }
 
     #[com_object(persist = false, interfaces(IRenderOutcome))]

@@ -92,7 +92,9 @@ Release and observation must allocate nothing.
 `escaped_resources_own_storage_until_release_but_tokens_do_not` checks that
 geometry can pin the physical core after close while frame and view tokens
 alone cannot. `retained_block_owns_its_snapshot_but_cannot_authorize_replay`
-checks rejection by a new device on the same core. See
+checks rejection by a new device on the same backend.
+`foreign_frame_and_view_cannot_interrupt_the_active_recording` verifies that
+two live scopes cannot modify each other. See
 [device destruction](../architecture/COMPONENTS.md#device-destruction).
 
 On Linux, run `platform::window::egl::tests::callbacks::` with Glow and

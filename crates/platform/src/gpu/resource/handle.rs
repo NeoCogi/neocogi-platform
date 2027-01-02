@@ -8,8 +8,6 @@ use std::{ffi::c_void, ptr::NonNull};
 
 /// Local state is reachable only through its authenticated COM projection.
 pub(crate) struct Handle<B: NativeResources, I: Class<B>> {
-    /// The device's public identity owns no execution or native context.
-    identity: DriverIdentity,
     /// Descriptors are accessible even during a mutation of the current version.
     meta: I::Metadata,
     /// Interior mutability is restricted to state edited via shared projections.
@@ -23,14 +21,14 @@ pub(crate) struct Handle<B: NativeResources, I: Class<B>> {
 pub(crate) trait Class<B: NativeResources>: ComInterface + Sized + 'static {
     /// Owned until the last public reference is released.
     type Data: 'static;
-    /// Immutable public metadata.
+    /// Immutable descriptors or a weak physical owner for otherwise empty objects.
     type Metadata;
     /// Exclusive or shared owner according to the ABI.
     type Object;
     /// Construct the exact SDK allocation used by this class.
     fn allocate(handle: Handle<B, Self>) -> Result<Self::Object, NcStatus>;
     /// Project a live, matching local COM borrow onto its typed state.
-    fn borrow<'a>(object: ComRef<'a, Self>, identity: &DriverIdentity) -> Result<&'a Self::Data, NcStatus>;
+    fn borrow<'a>(object: ComRef<'a, Self>, core: &Rc<B::Core>) -> Result<&'a Self::Data, NcStatus>;
 }
 
 // Keep the generated thunks and ownership policy. A generated const vtable
@@ -82,7 +80,7 @@ macro_rules! exclusive {
 
 macro_rules! classes {
     ($($name:ident $abi:ident $dispatch:ident $storage:ident $allocate:ident $owner:ident
-       ($data:ty, $metadata:ty) $(=> $input:ident)? $(+ $parent:ident)?;)*) => {
+       ($data:ty, $metadata:ty) $(=> $input:ident)? |$h:ident, $core:ident| $valid:expr;)*) => {
         /// Sealed to the built-in backend families. Each implementation has
         /// distinct static COM dispatch even when its method bodies coincide.
         ///
@@ -112,7 +110,6 @@ macro_rules! classes {
                 &NcObjectUnknownVTable::ordinary(concat!(module_path!(), "::", stringify!($abi)));
             const VTABLES: &'static [*const IUnknownVTable] = &[
                 Self::UNKNOWN_VTABLE.as_unknown_ptr(), B::$name.cast(), $(B::$input.cast(),)?
-                $((&$parent::<Self>::VTABLE as *const _ as *const IUnknownVTable),)?
             ];
             unsafe fn borrow_abi_ref<'a>(object: NonNull<c_void>) -> Result<&'a Self, NcStatus> {
                 // SAFETY: the caller grants shared access to this live class.
@@ -132,7 +129,7 @@ macro_rules! classes {
                 let object = unsafe { $storage::$allocate::<neocogi_com_sdk::IUnknown>(handle) }?;
                 project!($owner, object)
             }
-            fn borrow<'a>(object: ComRef<'a, Self>, identity: &DriverIdentity) -> Result<&'a Self::Data, NcStatus> {
+            fn borrow<'a>(object: ComRef<'a, Self>, $core: &Rc<B::Core>) -> Result<&'a Self::Data, NcStatus> {
                 let raw = object.as_raw();
                 if raw.vtable != B::$name {
                     return Err(RENDER_E_OWNER);
@@ -140,38 +137,57 @@ macro_rules! classes {
                 // SAFETY: trusted ABI producers must preserve the original pair,
                 // including for empty markers. Only this concrete class issues
                 // this private table. ComRef grants live access for 'a.
-                let handle: &'a Handle<B, Self> = unsafe {
+                let $h: &'a Handle<B, Self> = unsafe {
                     Handle::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)?
                 };
-                if handle.identity.as_raw().object != identity.as_raw().object {
+                if !($valid) {
                     return Err(RENDER_E_OWNER);
                 }
-                Ok(&handle.data)
+                Ok(&$h.data)
             }
         }
         )*
     }
 }
 
+// Check native ownership through the data we are about to use. Geometry,
+// batches and attachment storage may start empty. Only those classes need
+// a weak core reference to prevent cross-device mutation and address reuse.
+// The recorder checks frame and view tokens against the exact live scope.
 classes! {
-    IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => IMMUTABLE_INPUT + IRenderDriverBoundVtblFor;
-    WRITABLE IWritableGpuBufferAbi IWritableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => WRITABLE_INPUT + IRenderDriverBoundVtblFor;
-    TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => TRANSIENT_INPUT + IRenderDriverBoundVtblFor;
-    MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<Geometry<B>>, ()) + IRenderDriverBoundVtblFor;
-    TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<RefCell<TextureObject<B>>>, GpuTextureDesc) + IRenderDriverBoundVtblFor;
-    SAMPLER IGpuSamplerAbi IGpuSamplerVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<SamplerObject<B>>, ()) + IRenderDriverBoundVtblFor;
-    SHADER IGpuShaderAbi IGpuShaderVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ShaderVersion<B>>, ()) + IRenderDriverBoundVtblFor;
-    PIPELINE IGpuPipelineAbi IGpuPipelineVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<PipelineObject<B>>, ()) + IRenderDriverBoundVtblFor;
-    BATCH IRenderBatchAbi IRenderBatchVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<batch::Builder<B>>, ()) + IRenderDriverBoundVtblFor;
-    ATTACHMENT IRenderAttachmentAbi IRenderAttachmentVtblFor __ComSharedInner try_into_shared ComArc (attachment::Attachment<B>, ()) + IRenderDriverBoundVtblFor;
-    SURFACE IRenderSurfaceAbi IRenderSurfaceVtblFor __ComSharedInner try_into_shared ComArc (RefCell<SurfaceRecord<B>>, RenderSurfaceKind) + IRenderDriverBoundVtblFor;
-    IMAGE ITextureAbi ITextureVtblFor __ComSharedInner try_into_shared ComArc (Rc<TextureRecord<B>>, Size) + IRenderDriverBoundVtblFor;
-    FRAME IRenderRecordingFrameAbi IRenderRecordingFrameVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<FrameToken>, ());
-    VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ViewToken>, ());
-    BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<Block<B>>, ());
+    IMMUTABLE IImmutableGpuBufferAbi IImmutableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => IMMUTABLE_INPUT
+        |h, core| h.data.belongs_to(core)?;
+    WRITABLE IWritableGpuBufferAbi IWritableGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => WRITABLE_INPUT
+        |h, core| h.data.belongs_to(core)?;
+    TRANSIENT ITransientGpuBufferAbi ITransientGpuBufferVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<BufferBinding<B>>, GpuBufferDesc) => TRANSIENT_INPUT
+        |h, core| h.data.belongs_to(core)?;
+    MESH IGpuGeometryAbi IGpuGeometryVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<Geometry<B>>, Weak<B::Core>)
+        |h, core| h.meta.as_ptr() == Rc::as_ptr(core);
+    TEXTURE IGpuTextureAbi IGpuTextureVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<RefCell<TextureObject<B>>>, GpuTextureDesc)
+        |h, core| Rc::ptr_eq(&h.data.try_borrow().map_err(|_| RENDER_E_BUSY)?.texture()?.core, core);
+    SAMPLER IGpuSamplerAbi IGpuSamplerVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<SamplerObject<B>>, ())
+        |h, core| Rc::ptr_eq(&h.data.current.core, core);
+    SHADER IGpuShaderAbi IGpuShaderVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ShaderVersion<B>>, ())
+        |h, core| Rc::ptr_eq(&h.data.core, core);
+    PIPELINE IGpuPipelineAbi IGpuPipelineVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<PipelineObject<B>>, ())
+        |h, core| Rc::ptr_eq(&h.data.current.core, core);
+    BATCH IRenderBatchAbi IRenderBatchVtblFor __ComBoxedInner try_into_exclusive ComBox (RefCell<batch::Builder<B>>, Weak<B::Core>)
+        |h, core| h.meta.as_ptr() == Rc::as_ptr(core);
+    ATTACHMENT IRenderAttachmentAbi IRenderAttachmentVtblFor __ComSharedInner try_into_shared ComArc (attachment::Attachment<B>, Weak<B::Core>)
+        |h, core| h.meta.as_ptr() == Rc::as_ptr(core);
+    SURFACE IRenderSurfaceAbi IRenderSurfaceVtblFor __ComSharedInner try_into_shared ComArc (RefCell<SurfaceRecord<B>>, RenderSurfaceKind)
+        |h, core| Rc::ptr_eq(&h.data.try_borrow().map_err(|_| RENDER_E_BUSY)?.target.core, core);
+    IMAGE ITextureAbi ITextureVtblFor __ComSharedInner try_into_shared ComArc (Rc<TextureRecord<B>>, Size)
+        |h, core| h.data.compatible(core);
+    FRAME IRenderRecordingFrameAbi IRenderRecordingFrameVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<FrameToken>, ())
+        |_h, _core| true;
+    VIEW IRenderViewAbi IRenderViewVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<ViewToken>, ())
+        |_h, _core| true;
+    BLOCK IRenderViewBlockAbi IRenderViewBlockVtblFor __ComBoxedInner try_into_exclusive ComBox (Rc<Block<B>>, ())
+        |h, core| Rc::ptr_eq(&h.data.target().core, core);
 }
 
-/// Descriptor and identity queries never borrow mutable recording state.
+/// Descriptor queries never borrow mutable recording state.
 macro_rules! described {
     ($abi:ident, $interface:ident, $desc:ident $(, $leaf:ident)?) => {
         $(impl<B: NativeResources> $leaf for Handle<B, $abi> {})?
@@ -189,7 +205,7 @@ described!(ITransientGpuBufferAbi, IGpuBuffer, GpuBufferDesc, ITransientGpuBuffe
 
 impl<B: NativeResources> ResourceManager<B> {
     /// Authenticate the concrete allocation before accessing its shared input.
-    /// No client-supplied getter participates in identity or bounds checks.
+    /// No client-supplied getter participates in ownership or bounds checks.
     pub(crate) fn input<'a>(&self, object: ComRef<'a, IGpuBufferAbi>) -> Result<&'a Rc<BufferBinding<B>>, NcStatus> {
         let raw = object.as_raw();
         macro_rules! accept {
@@ -197,10 +213,8 @@ impl<B: NativeResources> ResourceManager<B> {
                 if raw.vtable == B::$table {
                     // SAFETY: Only the indicated leaf installs this private base
                     // table. ComRef guarantees a live matching object for 'a.
-                    let handle: &'a Handle<B, $leaf> = unsafe {
-                        Handle::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)?
-                    };
-                    if handle.identity.as_raw().object != self.images.identity.as_raw().object {
+                    let handle: &'a Handle<B, $leaf> = unsafe { Handle::borrow_abi_ref(NonNull::new(raw.object).ok_or(RENDER_E_OWNER)?)? };
+                    if !handle.data.belongs_to(&self.framebuffer.core)? {
                         return Err(RENDER_E_OWNER);
                     }
                     return Ok(&handle.data);
@@ -214,13 +228,6 @@ impl<B: NativeResources> ResourceManager<B> {
     }
 }
 
-// Only driver-bound interfaces install this projection in their COM catalog.
-// Frame, view and block markers use the same identity privately.
-impl<B: NativeResources, I: Class<B>> IRenderDriverBound for Handle<B, I> {
-    fn driver_identity(&self) -> ComResult<DriverIdentity, NcStatus> {
-        ComResult::Ok(self.identity.clone())
-    }
-}
 impl<B: NativeResources> IGpuGeometry for Handle<B, IGpuGeometryAbi> {}
 impl<B: NativeResources> IGpuSampler for Handle<B, IGpuSamplerAbi> {}
 impl<B: NativeResources> IGpuShader for Handle<B, IGpuShaderAbi> {}
@@ -259,7 +266,6 @@ impl<B: NativeResources> ResourceManager<B> {
             }
         };
         I::allocate(Handle {
-            identity: self.images.identity.clone(),
             meta,
             data,
             #[cfg(test)]
@@ -269,7 +275,7 @@ impl<B: NativeResources> ResourceManager<B> {
 
     /// Borrow for exactly the input lifetime without invoking a client getter.
     pub(crate) fn get<'a, I: Class<B>>(&self, object: ComRef<'a, I>) -> Result<&'a I::Data, NcStatus> {
-        I::borrow(object, &self.images.identity)
+        I::borrow(object, &self.framebuffer.core)
     }
 
     /// A later command must reject a binding whose public owner was released.

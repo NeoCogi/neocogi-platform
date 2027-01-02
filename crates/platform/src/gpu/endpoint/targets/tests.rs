@@ -360,8 +360,8 @@ fn depth_selection_and_pass_require_an_exact_match() {
         store: GpuStore::Store,
         clear: 0.5,
     };
-    assert_eq!(depth_pass(&resources.images, selection, &mut pass).err(), Some(NC_E_INVALID_ARG));
-    let check = |value| depth_pass(&resources.images, selection, &mut GpuPassInfo { depth: ComOption::Some(value), ..pass });
+    assert_eq!(depth_pass(resources, selection, &mut pass).err(), Some(NC_E_INVALID_ARG));
+    let check = |value| depth_pass(resources, selection, &mut GpuPassInfo { depth: ComOption::Some(value), ..pass });
     for clear in [f32::INFINITY, f32::NAN, -0.1, 1.1] {
         assert_eq!(check(GpuDepthOps { clear, ..ops }).err(), Some(NC_E_INVALID_ARG));
     }
@@ -424,7 +424,7 @@ fn stencil_requires_the_right_aspect_and_supports_explicit_clear() {
             pass.depth = ComOption::None;
         }
         assert_eq!(
-            depth_pass(&resources.images, target.selection.as_ref().unwrap(), &mut pass).err(),
+            depth_pass(resources, target.selection.as_ref().unwrap(), &mut pass).err(),
             Some(NC_E_INVALID_ARG)
         );
         let mut frame = device.begin_frame().into_result().unwrap();

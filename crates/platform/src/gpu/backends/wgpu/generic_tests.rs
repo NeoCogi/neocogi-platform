@@ -741,14 +741,11 @@ fn native_slots_reuse_variants_reject_other_devices_and_release_without_submissi
     let resources = gpu.framebuffer().unwrap();
     let (other_native, other_queue) = device();
     let mut other = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(other_native), other_queue);
-    let foreign = Fixture::new(other.core.clone()).unwrap();
-    assert_ne!(
-        gpu.driver_identity().into_result().unwrap().as_raw().object,
-        foreign.driver_identity().into_result().unwrap().as_raw().object
-    );
+    let mut foreign = Fixture::new(other.core.clone()).unwrap();
     let shader = &super::derivatives::cases()[0].source;
     for _ in 0..8 {
         let owner = super::derivatives::block(&mut gpu, &resources, shader);
+        assert_eq!(foreign.block_snapshot(owner.as_com_ref()).err(), Some(crate::gpu::abi::RENDER_E_OWNER));
         let snapshot = gpu.block_snapshot(owner.as_com_ref()).unwrap();
         let draw = snapshot.draw_at(0).unwrap();
         let source = Rc::downgrade(&draw.pipeline);
@@ -899,7 +896,6 @@ fn mapped_upload_slots_keep_native_storage_across_queue_updates() {
     let scope = native.push_error_scope(wgpu::ErrorFilter::Validation);
     let mut executor = crate::gpu::backends::wgpu::generic::Executor::new(Core::new(native.clone()), queue);
     let mut gpu = crate::gpu::testing::TestDevice::<crate::gpu::backends::wgpu::Backend>::new(executor.core.clone()).unwrap();
-
 
     // Repeated uploads to level one exercise the same native
     // names and staging capacity with a nonzero byte offset.

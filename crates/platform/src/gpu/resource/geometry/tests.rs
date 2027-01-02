@@ -259,7 +259,6 @@ fn complete_sets_roll_over_under_pressure_and_preserve_old_ranges() {
     }
     assert_eq!(&retained[0].input().unwrap().as_ref()[..6], &[0, 0, 1, 0, 2, 0]);
     assert_eq!(&retained[1].input().unwrap().as_ref()[..6], &[2, 0, 1, 0, 0, 0]);
-
 }
 
 /// Both index widths allow updates on their own device.
@@ -487,23 +486,51 @@ fn simultaneous_geometries_are_limited_by_actual_allocations() {
     assert_eq!(device.resources().occupied::<IGpuGeometryAbi>(), 0);
 }
 
-/// A correct identity returned by foreign code cannot replace device registration.
+/// CPU-only handles can be retained by a misbehaving client. None should
+/// retain a native core or become usable on the next device.
 #[test]
-fn geometry_requires_registration_even_with_the_matching_driver_identity() {
+fn empty_owners_cannot_retain_or_migrate_a_core() {
+    let mut first = setup();
+    let core = Rc::downgrade(&first.core());
+    let geometry = create_geometry(
+        &mut first.encoder(),
+        GpuGeometryDesc {
+            primitive: Default::default(),
+            streams: &[],
+            indices: None,
+            ranges: TRIANGLE,
+        },
+    )
+    .unwrap();
+    let batch = first.create_batch().into_result().unwrap();
+    let attachment = first
+        .targets()
+        .create_attachment(GpuAttachmentDesc::color(Size { width: 4, height: 4 }))
+        .into_result()
+        .unwrap();
+    let mut next = setup();
+    for (device, expected) in [(&mut first, None), (&mut next, Some(RENDER_E_OWNER))] {
+        let resources = device.resources();
+        assert_eq!(resources.get(geometry.as_com_ref()).err(), expected);
+        assert_eq!(resources.get(batch.as_com_ref()).err(), expected);
+        assert_eq!(resources.get(attachment.as_com_ref()).err(), expected);
+    }
+    drop(first);
+    assert!(core.upgrade().is_none());
+    let resources = next.resources();
+    assert_eq!(resources.get(geometry.as_com_ref()).err(), Some(RENDER_E_OWNER));
+    assert_eq!(resources.get(batch.as_com_ref()).err(), Some(RENDER_E_OWNER));
+    assert_eq!(resources.get(attachment.as_com_ref()).err(), Some(RENDER_E_OWNER));
+}
+
+/// A foreign geometry marker has no local backing storage.
+#[test]
+fn geometry_rejects_foreign_implementations() {
     #[com_object(persist = false, interfaces(IGpuGeometry), ownership = exclusive)]
-    struct ForeignGeometry {
-        identity: DriverIdentity,
-    }
-    impl IRenderDriverBound for ForeignGeometry {
-        fn driver_identity(&self) -> ComResult<neocogi_com_sdk::ComArc<IRenderDriverIdentityAbi>, neocogi_com_sdk::NcStatus> {
-            ComResult::Ok(self.identity.clone())
-        }
-    }
+    struct ForeignGeometry;
     impl IGpuGeometry for ForeignGeometry {}
     let mut device = setup();
-    let mut fake: ComBox<IGpuGeometryAbi> = ComBox::new(ForeignGeometry {
-        identity: device.driver_identity().into_result().unwrap(),
-    });
+    let mut fake: ComBox<IGpuGeometryAbi> = ComBox::new(ForeignGeometry);
     assert_eq!(
         device.append_indices_u16(fake.as_com_mut(), NcCopyFromBufferOffset::new(0, &[])),
         ComResult::Err(RENDER_E_OWNER)

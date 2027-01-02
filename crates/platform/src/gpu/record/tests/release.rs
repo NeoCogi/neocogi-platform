@@ -230,7 +230,7 @@ fn interface_round_trips_recover_the_same_payload() {
         .unwrap();
     let before = gpu.resources().observe(image.as_com_ref()).unwrap();
     let weak = image.downgrade();
-    let parent = image.query::<IRenderDriverBoundAbi>().unwrap();
+    let parent = image.query::<neocogi_com_sdk::IUnknown>().unwrap();
     drop(image);
     let recovered = parent.query::<ITextureAbi>().unwrap();
     drop(parent);

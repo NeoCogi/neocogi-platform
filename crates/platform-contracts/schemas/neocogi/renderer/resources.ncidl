@@ -12,7 +12,7 @@ interface IRgbaImage {
 /// The handle owns the immutable image. Release it with the application.
 /// If it escapes, metadata remains readable and native storage can stay
 /// live until final release. Only the issuing device can import it.
-interface ITexture: IRenderDriverBound {
+interface ITexture {
     /// Returns positive immutable pixel dimensions, independent of its destination rectangle.
     fn size(&self) -> ComResult<Size, Status>;
 }
@@ -36,7 +36,7 @@ enum RenderSurfaceDesc: u8 {
 }
 
 /// Public target registration. Sealed blocks retain the selected target independently.
-interface IRenderSurface: IRenderDriverBound {
+interface IRenderSurface {
     /// Distinguish the drawable from a separately rendered image.
     fn kind(&self) -> ComResult<RenderSurfaceKind, Status>;
 }

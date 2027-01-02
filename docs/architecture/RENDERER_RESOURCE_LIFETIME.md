@@ -14,18 +14,26 @@ object. Such a call can violate Rust memory safety. The interface is
 unsuitable as an isolation boundary for untrusted clients.
 
 Each [handle](../../crates/platform/src/gpu/resource/handle.rs) contains
-its metadata, the original public driver identity and its typed state.
-The identity carries no execution authority. Attachment storage uses that same identity. Two devices sharing a physical core still
-have different identities. Each concrete backend and interface has a distinct,
+its typed state and immutable metadata. Each independently opened device
+has its own native core. Peer windows share that core. A resource version,
+target or image already identifies its core. Geometry, batch builders and
+attachments can be empty, so those three handles keep a weak reference to
+their core. This prevents address reuse without extending the core's
+lifetime. The recorder checks frame and view tokens against the active
+scope. Sealed blocks retain their exact target.
+
+Each concrete backend and interface has a distinct,
 permanent dispatch table. The SDK catalog preserves that projection across interface
 queries and weak upgrades. A private named static supplies disjoint storage
 even when the compiler merges identical method bodies. Only its address
 is taken and the table is never written. The Rust `NativeResources` family
 is sealed so each new implementation must define the corresponding
-projections. The public COM interface definitions are unchanged.
+projections. Providers and consumers must rebuild together after the removal
+of the public driver identity interfaces.
 
-A borrowed handle with a different projection or device returns
-`RENDER_E_OWNER`. Access uses no virtual identity getter, object address
+A resource with a foreign projection or physical owner returns
+`RENDER_E_OWNER`. An authentic frame or view from the same backend outside
+its active scope returns `NC_E_DROPPED`. Access uses no virtual identity getter, object address
 map, slot, free list or channel. A weak binding upgrades locally for
 capture or fails with `NC_E_DROPPED`. A new allocation cannot revive it.
 Do not introduce a backend copy of the old registration tables.

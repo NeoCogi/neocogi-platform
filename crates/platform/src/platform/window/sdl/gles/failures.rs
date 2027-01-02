@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     gpu::{attachment::OpenError, backends::glow::WaitOverride},
-    render::source::DriverIdentity,
+    render::abi::IGpuCapabilitiesAbi,
     platform::{binding, tests::native_session},
 };
 use neocogi_com_sdk::NC_E_DROPPED;
@@ -41,7 +41,7 @@ struct Hooks {
     /// Number of completed sync observations at the first failed finalizer.
     before_release: Cell<usize>,
     /// An inert metadata projection may be released from the callback.
-    metadata: Cell<Option<DriverIdentity>>,
+    metadata: Cell<Option<ComArc<IGpuCapabilitiesAbi>>>,
     /// Set only after successful context admission.
     core: Cell<std::rc::Weak<Core>>,
 }
@@ -251,7 +251,7 @@ fn observe_all_syncs_before_destructor_selection() {
     let (core, _) = unsafe { Core::acquire(&probe, 24) }.unwrap();
     let metadata = crate::gpu::testing::TestDevice::<Backend>::new(core.clone())
         .unwrap()
-        .driver_identity()
+        .capabilities()
         .into_result()
         .unwrap();
     hooks.metadata.set(Some(metadata));

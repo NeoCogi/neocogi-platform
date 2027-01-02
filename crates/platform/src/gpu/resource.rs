@@ -42,7 +42,6 @@ use std::{
 pub const SOURCE_CHUNK: usize = 64 * 1024;
 
 use crate::gpu::{target::SurfaceTarget, record::Block};
-use crate::render::source::DriverIdentity;
 
 pub(crate) mod handle;
 
@@ -80,8 +79,6 @@ pub(crate) struct ResourceManager<B: NativeResources> {
     /// One shared class reference per interface for test-only owner counts.
     #[cfg(test)]
     classes: Vec<Rc<neocogi_com_sdk::NcInterfaceId>>,
-    /// Shared driver identity authorizes access to attachment contents.
-    pub(crate) images: attachment::Images,
 }
 
 /// Public texture registration has a lifetime independent of native image captures.
@@ -122,7 +119,7 @@ resource_object!(PipelineObject, PipelineVersion);
 
 impl<B: NativeResources> ResourceManager<B> {
     /// Reserve all three CPU buffers before the device reserves their native peers.
-    pub(crate) fn new(core: &Rc<B::Core>, identity: DriverIdentity, window: &Rc<crate::gpu::endpoint::WindowState>) -> Result<Self, NcStatus> {
+    pub(crate) fn new(core: &Rc<B::Core>, window: &Rc<crate::gpu::endpoint::WindowState>) -> Result<Self, NcStatus> {
         let mut last_storage = 0;
         let initial = buffer::initial_capacity::<B>(core);
         let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, initial);
@@ -136,22 +133,12 @@ impl<B: NativeResources> ResourceManager<B> {
             fail: None,
             #[cfg(test)]
             classes: Vec::new(),
-            images: attachment::Images { identity },
         })
     }
     /// Consume an identity before constructing storage. A failed admission leaves a gap.
     pub(crate) fn content_key(&mut self) -> Result<ContentKey, NcStatus> {
         next_content_key(&mut self.last_storage)
     }
-    /// Authenticate the shader registration and the selected physical device.
-    pub(crate) fn shader(&self, core: &Rc<B::Core>, shader: ComRef<'_, IGpuShaderAbi>) -> Result<Rc<ShaderVersion<B>>, NcStatus> {
-        let value = self.get(shader)?;
-        if !Rc::ptr_eq(core, &value.core) {
-            return Err(RENDER_E_OWNER);
-        }
-        Ok(value.clone())
-    }
-
     /// Preserve the admitted descriptor while uploads replace the current version.
     pub(crate) fn register_gpu_texture(&mut self, value: TextureObject<B>) -> Result<ComBox<IGpuTextureAbi>, NcStatus> {
         self.issue::<IGpuTextureAbi>(value.texture()?.desc(), Rc::new(RefCell::new(value)))
@@ -736,7 +723,6 @@ impl<B: crate::gpu::native::NativeResources> BufferVersion<B> {
     pub fn role(&self) -> LinearRole {
         self.role
     }
-
 }
 
 impl<B: crate::gpu::native::NativeResources> TextureVersion<B> {

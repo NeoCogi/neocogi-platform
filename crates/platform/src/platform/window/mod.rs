@@ -171,7 +171,7 @@ impl IPlatformWindow for WindowObject {
             if identity(&clipboard) == identity(&self.parts.owner) {
                 return Err(NC_E_INVALID_ARG);
             }
-            forward::check_observer(&clipboard, &[&IRenderDriverBoundAbi::INTERFACE_ID, &IRenderExtentAbi::INTERFACE_ID])?;
+            forward::check_observer(&clipboard, &[&IRenderExtentAbi::INTERFACE_ID])?;
             Ok(clipboard)
         })
     }
