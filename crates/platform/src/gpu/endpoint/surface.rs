@@ -18,15 +18,13 @@ pub(super) fn validate_size(limits: &GpuLimits, size: Size) -> Result<(), NcStat
 impl<B: NativeResources> ResourceManager<B> {
     /// Record the physical target and initial size without allocating image storage.
     pub(super) fn create_surface(&mut self, core: Rc<B::Core>, desc: RenderSurfaceDesc, limits: &GpuLimits) -> Result<ComArc<IRenderSurfaceAbi>, NcStatus> {
-        let (kind, image_size) = match desc {
-            RenderSurfaceDesc::Framebuffer => (RenderSurfaceKind::Framebuffer, None),
+        match desc {
+            RenderSurfaceDesc::Framebuffer => self.register_surface(self.framebuffer.clone(), None),
             RenderSurfaceDesc::Image(size) => {
                 validate_size(limits, size)?;
-                (RenderSurfaceKind::Image, Some(size))
+                self.register_surface(SurfaceTarget::new(core, RenderSurfaceKind::Image)?, Some(size))
             }
-        };
-        let target = SurfaceTarget::new(core, kind)?;
-        self.register_surface(target, image_size)
+        }
     }
 
     /// Install a surface only after the complete selection is validated.

@@ -131,6 +131,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Later ordinary window validation rechecks the size before acquisition.
     pub(in crate::gpu::endpoint) fn prepare_window_blit(
         &mut self,
+        target: &Rc<SurfaceTarget<B>>,
         src: ComRef<'_, IRenderSurfaceAbi>,
         region: GpuBlit,
     ) -> Result<(GpuPassInfo, ComArc<IRenderStreamAbi>), RenderError> {
@@ -157,18 +158,20 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         // Retire completed packets before preparing a new private import.
         self.driver.retire().map_err(failure)?;
         let cache = self.blit_resources(None)?;
-        let block = self.blit_block(blit, &cache, size);
+        let block = self.blit_block(blit, &cache, target, size);
         // A failed recording may have dropped the last live frame handle.
         self.render.discard_dropped_frame();
         let stream = ComArc::try_new(Transfer { block: block? })?;
         Ok((GpuPassInfo::window(size, 1, 1, [0.; 4]), stream))
     }
 
-    /// Prepare a private attachment copy for presentation.
+    /// Record against the actual destination. The cached pipeline is
+    /// shared by compatible windows and never selects the drawable.
     pub(in crate::gpu::endpoint) fn blit_block(
         &mut self,
         blit: Blit<B::Image>,
         cache: &BlitResources<B>,
+        target: &Rc<SurfaceTarget<B>>,
         size: Size,
     ) -> Result<ComBox<IRenderViewBlockAbi>, RenderError> {
         let d = blit.region.dst_rect;
@@ -189,7 +192,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             height: size.height,
         };
         let mut view = self
-            .begin_view_on(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, cache.target.clone())
+            .begin_view_on(frame.as_com_mut(), RenderViewRoot { local: full, target: full }, target.clone())
             .into_result()?;
         self.push_clip(view.as_com_mut(), d).into_result()?;
         self.bind_pipeline(view.as_com_mut(), cache.pipeline.as_com_ref()).into_result()?;
@@ -237,7 +240,7 @@ impl NativeDevice {
 #[cfg(any(feature = "wgpu", feature = "vulkan"))]
 impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Compile the final swapchain draw without acquiring or issuing it.
-    pub(in crate::gpu::endpoint) fn prepare_presentation(&mut self, size: Size, image: &Rc<B::Image>) -> Result<D::Prepared, RenderError> {
+    pub(in crate::gpu::endpoint) fn prepare_presentation(&mut self, target: &Rc<SurfaceTarget<B>>, size: Size, image: &Rc<B::Image>) -> Result<D::Prepared, RenderError> {
         let rect = Rect {
             x: 0,
             y: 0,
@@ -256,10 +259,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         };
 
         let cache = self.blit_resources(None)?;
-        let block = self.blit_block(Blit { source: image.clone(), region }, &cache, size);
+        let block = self.blit_block(Blit { source: image.clone(), region }, &cache, target, size);
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let batch = ValidatedBlocks::present(&snapshots, self.driver.core_ref())?;
+        let batch = ValidatedBlocks::present(target, &snapshots, self.driver.core_ref())?;
         if !D::VALIDATES_WINDOW_SIZE {
             check_window_extent(
                 size,

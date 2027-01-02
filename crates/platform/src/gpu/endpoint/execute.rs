@@ -640,7 +640,7 @@ impl NativeDevice {
             pipelines,
         } = sample;
         self.render.require_idle()?;
-        let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), SubmissionTarget::Framebuffer).map_err(|error| error.status)?;
+        let batch = ValidatedBlocks::new(blocks, self.driver.core_ref(), &self.resources.framebuffer).map_err(|error| error.status)?;
         let (blocks, _) = batch.into_parts();
         let blocks = &blocks;
         self.driver.select().map_err(|_| RENDER_E_BACKEND)?;

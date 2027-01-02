@@ -102,26 +102,13 @@ pub(crate) struct SurfaceTarget<B: NativeResources> {
     pub(crate) selection: Option<crate::gpu::resource::attachment::Target<B>>,
 }
 
-/// Target requirement for already authenticated blocks on a single device.
-pub(crate) enum SubmissionTarget<'a, B: NativeResources> {
-    /// Any view of the same device's window framebuffer joins its enclosing frame.
-    Framebuffer,
-    /// An independent image render requires the exact construction identity.
-    Exact(&'a Rc<SurfaceTarget<B>>),
-}
-
-impl<B: NativeResources> SubmissionTarget<'_, B> {
-    /// Checks immutable target compatibility.
-    pub(crate) fn check(&self, actual: &Rc<SurfaceTarget<B>>) -> Result<(), NcStatus> {
-        let matches = match self {
-            Self::Framebuffer => actual.kind() == RenderSurfaceKind::Framebuffer,
-            Self::Exact(expected) => Rc::ptr_eq(actual, expected),
-        };
-        if matches { Ok(()) } else { Err(RENDER_E_OWNER) }
-    }
-}
-
 impl<B: NativeResources> SurfaceTarget<B> {
+    /// Every recording selects one exact destination, including a window
+    /// with the same size and format as another window on this device.
+    pub(crate) fn check(self: &Rc<Self>, actual: &Rc<Self>) -> Result<(), NcStatus> {
+        if Rc::ptr_eq(self, actual) { Ok(()) } else { Err(RENDER_E_OWNER) }
+    }
+
     /// Creates trusted target metadata; native attachment allocation belongs to frame execution.
     /// Rejects unknown wire-enum values before publishing an identity.
     pub(crate) fn new(core: Rc<B::Core>, kind: RenderSurfaceKind) -> Result<Rc<Self>, NcStatus> {

@@ -64,6 +64,8 @@ fn next_content_key(last: &mut u64) -> Result<ContentKey, NcStatus> {
 
 /// Device-local storage allocation, attachment access and reusable blits.
 pub(crate) struct ResourceManager<B: NativeResources> {
+    /// All public projections of this drawable share the same recording target.
+    pub(crate) framebuffer: Rc<SurfaceTarget<B>>,
     /// Device-local monotonically allocated storage identities. Never reused on collection.
     last_storage: u64,
     /// Most recently used first. Slot zero owns the only append cursor.
@@ -126,6 +128,7 @@ impl<B: NativeResources> ResourceManager<B> {
         let mut slot = || BufferVersion::scratch(core, next_content_key(&mut last_storage)?, initial);
         let appends = [slot()?, slot()?, slot()?];
         Ok(Self {
+            framebuffer: SurfaceTarget::new(core.clone(), RenderSurfaceKind::Framebuffer)?,
             last_storage,
             appends,
             blits: Vec::new(),

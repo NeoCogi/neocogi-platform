@@ -89,7 +89,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn pass_info(&mut self, dest: &Destination<B>, pass: GpuPassInfo, standalone: bool) -> Result<RenderInfo, RenderError> {
         let info = envelope(pass)?;
         match dest {
-            Destination::Window(_) => {
+            Destination::Window(..) => {
                 targets::window_pass(pass)?;
                 check_window_extent(info.size, self.synchronize()?, "stale batch window before stream")?;
             }
@@ -112,7 +112,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     fn snapshot_pass(&mut self, dest: &Destination<B>, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> Result<Vec<Rc<Block<B>>>, RenderError> {
         let mut blocks = crate::gpu::resource::batch::reserve(info.block_count as usize)?;
         Submission::read_into(&mut blocks, info, stream, &mut self.resources)?;
-        if matches!(dest, Destination::Window(_)) {
+        if matches!(dest, Destination::Window(..)) {
             check_window_extent(info.size, self.synchronize()?, "window drawable size changed during frame preparation")?;
         }
         // The provider can release another builder or block. Return its capacity
@@ -167,16 +167,17 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Prepare the private window blit before issue.
     pub(super) fn submit_window(&mut self, request: completion::Window<'_>, capture: ComOption<Rect>) -> Result<ComBox<IGpuSubmissionAbi>, NcStatus> {
         self.single(|device| {
+            let target = device.resources.framebuffer.clone();
             let internal;
             let (pass, stream) = match request {
                 completion::Window::Draw(pass, stream) => (pass, stream),
                 completion::Window::Blit(src, blit) => {
-                    let (pass, blocks) = device.prepare_window_blit(src, blit)?;
+                    let (pass, blocks) = device.prepare_window_blit(&target, src, blit)?;
                     internal = blocks;
                     (pass, internal.as_com_ref())
                 }
             };
-            let dest = Destination::Window(match capture {
+            let dest = Destination::Window(target, match capture {
                 ComOption::None => None,
                 ComOption::Some(rect) => {
                     PixelRead::window(pass.size, rect)?;
@@ -205,8 +206,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         let mut builder = builder.borrow_mut();
         let entries = &builder.list.as_ref().ok_or(RENDER_E_STATE)?;
         let target = match &dest {
-            Destination::Window(_) => SubmissionTarget::Framebuffer,
-            Destination::Target(surface) => SubmissionTarget::Exact(surface),
+            Destination::Window(surface, _) | Destination::Target(surface) => surface,
         };
         for block in &blocks {
             target.check(block.target())?;
@@ -272,7 +272,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                 Some(rect)
             }
         };
-        let result = self.append_pass(batch, Destination::Window(capture), pass, stream);
+        let result = self.append_pass(batch, Destination::Window(self.resources.framebuffer.clone(), capture), pass, stream);
         if result.as_ref().is_err_and(|e| e.status == RENDER_E_WINDOW_RETRY) {
             return self.cleanup(result).map_err(|e| e.status);
         }
@@ -314,7 +314,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             }
             let (depth, aspects) = self.depth_init(heads, src, dst, blit)?;
             let write = heads.blit_write(dst.depth.as_ref().ok_or(NC_E_INVALID_ARG)?)?;
-            let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), SubmissionTarget::Exact(to))?;
+            let blocks = ValidatedBlocks::new(&[], self.driver.core_ref(), to)?;
             let prepared = self.driver.prepare(
                 frame,
                 blocks,
@@ -342,10 +342,10 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
         }
         let (init, draw) = ColorInit::blit(source, src.info.size, previous, size, [format, output], blit)?;
         let cache = self.blit_resources(Some(output))?;
-        let block = self.blit_block(draw, &cache, size);
+        let block = self.blit_block(draw, &cache, &cache.target, size);
         self.render.discard_dropped_frame();
         let snapshots = [self.resources.block_snapshot(block?.as_com_ref())?];
-        let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), SubmissionTarget::Exact(&cache.target))?;
+        let blocks = ValidatedBlocks::new(&snapshots, self.driver.core_ref(), &cache.target)?;
         let write = heads.blit_write(destination)?;
         let prepared = self.driver.prepare(
             frame,
@@ -379,7 +379,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     ) -> Result<(D::Prepared, PassImages<B::Image>), RenderError> {
         let target = target(surface)?;
         let (color, (depth, aspects)) = targets::pass_inputs(heads, target, pass)?;
-        let blocks = ValidatedBlocks::ordered(blocks, self.driver.core_ref(), SubmissionTarget::Exact(surface), prior)?;
+        let blocks = ValidatedBlocks::ordered(blocks, self.driver.core_ref(), surface, prior)?;
         let writes = heads.writes(target)?;
         let prepared = self.driver.prepare(
             color.frame,
@@ -415,7 +415,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             // A window is always last. Its provider can release a receipt
             // or builder, just like a stream or native retirement callback.
             let window = match &entries.last().ok_or(NC_E_INVALID_ARG)? {
-                Op::Pass(Destination::Window(_), pass, _) => {
+                Op::Pass(Destination::Window(..), pass, _) => {
                     check_window_extent(pass.size, self.synchronize()?, "stale batch window at submission")?;
                     Some(pass.size)
                 }
@@ -429,7 +429,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             for entry in entries.iter() {
                 let (surface, point) = match entry {
                     Op::Pass(dest, pass, _) => match dest {
-                        Destination::Window(rect) => {
+                        Destination::Window(_, rect) => {
                             if let Some(rect) = rect {
                                 let read = PixelRead::window(pass.size, *rect)?;
                                 result = Some(transfer::Readback(crate::gpu::resource::zeroed(read.len)?));
@@ -461,9 +461,9 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         self.plan_pass(&mut heads, surface, *pass, std::mem::take(blocks), &outputs, queries)?
                     }
                     Op::Blit(src, dst, region) => self.plan_blit(&mut heads, src, dst, *region)?,
-                    Op::Pass(Destination::Window(_), pass, blocks) => {
+                    Op::Pass(Destination::Window(surface, _), pass, blocks) => {
                         let (_, frame) = targets::window_pass(*pass)?;
-                        let blocks = ValidatedBlocks::ordered(std::mem::take(blocks), self.driver.core_ref(), SubmissionTarget::Framebuffer, &outputs)?;
+                        let blocks = ValidatedBlocks::ordered(std::mem::take(blocks), self.driver.core_ref(), surface, &outputs)?;
                         let prepared = self.driver.prepare(frame, blocks, None, Some(queries))?;
                         let info = self.driver.window_info(pass.size)?;
                         if capture.is_some() && info.window_capture == GpuSupport::Unsupported {
@@ -473,7 +473,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
                         #[cfg(any(feature = "wgpu", feature = "vulkan"))]
                         if let Some(source) = &images.colors[0] {
                             passes.push(prepared);
-                            let present = self.prepare_presentation(pass.size, source)?;
+                            let present = self.prepare_presentation(surface, pass.size, source)?;
                             passes.push(present);
                             outputs.push(images);
                             continue;

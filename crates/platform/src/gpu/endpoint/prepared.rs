@@ -57,7 +57,7 @@ impl<B: NativeResources> Submission<B> {
         Ok(())
     }
     /// Validate authenticated snapshots after all stream callbacks return.
-    pub(super) fn validate(self, core: &Rc<B::Core>, target: SubmissionTarget<'_, B>) -> Result<ValidatedBlocks<B>, RenderError> {
+    pub(super) fn validate(self, core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<ValidatedBlocks<B>, RenderError> {
         ValidatedBlocks::ordered(self.blocks, core, target, &[])
     }
 }
@@ -86,7 +86,7 @@ pub(crate) struct ValidatedBlocks<B: NativeResources> {
 }
 impl<B: NativeResources> ValidatedBlocks<B> {
     /// Copy borrowed snapshots for trusted internal passes.
-    pub(super) fn new(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, target: SubmissionTarget<'_, B>) -> Result<Self, RenderError> {
+    pub(super) fn new(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>, target: &Rc<SurfaceTarget<B>>) -> Result<Self, RenderError> {
         let mut pending = crate::gpu::resource::batch::reserve(blocks.len())?;
         pending.extend_from_slice(blocks);
         Self::ordered(pending, core, target, &[])
@@ -96,8 +96,7 @@ impl<B: NativeResources> ValidatedBlocks<B> {
     pub(super) fn ordered(
         blocks: Vec<Rc<Block<B>>>,
         core: &Rc<B::Core>,
-        target: SubmissionTarget<'_, B>,
-
+        target: &Rc<SurfaceTarget<B>>,
         outputs: &[PassImages<B::Image>],
     ) -> Result<Self, RenderError> {
         for block in &blocks {
@@ -117,8 +116,7 @@ impl<B: NativeResources> ValidatedBlocks<B> {
         }
         Ok(ValidatedBlocks {
             blocks,
-
-            destination: if matches!(target, SubmissionTarget::Exact(_)) {
+            destination: if target.kind() != RenderSurfaceKind::Framebuffer {
                 Destination::Offscreen
             } else {
                 Destination::Window
@@ -127,8 +125,8 @@ impl<B: NativeResources> ValidatedBlocks<B> {
     }
     /// Only trusted window blocks can draw to the physical presentation image.
     #[cfg(any(feature = "vulkan", feature = "wgpu"))]
-    pub(super) fn present(blocks: &[Rc<Block<B>>], core: &Rc<B::Core>) -> Result<Self, RenderError> {
-        let mut validated = Self::new(blocks, core, SubmissionTarget::Framebuffer)?;
+    pub(super) fn present(target: &Rc<SurfaceTarget<B>>, blocks: &[Rc<Block<B>>], core: &Rc<B::Core>) -> Result<Self, RenderError> {
+        let mut validated = Self::new(blocks, core, target)?;
         validated.destination = Destination::Present;
         Ok(validated)
     }

@@ -6,7 +6,7 @@ use crate::{
     gpu::{
         native::{IssueState, NativeResources},
         record::{Block, RenderState},
-        target::{SubmissionTarget, SurfaceTarget},
+        target::SurfaceTarget,
         resource::{ResourceManager, TextureVersion, TextureRecord, SurfaceRecord},
     },
 };
@@ -291,14 +291,13 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
     /// Captured commands are independent of later public handle releases.
     fn submit(
         &mut self,
-        target: SubmissionTarget<'_, B>,
-
+        target: &Rc<SurfaceTarget<B>>,
         info: RenderInfo,
         stream: ComRef<'_, IRenderStreamAbi>,
     ) -> Result<Option<ComArc<ITextureAbi>>, RenderError> {
         self.render.require_idle()?;
         prepared::validate_info(info)?;
-        let window = matches!(target, SubmissionTarget::Framebuffer);
+        let window = target.kind() == RenderSurfaceKind::Framebuffer;
         let result = (|| {
             // Even entry rejection must retire prior work before promising a retry.
             if window {
@@ -344,7 +343,7 @@ impl<B: NativeResources, D: Driver<B>> Device<B, D> {
             } else {
                 #[cfg(any(feature = "vulkan", feature = "wgpu"))]
                 if let Some(image) = source {
-                    passes.push(self.prepare_presentation(info.size, &image)?);
+                    passes.push(self.prepare_presentation(target, info.size, &image)?);
                 }
                 if !D::VALIDATES_WINDOW_SIZE {
                     check_window_extent(info.size, self.driver.window_size(&self.extent)?, "drawable changed before synchronous issue")?;
@@ -445,7 +444,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderDevice for Device<B, D> {
         self.submit_window(completion::Window::Draw(pass, stream), capture).into()
     }
     fn render_window_result(&mut self, info: RenderInfo, stream: ComRef<'_, IRenderStreamAbi>) -> ComResult<ComArc<IRenderOutcomeAbi>, NcStatus> {
-        let result = self.submit(SubmissionTarget::Framebuffer, info, stream).map(|_| ());
+        let result = self.submit(&self.resources.framebuffer.clone(), info, stream).map(|_| ());
         ComResult::Ok(self.complete(result, "render window"))
     }
     fn create_image_result(&mut self, size: Size, pixels: InitialGpuData<'_>) -> ComResult<ComBox<ITextureCreationResultAbi>, NcStatus> {
@@ -584,7 +583,7 @@ impl<B: NativeResources, D: Driver<B>> IRenderHost for Device<B, D> {
             }
             let target = record.target.clone();
             drop(record);
-            let image = self.submit(SubmissionTarget::Exact(&target), info, stream)?.ok_or(RENDER_E_BACKEND)?;
+            let image = self.submit(&target, info, stream)?.ok_or(RENDER_E_BACKEND)?;
             // Commit before dropping the displaced image. Its destructor may
             // select GL. Late loss stays latched for the next operation.
             let previous = owner.borrow_mut().completed.replace(image);

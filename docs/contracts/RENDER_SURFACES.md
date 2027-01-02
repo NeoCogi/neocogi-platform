@@ -138,7 +138,8 @@ A bind with the wrong layout returns `NC_E_INVALID_ARG`.
 
 Call `begin_view(frame, surface, root)` to record against an **exact**
 target. The block keeps that identity through execution and replay. Multiple
-views of one window share the same logical target. Two offscreen targets
+views of one window share the same logical target. A second window is a
+distinct target even with identical dimensions and format. Two offscreen targets
 remain distinct even if both select the same pixels. The rule applies to
 empty and clear-only blocks too. A driver token alone cannot prove membership.
 The device checks the [trusted COM projection](../architecture/RENDERER_RESOURCE_LIFETIME.md#trusted-com-handles)

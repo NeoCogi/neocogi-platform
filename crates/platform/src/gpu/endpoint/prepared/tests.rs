@@ -167,7 +167,7 @@ fn envelope_limits_precede_stream_callbacks() {
 
     let mut batch = Submission::new(0).unwrap();
     batch.read(info(0), stream.as_com_ref(), device.resources()).unwrap();
-    assert!(batch.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap().blocks.is_empty());
+    assert!(batch.validate(&device.core(), &device.resources().framebuffer).unwrap().blocks.is_empty());
 }
 
 /// Pass capture pins each logical interval. Native validation is the first
@@ -188,9 +188,9 @@ fn pass_capture_shares_an_open_upload_until_validation() {
     };
     let first = capture();
     let second = capture();
-    let first = first.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap();
+    let first = first.validate(&device.core(), &device.resources().framebuffer).unwrap();
     let later = testing::upload(&mut device, GpuBufferUsage::UNIFORM, &[9; 16]).unwrap();
-    let second = second.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap();
+    let second = second.validate(&device.core(), &device.resources().framebuffer).unwrap();
     let a = &first.blocks[0].draws().next().unwrap().uniforms[0].data;
     let b = &second.blocks[0].draws().next().unwrap().uniforms[0].data;
     assert!(Rc::ptr_eq(&a.buffer, &b.buffer));
@@ -275,7 +275,7 @@ fn check_snapshot_cleanup(unwind: bool) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut submission = Submission::new(2).unwrap();
         submission.read(info(2), stream.as_com_ref(), device.resources()).unwrap();
-        let batch = submission.validate(&device.core(), SubmissionTarget::Framebuffer).unwrap();
+        let batch = submission.validate(&device.core(), &device.resources().framebuffer).unwrap();
         drop(stream);
         assert_eq!(batch.blocks.iter().map(|b| b.root().target).collect::<Vec<_>>(), [ROOT, other]);
         observed.extend(batch.blocks.iter().map(Rc::downgrade));
@@ -326,6 +326,37 @@ fn short_forged_foreign_and_outside_blocks_clear_the_prefix() {
     }
 }
 
+/// A window pass must match the actual destination even when both
+/// drawables use one device, have the same size and record no draws.
+#[test]
+fn window_blocks_require_the_exact_drawable_on_all_submission_paths() {
+    let mut device = fixture();
+    let size = device.synchronize_size().into_result().unwrap();
+    let pass = GpuPassInfo::window(size, 1, 1, [0.; 4]);
+    let mut batch = device.create_batch().into_result().unwrap();
+    let other = SurfaceTarget::new(device.core(), RenderSurfaceKind::Framebuffer).unwrap();
+    let wrong = device.resources().register_surface(other, None).unwrap();
+    let (stream, _) = source(vec![block(&mut device, &wrong, ROOT)], Some(wrong));
+    let error = device.render_window(RenderInfo { size, ..info(1) }, stream.as_com_ref()).unwrap_err();
+    assert_eq!(error.status, RENDER_E_OWNER);
+    let work = device.submit_window_result(pass, stream.as_com_ref(), ComOption::None).into_result().unwrap();
+    assert_eq!(work.accepted().into_result(), Ok(false));
+    assert_eq!(work.status().into_result(), Ok(RENDER_E_OWNER.code()));
+    assert_eq!(
+        device.add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None).into_result(),
+        Err(RENDER_E_OWNER)
+    );
+
+    // A second view of the same window is valid even after the original
+    // public surface has gone. Rejection left the builder empty.
+    let surface = device.framebuffer().unwrap();
+    let (stream, _) = source(vec![block(&mut device, &surface, ROOT)], Some(surface));
+    assert_eq!(
+        device.add_window_pass(batch.as_com_mut(), pass, stream.as_com_ref(), ComOption::None).into_result(),
+        Ok(0)
+    );
+}
+
 /// Releasing a surface from a later callback cannot change the target check.
 #[test]
 fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
@@ -346,7 +377,7 @@ fn wrong_target_is_rejected_in_either_order_independent_of_surface_lifetime() {
             {
                 let mut submission = Submission::new(2).unwrap();
                 submission.read(info(2), stream.as_com_ref(), device.resources()).unwrap();
-                let error = submission.validate(&device.core(), SubmissionTarget::Framebuffer).err().unwrap();
+                let error = submission.validate(&device.core(), &device.resources().framebuffer).err().unwrap();
                 assert_eq!(error.status, RENDER_E_OWNER);
             }
             drop(stream);
@@ -383,10 +414,10 @@ fn transferred_empty_and_clear_blocks_replay_only_on_their_original_image() {
         let captured = [device.block_snapshot(block.as_com_ref()).unwrap()];
         assert_eq!(captured[0].commands.len(), usize::from(clear));
         for _ in 0..2 {
-            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&selected)).unwrap();
+            ValidatedBlocks::new(&captured, &device.core(), &selected).unwrap();
         }
         assert_eq!(
-            ValidatedBlocks::new(&captured, &device.core(), SubmissionTarget::Exact(&wrong))
+            ValidatedBlocks::new(&captured, &device.core(), &wrong)
                 .err()
                 .unwrap()
                 .status,

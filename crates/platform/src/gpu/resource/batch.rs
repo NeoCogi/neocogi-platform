@@ -16,8 +16,8 @@ pub(crate) fn reserve<T>(count: usize) -> Result<Vec<T>, NcStatus> {
 pub(crate) enum Destination<B: NativeResources> {
     /// Retain selection and attachment identities across handle drop.
     Target(Rc<SurfaceTarget<B>>),
-    /// Optional pre-presentation pixel read.
-    Window(Option<Rect>),
+    /// Exact drawable, even for a clear with no blocks, and optional pixel read.
+    Window(Rc<SurfaceTarget<B>>, Option<Rect>),
 }
 /// One operation in program order, including blits in the index space.
 pub(crate) enum Op<B: NativeResources> {
@@ -35,7 +35,7 @@ impl<B: NativeResources> Builder<B> {
     /// Check ordering and the ABI index before invoking a stream provider.
     pub(crate) fn check(&self) -> Result<(), NcStatus> {
         let entries = self.list.as_ref().ok_or(RENDER_E_STATE)?;
-        if matches!(entries.last(), Some(Op::Pass(Destination::Window(_), ..))) {
+        if matches!(entries.last(), Some(Op::Pass(Destination::Window(..), ..))) {
             return Err(RENDER_E_STATE);
         }
         u32::try_from(entries.len()).map_err(|_| NC_E_OUT_OF_RANGE)?;

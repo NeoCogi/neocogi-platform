@@ -1171,7 +1171,8 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
     for header in [false, true] {
         let mut device = Fixture::new(crate::gpu::testing::Core::new()).unwrap();
         let owner = device.framebuffer().unwrap();
-        let weak = Rc::downgrade(&device.resources().get(owner.as_com_ref()).unwrap().borrow().target);
+        // The drawable retains its target independently of this surface projection.
+        let weak = owner.downgrade();
 
         let mode = if header {
             ReadMode::ReleaseOnHeader(Cell::new(Some(owner)))
@@ -1188,7 +1189,7 @@ fn static_creation_survives_surface_release_during_header_and_bulk_reads() {
             .into_result()
             .unwrap();
         device.maintain().unwrap();
-        assert!(weak.upgrade().is_none());
+        assert!(weak.upgrade().unwrap().is_none());
         assert_eq!(reads.get(), 2);
 
         drop(buffer);

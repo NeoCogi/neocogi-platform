@@ -4,7 +4,7 @@ use crate::gpu::{
     abi::*,
     native::NativeResources,
     record::{Block},
-    target::{SubmissionTarget, SurfaceTarget},
+    target::SurfaceTarget,
 };
 use neocogi_com_sdk::{NcStatus, NC_E_INVALID_ARG, NC_E_OUT_OF_MEMORY};
 use neocogi_platform::render::{FrameError, FrameInfo};
@@ -66,7 +66,13 @@ impl<B: NativeResources> Replay<B> {
     /// Reserve list capacity before retaining the block.
     fn admit(&mut self, core: &Rc<B::Core>, size: Size, target: Option<&Rc<SurfaceTarget<B>>>, block: &Rc<Block<B>>) -> Result<(), NcStatus> {
         block.admit_on(core)?;
-        target.map_or(SubmissionTarget::Framebuffer, SubmissionTarget::Exact).check(block.target())?;
+        // Direct backend fixtures own a single native drawable. Public
+        // device submissions always carry the exact window target.
+        match target {
+            Some(target) => target.check(block.target())?,
+            None if block.target().kind() == RenderSurfaceKind::Framebuffer => {}
+            None => return Err(RENDER_E_OWNER),
+        }
         if !crate::gpu::scope::contains(
             Rect {
                 x: 0,
